@@ -6,7 +6,7 @@ import importlib.util
 import itertools
 import json
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -708,3 +708,270 @@ def test_private_worker_cli_and_public_mode_budgets() -> None:
         h0.parse_args(
             ["--mode", "screen", "--out-dir", "/tmp/x", "--seed", "1", "--total-steps", "100000"]
         )
+
+
+@pytest.mark.parametrize("breach", ["rss", "available", "mps", "wall"])
+def test_actual_monitor_stops_resources_or_wall_and_suppresses_evaluation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, breach: str
+) -> None:
+    candidate = plan(tmp_path)
+    if breach == "wall":
+        candidate = replace(candidate, limits=replace(candidate.limits, wall_seconds=0.1))
+    process = FakeProcess(alive_polls=99)
+    evaluated: list[bool] = []
+
+    def popen(command: list[str], **kwargs: Any) -> FakeProcess:
+        spec = json.loads(Path(command[-1]).read_text())
+        if breach == "mps":
+            h0._append_jsonl(
+                Path(spec["arm_dir"]) / "heartbeat.jsonl",
+                {
+                    "monotonic": 0.0,
+                    "agent_steps": 0,
+                    "mps_driver_bytes": candidate.limits.mps_driver_bytes + 1,
+                },
+            )
+        return process
+
+    monkeypatch.setattr(h0.os, "killpg", lambda pid, sig: setattr(process, "returncode", -sig))
+    available = candidate.limits.available_bytes - 1 if breach == "available" else 99 * h0.GIB
+    monkeypatch.setattr(
+        h0.psutil,
+        "virtual_memory",
+        lambda: type("V", (), {"available": available})(),
+    )
+    rss = candidate.limits.rss_bytes + 1 if breach == "rss" else 0
+    result = h0.run_plan(
+        candidate,
+        popen=popen,
+        evaluator=lambda *args: (evaluated.append(True), {})[1],
+        now=itertools.count().__next__,
+        sleep=lambda _: None,
+        process_factory=lambda _: FakeChild(rss),
+    )[0]
+    expected = "wall_stop" if breach == "wall" else "resource_stop"
+    assert result["outcome"] == expected
+    assert result["monitor"]["confirmed_exit"]
+    assert result["monitor"]["termination"] in {"terminated", "killed"}
+    assert evaluated == []
+    if breach == "rss":
+        assert result["monitor"]["max_rss_bytes"] > candidate.limits.rss_bytes
+    if breach == "available":
+        assert result["monitor"]["min_available_bytes"] < candidate.limits.available_bytes
+    if breach == "mps":
+        assert (
+            result["monitor"]["latest_heartbeat"]["mps_driver_bytes"]
+            > candidate.limits.mps_driver_bytes
+        )
+
+
+def test_term_grace_escalates_to_sigkill_and_confirms_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = FakeProcess(alive_polls=99)
+    sent: list[int] = []
+
+    def killpg(pid: int, sig: int) -> None:
+        sent.append(sig)
+        if sig == h0.signal.SIGKILL:
+            process.returncode = -sig
+
+    monkeypatch.setattr(h0.os, "killpg", killpg)
+    assert (
+        h0.stop_process(
+            process,
+            1,
+            now=itertools.count().__next__,
+            sleeper=lambda _: None,
+        )
+        == "killed"
+    )
+    assert sent == [h0.signal.SIGTERM, h0.signal.SIGKILL]
+    assert process.waited
+
+
+@pytest.mark.parametrize(
+    ("incident_class", "checkpoint_expected"),
+    [("max_abs_q", True), ("non_finite", False)],
+)
+def test_worker_tripwire_only_archives_finite_incidents(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    incident_class: str,
+    checkpoint_expected: bool,
+) -> None:
+    candidate = plan(tmp_path)
+    manifest = h0.freeze_manifest(candidate)
+    arm = candidate.arms[0]
+    arm_dir = candidate.output_dir / arm.name
+    arm_dir.mkdir()
+
+    class Trainer:
+        def __init__(self, config: Any, *, device: torch.device) -> None:
+            self.agent_steps = 0
+            self.update_idx = 0
+
+        def checkpoint_state(self) -> dict[str, Any]:
+            return complete_checkpoint_state(manifest, arm.name, self.agent_steps, self.update_idx)
+
+        def update(self) -> None:
+            raise h0.TripwireError(
+                "alarm",
+                incident_class=incident_class,
+                incident={"observed": 99},
+            )
+
+        def save_incident_checkpoint(self, path: str, exc: Exception) -> None:
+            Path(path).write_bytes(b"finite incident")
+
+    monkeypatch.setattr(h0, "PQNTrainer", Trainer)
+    monkeypatch.setattr(h0.torch, "set_num_threads", lambda _: None)
+    monkeypatch.setattr(h0.torch, "set_num_interop_threads", lambda _: None)
+    for name in h0.THREAD_ENV:
+        monkeypatch.setenv(name, "2")
+    spec = h0._expected_worker_spec(manifest, arm.name)
+    spec["worker_spec_digest"] = h0._digest_without(spec, "worker_spec_digest")
+    spec_path = candidate.output_dir / "tripwire.worker.json"
+    h0._write_json(spec_path, spec)
+    assert h0.worker_main(spec_path) == h0.EXIT_TRIPWIRE
+    assert (arm_dir / "incident.pth").exists() is checkpoint_expected
+    terminal = json.loads((arm_dir / "terminal.json").read_text())
+    assert terminal["status"] == "tripwire"
+    assert terminal["exception_or_tripwire"]["class"] == incident_class
+
+
+def test_corrupt_checkpoint_bytes_become_unreadable_lineage(tmp_path: Path) -> None:
+    candidate = plan(tmp_path)
+    manifest = h0.freeze_manifest(candidate)
+    arm_dir = candidate.output_dir / candidate.arms[0].name
+    arm_dir.mkdir()
+    (arm_dir / "initial.pth").write_bytes(b"truncated pickle")
+    (arm_dir / "final.pth").write_bytes(b"truncated pickle")
+    ok, detail = h0.checkpoint_lineage(arm_dir, manifest)
+    assert not ok and detail["reason"] == "unreadable_checkpoint"
+
+
+def test_source_drift_between_screen_arms_persists_every_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    candidate = plan(tmp_path, "screen")
+    processes: list[FakeProcess] = []
+    boundary_calls = 0
+
+    def boundary(manifest: dict[str, Any]) -> str | None:
+        nonlocal boundary_calls
+        boundary_calls += 1
+        return None if boundary_calls <= 4 else "source_drift"
+
+    monkeypatch.setattr(h0, "_verify_boundary", boundary)
+    monkeypatch.setattr(
+        h0.psutil,
+        "virtual_memory",
+        lambda: type("V", (), {"available": 99 * h0.GIB})(),
+    )
+    results = h0.run_plan(
+        candidate,
+        popen=successful_popen(processes),
+        evaluator=fake_evaluator,
+        process_factory=lambda _: FakeChild(),
+        checkpoint_inspector=lineage_for_bytes,
+    )
+    assert [item["outcome"] for item in results] == ["completed"] + ["source_drift"] * 4
+    assert len(processes) == 1
+    assert all((candidate.output_dir / arm.name / "result.json").exists() for arm in candidate.arms)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        None,
+        "profile",
+        "config_hash",
+        "config_bytes",
+        "seeds",
+        "candidate_null",
+        "snapshots_null",
+    ],
+)
+def test_evaluator_accepts_only_manifest_bound_e1_artifacts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str | None,
+) -> None:
+    candidate = plan(tmp_path)
+    manifest = h0.freeze_manifest(candidate)
+    arm_dir = candidate.output_dir / candidate.arms[0].name
+    arm_dir.mkdir()
+    (arm_dir / "initial.pth").write_bytes(b"initial")
+    (arm_dir / "final.pth").write_bytes(b"final")
+    accepted = h0._freeze_checkpoint_pair(
+        arm_dir,
+        {
+            "initial_sha256": h0.sha256_file(arm_dir / "initial.pth"),
+            "final_sha256": h0.sha256_file(arm_dir / "final.pth"),
+        },
+    )
+
+    def popen(command: list[str], **kwargs: Any) -> FakeProcess:
+        config_snapshot = arm_dir / "frozen-config.yaml"
+        config_snapshot.write_bytes(Path(manifest["evaluation"]["config_path"]).read_bytes())
+        if mutation == "config_bytes":
+            config_snapshot.write_bytes(b"changed")
+        snapshots = [
+            {"sha256": item["sha256"], "snapshot_path": item["path"]}
+            for item in accepted["checkpoints"].values()
+        ]
+        evaluator_receipt = {
+            "config": {
+                "sha256": (
+                    "0" * 64
+                    if mutation == "config_hash"
+                    else manifest["evaluation"]["config_sha256"]
+                ),
+                "snapshot_path": str(config_snapshot),
+            },
+            "evaluation_profile": (
+                {"forged": True} if mutation == "profile" else manifest["e1_promotion_profile"]
+            ),
+            "checkpoint_snapshots": ([None] if mutation == "snapshots_null" else snapshots),
+        }
+        receipt_path = arm_dir / "fake-e1-receipt.json"
+        receipt_path.write_text(json.dumps(evaluator_receipt))
+        output = Path(command[command.index("--json-output") + 1])
+        payload = {
+            "mode": "eval",
+            "config": manifest["evaluation"]["config_path"],
+            "engine": "simd",
+            "frames": manifest["evaluation"]["frames"],
+            "seeds": ([1] if mutation == "seeds" else manifest["evaluation"]["actual_seeds"]),
+            "baseline": accepted["checkpoints"]["initial"]["path"],
+            "mixes": manifest["evaluation"]["mixes"],
+            "opponent_pool": manifest["evaluation"]["opponents"],
+            "candidates": (
+                [None]
+                if mutation == "candidate_null"
+                else [{"candidate": accepted["checkpoints"]["final"]["path"]}]
+            ),
+            "evaluation_inputs": {"receipt": str(receipt_path)},
+        }
+        output.write_text(json.dumps(payload))
+        return FakeProcess()
+
+    monkeypatch.setattr(h0.subprocess, "Popen", popen)
+    monkeypatch.setattr(
+        h0,
+        "_monitor_process",
+        lambda *args, **kwargs: {
+            "cause": None,
+            "confirmed_exit": True,
+            "termination": "natural_exit",
+        },
+    )
+    ok, receipt = h0._run_evaluation(
+        arm_dir, manifest, manifest["limits"]["evaluation_wall_seconds"]
+    )
+    assert ok is (mutation is None)
+    if mutation is None:
+        assert h0._valid_evaluation_receipt(receipt)
+    else:
+        assert receipt["reason"] == "evaluation_artifact_validation"

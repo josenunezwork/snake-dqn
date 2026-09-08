@@ -14,6 +14,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import pickle
 import platform
 import shutil
 import signal
@@ -1068,7 +1069,7 @@ def checkpoint_lineage(arm_dir: Path, manifest: Mapping[str, Any]) -> tuple[bool
             name: torch.load(path, map_location="cpu", weights_only=False)
             for name, path in paths.items()
         }
-    except (OSError, RuntimeError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError, EOFError, pickle.UnpicklingError) as exc:
         return False, {"reason": "unreadable_checkpoint", "error": str(exc)}
     for name, state in states.items():
         if (
@@ -1422,8 +1423,22 @@ def _run_evaluation(
         }
     try:
         payload = json.loads(output.read_text())
+        if not isinstance(payload, Mapping):
+            raise ValueError("evaluation output must be a JSON object")
         receipt_path = Path(payload["evaluation_inputs"]["receipt"])
         evaluator_receipt = json.loads(receipt_path.read_text())
+        if not isinstance(evaluator_receipt, Mapping):
+            raise ValueError("E1 receipt must be a JSON object")
+        config_receipt = evaluator_receipt.get("config")
+        if not isinstance(config_receipt, Mapping):
+            raise ValueError("E1 receipt is missing its config snapshot")
+        config_snapshot = Path(str(config_receipt.get("snapshot_path", "")))
+        if (
+            config_receipt.get("sha256") != evaluation["config_sha256"]
+            or not config_snapshot.is_file()
+            or sha256_file(config_snapshot) != evaluation["config_sha256"]
+        ):
+            raise ValueError("E1 config snapshot differs from frozen config")
         expected_output = {
             "mode": "eval",
             "config": evaluation["config_path"],
@@ -1440,17 +1455,23 @@ def _run_evaluation(
         if (
             not isinstance(candidates, list)
             or len(candidates) != 1
+            or not isinstance(candidates[0], Mapping)
             or candidates[0].get("candidate") != final["path"]
             or "error" in candidates[0]
         ):
             raise ValueError("evaluation candidate result differs from accepted final")
         if evaluator_receipt.get("evaluation_profile") != manifest["e1_promotion_profile"]:
             raise ValueError("E1 evaluation profile receipt differs from manifest")
-        snapshot_hashes = {item["sha256"] for item in evaluator_receipt["checkpoint_snapshots"]}
+        checkpoint_snapshots = evaluator_receipt.get("checkpoint_snapshots")
+        if not isinstance(checkpoint_snapshots, list) or any(
+            not isinstance(item, Mapping) for item in checkpoint_snapshots
+        ):
+            raise ValueError("E1 checkpoint snapshots must be a list of objects")
+        snapshot_hashes = {item["sha256"] for item in checkpoint_snapshots}
         expected_hashes = {initial["sha256"], final["sha256"]}
         if not expected_hashes.issubset(snapshot_hashes):
             raise ValueError("E1 snapshot receipt does not match accepted checkpoint lineage")
-        for item in evaluator_receipt["checkpoint_snapshots"]:
+        for item in checkpoint_snapshots:
             if sha256_file(Path(item["snapshot_path"])) != item["sha256"]:
                 raise ValueError("E1 snapshot bytes changed")
         for item in (initial, final):
@@ -1593,13 +1614,16 @@ def run_plan(
             continue
         boundary = _verify_boundary(manifest)
         if boundary:
-            results.append(
-                {
-                    "arm": arm.name,
-                    "outcome": boundary,
-                    "evaluation_status": EXPERIMENTAL_STATUS,
-                }
-            )
+            arm_dir = (plan.output_dir / arm.name).resolve()
+            arm_dir.mkdir(parents=False, exist_ok=False)
+            result = {
+                "arm": arm.name,
+                "outcome": boundary,
+                "cause": boundary,
+                "evaluation_status": EXPERIMENTAL_STATUS,
+            }
+            _write_json(arm_dir / "result.json", result)
+            results.append(result)
             continue
         arm_dir = (plan.output_dir / arm.name).resolve()
         arm_dir.mkdir(parents=False, exist_ok=False)
