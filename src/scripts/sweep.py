@@ -319,8 +319,8 @@ def run_sweep(args: argparse.Namespace) -> List[Dict[str, object]]:
 def write_leaderboard(results: List[Dict[str, object]], out_dir: Path) -> None:
     """Rank by mass-integral (tripped runs below clean ones, errors last).
 
-    Writes ``leaderboard.json`` and prints the table. Only a clean run — gated AND
-    exited 0 — is ever announced as the Winner.
+    Writes diagnostic ``leaderboard.json`` and prints a configuration ranking.
+    It never selects or promotes a winner.
     """
     ranked = sorted(results, key=rank_key, reverse=True)
     (out_dir / "leaderboard.json").write_text(json.dumps(ranked, indent=2))
@@ -343,10 +343,11 @@ def write_leaderboard(results: List[Dict[str, object]], out_dir: Path) -> None:
         return
     top = ranked[0]
     if is_clean(top):
-        print(f"\nWinner: {top['name']}  ->  {top['out_dir']}/latest_pqn.pth")
+        print(f"\nTop diagnostic configuration: {top['name']}  ->  {top['out_dir']}/latest_pqn.pth")
+        print("This diagnostic ranking has no promotion authority.")
         return
     reason = str(top.get("error")) if "error" in top else _status_marker(top)
-    print("\nNo clean winner: every config errored or exited non-zero.")
+    print("\nNo clean diagnostic configuration: every run errored or exited non-zero.")
     print(f"Best-ranked was {top['name']} ({reason}); inspect {top['out_dir']}/train.log.")
 
 

@@ -771,7 +771,11 @@ class TestSimdEvalEngine:
         from src.core.game_config import initialize_config
         from src.model.obs_spec import OBS_SPEC_KEY, RASTER31V2
         from src.model.raster_network import RasterDuelingNetwork
-        from src.simd_env.eval_engine import NetworkSimdPolicy, build_simd_policy, run_simd_eval
+        from src.simd_env.eval_engine import (
+            NetworkSimdPolicy,
+            build_simd_policy,
+            run_simd_eval,
+        )
 
         cfg = load_config(str(tiny_v2_config))
         initialize_config(cfg)
@@ -831,7 +835,11 @@ class TestSimdEvalEngine:
         from src.core.config_loader import apply_config_to_game_config, load_config
         from src.core.game_config import initialize_config
         from src.simd_env import eval_engine
-        from src.simd_env.eval_engine import GreedyFoodSimdPolicy, SimdPolicy, run_simd_eval
+        from src.simd_env.eval_engine import (
+            GreedyFoodSimdPolicy,
+            SimdPolicy,
+            run_simd_eval,
+        )
 
         cfg = load_config(str(tiny_v2_config))
         initialize_config(cfg)
@@ -1026,3 +1034,77 @@ class TestSimdEngineEndToEnd:
         assert rc == 0
         data = json.loads(out.read_text())
         assert data["engine"] == "live"
+
+
+def test_strict_runtime_uses_frozen_rows_and_real_artifact_validators(monkeypatch, tmp_path):
+    """Strict execution consumes frozen evidence and persists exact E1 rows."""
+    from src.scripts import tournament_eval as module
+    from tests.test_strict_artifacts import ArtifactFixture
+
+    fixture = ArtifactFixture(tmp_path)
+    calls = []
+
+    def fake_rollout(hero, opponents, frames, seed, *, profile, mix_id, **kwargs):
+        index = len(calls) % len(fixture.rosters)
+        row = fixture.rosters[index]
+        calls.append((hero, tuple(opponents), frames, seed, profile.digest, mix_id))
+        assert row["mix"] == mix_id
+        assert row["world_seed"] == seed
+        return fixture._record(row, 11.0 if len(calls) <= len(fixture.rosters) else 12.0)
+
+    monkeypatch.setattr(module, "rollout", fake_rollout)
+    final = tmp_path / "strict-final.json"
+    rc = module.main(
+        [
+            "--strict-promotion-request",
+            str(fixture.request_path),
+            "--strict-promotion-receipt",
+            str(final),
+            "--strict-e0-receipt",
+            str(fixture.e0_path),
+            "--strict-pilot-artifact",
+            str(fixture.pilot_path),
+            "--strict-calibration-artifact",
+            str(fixture.calibration_path),
+            "--strict-serving-bundle",
+            str(fixture.serving_path),
+        ]
+    )
+    assert rc == 0
+    assert len(calls) == 2 * len(fixture.rosters)
+    raw = json.loads(final.with_suffix(".raw-worlds.json").read_text())
+    assert len(raw["records"]) == 2 * len(fixture.rosters)
+    assert raw["records"][0]["record"] == fixture._record(fixture.rosters[0], 11.0)
+    assert raw["records"][len(fixture.rosters)]["record"] == fixture._record(
+        fixture.rosters[0], 12.0
+    )
+    assert json.loads(final.read_text())["strict_authority"] is True
+
+
+def test_strict_runtime_freeze_failure_executes_zero_worlds(monkeypatch, tmp_path):
+    from src.scripts import tournament_eval as module
+    from tests.test_strict_artifacts import ArtifactFixture
+
+    fixture = ArtifactFixture(tmp_path)
+    fixture.request["engine"] = "simd"
+    fixture.request_path.write_text(json.dumps(fixture.request))
+    called = []
+    monkeypatch.setattr(module, "rollout", lambda *args, **kwargs: called.append(args))
+    with pytest.raises(SystemExit):
+        module.main(
+            [
+                "--strict-promotion-request",
+                str(fixture.request_path),
+                "--strict-promotion-receipt",
+                str(tmp_path / "final.json"),
+                "--strict-e0-receipt",
+                str(fixture.e0_path),
+                "--strict-pilot-artifact",
+                str(fixture.pilot_path),
+                "--strict-calibration-artifact",
+                str(fixture.calibration_path),
+                "--strict-serving-bundle",
+                str(fixture.serving_path),
+            ]
+        )
+    assert not called

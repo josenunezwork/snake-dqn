@@ -52,6 +52,7 @@ import json
 import os
 import sys
 import types
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
 
@@ -933,6 +934,34 @@ def _strict_opponents_for_row(row: Mapping[str, Any], specs: Mapping[str, Any]) 
         ) from exc
 
 
+def _atomic_create_json(path: Path, value: Mapping[str, Any]) -> Path:
+    """Create a durable JSON artifact once; never overwrite another run's bytes."""
+    destination = path.expanduser().resolve()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(value, indent=2, sort_keys=True, allow_nan=False).encode("utf-8") + b"\n"
+    temporary = destination.parent / f".{destination.name}.{uuid.uuid4().hex}.tmp"
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb", closefd=False) as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.close(descriptor)
+        descriptor = -1
+        os.chmod(temporary, 0o444)
+        os.link(temporary, destination)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        temporary.unlink(missing_ok=True)
+    directory = os.open(destination.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    return destination
+
+
 def _run_strict_promotion(args: Any) -> int:
     """Execute the live-only final worlds bound by an already frozen strict request."""
     from src.evaluation.strict_promotion import (
@@ -957,6 +986,10 @@ def _run_strict_promotion(args: Any) -> int:
         raise ValueError(
             "strict promotion requires request, final receipt, E0, pilot, calibration, and serving paths"
         )
+    raw_path = Path(args.strict_promotion_receipt).with_suffix(".raw-worlds.json")
+    incident_path = Path(args.strict_promotion_receipt).with_suffix(".incident.json")
+    if raw_path.exists() or Path(args.strict_promotion_receipt).exists() or incident_path.exists():
+        raise FileExistsError("strict output paths already exist; strict evidence is create-only")
     token = freeze_strict_request(**artifact_paths)
     request = token.request
     if request["engine"] != "live":
@@ -989,8 +1022,6 @@ def _run_strict_promotion(args: Any) -> int:
                     }
                 )
     raw_path = Path(args.strict_promotion_receipt).with_suffix(".raw-worlds.json")
-    if raw_path.exists():
-        raise FileExistsError(f"strict raw world artifact already exists: {raw_path}")
     raw = {
         "schema_version": STRICT_RAW_WORLD_VERSION,
         "engine": "live",
@@ -1001,10 +1032,7 @@ def _run_strict_promotion(args: Any) -> int:
         "materialized_rosters_digest": canonical_digest({"rows": request["materialized_rosters"]}),
         "records": records,
     }
-    raw_path.parent.mkdir(parents=True, exist_ok=True)
-    raw_path.write_text(
-        json.dumps(raw, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
-    )
+    _atomic_create_json(raw_path, raw)
     raw_token = bind_strict_raw_world_artifact(token, raw_path)
     receipt_path = write_strict_final_receipt(
         args.strict_promotion_receipt,
@@ -1114,7 +1142,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     add_strict_promotion_arguments(p)
     args = p.parse_args(argv)
 
+    strict_values = (
+        args.strict_promotion_request,
+        args.strict_promotion_receipt,
+        args.strict_e0_receipt,
+        args.strict_pilot_artifact,
+        args.strict_calibration_artifact,
+        args.strict_serving_bundle,
+    )
+    if any(value is not None for value in strict_values) and args.strict_promotion_request is None:
+        p.error("strict artifact paths require --strict-promotion-request")
     if args.strict_promotion_request:
+        if args.engine != "live":
+            p.error("strict promotion is live-only; --engine simd remains diagnostic")
         if args.gate or args.pilot or args.candidates:
             p.error(
                 "strict promotion uses its frozen request roles; diagnostic candidates/--gate/--pilot are invalid"
