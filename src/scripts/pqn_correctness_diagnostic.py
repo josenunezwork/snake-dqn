@@ -595,7 +595,11 @@ def _verify_boundary(manifest: Mapping[str, Any]) -> str | None:
         return "protocol_drift"
     if canonical_digest(manifest["protocol"]) != manifest["protocol_digest"]:
         return "protocol_drift"
-    if _source_closure() != manifest["source_hashes"]:
+    try:
+        current_source = _source_closure()
+    except OSError:
+        return "source_drift"
+    if current_source != manifest["source_hashes"]:
         return "source_drift"
     return None
 
@@ -786,7 +790,21 @@ def worker_main(spec_path: Path) -> int:
     started = time.monotonic()
     try:
         spec = json.loads(spec_path.read_text())
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as exc:
+        arm_name = spec_path.name.removesuffix(".worker.json")
+        arm_dir = (spec_path.parent / arm_name).resolve()
+        arm_dir.mkdir(parents=True, exist_ok=True)
+        _worker_terminal(
+            arm_dir,
+            status="failed",
+            cause="protocol_drift",
+            requested_steps=0,
+            actual_steps=0,
+            update_count=0,
+            started=started,
+            resources={"thresholds": None},
+            exception={"type": type(exc).__name__, "message": str(exc)},
+        )
         return EXIT_PROTOCOL
     arm_dir = Path(str(spec.get("arm_dir", spec_path.parent / "invalid-worker"))).resolve()
     arm_dir.mkdir(parents=True, exist_ok=True)
@@ -833,7 +851,11 @@ def worker_main(spec_path: Path) -> int:
         actual.pop("worker_spec_digest", None)
         if actual != expected:
             return fail("protocol_drift", "worker descriptor differs from frozen manifest")
-        if _source_closure() != manifest["source_hashes"]:
+        try:
+            current_source = _source_closure()
+        except OSError as exc:
+            return fail("source_drift", f"source closure unreadable: {exc}")
+        if current_source != manifest["source_hashes"]:
             return fail("source_drift", "source closure differs from frozen manifest")
     except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
         return fail("protocol_drift", str(exc))
@@ -1511,9 +1533,7 @@ def _write_shakedown_receipt(
     if plan.mode != "shakedown" or result.get("outcome") != "completed":
         return
     lineage = result["checkpoint_lineage"]
-    learner_elapsed = result.get("monitor", {}).get(
-        "elapsed_seconds", lineage["elapsed_seconds"]
-    )
+    learner_elapsed = result.get("monitor", {}).get("elapsed_seconds", lineage["elapsed_seconds"])
     if (
         lineage["requested_agent_steps"] != 100_000
         or lineage["actual_agent_steps"] < 100_000

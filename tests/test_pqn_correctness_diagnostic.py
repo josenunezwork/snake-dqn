@@ -391,6 +391,19 @@ def test_worker_rejects_descriptor_that_differs_from_manifest(
     assert terminal["cause"] == "protocol_drift"
 
 
+def test_unreadable_worker_descriptor_emits_detailed_exit_72_receipt(
+    tmp_path: Path,
+) -> None:
+    arm_dir = tmp_path / "smoke-1"
+    arm_dir.mkdir()
+    spec_path = tmp_path / "smoke-1.worker.json"
+    spec_path.write_text("{")
+    assert h0.worker_main(spec_path) == h0.EXIT_PROTOCOL
+    terminal = json.loads((arm_dir / "terminal.json").read_text())
+    assert terminal["cause"] == "protocol_drift"
+    assert terminal["exception_or_tripwire"]["type"] == "JSONDecodeError"
+
+
 def test_screen_exactly_once_retains_failed_arm_and_evaluates_after_exit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
