@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,8 @@ class Process:
         self.waited = False
 
     def poll(self) -> int | None:
+        if self.returncode is not None:
+            return self.returncode
         if self._alive_polls:
             self._alive_polls -= 1
             return None
@@ -67,10 +70,12 @@ def make_plan(tmp_path: Path, mode: str = "smoke") -> Any:
         arms=h0.expected_arms(mode, 90210, 2),
         limits=h0.DiagnosticLimits(
             wall_seconds=5,
+            evaluation_wall_seconds=5,
             no_heartbeat_seconds=5,
-            poll_seconds=0,
-            term_grace_seconds=0,
+            poll_seconds=0.001,
+            term_grace_seconds=0.001,
         ),
+        projection={"validated": True} if mode == "screen" else None,
     )
 
 
@@ -83,6 +88,56 @@ def write_lineage_pair(arm_dir: Path, manifest: dict[str, Any], *, seed: int | N
     }
     torch.save(value, arm_dir / "initial.pth")
     torch.save(value, arm_dir / "final.pth")
+
+
+def complete_payload(manifest: dict[str, Any], arm_name: str, steps: int) -> dict[str, Any]:
+    config = h0.PQNConfig(**manifest["configs"][arm_name])
+    contracts = {
+        "action_mask_contract": h0.pqn_action_mask_contract(config),
+        "reward_contract": h0.pqn_reward_contract(config),
+        "target_contract": h0.pqn_target_contract(config),
+        "sampler_contract": h0.pqn_sampler_contract(config),
+        "optimizer_contract": h0.pqn_optimizer_contract(config),
+        "runtime_contract": asdict(
+            h0.RuntimeModeContract("pqn_train", True, False, True, True, "batch_episode")
+        ),
+    }
+    value = {
+        "h0_manifest_digest": manifest["manifest_digest"],
+        "effective_world": manifest["world"],
+        "effective_world_digest": manifest["world_digest"],
+        "effective_seed": config.seed,
+        "source_revision": manifest["git"]["commit"],
+        "agent_steps": steps,
+        "update_counter": int(steps > 0),
+        "obs_spec": config.obs_spec,
+        "recipe": config.recipe,
+        "mechanics_version": config.mechanics_version,
+        "reward_version": config.reward_version,
+        "gamma": config.gamma,
+        "lambda": config.lambda_,
+        "lr": config.lr,
+        "adam_eps": config.adam_eps,
+        "eps_start": config.eps_start,
+        "eps_end": config.eps_end,
+        "eps_decay_steps": config.eps_decay_steps,
+        "sgd_epochs": config.sgd_epochs,
+        "pad_sgd_batches": config.pad_sgd_batches,
+        "sgd_seed": config.sgd_seed,
+        "field_sources": config.field_sources,
+    }
+    for name, contract in contracts.items():
+        value[name] = contract
+        value[f"{name}_digest"] = h0.canonical_digest(contract)
+    return value
+
+
+def write_eval_receipt(arm_dir: Path) -> dict[str, str]:
+    receipt = {"status": "completed"}
+    receipt["receipt_digest"] = h0._digest_without(receipt, "receipt_digest")
+    path = arm_dir / "fake-eval.json"
+    h0._write_json(path, receipt)
+    return {"path": str(path), "sha256": h0.sha256_file(path)}
 
 
 def test_private_worker_dispatch_uses_actual_main_without_public_required_args(
@@ -109,6 +164,10 @@ def test_worker_seeds_before_keyword_device_trainer_and_emits_initial_and_final(
     arm = candidate.arms[0]
     events: list[str] = []
 
+    @dataclass
+    class Telemetry:
+        update: int = 0
+
     class KeywordOnlyTrainer:
         def __init__(self, config: Any, *, device: torch.device) -> None:
             assert events == ["seed"]
@@ -118,30 +177,36 @@ def test_worker_seeds_before_keyword_device_trainer_and_emits_initial_and_final(
             self.update_idx = 0
 
         def checkpoint_state(self) -> dict[str, Any]:
-            return {
-                "effective_seed": arm.training_seed,
-                "effective_world_digest": manifest["world_digest"],
-            }
+            return complete_payload(manifest, arm.name, self.agent_steps)
 
-    monkeypatch.setattr(h0, "initialize_run_seed", lambda seed: events.append("seed"))
+        def update(self) -> Telemetry:
+            self.agent_steps = arm.requested_steps
+            self.update_idx = 1
+            return Telemetry()
+
+    real_seed = h0.initialize_run_seed
+
+    def seed(value: int) -> Any:
+        events.append("seed")
+        return real_seed(value)
+
+    monkeypatch.setattr(h0, "initialize_run_seed", seed)
     monkeypatch.setattr(h0, "PQNTrainer", KeywordOnlyTrainer)
-    spec = {
-        "arm_dir": str(tmp_path / "worker"),
-        "config": h0.asdict(h0.build_config(candidate, arm)),
-        "device": "cpu",
-        "requested_steps": 0,
-        "limits": h0.asdict(candidate.limits),
-        "manifest_digest": manifest["manifest_digest"],
-        "manifest_path": str(candidate.output_dir / "manifest.json"),
-    }
+    monkeypatch.setattr(h0.torch, "set_num_threads", lambda _: None)
+    monkeypatch.setattr(h0.torch, "set_num_interop_threads", lambda _: None)
+    for name in h0.THREAD_ENV:
+        monkeypatch.setenv(name, "2")
+    arm_dir = candidate.output_dir / arm.name
+    arm_dir.mkdir()
+    spec = h0._expected_worker_spec(manifest, arm.name)
     spec["worker_spec_digest"] = h0._digest_without(spec, "worker_spec_digest")
     spec_path = tmp_path / "worker-spec.json"
     spec_path.write_text(json.dumps(spec))
 
     assert h0.worker_main(spec_path) == 0
     assert events == ["seed"]
-    assert (tmp_path / "worker" / "initial.pth").is_file()
-    assert (tmp_path / "worker" / "final.pth").is_file()
+    assert (arm_dir / "initial.pth").is_file()
+    assert (arm_dir / "final.pth").is_file()
 
 
 @pytest.mark.parametrize(
@@ -165,18 +230,24 @@ def test_exit_zero_cannot_evaluate_without_exact_checkpoint_lineage(
         spec = json.loads(Path(command[-1]).read_text())
         manifest = json.loads(Path(spec["manifest_path"]).read_text())
         arm_dir = Path(spec["arm_dir"])
-        arm_dir.mkdir()
-        payload = {
-            "h0_manifest_digest": manifest["manifest_digest"],
-            "effective_world_digest": manifest["world_digest"],
-            "effective_seed": spec["config"]["seed"],
-        }
+        initial = complete_payload(manifest, arm_dir.name, 0)
+        final = complete_payload(manifest, arm_dir.name, spec["requested_steps"])
         if reason == "missing_initial_or_final_checkpoint":
-            torch.save(payload, arm_dir / "initial.pth")
+            torch.save(initial, arm_dir / "initial.pth")
         else:
-            mutate(payload)
-            torch.save(payload, arm_dir / "initial.pth")
-            torch.save(payload, arm_dir / "final.pth")
+            mutate(final)
+            torch.save(initial, arm_dir / "initial.pth")
+            torch.save(final, arm_dir / "final.pth")
+        h0._worker_terminal(
+            arm_dir,
+            status="completed",
+            cause="budget_reached",
+            requested_steps=spec["requested_steps"],
+            actual_steps=spec["requested_steps"],
+            update_count=1,
+            started=h0.time.monotonic(),
+            resources={"thresholds": spec["limits"]},
+        )
         return Process(returncode=0, alive_polls=0)
 
     results = h0.run_plan(
@@ -200,12 +271,24 @@ def test_screen_has_exactly_five_single_attempt_arms_and_evaluates_only_after_ex
     def popen(command: list[str], **_: Any) -> Process:
         spec = json.loads(Path(command[-1]).read_text())
         arm_dir = Path(spec["arm_dir"])
-        arm_dir.mkdir()
         process = Process(returncode=12 if len(started) == 2 else 0)
         started.append((arm_dir.name, process))
         if process._final == 0:
             (arm_dir / "initial.pth").write_bytes(b"initial")
             (arm_dir / "final.pth").write_bytes(b"final")
+            status, cause = "completed", "budget_reached"
+        else:
+            status, cause = "failed", "worker_exception"
+        h0._worker_terminal(
+            arm_dir,
+            status=status,
+            cause=cause,
+            requested_steps=spec["requested_steps"],
+            actual_steps=spec["requested_steps"] if status == "completed" else 0,
+            update_count=1 if status == "completed" else 0,
+            started=h0.time.monotonic(),
+            resources={"thresholds": spec["limits"]},
+        )
         return process
 
     def evaluate(
@@ -214,7 +297,19 @@ def test_screen_has_exactly_five_single_attempt_arms_and_evaluates_only_after_ex
         process = started[-1][1]
         assert process.waited, "evaluation must follow confirmed learner exit"
         evaluated.append(arm_dir.name)
-        return True, {"evaluated": arm_dir.name}
+        return True, write_eval_receipt(arm_dir)
+
+    def lineage(arm_dir: Path, manifest: dict[str, Any]):
+        requested = manifest["arms"][int(arm_dir.name.rsplit("-", 1)[1]) - 1]["requested_steps"]
+        return True, {
+            "initial_sha256": h0.sha256_file(arm_dir / "initial.pth"),
+            "final_sha256": h0.sha256_file(arm_dir / "final.pth"),
+            "actual_agent_steps": requested,
+            "requested_agent_steps": requested,
+            "overshoot_steps": 0,
+            "update_count": 1,
+            "elapsed_seconds": 0.1,
+        }
 
     monkeypatch.setattr(
         h0.psutil, "virtual_memory", lambda: type("V", (), {"available": 99 * h0.GIB})()
@@ -225,7 +320,7 @@ def test_screen_has_exactly_five_single_attempt_arms_and_evaluates_only_after_ex
         evaluator=evaluate,
         sleep=lambda _: None,
         process_factory=lambda _: Child(),
-        checkpoint_inspector=lambda _arm, _manifest: (True, {"checked": True}),
+        checkpoint_inspector=lineage,
     )
     assert [name for name, _ in started] == [arm.name for arm in candidate.arms]
     assert len(started) == len(results) == 5
