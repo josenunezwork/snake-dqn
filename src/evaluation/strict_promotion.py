@@ -20,7 +20,8 @@ from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any, Iterable, Mapping, Sequence
 
-from src.core.runtime_contract import canonical_digest
+from src.core.runtime_contract import EffectiveWorldConfig, RuntimeModeContract, canonical_digest
+from src.core.seeding import derive_seed
 from src.evaluation.anchors import SCRIPTED_ANCHOR_KINDS, SCRIPTED_ANCHOR_VERSION
 from src.evaluation.artifacts import EVALUATOR_ARTIFACT_VERSION
 from src.evaluation.protocol import (
@@ -36,14 +37,14 @@ from src.scripts.eval_stats import (
     paired_delta_pilot_size,
     strict_promotion_decision,
 )
-from web.backend.session import V3_ACTION_MASK_CONTRACT
+from web.backend.session import V3_ACTION_MASK_CONTRACT, _deployment_target_manifest
 
 STRICT_REQUEST_VERSION = "strict-promotion-request/v2"
 STRICT_RAW_WORLD_VERSION = "strict-raw-worlds/v1"
 STRICT_PILOT_VERSION = "strict-paired-pilot/v1"
 STRICT_CALIBRATION_VERSION = "strict-calibration/v1"
 STRICT_SERVING_BUNDLE_VERSION = "strict-serving-bundle/v1"
-STRICT_SERVING_EPISODE_VERSION = "strict-serving-episode/v1"
+STRICT_SERVING_EPISODE_VERSION = "strict-serving-episode/v3"
 STRICT_FINAL_RECEIPT_VERSION = "strict-promotion-final-receipt/v2"
 STRICT_MIXES = ("frozen", "scripted", "mixed")
 SEED_NAMESPACES = (
@@ -73,6 +74,8 @@ _REQUIRED_SOURCE_CLOSURE = frozenset(
         "src/evaluation/protocol.py",
         "src/evaluation/metrics.py",
         "src/evaluation/anchors.py",
+        "src/evaluation/serving_episode.py",
+        "src/core/seeding.py",
         "src/game/game_state_factory.py",
         "src/game/game_state.py",
         "src/game/game_logic.py",
@@ -455,6 +458,8 @@ def _serving_contract(value: Any, request: Mapping[str, Any]) -> Mapping[str, An
             "action",
             "deployment_profile_digest",
             "source_closure_sha256",
+            "plan",
+            "candidate_contracts",
         },
         "serving contract",
     )
@@ -469,6 +474,110 @@ def _serving_contract(value: Any, request: Mapping[str, Any]) -> Mapping[str, An
         or raw["source_closure_sha256"] != request["evaluator_source"]["closure_sha256"]
     ):
         raise StrictPromotionArtifactError("serving contract differs from deployment/source")
+    plan = _exact(
+        raw["plan"],
+        {
+            "schema_version",
+            "frame_limit",
+            "watch_completion",
+            "play_completion",
+            "episodes",
+        },
+        "serving plan",
+    )
+    if (
+        plan["schema_version"] != "strict-serving-plan/v1"
+        or plan["frame_limit"] != request["profile"]["descriptor"]["scored_horizon"]
+        or plan["watch_completion"] != "external-horizon"
+        or plan["play_completion"] != "human-terminal-or-external-horizon"
+        or not isinstance(plan["episodes"], list)
+        or len(plan["episodes"]) != 50
+    ):
+        raise StrictPromotionArtifactError(
+            "serving readiness requires the frozen versioned episode plan"
+        )
+    plan_ids: set[str] = set()
+    plan_seeds: set[int] = set()
+    mode_counts = {"watch": 0, "play": 0}
+    for value in plan["episodes"]:
+        episode = _exact(value, {"episode_id", "serving_seed", "mode"}, "serving plan episode")
+        episode_id = episode["episode_id"]
+        seed = _uint32(episode["serving_seed"], "serving plan seed")
+        if (
+            not isinstance(episode_id, str)
+            or not episode_id
+            or episode_id in plan_ids
+            or seed in plan_seeds
+            or episode["mode"] not in mode_counts
+        ):
+            raise StrictPromotionArtifactError("serving plan episodes are duplicate/invalid")
+        plan_ids.add(episode_id)
+        plan_seeds.add(seed)
+        mode_counts[episode["mode"]] += 1
+    if plan_seeds != set(request["seed_namespaces"]["serving"]) or mode_counts != {
+        "watch": 1,
+        "play": 49,
+    }:
+        raise StrictPromotionArtifactError(
+            "serving plan must cover all seeds with one Watch and 49 Play episodes"
+        )
+    candidate_contracts = _exact(
+        raw["candidate_contracts"],
+        {
+            "model_head_digest",
+            "run_provenance_digest",
+            "effective_world_digest",
+            "source_runtime",
+        },
+        "candidate serving contracts",
+    )
+    for name in ("model_head_digest", "run_provenance_digest", "effective_world_digest"):
+        _sha(candidate_contracts[name], f"candidate serving {name}")
+    source_runtime = _exact(
+        candidate_contracts["source_runtime"],
+        {"descriptor", "digest"},
+        "candidate source runtime",
+    )
+    descriptor = _exact(
+        source_runtime["descriptor"],
+        {
+            "mode",
+            "training",
+            "respawn",
+            "hero_terminal",
+            "population_floor",
+            "reset_strategy",
+        },
+        "candidate source runtime descriptor",
+    )
+    source_world = request["profile"]["descriptor"]["world"]
+    expected_population_floor = (
+        source_world["mechanics_version"] == 2 and source_world["num_snakes"] >= 3
+    )
+    expected_source_runtime = {
+        "mode": "pqn_train",
+        "training": True,
+        "respawn": False,
+        "hero_terminal": True,
+        "population_floor": expected_population_floor,
+        "reset_strategy": "batch_episode",
+    }
+    if (
+        not isinstance(descriptor["mode"], str)
+        or not descriptor["mode"]
+        or not isinstance(descriptor["reset_strategy"], str)
+        or not descriptor["reset_strategy"]
+        or any(
+            not isinstance(descriptor[name], bool)
+            for name in ("training", "respawn", "hero_terminal", "population_floor")
+        )
+        or canonical_digest(dict(descriptor))
+        != _sha(source_runtime["digest"], "candidate source runtime digest")
+        or candidate_contracts["effective_world_digest"]
+        != request["profile"]["descriptor"]["world_digest"]
+        or descriptor != expected_source_runtime
+    ):
+        raise StrictPromotionArtifactError("candidate serving metadata is inconsistent")
     return raw
 
 
@@ -1112,6 +1221,124 @@ def _calibration(opened: _OpenedJSON, request: Mapping[str, Any]) -> Mapping[str
     return raw
 
 
+def _serving_runtime_contract(
+    value: Any, request: Mapping[str, Any], runtime_mode: str
+) -> Mapping[str, Any]:
+    """Validate the complete contract emitted by the raster31v3 serving path."""
+    contract = _exact(
+        value,
+        {
+            "obs_contract_digest",
+            "model_head_digest",
+            "effective_world_digest",
+            "runtime_contract_digest",
+            "action_mask_contract_digest",
+            "run_provenance_digest",
+            "deployment_profile",
+            "deployment_target_manifest",
+            "deployment_target_manifest_digest",
+            "checkpoint_sha256",
+        },
+        "serving runtime contract",
+    )
+    profile = request["profile"]["descriptor"]
+    frozen = request["serving_contract"]
+    candidate_contracts = frozen["candidate_contracts"]
+    for name in (
+        "obs_contract_digest",
+        "model_head_digest",
+        "effective_world_digest",
+        "runtime_contract_digest",
+        "action_mask_contract_digest",
+        "run_provenance_digest",
+        "deployment_target_manifest_digest",
+        "checkpoint_sha256",
+    ):
+        _sha(contract[name], f"serving runtime {name}")
+    if (
+        contract["obs_contract_digest"] != frozen["observation"]["digest"]
+        or contract["action_mask_contract_digest"] != frozen["action"]["digest"]
+        or contract["model_head_digest"] != candidate_contracts["model_head_digest"]
+        or contract["run_provenance_digest"] != candidate_contracts["run_provenance_digest"]
+        or contract["effective_world_digest"] != candidate_contracts["effective_world_digest"]
+        or contract["runtime_contract_digest"] != candidate_contracts["source_runtime"]["digest"]
+        or contract["checkpoint_sha256"] != request["candidate"]["sha256"]
+        or contract["deployment_profile"] != profile["name"]
+    ):
+        raise StrictPromotionArtifactError(
+            "serving runtime contract differs from the frozen candidate/profile"
+        )
+    target = _exact(
+        contract["deployment_target_manifest"],
+        {
+            "checkpoint_sha256",
+            "deployment_profile",
+            "source_world",
+            "source_world_digest",
+            "deployed_world",
+            "deployed_world_digest",
+            "source_normalization",
+            "source_normalization_digest",
+            "deployed_normalization",
+            "deployed_normalization_digest",
+            "source_runtime",
+            "source_runtime_digest",
+            "deployed_runtime",
+            "deployed_runtime_digest",
+            "episode_horizon_frames",
+            "evaluation_horizon_frames",
+            "evaluation_horizon_owner",
+            "serving_enforced",
+            "distribution_differences",
+        },
+        "serving deployment target manifest",
+    )
+    if canonical_digest(dict(target)) != contract["deployment_target_manifest_digest"]:
+        raise StrictPromotionArtifactError("serving deployment manifest digest is invalid")
+    target_source_runtime = _exact(
+        target["source_runtime"],
+        {
+            "mode",
+            "training",
+            "respawn",
+            "hero_terminal",
+            "population_floor",
+            "reset_strategy",
+        },
+        "serving source runtime",
+    )
+    if (
+        target_source_runtime != candidate_contracts["source_runtime"]["descriptor"]
+        or target["source_runtime_digest"] != candidate_contracts["source_runtime"]["digest"]
+    ):
+        raise StrictPromotionArtifactError(
+            "serving source runtime differs from the frozen checkpoint runtime"
+        )
+    try:
+        world = EffectiveWorldConfig(**dict(profile["world"]))
+        runtime = RuntimeModeContract(**dict(target_source_runtime))
+        expected_target = _deployment_target_manifest(
+            world,
+            runtime,
+            request["candidate"]["sha256"],
+            runtime_mode,
+        )
+    except (TypeError, ValueError) as exc:
+        raise StrictPromotionArtifactError(f"serving deployment target is invalid: {exc}") from exc
+    if target != expected_target:
+        raise StrictPromotionArtifactError(
+            "serving deployment target differs from the frozen episode mode/profile"
+        )
+    if (
+        contract["runtime_contract_digest"] != target["source_runtime_digest"]
+        or target["evaluation_horizon_frames"] != profile["scored_horizon"]
+    ):
+        raise StrictPromotionArtifactError(
+            "serving runtime/deployment lifecycle differs from the frozen profile"
+        )
+    return contract
+
+
 def _serving(opened: _OpenedJSON, request: Mapping[str, Any]) -> list[str]:
     raw = _exact(
         opened.value,
@@ -1141,10 +1368,12 @@ def _serving(opened: _OpenedJSON, request: Mapping[str, Any]) -> list[str]:
     ):
         raise StrictPromotionArtifactError("serving bundle identity/cardinality is invalid")
     expected_seeds = set(request["seed_namespaces"]["serving"])
+    plan_episodes = request["serving_contract"]["plan"]["episodes"]
+    schedule = {(row["episode_id"], row["serving_seed"]): row for row in plan_episodes}
     seen_ids: set[str] = set()
     seen_seeds: set[int] = set()
     receipt_hashes: list[str] = []
-    for value in raw["episodes"]:
+    for episode_index, value in enumerate(raw["episodes"]):
         episode = _exact(
             value,
             {"episode_id", "serving_seed", "receipt_path", "receipt_sha256"},
@@ -1157,6 +1386,15 @@ def _serving(opened: _OpenedJSON, request: Mapping[str, Any]) -> list[str]:
             raise StrictPromotionArtifactError(
                 "serving episodes need unique IDs and declared seeds"
             )
+        schedule_key = (episode["episode_id"], seed)
+        if schedule_key not in schedule:
+            raise StrictPromotionArtifactError("serving episode differs from the frozen schedule")
+        if schedule_key != (
+            plan_episodes[episode_index]["episode_id"],
+            plan_episodes[episode_index]["serving_seed"],
+        ):
+            raise StrictPromotionArtifactError("serving bundle order differs from the frozen plan")
+        runtime_mode = schedule[schedule_key]["mode"]
         receipt = _open_json(episode["receipt_path"], "serving episode receipt")
         if receipt.byte_sha256 != _sha(episode["receipt_sha256"], "serving receipt hash"):
             raise StrictPromotionArtifactError("serving episode receipt bytes changed")
@@ -1166,13 +1404,26 @@ def _serving(opened: _OpenedJSON, request: Mapping[str, Any]) -> list[str]:
                 "schema_version",
                 "episode_id",
                 "serving_seed",
+                "mode",
+                "checkpoint_path",
                 "candidate_sha256",
                 "profile_digest",
-                "action_contract_digest",
-                "observation_contract_digest",
                 "source_closure_sha256",
+                "frame_limit",
+                "start_frame",
+                "frames_completed",
+                "end_frame",
+                "completion",
+                "hero_lifecycle",
+                "seed_application",
+                "initial_layout",
+                "initial_layout_digest",
+                "participants",
+                "dispatch_observation",
+                "obs_spec",
+                "serving_contract",
                 "status",
-                "executed_steps",
+                "error",
             },
             "serving episode receipt",
         )
@@ -1180,17 +1431,363 @@ def _serving(opened: _OpenedJSON, request: Mapping[str, Any]) -> list[str]:
             evidence["schema_version"] != STRICT_SERVING_EPISODE_VERSION
             or evidence["episode_id"] != episode["episode_id"]
             or evidence["serving_seed"] != seed
+            or evidence["mode"] != runtime_mode
             or evidence["candidate_sha256"] != request["candidate"]["sha256"]
             or evidence["profile_digest"] != request["profile"]["digest"]
-            or evidence["action_contract_digest"] != action_digest
-            or evidence["observation_contract_digest"] != observation_digest
             or evidence["source_closure_sha256"] != request["evaluator_source"]["closure_sha256"]
-            or evidence["status"] != "passed"
-            or isinstance(evidence["executed_steps"], bool)
-            or not isinstance(evidence["executed_steps"], int)
-            or evidence["executed_steps"] <= 0
+            or evidence["obs_spec"] != "raster31v3"
+            or evidence["status"] != "completed"
+            or evidence["error"] is not None
         ):
             raise StrictPromotionArtifactError("serving episode has no matching executed evidence")
+        if not isinstance(evidence["checkpoint_path"], str) or not evidence["checkpoint_path"]:
+            raise StrictPromotionArtifactError("serving checkpoint path must be non-empty")
+        if (
+            _hash_path(evidence["checkpoint_path"], "serving checkpoint bytes")
+            != request["candidate"]["sha256"]
+        ):
+            raise StrictPromotionArtifactError("serving episode checkpoint bytes differ")
+        horizon = request["profile"]["descriptor"]["scored_horizon"]
+        counters = {
+            name: evidence[name]
+            for name in ("frame_limit", "start_frame", "frames_completed", "end_frame")
+        }
+        if any(
+            isinstance(value, bool) or not isinstance(value, int) for value in counters.values()
+        ):
+            raise StrictPromotionArtifactError("serving frame counters must be integers")
+        completed = counters["frames_completed"]
+        if (
+            counters["frame_limit"] != horizon
+            or counters["start_frame"] != 0
+            or not 1 <= completed <= horizon
+            or counters["end_frame"] != completed
+        ):
+            raise StrictPromotionArtifactError(
+                "serving episode frame counters do not prove a bounded completed episode"
+            )
+        lifecycle = _exact(
+            evidence["hero_lifecycle"],
+            {
+                "snake_id",
+                "initial_alive",
+                "final_alive",
+                "alive_to_dead_transitions",
+                "dead_to_alive_transitions",
+                "frame_rewind_count",
+                "game_instance_change_count",
+            },
+            "serving hero lifecycle",
+        )
+        death_count = lifecycle["alive_to_dead_transitions"]
+        if (
+            lifecycle["initial_alive"] is not True
+            or not isinstance(lifecycle["final_alive"], bool)
+            or isinstance(death_count, bool)
+            or not isinstance(death_count, int)
+            or death_count not in {0, 1}
+            or lifecycle["final_alive"] != (death_count == 0)
+            or lifecycle["dead_to_alive_transitions"] != 0
+            or lifecycle["frame_rewind_count"] != 0
+            or lifecycle["game_instance_change_count"] != 0
+        ):
+            raise StrictPromotionArtifactError(
+                "serving episode has invalid terminal/reset lifecycle evidence"
+            )
+        completion = _exact(
+            evidence["completion"],
+            {"owner", "reason", "backend_run_over", "backend_run_frames"},
+            "serving completion",
+        )
+        backend_frames = completion["backend_run_frames"]
+        if (
+            not isinstance(completion["backend_run_over"], bool)
+            or isinstance(backend_frames, bool)
+            or not isinstance(backend_frames, int)
+            or not 0 <= backend_frames <= completed
+        ):
+            raise StrictPromotionArtifactError("serving backend completion evidence is invalid")
+        if runtime_mode == "watch":
+            complete = (
+                completion
+                == {
+                    "owner": "external-evaluator",
+                    "reason": "external-horizon",
+                    "backend_run_over": False,
+                    "backend_run_frames": 0,
+                }
+                and completed == horizon
+            )
+        else:
+            complete = (
+                completion["owner"] == "GameSession._step_play"
+                and completion["reason"] == "human-terminal"
+                and completion["backend_run_over"] is True
+                and backend_frames == completed - 1
+                and death_count == 1
+                and lifecycle["final_alive"] is False
+            ) or (
+                completion["owner"] == "external-evaluator"
+                and completion["reason"] == "external-horizon"
+                and completion["backend_run_over"] is False
+                and backend_frames == completed
+                and completed == horizon
+                and death_count == 0
+                and lifecycle["final_alive"] is True
+            )
+        if not complete:
+            raise StrictPromotionArtifactError(
+                "serving episode has no valid terminal or external-horizon completion"
+            )
+        seed_application = _exact(
+            evidence["seed_application"],
+            {
+                "api",
+                "requested_seed",
+                "effective_seed",
+                "global_stream_seed",
+                "evaluated_build_hook",
+            },
+            "serving seed application",
+        )
+        if seed_application != {
+            "api": "src.core.seeding.initialize_run_seed/v1",
+            "requested_seed": seed,
+            "effective_seed": seed,
+            "global_stream_seed": derive_seed(seed, "global"),
+            "evaluated_build_hook": (
+                "GameSession.__init__" if runtime_mode == "watch" else "GameSession.set_mode(play)"
+            ),
+        }:
+            raise StrictPromotionArtifactError(
+                "serving episode does not evidence application of its frozen seed"
+            )
+        participants = evidence["participants"]
+        world_slots = list(range(request["profile"]["descriptor"]["world"]["num_snakes"]))
+        expected_candidate_slots = world_slots if runtime_mode == "watch" else world_slots[1:]
+        if not isinstance(participants, list) or len(participants) != len(world_slots):
+            raise StrictPromotionArtifactError(
+                "serving episode participants do not cover the deployed roster"
+            )
+        participant_ids: set[int] = set()
+        parsed_participants: dict[int, Mapping[str, Any]] = {}
+        for expected_slot, value in enumerate(participants):
+            participant = _exact(
+                value,
+                {
+                    "slot",
+                    "snake_id",
+                    "controller",
+                    "controller_class",
+                    "policy_binding",
+                    "checkpoint_sha256",
+                },
+                "serving participant",
+            )
+            snake_id = _uint32(participant["snake_id"], "serving participant snake_id")
+            expected_controller = (
+                "human" if runtime_mode == "play" and expected_slot == 0 else "candidate_ai"
+            )
+            expected_checkpoint = (
+                None if expected_controller == "human" else request["candidate"]["sha256"]
+            )
+            expected_class = "HumanSnake" if expected_controller == "human" else "AISnake"
+            expected_binding = None if expected_controller == "human" else "session_shared_policy"
+            if (
+                participant["slot"] != expected_slot
+                or snake_id in participant_ids
+                or participant["controller"] != expected_controller
+                or participant["controller_class"] != expected_class
+                or participant["policy_binding"] != expected_binding
+                or participant["checkpoint_sha256"] != expected_checkpoint
+            ):
+                raise StrictPromotionArtifactError(
+                    "serving episode participants do not prove actual human/AI dispatch"
+                )
+            participant_ids.add(snake_id)
+            parsed_participants[expected_slot] = participant
+        if lifecycle["snake_id"] != parsed_participants[0]["snake_id"]:
+            raise StrictPromotionArtifactError("serving hero lifecycle identifies the wrong slot")
+        descriptor = _exact(
+            evidence["initial_layout"],
+            {"mode", "frame", "ordered_snakes", "food_positions", "ordered_slot_to_snake_id"},
+            "serving initial layout",
+        )
+        if (
+            descriptor["mode"] != runtime_mode
+            or descriptor["frame"] != 0
+            or canonical_digest(dict(descriptor))
+            != _sha(evidence["initial_layout_digest"], "serving initial layout digest")
+            or not isinstance(descriptor["ordered_snakes"], list)
+            or len(descriptor["ordered_snakes"]) != len(world_slots)
+            or descriptor["ordered_slot_to_snake_id"]
+            != [parsed_participants[slot]["snake_id"] for slot in world_slots]
+            or not isinstance(descriptor["food_positions"], list)
+        ):
+            raise StrictPromotionArtifactError("serving initial layout evidence is invalid")
+        heads: set[tuple[int, int]] = set()
+        for expected_slot, value in enumerate(descriptor["ordered_snakes"]):
+            snake = _exact(
+                value,
+                {
+                    "slot",
+                    "snake_id",
+                    "controller_class",
+                    "head",
+                    "segments",
+                    "direction",
+                    "length",
+                    "alive",
+                    "auto_respawn",
+                },
+                "serving initial snake",
+            )
+            participant = parsed_participants[expected_slot]
+            head = snake["head"]
+            direction = snake["direction"]
+            if (
+                snake["slot"] != expected_slot
+                or snake["snake_id"] != participant["snake_id"]
+                or snake["controller_class"] != participant["controller_class"]
+                or snake["alive"] is not True
+                or snake["auto_respawn"] is not (expected_slot != 0)
+                or not isinstance(head, list)
+                or len(head) != 2
+                or any(isinstance(item, bool) or not isinstance(item, int) for item in head)
+                or tuple(head) in heads
+                or not isinstance(direction, list)
+                or len(direction) != 2
+                or any(isinstance(item, bool) or not isinstance(item, int) for item in direction)
+                or sum(abs(item) for item in direction) != 1
+                or not isinstance(snake["segments"], list)
+                or not snake["segments"]
+                or any(
+                    not isinstance(segment, list)
+                    or len(segment) != 2
+                    or any(isinstance(item, bool) or not isinstance(item, int) for item in segment)
+                    for segment in snake["segments"]
+                )
+                or snake["segments"][0] != head
+                or isinstance(snake["length"], bool)
+                or not isinstance(snake["length"], int)
+                or snake["length"] != len(snake["segments"])
+            ):
+                raise StrictPromotionArtifactError("serving initial snake evidence is invalid")
+            heads.add(tuple(head))
+        food_positions: set[tuple[int, int]] = set()
+        if descriptor["food_positions"] != sorted(descriptor["food_positions"]):
+            raise StrictPromotionArtifactError("serving initial food evidence is unsorted")
+        for position in descriptor["food_positions"]:
+            if (
+                not isinstance(position, list)
+                or len(position) != 2
+                or any(isinstance(item, bool) or not isinstance(item, int) for item in position)
+                or tuple(position) in food_positions
+            ):
+                raise StrictPromotionArtifactError("serving initial food evidence is invalid")
+            food_positions.add(tuple(position))
+        dispatch_observation = _exact(
+            evidence["dispatch_observation"],
+            {
+                "human_control_events",
+                "human_update_calls",
+                "candidate_action_context_calls",
+                "context_id_mismatch_count",
+                "unknown_context_id_count",
+            },
+            "serving dispatch observation",
+        )
+        if any(
+            isinstance(dispatch_observation[name], bool)
+            or not isinstance(dispatch_observation[name], int)
+            or dispatch_observation[name] != 0
+            for name in ("context_id_mismatch_count", "unknown_context_id_count")
+        ):
+            raise StrictPromotionArtifactError("serving action-context identity mismatched")
+        human_events = dispatch_observation["human_control_events"]
+        human_updates = dispatch_observation["human_update_calls"]
+        if (
+            not isinstance(human_events, list)
+            or isinstance(human_updates, bool)
+            or not isinstance(human_updates, int)
+        ):
+            raise StrictPromotionArtifactError("serving human dispatch evidence is invalid")
+        if runtime_mode == "watch":
+            if human_events or human_updates != 0:
+                raise StrictPromotionArtifactError("Watch serving cannot claim human dispatch")
+        else:
+            if len(human_events) != 1 or human_updates != completed:
+                raise StrictPromotionArtifactError(
+                    "Play serving lacks one observed human input/update per frame"
+                )
+            human_event = _exact(
+                human_events[0],
+                {
+                    "direction_name",
+                    "direction_before",
+                    "direction_after",
+                    "run_started_before",
+                    "run_started_after",
+                    "accepted_observed",
+                },
+                "serving human control event",
+            )
+            before_direction = human_event["direction_before"]
+            after_direction = human_event["direction_after"]
+            if (
+                not isinstance(human_event["direction_name"], str)
+                or human_event["direction_name"] not in {"up", "down", "left", "right"}
+                or human_event["run_started_before"] is not False
+                or human_event["run_started_after"] is not True
+                or human_event["accepted_observed"] is not True
+                or not isinstance(before_direction, list)
+                or not isinstance(after_direction, list)
+                or len(before_direction) != 2
+                or len(after_direction) != 2
+                or any(
+                    isinstance(item, bool) or not isinstance(item, int)
+                    for item in [*before_direction, *after_direction]
+                )
+                or sum(abs(item) for item in before_direction) != 1
+                or sum(abs(item) for item in after_direction) != 1
+                or sum(a * b for a, b in zip(before_direction, after_direction)) != 0
+            ):
+                raise StrictPromotionArtifactError(
+                    "Play serving human input is not an applied perpendicular direction"
+                )
+        decisions = dispatch_observation["candidate_action_context_calls"]
+        if not isinstance(decisions, list) or len(decisions) != len(expected_candidate_slots):
+            raise StrictPromotionArtifactError("candidate serving decisions must be a list")
+        parsed_decisions: dict[int, int] = {}
+        for expected_slot, value in zip(expected_candidate_slots, decisions):
+            decision = _exact(
+                value,
+                {"slot", "snake_id", "calls"},
+                "candidate serving decision",
+            )
+            slot = decision["slot"]
+            calls = decision["calls"]
+            if (
+                isinstance(slot, bool)
+                or not isinstance(slot, int)
+                or slot != expected_slot
+                or slot in parsed_decisions
+                or slot not in expected_candidate_slots
+                or decision["snake_id"] != parsed_participants[slot]["snake_id"]
+                or isinstance(calls, bool)
+                or not isinstance(calls, int)
+                or calls <= 0
+                or calls > completed
+            ):
+                raise StrictPromotionArtifactError(
+                    "candidate serving decisions do not cover the frozen AI slots"
+                )
+            parsed_decisions[slot] = calls
+        if set(parsed_decisions) != set(expected_candidate_slots):
+            raise StrictPromotionArtifactError(
+                "candidate serving decisions do not cover the frozen AI slots"
+            )
+        _serving_runtime_contract(evidence["serving_contract"], request, runtime_mode)
         seen_ids.add(episode["episode_id"])
         seen_seeds.add(seed)
         receipt_hashes.append(receipt.byte_sha256)

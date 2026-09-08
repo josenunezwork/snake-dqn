@@ -5,12 +5,22 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+from io import BytesIO
 from pathlib import Path
 
 import pytest
+import torch
 
-from src.core.runtime_contract import EffectiveWorldConfig, canonical_digest
+from src.core.runtime_contract import (
+    EffectiveWorldConfig,
+    ModelHeadContract,
+    RunProvenance,
+    RuntimeModeContract,
+    canonical_digest,
+)
+from src.core.seeding import derive_seed
 from src.evaluation.protocol import promotion_v2_watch_rect
+from src.evaluation.serving_episode import ServingEpisodeSpec, run_serving_episode
 from src.evaluation.strict_promotion import (
     STRICT_CALIBRATION_VERSION,
     STRICT_FINAL_RECEIPT_VERSION,
@@ -29,8 +39,10 @@ from src.evaluation.strict_promotion import (
     validate_strict_final_receipt,
     write_strict_final_receipt,
 )
-from src.model.obs_spec import RASTER31V3_CONTRACT
+from src.model.obs_spec import OBS_SPEC_KEY, RASTER31V3, RASTER31V3_CONTRACT
+from src.model.raster_network import RasterDuelingNetwork
 from src.scripts.eval_stats import PAIRED_DELTA_PILOT_METHOD
+from web.backend.session import V3_ACTION_MASK_CONTRACT, _deployment_target_manifest
 
 
 def _sha_bytes(value: bytes) -> str:
@@ -71,8 +83,118 @@ def _world_identity(row: dict[str, object]) -> dict[str, object]:
     }
 
 
+def _promotion_world() -> EffectiveWorldConfig:
+    return EffectiveWorldConfig(
+        width=400,
+        height=300,
+        segment_size=10,
+        wall_thickness=10,
+        arena_type="rectangular",
+        mechanics_version=2,
+        num_snakes=3,
+        max_frames=5000,
+        initial_food=2,
+        max_food=3,
+        min_boost_length=5,
+        boost_length_cost_frames=5,
+        frame_rate=1,
+        max_length=100,
+        starvation_max_frames=500,
+        max_capacity=400,
+        kill_scale=0.3,
+        death_value=-3.0,
+        normalization={"max_frames": 5000, "starvation_max": 500, "max_length": 100},
+    )
+
+
+def _actual_candidate_payload() -> tuple[bytes, dict[str, object]]:
+    """Create a real raster31v3 checkpoint and its frozen serving identities."""
+    world = _promotion_world()
+    runtime = RuntimeModeContract(
+        mode="pqn_train",
+        training=True,
+        respawn=False,
+        hero_terminal=True,
+        population_floor=True,
+        reset_strategy="batch_episode",
+    )
+    head = ModelHeadContract("pqn", "dueling_q", 6)
+    provenance = RunProvenance(
+        effective_seed=7,
+        observation_digest=RASTER31V3_CONTRACT.digest,
+        world_digest=world.digest,
+        runtime_digest=runtime.digest,
+        reward_digest="reward",
+        target_digest="target",
+        sampler_digest="sampler",
+        optimizer_digest="optimizer",
+        model_head_digest=head.digest,
+        source_revision="strict-artifact-test",
+    )
+    world_descriptor = {
+        "width": world.width,
+        "height": world.height,
+        "segment_size": world.segment_size,
+        "wall_thickness": world.wall_thickness,
+        "arena_type": world.arena_type,
+        "mechanics_version": world.mechanics_version,
+        "num_snakes": world.num_snakes,
+        "max_frames": world.max_frames,
+        "initial_food": world.initial_food,
+        "max_food": world.max_food,
+        "min_boost_length": world.min_boost_length,
+        "boost_length_cost_frames": world.boost_length_cost_frames,
+        "frame_rate": world.frame_rate,
+        "max_length": world.max_length,
+        "starvation_max_frames": world.starvation_max_frames,
+        "arena_radius": world.arena_radius,
+        "arena_center_x": world.arena_center_x,
+        "arena_center_y": world.arena_center_y,
+        "max_capacity": world.max_capacity,
+        "kill_scale": world.kill_scale,
+        "death_value": world.death_value,
+        "normalization": dict(world.normalization),
+    }
+    runtime_descriptor = {
+        "mode": runtime.mode,
+        "training": runtime.training,
+        "respawn": runtime.respawn,
+        "hero_terminal": runtime.hero_terminal,
+        "population_floor": runtime.population_floor,
+        "reset_strategy": runtime.reset_strategy,
+    }
+    checkpoint = {
+        "dqn_state_dict": RasterDuelingNetwork().state_dict(),
+        "output_size": 6,
+        OBS_SPEC_KEY: RASTER31V3,
+        **RASTER31V3_CONTRACT.to_metadata(),
+        **head.to_metadata(),
+        "effective_world": world_descriptor,
+        "effective_world_digest": world.digest,
+        "runtime_contract": runtime_descriptor,
+        "runtime_contract_digest": runtime.digest,
+        "action_mask_contract": copy.deepcopy(V3_ACTION_MASK_CONTRACT),
+        "action_mask_contract_digest": canonical_digest(V3_ACTION_MASK_CONTRACT),
+        **provenance.to_metadata(),
+    }
+    payload = BytesIO()
+    torch.save(checkpoint, payload)
+    return payload.getvalue(), {
+        "model_head_digest": head.digest,
+        "run_provenance_digest": provenance.digest,
+        "effective_world_digest": world.digest,
+        "source_runtime": {"descriptor": runtime_descriptor, "digest": runtime.digest},
+    }
+
+
 class ArtifactFixture:
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        candidate_payload: bytes = b"candidate",
+        candidate_contracts: dict[str, object] | None = None,
+    ) -> None:
         self.root = tmp_path
         self.repo = tmp_path / "repo"
         required_sources = (
@@ -82,6 +204,7 @@ class ArtifactFixture:
             "src/core/config_loader.py",
             "src/core/game_config.py",
             "src/core/runtime_contract.py",
+            "src/core/seeding.py",
             "src/core/mechanics_constants.py",
             "src/core/reward_events.py",
             "src/evaluation/strict_promotion.py",
@@ -89,6 +212,7 @@ class ArtifactFixture:
             "src/evaluation/protocol.py",
             "src/evaluation/metrics.py",
             "src/evaluation/anchors.py",
+            "src/evaluation/serving_episode.py",
             "src/game/game_state_factory.py",
             "src/game/game_state.py",
             "src/game/game_logic.py",
@@ -138,10 +262,10 @@ class ArtifactFixture:
             "git_commit": "a" * 40,
         }
 
-        self.candidate_file = self._blob("candidate.pth", b"candidate")
+        self.candidate_file = self._blob("candidate.pth", candidate_payload)
         self.incumbent_file = self._blob("incumbent.pth", b"incumbent")
         self.pool_files = [self._blob("pool-a.pth", b"pool-a"), self._blob("pool-b.pth", b"pool-b")]
-        self.candidate = {"kind": "checkpoint", "sha256": _sha_bytes(b"candidate")}
+        self.candidate = {"kind": "checkpoint", "sha256": _sha_bytes(candidate_payload)}
         self.incumbent = {"kind": "checkpoint", "sha256": _sha_bytes(b"incumbent")}
         self.pool = [
             {"kind": "checkpoint", "sha256": _sha_bytes(b"pool-a")},
@@ -149,27 +273,7 @@ class ArtifactFixture:
         ]
         self.scripts = [scripted_agent("greedy_food"), scripted_agent("random_safe")]
 
-        world = EffectiveWorldConfig(
-            width=400,
-            height=300,
-            segment_size=10,
-            wall_thickness=10,
-            arena_type="rectangular",
-            mechanics_version=2,
-            num_snakes=3,
-            max_frames=5000,
-            initial_food=2,
-            max_food=3,
-            min_boost_length=5,
-            boost_length_cost_frames=5,
-            frame_rate=1,
-            max_length=100,
-            starvation_max_frames=500,
-            max_capacity=400,
-            kill_scale=0.3,
-            death_value=-3.0,
-            normalization={"max_frames": 5000, "starvation_max": 500, "max_length": 100},
-        )
+        world = _promotion_world()
         profile = promotion_v2_watch_rect(world)
         self.profile = {"descriptor": profile.descriptor(), "digest": profile.digest}
         self.namespaces = {
@@ -237,6 +341,47 @@ class ArtifactFixture:
         self.observation_contract["digest"] = canonical_digest(
             self.observation_contract["descriptor"]
         )
+        self.serving_plan = {
+            "schema_version": "strict-serving-plan/v1",
+            "frame_limit": 5000,
+            "watch_completion": "external-horizon",
+            "play_completion": "human-terminal-or-external-horizon",
+            "episodes": [
+                {
+                    "episode_id": f"serving-{index:02d}",
+                    "serving_seed": seed,
+                    "mode": "watch" if index == 0 else "play",
+                }
+                for index, seed in enumerate(self.namespaces["serving"])
+            ],
+        }
+        source_runtime = RuntimeModeContract(
+            mode="pqn_train",
+            training=True,
+            respawn=False,
+            hero_terminal=True,
+            population_floor=True,
+            reset_strategy="batch_episode",
+        )
+        default_candidate_contracts = {
+            "model_head_digest": _sha_bytes(b"model-head"),
+            "run_provenance_digest": _sha_bytes(b"run-provenance"),
+            "effective_world_digest": self.profile["descriptor"]["world_digest"],
+            "source_runtime": {
+                "descriptor": {
+                    "mode": source_runtime.mode,
+                    "training": source_runtime.training,
+                    "respawn": source_runtime.respawn,
+                    "hero_terminal": source_runtime.hero_terminal,
+                    "population_floor": source_runtime.population_floor,
+                    "reset_strategy": source_runtime.reset_strategy,
+                },
+                "digest": source_runtime.digest,
+            },
+        }
+        self.candidate_contracts = copy.deepcopy(
+            candidate_contracts if candidate_contracts is not None else default_candidate_contracts
+        )
         self.serving_path = self._serving()
         self.request = {
             "schema_version": STRICT_REQUEST_VERSION,
@@ -260,6 +405,8 @@ class ArtifactFixture:
                 "action": self.action_contract,
                 "deployment_profile_digest": self.profile["digest"],
                 "source_closure_sha256": self.source_closure,
+                "plan": self.serving_plan,
+                "candidate_contracts": self.candidate_contracts,
             },
             "roster_design": self.roster_design,
             "materialized_rosters": self.rosters,
@@ -379,22 +526,142 @@ class ArtifactFixture:
     def _serving(self) -> Path:
         action = self.action_contract["digest"]
         observation = self.observation_contract["digest"]
+        descriptor = self.profile["descriptor"]
         episodes = []
         for index, seed in enumerate(self.namespaces["serving"]):
             episode_id = f"serving-{index:02d}"
+            runtime_mode = "watch" if index == 0 else "play"
+            target = _deployment_target_manifest(
+                EffectiveWorldConfig(**descriptor["world"]),
+                RuntimeModeContract(**self.candidate_contracts["source_runtime"]["descriptor"]),
+                self.candidate["sha256"],
+                runtime_mode,
+            )
+            serving_contract = {
+                "obs_contract_digest": observation,
+                "model_head_digest": self.candidate_contracts["model_head_digest"],
+                "effective_world_digest": descriptor["world_digest"],
+                "runtime_contract_digest": self.candidate_contracts["source_runtime"]["digest"],
+                "action_mask_contract_digest": action,
+                "run_provenance_digest": self.candidate_contracts["run_provenance_digest"],
+                "deployment_profile": descriptor["name"],
+                "deployment_target_manifest": target,
+                "deployment_target_manifest_digest": canonical_digest(target),
+                "checkpoint_sha256": self.candidate["sha256"],
+            }
+            participants = [
+                {
+                    "slot": slot,
+                    "snake_id": slot,
+                    "controller": (
+                        "human" if runtime_mode == "play" and slot == 0 else "candidate_ai"
+                    ),
+                    "checkpoint_sha256": (
+                        None if runtime_mode == "play" and slot == 0 else self.candidate["sha256"]
+                    ),
+                    "controller_class": (
+                        "HumanSnake" if runtime_mode == "play" and slot == 0 else "AISnake"
+                    ),
+                    "policy_binding": (
+                        None if runtime_mode == "play" and slot == 0 else "session_shared_policy"
+                    ),
+                }
+                for slot in range(3)
+            ]
+            initial_descriptor = {
+                "mode": runtime_mode,
+                "frame": 0,
+                "ordered_snakes": [
+                    {
+                        "slot": participant["slot"],
+                        "snake_id": participant["snake_id"],
+                        "controller_class": participant["controller_class"],
+                        "head": [20 + 20 * participant["slot"], 20],
+                        "segments": [[20 + 20 * participant["slot"], 20]],
+                        "direction": [1, 0],
+                        "length": 1,
+                        "alive": True,
+                        "auto_respawn": participant["slot"] != 0,
+                    }
+                    for participant in participants
+                ],
+                "food_positions": [[100, 100], [120, 100]],
+                "ordered_slot_to_snake_id": [
+                    participant["snake_id"] for participant in participants
+                ],
+            }
+            candidate_slots = list(range(3)) if runtime_mode == "watch" else [1, 2]
             receipt_path = _write_json(
                 self.root / "serving" / f"{episode_id}.json",
                 {
                     "schema_version": STRICT_SERVING_EPISODE_VERSION,
                     "episode_id": episode_id,
                     "serving_seed": seed,
+                    "mode": runtime_mode,
+                    "checkpoint_path": str(self.candidate_file),
                     "candidate_sha256": self.candidate["sha256"],
                     "profile_digest": self.profile["digest"],
-                    "action_contract_digest": action,
-                    "observation_contract_digest": observation,
                     "source_closure_sha256": self.source_closure,
-                    "status": "passed",
-                    "executed_steps": 100,
+                    "frame_limit": 5000,
+                    "start_frame": 0,
+                    "frames_completed": 5000,
+                    "end_frame": 5000,
+                    "completion": {
+                        "owner": "external-evaluator",
+                        "reason": "external-horizon",
+                        "backend_run_over": False,
+                        "backend_run_frames": 0 if runtime_mode == "watch" else 5000,
+                    },
+                    "hero_lifecycle": {
+                        "snake_id": 0,
+                        "initial_alive": True,
+                        "final_alive": True,
+                        "alive_to_dead_transitions": 0,
+                        "dead_to_alive_transitions": 0,
+                        "frame_rewind_count": 0,
+                        "game_instance_change_count": 0,
+                    },
+                    "seed_application": {
+                        "api": "src.core.seeding.initialize_run_seed/v1",
+                        "requested_seed": seed,
+                        "effective_seed": seed,
+                        "global_stream_seed": derive_seed(seed, "global"),
+                        "evaluated_build_hook": (
+                            "GameSession.__init__"
+                            if runtime_mode == "watch"
+                            else "GameSession.set_mode(play)"
+                        ),
+                    },
+                    "initial_layout": initial_descriptor,
+                    "initial_layout_digest": canonical_digest(initial_descriptor),
+                    "participants": participants,
+                    "dispatch_observation": {
+                        "human_control_events": (
+                            []
+                            if runtime_mode == "watch"
+                            else [
+                                {
+                                    "direction_name": "down",
+                                    "direction_before": [1, 0],
+                                    "direction_after": [0, 1],
+                                    "run_started_before": False,
+                                    "run_started_after": True,
+                                    "accepted_observed": True,
+                                }
+                            ]
+                        ),
+                        "human_update_calls": 0 if runtime_mode == "watch" else 5000,
+                        "candidate_action_context_calls": [
+                            {"slot": slot, "snake_id": slot, "calls": 5000}
+                            for slot in candidate_slots
+                        ],
+                        "context_id_mismatch_count": 0,
+                        "unknown_context_id_count": 0,
+                    },
+                    "obs_spec": "raster31v3",
+                    "serving_contract": serving_contract,
+                    "status": "completed",
+                    "error": None,
                 },
             )
             episodes.append(
@@ -787,6 +1054,37 @@ def test_serving_requires_50_unique_actual_evidenced_episodes(tmp_path: Path):
         fixture.freeze()
 
 
+def test_legacy_operability_spot_check_is_not_a_strict_episode(tmp_path: Path):
+    fixture = ArtifactFixture(tmp_path)
+    serving = json.loads(fixture.serving_path.read_text())
+    episode = serving["episodes"][0]
+    receipt_path = Path(episode["receipt_path"])
+    receipt = json.loads(receipt_path.read_text())
+    legacy = {
+        "checkpoint": receipt["checkpoint_path"],
+        "frames_requested": 100,
+        "frame": 100,
+        "obs_spec": receipt["obs_spec"],
+        "serving_contract": receipt["serving_contract"],
+        "error": None,
+    }
+    _write_json(receipt_path, legacy)
+    episode["receipt_sha256"] = _sha_bytes(receipt_path.read_bytes())
+    _write_json(fixture.serving_path, serving)
+    fixture.request["artifact_bindings"]["serving"] = _sha_bytes(fixture.serving_path.read_bytes())
+    _write_json(fixture.request_path, fixture.request)
+    with pytest.raises(StrictPromotionArtifactError, match="serving episode receipt"):
+        fixture.freeze()
+
+
+def test_serving_plan_requires_one_watch_and_49_play_rows(tmp_path: Path):
+    fixture = ArtifactFixture(tmp_path)
+    fixture.request["serving_contract"]["plan"]["episodes"][0]["mode"] = "play"
+    _write_json(fixture.request_path, fixture.request)
+    with pytest.raises(StrictPromotionArtifactError, match="one Watch and 49 Play"):
+        fixture.freeze()
+
+
 def test_frozen_request_rejects_simultaneous_serving_bundle_and_receipt_rewrite(
     tmp_path: Path,
 ):
@@ -798,7 +1096,7 @@ def test_frozen_request_rejects_simultaneous_serving_bundle_and_receipt_rewrite(
     for episode in serving["episodes"]:
         receipt_path = Path(episode["receipt_path"])
         receipt = json.loads(receipt_path.read_text())
-        receipt["action_contract_digest"] = forged_action
+        receipt["serving_contract"]["action_mask_contract_digest"] = forged_action
         _write_json(receipt_path, receipt)
         episode["receipt_sha256"] = _sha_bytes(receipt_path.read_bytes())
     _write_json(fixture.serving_path, serving)
@@ -833,13 +1131,145 @@ def test_coherent_preflight_serving_contract_substitution_is_not_accepted(tmp_pa
     for episode in serving["episodes"]:
         receipt_path = Path(episode["receipt_path"])
         receipt = json.loads(receipt_path.read_text())
-        receipt["action_contract_digest"] = forged_digest
+        receipt["serving_contract"]["action_mask_contract_digest"] = forged_digest
         _write_json(receipt_path, receipt)
         episode["receipt_sha256"] = _sha_bytes(receipt_path.read_bytes())
     _write_json(fixture.serving_path, serving)
     fixture.request["artifact_bindings"]["serving"] = _sha_bytes(fixture.serving_path.read_bytes())
     _write_json(fixture.request_path, fixture.request)
     with pytest.raises(StrictPromotionArtifactError, match="accepted typed contract"):
+        fixture.freeze()
+
+
+@pytest.mark.parametrize("completed_frames", [1, 100])
+def test_serving_spot_check_or_partial_episode_cannot_claim_readiness(
+    tmp_path: Path, completed_frames: int
+):
+    fixture = ArtifactFixture(tmp_path)
+    serving = json.loads(fixture.serving_path.read_text())
+    episode = serving["episodes"][0]
+    receipt_path = Path(episode["receipt_path"])
+    receipt = json.loads(receipt_path.read_text())
+    receipt.update(
+        frames_completed=completed_frames,
+        end_frame=completed_frames,
+    )
+    for decision in receipt["dispatch_observation"]["candidate_action_context_calls"]:
+        decision["calls"] = completed_frames
+    _write_json(receipt_path, receipt)
+    episode["receipt_sha256"] = _sha_bytes(receipt_path.read_bytes())
+    _write_json(fixture.serving_path, serving)
+    fixture.request["artifact_bindings"]["serving"] = _sha_bytes(fixture.serving_path.read_bytes())
+    _write_json(fixture.request_path, fixture.request)
+    with pytest.raises(StrictPromotionArtifactError, match="terminal or external-horizon"):
+        fixture.freeze()
+
+
+def test_play_episode_may_complete_at_observed_human_terminal(tmp_path: Path):
+    fixture = ArtifactFixture(tmp_path)
+    serving = json.loads(fixture.serving_path.read_text())
+    episode = serving["episodes"][1]
+    receipt_path = Path(episode["receipt_path"])
+    receipt = json.loads(receipt_path.read_text())
+    receipt.update(frames_completed=100, end_frame=100)
+    receipt["completion"] = {
+        "owner": "GameSession._step_play",
+        "reason": "human-terminal",
+        "backend_run_over": True,
+        "backend_run_frames": 99,
+    }
+    receipt["hero_lifecycle"].update(final_alive=False, alive_to_dead_transitions=1)
+    receipt["dispatch_observation"]["human_update_calls"] = 100
+    for decision in receipt["dispatch_observation"]["candidate_action_context_calls"]:
+        decision["calls"] = 100
+    _write_json(receipt_path, receipt)
+    episode["receipt_sha256"] = _sha_bytes(receipt_path.read_bytes())
+    _write_json(fixture.serving_path, serving)
+    fixture.request["artifact_bindings"]["serving"] = _sha_bytes(fixture.serving_path.read_bytes())
+    _write_json(fixture.request_path, fixture.request)
+    fixture.freeze()
+
+
+def test_actual_producer_terminal_play_receipt_is_accepted(tmp_path: Path):
+    """Prove the strict consumer accepts bytes emitted by the real producer."""
+    from src.core import game_config
+
+    candidate_payload, candidate_contracts = _actual_candidate_payload()
+    fixture = ArtifactFixture(
+        tmp_path,
+        candidate_payload=candidate_payload,
+        candidate_contracts=candidate_contracts,
+    )
+    serving = json.loads(fixture.serving_path.read_text())
+    episode = serving["episodes"][1]
+    spec = ServingEpisodeSpec(
+        episode_id=episode["episode_id"],
+        mode="play",
+        serving_seed=episode["serving_seed"],
+        checkpoint_path=fixture.candidate_file,
+        expected_candidate_sha256=fixture.candidate["sha256"],
+        profile_digest=fixture.profile["digest"],
+        source_closure_sha256=fixture.source_closure,
+        frame_limit=5000,
+    )
+    previous_config = game_config._current_config
+    try:
+        receipt = run_serving_episode(spec)
+    finally:
+        game_config._current_config = previous_config
+
+    assert receipt["schema_version"] == STRICT_SERVING_EPISODE_VERSION
+    assert receipt["completion"]["reason"] == "human-terminal"
+    assert 1 <= receipt["frames_completed"] < 5000
+    receipt_path = _write_json(Path(episode["receipt_path"]), receipt)
+    episode["receipt_sha256"] = _sha_bytes(receipt_path.read_bytes())
+    _write_json(fixture.serving_path, serving)
+    fixture.request["artifact_bindings"]["serving"] = _sha_bytes(fixture.serving_path.read_bytes())
+    _write_json(fixture.request_path, fixture.request)
+
+    fixture.freeze()
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        (lambda receipt: receipt.update(error="policy failed"), "matching executed evidence"),
+        (lambda receipt: receipt.update(end_frame=4999), "frame counters"),
+        (
+            lambda receipt: receipt["serving_contract"].update(obs_contract_digest="0" * 64),
+            "runtime contract differs",
+        ),
+        (
+            lambda receipt: receipt["serving_contract"].update(
+                model_head_digest=_sha_bytes(b"other-model-head")
+            ),
+            "runtime contract differs",
+        ),
+        (
+            lambda receipt: receipt["seed_application"].update(effective_seed=999),
+            "application of its frozen seed",
+        ),
+        (
+            lambda receipt: receipt["participants"][1].update(controller="unbound_ai"),
+            "human/AI dispatch",
+        ),
+    ],
+)
+def test_serving_raw_s1_error_frame_contract_seed_and_dispatch_are_validated(
+    tmp_path: Path, mutation, message: str
+):
+    fixture = ArtifactFixture(tmp_path)
+    serving = json.loads(fixture.serving_path.read_text())
+    episode = serving["episodes"][0]
+    receipt_path = Path(episode["receipt_path"])
+    receipt = json.loads(receipt_path.read_text())
+    mutation(receipt)
+    _write_json(receipt_path, receipt)
+    episode["receipt_sha256"] = _sha_bytes(receipt_path.read_bytes())
+    _write_json(fixture.serving_path, serving)
+    fixture.request["artifact_bindings"]["serving"] = _sha_bytes(fixture.serving_path.read_bytes())
+    _write_json(fixture.request_path, fixture.request)
+    with pytest.raises(StrictPromotionArtifactError, match=message):
         fixture.freeze()
 
 
