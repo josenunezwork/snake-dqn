@@ -90,7 +90,11 @@ from src.game.game_state_factory import (  # noqa: E402
 )
 from src.game.scripted_snake import SCRIPTED_KINDS  # noqa: E402
 from src.game.snake_factory import SnakeFactory  # noqa: E402
-from src.scripts.eval_cli import parse_seed_list, set_seed  # noqa: E402
+from src.scripts.eval_cli import (  # noqa: E402
+    add_strict_promotion_arguments,
+    parse_seed_list,
+    set_seed,
+)
 from src.scripts.eval_stats import (  # noqa: E402
     ci95_halfwidth,
     mass_integral,
@@ -894,6 +898,137 @@ def run_pilot(
     return {"per_mix": per_mix, "recommended_seeds": overall}
 
 
+def _strict_specs_from_e0(e0_receipt_path: str, role_hashes: Mapping[str, Any]) -> Dict[str, Any]:
+    """Resolve strict checkpoint roles only through E0's immutable snapshots."""
+    receipt = json.loads(Path(e0_receipt_path).read_text(encoding="utf-8"))
+    load_and_initialize_config(receipt["config"]["snapshot_path"])
+    snapshots = {
+        entry["sha256"]: entry["snapshot_path"] for entry in receipt["checkpoint_snapshots"]
+    }
+    required = [role_hashes["candidate"], role_hashes["incumbent"], *role_hashes["checkpoint_pool"]]
+    if any(digest not in snapshots for digest in required):
+        raise ValueError("E0 receipt does not resolve every strict checkpoint role")
+    return {
+        "candidate": ("checkpoint", snapshots[role_hashes["candidate"]]),
+        "incumbent": ("checkpoint", snapshots[role_hashes["incumbent"]]),
+        "pool": {
+            digest: ("checkpoint", snapshots[digest]) for digest in role_hashes["checkpoint_pool"]
+        },
+    }
+
+
+def _strict_opponents_for_row(row: Mapping[str, Any], specs: Mapping[str, Any]) -> List[AgentSpec]:
+    from src.evaluation.strict_promotion import scripted_agent
+
+    anchors = {
+        scripted_agent("greedy_food")["sha256"]: ("scripted", "greedy_food"),
+        scripted_agent("random_safe")["sha256"]: ("scripted", "random_safe"),
+    }
+    resolved = {**specs["pool"], **anchors}
+    try:
+        return [resolved[slot["member_sha256"]] for slot in row["slots"]]
+    except KeyError as exc:
+        raise ValueError(
+            "strict roster member is not resolvable through E0 or canonical anchors"
+        ) from exc
+
+
+def _run_strict_promotion(args: Any) -> int:
+    """Execute the live-only final worlds bound by an already frozen strict request."""
+    from src.evaluation.strict_promotion import (
+        STRICT_RAW_WORLD_VERSION,
+        bind_strict_raw_world_artifact,
+        freeze_strict_request,
+        validate_strict_final_receipt,
+        write_strict_final_receipt,
+    )
+
+    artifact_paths = {
+        "request_path": args.strict_promotion_request,
+        "e0_receipt_path": args.strict_e0_receipt,
+        "pilot_artifact_path": args.strict_pilot_artifact,
+        "calibration_artifact_path": args.strict_calibration_artifact,
+        "serving_bundle_path": args.strict_serving_bundle,
+    }
+    if (
+        any(value is None for value in artifact_paths.values())
+        or args.strict_promotion_receipt is None
+    ):
+        raise ValueError(
+            "strict promotion requires request, final receipt, E0, pilot, calibration, and serving paths"
+        )
+    token = freeze_strict_request(**artifact_paths)
+    request = token.request
+    if request["engine"] != "live":
+        raise ValueError("strict promotion is live-only")
+    profile = EvaluationProfile.from_descriptor(dict(request["profile"]["descriptor"]))
+    specs = _strict_specs_from_e0(args.strict_e0_receipt, token.checkpoint_role_sha256)
+    rows = {(row["mix"], row["world_seed"]): row for row in request["materialized_rosters"]}
+    records: List[Dict[str, Any]] = []
+    for role in ("incumbent", "candidate"):
+        hero = specs[role]
+        hero_hash = token.checkpoint_role_sha256[role]
+        for mix in request["roster_design"]["mixes"]:
+            for seed in request["seed_namespaces"]["final"]:
+                row = rows[(mix, seed)]
+                record = rollout(
+                    hero,
+                    _strict_opponents_for_row(row, specs),
+                    profile.scored_horizon,
+                    seed,
+                    profile=profile,
+                    mix_id=mix,
+                )
+                records.append(
+                    {
+                        "role": role,
+                        "mix": mix,
+                        "world_seed": seed,
+                        "checkpoint_sha256": hero_hash,
+                        "record": record,
+                    }
+                )
+    raw_path = Path(args.strict_promotion_receipt).with_suffix(".raw-worlds.json")
+    if raw_path.exists():
+        raise FileExistsError(f"strict raw world artifact already exists: {raw_path}")
+    raw = {
+        "schema_version": STRICT_RAW_WORLD_VERSION,
+        "engine": "live",
+        "strict_request_semantic_digest": token.request_semantic_digest,
+        "e0_receipt_sha256": token.artifact_byte_sha256["e0"],
+        "profile_digest": request["profile"]["digest"],
+        "source_closure_sha256": request["evaluator_source"]["closure_sha256"],
+        "materialized_rosters_digest": canonical_digest({"rows": request["materialized_rosters"]}),
+        "records": records,
+    }
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_path.write_text(
+        json.dumps(raw, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
+    )
+    raw_token = bind_strict_raw_world_artifact(token, raw_path)
+    receipt_path = write_strict_final_receipt(
+        args.strict_promotion_receipt,
+        token,
+        raw_token,
+        raw_world_artifact_path=raw_path,
+        **artifact_paths,
+    )
+    receipt = validate_strict_final_receipt(
+        receipt_path, token, raw_token, raw_world_artifact_path=raw_path, **artifact_paths
+    )
+    print(
+        json.dumps(
+            {
+                "mode": "strict",
+                "receipt": str(receipt_path),
+                "strict_authority": receipt["strict_authority"],
+            },
+            sort_keys=True,
+        )
+    )
+    return 0 if receipt["strict_authority"] else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -976,7 +1111,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=0.03,
         help="Pilot minimum detectable effect as a fraction of baseline mass integral",
     )
+    add_strict_promotion_arguments(p)
     args = p.parse_args(argv)
+
+    if args.strict_promotion_request:
+        if args.gate or args.pilot or args.candidates:
+            p.error(
+                "strict promotion uses its frozen request roles; diagnostic candidates/--gate/--pilot are invalid"
+            )
+        try:
+            return _run_strict_promotion(args)
+        except (OSError, ValueError) as exc:
+            p.error(str(exc))
 
     if not args.pilot and not args.candidates:
         p.error("at least one candidate is required (or use --pilot)")
