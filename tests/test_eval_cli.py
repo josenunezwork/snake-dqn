@@ -6,7 +6,8 @@ import math
 
 import pytest
 
-from src.scripts.eval_cli import parse_seed_list
+from src.scripts.eval_cli import (add_strict_promotion_arguments,
+                                  parse_seed_list)
 
 
 class TestParseSeedList:
@@ -60,18 +61,32 @@ class TestParseSeedList:
         assert "duplicate seed 1" in capsys.readouterr().err
 
 
+def test_strict_promotion_arguments_are_opt_in_and_registered_once():
+    parser = argparse.ArgumentParser()
+    add_strict_promotion_arguments(parser)
+
+    args = parser.parse_args([])
+    assert args.strict_promotion_request is None
+    assert args.strict_promotion_receipt is None
+    args = parser.parse_args(
+        ["--strict-promotion-request", "request.json", "--strict-promotion-receipt", "final.json"]
+    )
+    assert args.strict_promotion_request == "request.json"
+    assert args.strict_promotion_receipt == "final.json"
+
+
 class TestSharedAcrossScripts:
     """All three eval scripts must resolve to the one implementation."""
 
     def test_tournament_eval_uses_shared_parser(self):
-        from src.scripts.tournament_eval import parse_seed_list as tournament_parser
+        from src.scripts.tournament_eval import \
+            parse_seed_list as tournament_parser
 
         assert tournament_parser is parse_seed_list
 
     def test_evaluate_checkpoints_uses_shared_parser(self):
-        from src.scripts.evaluate_checkpoints import (
-            parse_seed_list as checkpoints_parser,
-        )
+        from src.scripts.evaluate_checkpoints import \
+            parse_seed_list as checkpoints_parser
 
         assert checkpoints_parser is parse_seed_list
 
@@ -186,7 +201,8 @@ class TestCopyBestGuard:
         assert parsed[0]["error"] == "bad a"
 
     def test_surviving_checkpoint_is_still_copied(self, monkeypatch, tmp_path, capsys):
-        from src.scripts.evaluate_checkpoints import _failed_summary, summarize_rollouts
+        from src.scripts.evaluate_checkpoints import (_failed_summary,
+                                                      summarize_rollouts)
 
         source = tmp_path / "a.pth"
         source.write_bytes(b"weights")
