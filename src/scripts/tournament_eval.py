@@ -62,15 +62,25 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from src.core.config_loader import load_and_initialize_config  # noqa: E402
 from src.core.game_config import GameConfig, get_config  # noqa: E402
-from src.core.runtime_contract import ActionMaskSet  # noqa: E402
-from src.core.runtime_contract import EffectiveWorldConfig, RuntimeModeContract, canonical_digest
-from src.evaluation.anchors import SCRIPTED_ANCHOR_VERSION  # noqa: E402
-from src.evaluation.anchors import AnchorContext, ScriptedAnchor
+from src.core.runtime_contract import (  # noqa: E402
+    ActionMaskSet,
+    EffectiveWorldConfig,
+    RuntimeModeContract,
+    canonical_digest,
+)
+from src.evaluation.anchors import (  # noqa: E402
+    SCRIPTED_ANCHOR_VERSION,
+    AnchorContext,
+    ScriptedAnchor,
+)
 from src.evaluation.artifacts import EvaluationArtifacts, SnapshotError  # noqa: E402
-from src.evaluation.metrics import EvaluationMetricsAccumulator  # noqa: E402
-from src.evaluation.metrics import PostStepState, StepEvents
-from src.evaluation.protocol import PROMOTION_V2_WATCH_RECT  # noqa: E402
-from src.evaluation.protocol import (
+from src.evaluation.metrics import (  # noqa: E402
+    EvaluationMetricsAccumulator,
+    PostStepState,
+    StepEvents,
+)
+from src.evaluation.protocol import (  # noqa: E402
+    PROMOTION_V2_WATCH_RECT,
     EvaluationProfile,
     legacy_diagnostic_profile,
     promotion_v2_watch_rect,
@@ -81,10 +91,13 @@ from src.game.game_state_factory import (  # noqa: E402
 )
 from src.game.scripted_snake import SCRIPTED_KINDS  # noqa: E402
 from src.game.snake_factory import SnakeFactory  # noqa: E402
-from src.scripts.eval_cli import add_strict_promotion_arguments  # noqa: E402
-from src.scripts.eval_cli import parse_seed_list, set_seed
-from src.scripts.eval_stats import ci95_halfwidth  # noqa: E402
-from src.scripts.eval_stats import (
+from src.scripts.eval_cli import (  # noqa: E402
+    add_strict_promotion_arguments,
+    parse_seed_list,
+    set_seed,
+)
+from src.scripts.eval_stats import (  # noqa: E402
+    ci95_halfwidth,
     mass_integral,
     mean,
     paired_stats,
@@ -837,7 +850,8 @@ def print_markdown_report(
         decision = result["decision"]
         if decision["promote"]:
             print(
-                f"  {name}: DIAGNOSTIC PASS (significant on {', '.join(decision['significant_mixes'])}; no strict authority)"
+                f"  {name}: DIAGNOSTIC PASS (significant on "
+                f"{', '.join(decision['significant_mixes'])}; no strict authority)"
             )
         else:
             print(
@@ -1009,11 +1023,18 @@ def _run_strict_promotion(args: Any) -> int:
         or args.strict_promotion_receipt is None
     ):
         raise ValueError(
-            "strict promotion requires request, final receipt, E0, pilot, calibration, and serving paths"
+            "strict promotion requires request, final receipt, E0, pilot, calibration, "
+            "and serving paths"
         )
-    raw_path = Path(args.strict_promotion_receipt).with_suffix(".raw-worlds.json")
-    incident_path = Path(args.strict_promotion_receipt).with_suffix(".incident.json")
-    if raw_path.exists() or Path(args.strict_promotion_receipt).exists() or incident_path.exists():
+    receipt_argument = Path(args.strict_promotion_receipt).expanduser()
+    if os.path.lexists(receipt_argument):
+        raise FileExistsError(
+            "strict final receipt path already exists; strict evidence is create-only"
+        )
+    receipt_path = receipt_argument.resolve()
+    raw_path = receipt_path.with_suffix(".raw-worlds.json")
+    incident_path = receipt_path.with_suffix(".incident.json")
+    if any(os.path.lexists(path) for path in (raw_path, receipt_path, incident_path)):
         raise FileExistsError("strict output paths already exist; strict evidence is create-only")
     token = freeze_strict_request(**artifact_paths)
     request = token.request
@@ -1026,6 +1047,7 @@ def _run_strict_promotion(args: Any) -> int:
     rows = {(row["mix"], row["world_seed"]): row for row in request["materialized_rosters"]}
     records: List[Dict[str, Any]] = []
     current: Dict[str, Any] | None = None
+    failure_phase = "rollout"
     try:
         for role in ("incumbent", "candidate"):
             hero = specs[role]
@@ -1048,6 +1070,7 @@ def _run_strict_promotion(args: Any) -> int:
                         mix_id=mix,
                     )
                     records.append({**current, "record": record})
+        failure_phase = "post-world-integrity"
         _verify_strict_inputs(frozen_inputs)
     except Exception as exc:
         _atomic_create_json(
@@ -1056,7 +1079,8 @@ def _run_strict_promotion(args: Any) -> int:
                 "schema_version": "strict-runtime-incident/v1",
                 "strict_request_semantic_digest": token.request_semantic_digest,
                 "completed_records": records,
-                "failing_compound_key": current,
+                "failing_compound_key": current if failure_phase == "rollout" else None,
+                "phase": failure_phase,
                 "error": str(exc),
                 "strict_authority": False,
             },
@@ -1064,7 +1088,6 @@ def _run_strict_promotion(args: Any) -> int:
         raise ValueError(
             f"strict rollout failed; incident archived at {incident_path}: {exc}"
         ) from exc
-    raw_path = Path(args.strict_promotion_receipt).with_suffix(".raw-worlds.json")
     raw = {
         "schema_version": STRICT_RAW_WORLD_VERSION,
         "engine": "live",
@@ -1078,7 +1101,7 @@ def _run_strict_promotion(args: Any) -> int:
     _atomic_create_json(raw_path, raw)
     raw_token = bind_strict_raw_world_artifact(token, raw_path)
     receipt_path = write_strict_final_receipt(
-        args.strict_promotion_receipt,
+        receipt_path,
         token,
         raw_token,
         raw_world_artifact_path=raw_path,
@@ -1128,7 +1151,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--mixes",
         type=parse_mix_list,
         default=list(MIX_NAMES),
-        help=f"Comma-separated opponent mixes from {MIX_NAMES} (>= 2 for the legacy diagnostic signal)",
+        help=(
+            f"Comma-separated opponent mixes from {MIX_NAMES} "
+            "(>= 2 for the legacy diagnostic signal)"
+        ),
     )
     p.add_argument("--config", default=DEFAULT_CONFIG)
     p.add_argument(
@@ -1169,7 +1195,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument(
         "--gate",
         action="store_true",
-        help="Legacy diagnostic exit status for one candidate; never grants strict promotion authority",
+        help=(
+            "Legacy diagnostic exit status for one candidate; "
+            "never grants strict promotion authority"
+        ),
     )
     p.add_argument(
         "--pilot",
@@ -1220,12 +1249,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if supplied_conflicts:
             p.error(
-                "strict promotion derives engine, world, roster, and output from its frozen request; "
-                f"unsupported diagnostic flags: {', '.join(supplied_conflicts)}"
+                "strict promotion derives engine, world, roster, and output from its frozen "
+                f"request; unsupported diagnostic flags: {', '.join(supplied_conflicts)}"
             )
         if args.gate or args.pilot or args.candidates:
             p.error(
-                "strict promotion uses its frozen request roles; diagnostic candidates/--gate/--pilot are invalid"
+                "strict promotion uses its frozen request roles; diagnostic candidates, "
+                "--gate, and --pilot are invalid"
             )
         try:
             return _run_strict_promotion(args)
@@ -1389,7 +1419,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             out.write_text(
                 json.dumps(
                     {
-                        "mode": "legacy-diagnostic-pilot",
+                        "mode": "pilot",
                         "strict_authority": False,
                         "authority": "diagnostic-only",
                         "config": args.config,
@@ -1479,7 +1509,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         out.write_text(
             json.dumps(
                 {
-                    "mode": "legacy-diagnostic-gate" if args.gate else "legacy-diagnostic-eval",
+                    "mode": "gate" if args.gate else "eval",
                     "strict_authority": False,
                     "authority": "diagnostic-only",
                     "config": args.config,

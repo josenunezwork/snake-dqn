@@ -468,7 +468,7 @@ class TestEndToEndMiniature:
         )
         assert rc == 0
         data = json.loads(out.read_text())
-        assert data["mode"] == "legacy-diagnostic-pilot"
+        assert data["mode"] == "pilot"
         assert data["strict_authority"] is False
         assert data["authority"] == "diagnostic-only"
         mix = data["pilot"]["per_mix"]["scripted"]
@@ -937,7 +937,7 @@ class TestSimdEngineEndToEnd:
         assert rc == 0
         data = json.loads(out.read_text())
         assert data["engine"] == "simd"
-        assert data["mode"] == "legacy-diagnostic-eval"
+        assert data["mode"] == "eval"
         assert data["strict_authority"] is False
         assert data["authority"] == "diagnostic-only"
         assert "Legacy diagnostic paired results" in capsys.readouterr().out
@@ -1079,9 +1079,22 @@ def test_strict_runtime_uses_frozen_rows_and_real_artifact_validators(monkeypatc
         assert incumbent[0] == ("checkpoint", snapshots[fixture.incumbent["sha256"]])
         assert candidate[0] == ("checkpoint", snapshots[fixture.candidate["sha256"]])
         assert incumbent[1] == candidate[1]
-        for spec, slot in zip(incumbent[1], row["slots"]):
-            if slot["member_sha256"] in snapshots:
-                assert spec == ("checkpoint", snapshots[slot["member_sha256"]])
+        from src.evaluation.strict_promotion import scripted_agent
+
+        anchors = {
+            scripted_agent("greedy_food")["sha256"]: ("scripted", "greedy_food"),
+            scripted_agent("random_safe")["sha256"]: ("scripted", "random_safe"),
+        }
+        expected_opponents = tuple(
+            (
+                ("checkpoint", snapshots[slot["member_sha256"]])
+                if slot["member_sha256"] in snapshots
+                else anchors[slot["member_sha256"]]
+            )
+            for slot in row["slots"]
+        )
+        assert incumbent[1] == expected_opponents
+        assert candidate[1] == expected_opponents
     raw = json.loads(final.with_suffix(".raw-worlds.json").read_text())
     assert len(raw["records"]) == 2 * len(fixture.rosters)
     assert raw["records"][0]["record"] == fixture._record(fixture.rosters[0], 11.0)
@@ -1197,6 +1210,37 @@ def test_strict_runtime_refuses_existing_outputs_before_rollout(
     assert not called
 
 
+def test_strict_runtime_rejects_broken_symlink_output_before_rollout(monkeypatch, tmp_path):
+    from src.scripts import tournament_eval as module
+    from tests.test_strict_artifacts import ArtifactFixture
+
+    fixture = ArtifactFixture(tmp_path)
+    final = tmp_path / "strict-final.json"
+    raw = final.with_suffix(".raw-worlds.json")
+    raw.symlink_to(tmp_path / "missing-raw.json")
+    called = []
+    monkeypatch.setattr(module, "rollout", lambda *args, **kwargs: called.append(args))
+    with pytest.raises(SystemExit):
+        module.main(
+            [
+                "--strict-promotion-request",
+                str(fixture.request_path),
+                "--strict-promotion-receipt",
+                str(final),
+                "--strict-e0-receipt",
+                str(fixture.e0_path),
+                "--strict-pilot-artifact",
+                str(fixture.pilot_path),
+                "--strict-calibration-artifact",
+                str(fixture.calibration_path),
+                "--strict-serving-bundle",
+                str(fixture.serving_path),
+            ]
+        )
+    assert raw.is_symlink()
+    assert not called
+
+
 def test_strict_runtime_rejects_e0_swap_after_freeze_before_worlds(monkeypatch, tmp_path):
     """A frozen request cannot be redirected by replacing E0 after freeze."""
     from src.evaluation import strict_promotion
@@ -1272,6 +1316,8 @@ def test_strict_runtime_rejects_snapshot_swap_after_worlds(monkeypatch, tmp_path
         )
     incident = json.loads(final.with_suffix(".incident.json").read_text())
     assert incident["strict_authority"] is False
+    assert incident["phase"] == "post-world-integrity"
+    assert incident["failing_compound_key"] is None
     assert "strict frozen input changed" in incident["error"]
     assert len(incident["completed_records"]) == 2 * len(fixture.rosters)
     assert not final.exists() and not final.with_suffix(".raw-worlds.json").exists()
