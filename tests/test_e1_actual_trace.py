@@ -207,15 +207,22 @@ def test_actual_checkpoint_first_live_simd_trace_divergence(
     anchors: dict[str, list[dict[str, Any]]] = {"live": [], "simd": []}
     network_inputs: dict[str, list[dict[str, np.ndarray]]] = {"live": [], "simd": []}
     states: dict[str, list[dict[str, Any]]] = {"live": [], "simd": []}
+    random_calls: dict[str, list[float]] = {"live": [], "simd": []}
     original_anchor = ScriptedAnchor.action
     original_forward = RasterDuelingNetwork.forward
     original_live_ensure = RasterServingPolicy._ensure_frame
+    original_random = random.random
     from src.game.game_state import GameState
     from src.simd_env.batch_sim import BatchSim
 
     def traced_anchor(anchor: ScriptedAnchor, context: object) -> int:
         result = original_anchor(anchor, context)
         anchors[labels["engine"]].append(_anchor_record(context, result))
+        return result
+
+    def traced_random() -> float:
+        result = original_random()
+        random_calls[labels["engine"]].append(result)
         return result
 
     def traced_forward(network: object, *inputs: object, **kwargs: object) -> object:
@@ -260,6 +267,7 @@ def test_actual_checkpoint_first_live_simd_trace_divergence(
     monkeypatch.setattr(ScriptedAnchor, "action", traced_anchor)
     monkeypatch.setattr(RasterDuelingNetwork, "forward", traced_forward)
     monkeypatch.setattr(RasterServingPolicy, "_ensure_frame", traced_ensure)
+    monkeypatch.setattr(random, "random", traced_random)
     monkeypatch.setattr(GameState, "update", capture_live_update)
     monkeypatch.setattr(BatchSim, "step_with_policy", capture_sim_step_with_policy)
     try:
@@ -296,6 +304,9 @@ def test_actual_checkpoint_first_live_simd_trace_divergence(
         "seed": 14033,
         "profile": {"max_frames": 1234, "starvation_max": 77, "max_length": 66},
         "anchor_calls": {key: len(value) for key, value in anchors.items()},
+        "random_calls": {
+            key: {"count": len(value), "values": value} for key, value in random_calls.items()
+        },
         "first_anchor_difference": anchor_diff,
         "first_network_input_difference": input_diff,
         "states": states,
