@@ -21,6 +21,7 @@ from research.task_aligned_challenger_20260924.admission import (
     authenticate_source_closure,
     validate_counter_schema,
 )
+from research.task_aligned_challenger_20260924.capture import capture_spec
 
 STUDY = "task-aligned-bridge-qualification-20260924"
 STAGE_CAPS = {
@@ -126,10 +127,31 @@ def validate_intent(intent: dict[str, Any]) -> None:
         str(Path(intent["repo"]) / "src/scripts/pqn_correctness_diagnostic.py") in closure,
         "monitor not bound",
     )
+    capture = capture_spec()  # Readless canonical declaration; no checkpoint access.
+    candidates = [source for source in capture["sources"] if source["name"] == "candidate"]
     require(
-        intent["candidate_sha256"]
-        == "8d67915ef1ea5dbb0804ffd8bf9874dedb27c95878bacdd5b5eae77682aa46f",
+        len(candidates) == 1
+        and capture["role_order"].count("candidate") == 1
+        and capture["role_order"][-1] == "candidate",
+        "one canonical nominated candidate role",
+    )
+    candidate_sha256 = candidates[0]["expected_sha256"]
+    require(
+        isinstance(candidate_sha256, str)
+        and re.fullmatch(r"[0-9a-f]{64}", candidate_sha256) is not None,
+        "canonical candidate identity must be 64 lowercase hexadecimal characters",
+    )
+    require(intent["capture"] == capture, "canonical capture declaration differs")
+    require(
+        isinstance(intent["candidate_sha256"], str)
+        and re.fullmatch(r"[0-9a-f]{64}", intent["candidate_sha256"]) is not None
+        and intent["candidate_sha256"] == candidate_sha256,
         "original nominated candidate only",
+    )
+    require(
+        intent["producer"]["candidate"]
+        == {"path": candidates[0]["path"], "sha256": candidate_sha256},
+        "producer candidate must match the canonical capture role",
     )
     require(intent["qualification_only"] is True, "not strict challenge or promotion")
     require(intent["prior_continuation_closed"] is True, "active continuation has priority")
