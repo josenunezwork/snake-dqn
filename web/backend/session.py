@@ -61,6 +61,130 @@ V3_ACTION_MASK_CONTRACT = {
 }
 
 V3_DEPLOYMENT_PROFILE = "promotion-v2-watch-rect"
+TASK_ALIGNED_LIVE_CONTRACT = "task-aligned-cz-live-compatibility/v1"
+
+
+def _task_aligned_source_runtime() -> dict:
+    """Actual mixed native Watch collection, not stock PQN training flags."""
+    return {
+        "mode": "task_aligned_watch_train",
+        "training": False,
+        "respawn": True,
+        "hero_terminal": True,
+        "population_floor": False,
+        "reset_strategy": "per-env-at-next-selected-runtime-rollout-boundary",
+    }
+
+
+def _validate_task_aligned_serving_checkpoint(blob: dict, checkpoint_sha256: str) -> dict:
+    """Derive an honest deployment contract from authenticated native metadata.
+
+    ``effective_world`` below names the declared S6 deployment, not a fictional
+    singleton source world. The mixed source distribution and every intentional
+    deployment change remain in the versioned compatibility descriptor.
+    """
+    from src.model.obs_spec import RASTER31V3_CONTRACT
+    from src.model.task_aligned_network import validate_task_aligned_checkpoint
+
+    validated = validate_task_aligned_checkpoint(blob)
+    source = validated["task_aligned_serving"]
+    cfg = source["source_config"]
+    if cfg["kill_scale"] != KILL_REWARD_PER_VICTIM_LENGTH or cfg["death_value"] != DEATH_REWARD:
+        raise ValueError("Task-aligned deployment requires canonical kill/death economics")
+    world = EffectiveWorldConfig(
+        width=cfg["game_width"],
+        height=cfg["game_height"],
+        segment_size=cfg["segment_size"],
+        wall_thickness=cfg["wall_thickness"],
+        arena_type=cfg["arena_type"],
+        mechanics_version=cfg["mechanics_version"],
+        num_snakes=6,
+        max_frames=5000,
+        initial_food=cfg["initial_food"],
+        max_food=cfg["max_food"],
+        min_boost_length=cfg["min_boost_length"],
+        boost_length_cost_frames=cfg["boost_length_cost_frames"],
+        frame_rate=1,
+        max_length=cfg["max_length"],
+        starvation_max_frames=cfg["starvation_max"],
+        # Declared fresh H5000 comparison capacity, not historical allocation.
+        # Live GameState has no ring-buffer capacity; the profile guard remains.
+        max_capacity=10400,
+        kill_scale=cfg["kill_scale"],
+        death_value=cfg["death_value"],
+        normalization={
+            # Public live profiles encode normalizers as floats. Preserve that
+            # exact deployment digest while source metadata remains untouched.
+            "max_frames": 5000.0,
+            "max_length": float(cfg["max_length"]),
+            "starvation_max": float(cfg["starvation_max"]),
+        },
+    )
+    output_weight = blob["dqn_state_dict"].get("advantage_stream.2.weight")
+    if (
+        not isinstance(output_weight, torch.Tensor)
+        or output_weight.ndim != 2
+        or output_weight.shape[0] != 6
+    ):
+        raise ValueError("Task-aligned serving requires actual six-action output weights")
+    runtime = _task_aligned_source_runtime()
+    head = {
+        "schema_version": "task-aligned-native-dueling-head/v1",
+        "architecture": "RasterDuelingNetwork",
+        "action_count": 6,
+        "q_scale": 0.1,
+        "input_contract": source["input_contract"],
+    }
+    lifecycle = {
+        "schema_version": "task-aligned-native-episode-lifecycle/v1",
+        "source_task_contract": source["source_task_contract"],
+        "source_runtime": runtime,
+    }
+    compatibility = {
+        "schema_version": TASK_ALIGNED_LIVE_CONTRACT,
+        "source_descriptor": source,
+        "effective_world_role": "declared_s6_deployment_not_source_distribution",
+        "source_normalization": source["normalization"],
+        "deployed_normalization": dict(world.normalization),
+        "progress_scalar": 5,
+        "progress_scalar_retained_by_policy": False,
+        "raw_observation_byte_parity_claim": False,
+        "qualification_required": "live-masked-input-action-lifecycle-parity",
+        "qualification_claim": False,
+    }
+    policy_source = {
+        "schema_version": "task-aligned-native-policy-source/v1",
+        "descriptor": source,
+        "descriptor_digest": validated["task_aligned_serving_digest"],
+        "effective_world_role": compatibility["effective_world_role"],
+    }
+    lifecycle_fields = {
+        "episode_lifecycle_contract": lifecycle,
+        "episode_lifecycle_contract_digest": canonical_digest(lifecycle),
+        "episode_lifecycle_compatibility": compatibility,
+        "policy_source_contract": policy_source,
+        "policy_source_contract_digest": canonical_digest(policy_source),
+    }
+    return {
+        **blob,
+        "obs_spec": RASTER31V3,
+        "obs_contract_digest": RASTER31V3_CONTRACT.digest,
+        "model_head": head,
+        "model_head_digest": canonical_digest(head),
+        "run_provenance": policy_source,
+        "run_provenance_digest": canonical_digest(policy_source),
+        "effective_world": {
+            field.name: _plain_contract_value(getattr(world, field.name)) for field in fields(world)
+        },
+        "effective_world_digest": world.digest,
+        "runtime_contract": runtime,
+        "runtime_contract_digest": canonical_digest(runtime),
+        "action_mask_contract": dict(V3_ACTION_MASK_CONTRACT),
+        "action_mask_contract_digest": canonical_digest(V3_ACTION_MASK_CONTRACT),
+        "_checkpoint_sha256": checkpoint_sha256,
+        "_normalization_args": _v3_normalization_args(world),
+        "_validated_lifecycle_fields": lifecycle_fields,
+    }
 
 
 def _plain_contract_value(value: Any) -> Any:
@@ -106,6 +230,10 @@ def _validate_v3_serving_checkpoint(
     blob: dict, checkpoint_sha256: str, checkpoint_path: str
 ) -> dict:
     """Fail closed on a v3 checkpoint before a session replaces live state."""
+    from src.model.task_aligned_network import is_task_aligned_checkpoint
+
+    if is_task_aligned_checkpoint(blob):
+        return _validate_task_aligned_serving_checkpoint(blob, checkpoint_sha256)
     from src.training.checkpoint_contract import (
         validate_observation_checkpoint_metadata,
     )
@@ -423,6 +551,59 @@ def _deployment_target_manifest(
     }
     if lifecycle_fields is not None:
         manifest.update(dict(lifecycle_fields))
+        compatibility = lifecycle_fields.get("episode_lifecycle_compatibility")
+        if (
+            isinstance(compatibility, Mapping)
+            and compatibility.get("schema_version") == TASK_ALIGNED_LIVE_CONTRACT
+        ):
+            descriptor = compatibility["source_descriptor"]
+            if (
+                original_runtime != _task_aligned_source_runtime()
+                or world.num_snakes != 6
+                or world.max_frames != 5000
+                or world.max_capacity != 10400
+                or dict(world.normalization) != compatibility["deployed_normalization"]
+                or compatibility["progress_scalar"] != 5
+                or compatibility["progress_scalar_retained_by_policy"] is not False
+            ):
+                raise ValueError("Task-aligned deployment contract differs")
+            source_world = {
+                "schema": "task-aligned-mixed-source-worlds/v1",
+                "source_config": descriptor["source_config"],
+                "source_task_contract": descriptor["source_task_contract"],
+            }
+            source_normalization = compatibility["source_normalization"]
+            manifest.update(
+                source_world=source_world,
+                source_world_digest=canonical_digest(source_world),
+                source_normalization=source_normalization,
+                source_normalization_digest=canonical_digest(source_normalization),
+            )
+            manifest["distribution_differences"]["task_aligned"] = {
+                "source_rosters": descriptor["source_task_contract"]["physical_rosters"],
+                "deployed_roster": world.num_snakes,
+                "source_episode_horizon": 1024,
+                "external_evaluation_horizon": 5000,
+                "source_progress_normalizer": source_normalization["max_frames"],
+                "deployed_progress_normalizer": world.normalization["max_frames"],
+                "progress_scalar_retained": False,
+                "raw_observation_byte_parity_claim": False,
+                "qualification_claim": False,
+            }
+            manifest["distribution_differences"]["storage_adapter"] = {
+                "source_configured_max_capacity": descriptor["source_config"]["max_capacity"],
+                "source_allocated_body_capacity": descriptor["source_task_contract"][
+                    "body_storage_capacity"
+                ],
+                "declared_evaluation_profile_capacity": world.max_capacity,
+                "deployed_max_capacity": None,
+                "note": "native mixed collection allocated explicit body storage; live GameState has no SIMD ring buffer",
+            }
+            if descriptor["source_config"]["frame_rate"] != 1:
+                manifest["distribution_differences"]["frame_rate"] = {
+                    "source": descriptor["source_config"]["frame_rate"],
+                    "deployed": 1,
+                }
     return manifest
 
 

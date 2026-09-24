@@ -46,18 +46,22 @@ from src.scripts.eval_stats import (
     strict_promotion_decision,
 )
 from web.backend.session import (
+    TASK_ALIGNED_LIVE_CONTRACT,
     V3_ACTION_MASK_CONTRACT,
     _deployment_target_manifest,
+    _task_aligned_source_runtime,
     _validate_v3_serving_checkpoint,
 )
 
 STRICT_REQUEST_VERSION = "strict-promotion-request/v2"
+STRICT_REQUEST_V3_VERSION = "strict-promotion-request/v3"
 STRICT_RAW_WORLD_VERSION = "strict-raw-worlds/v1"
 STRICT_PILOT_VERSION = "strict-paired-pilot/v1"
 STRICT_CALIBRATION_VERSION = "strict-calibration/v1"
 STRICT_SERVING_BUNDLE_VERSION = "strict-serving-bundle/v1"
 STRICT_SERVING_EPISODE_VERSION = "strict-serving-episode/v3"
 STRICT_FINAL_RECEIPT_VERSION = "strict-promotion-final-receipt/v2"
+STRICT_FINAL_RECEIPT_V3_VERSION = "strict-promotion-final-receipt/v3"
 STRICT_MIXES = ("frozen", "scripted", "mixed")
 SEED_NAMESPACES = (
     "training",
@@ -208,7 +212,7 @@ def _same_file(left: os.stat_result, right: os.stat_result) -> bool:
     )
 
 
-def _open_json(path: str | Path, label: str) -> _OpenedJSON:
+def _open_json(path: str | Path, label: str, *, max_bytes: int | None = None) -> _OpenedJSON:
     """Read one regular file consistently and reject replacement during the read."""
     source = Path(path).expanduser().resolve(strict=True)
     try:
@@ -216,8 +220,12 @@ def _open_json(path: str | Path, label: str) -> _OpenedJSON:
             before = os.fstat(handle.fileno())
             if not stat.S_ISREG(before.st_mode):
                 raise StrictPromotionArtifactError(f"{label} is not a regular file")
-            payload = handle.read()
+            if max_bytes is not None and before.st_size > max_bytes:
+                raise StrictPromotionArtifactError(f"{label} exceeds its metadata byte ceiling")
+            payload = handle.read() if max_bytes is None else handle.read(max_bytes)
             after = os.fstat(handle.fileno())
+            if max_bytes is not None and after.st_size > max_bytes:
+                raise StrictPromotionArtifactError(f"{label} exceeds its metadata byte ceiling")
         path_after = source.stat()
     except OSError as exc:
         raise StrictPromotionArtifactError(f"cannot read {label}: {exc}") from exc
@@ -388,14 +396,28 @@ def _source_closure(value: Any) -> Mapping[str, Any]:
     return raw
 
 
-def _seed_namespaces(value: Any) -> Mapping[str, Any]:
+def _seed_namespaces(value: Any, *, historical_training_uint64: bool = False) -> Mapping[str, Any]:
     raw = _exact(value, SEED_NAMESPACES, "seed_namespaces")
+    if historical_training_uint64:
+        from src.evaluation.seed_provenance import MAX_EXECUTABLE_SEEDS, TRAINING_WORLD_COUNT
+
     seen: set[int] = set()
     for name in SEED_NAMESPACES:
         seeds = raw[name]
         if not isinstance(seeds, list) or not seeds:
             raise StrictPromotionArtifactError(f"seed namespace {name!r} must be non-empty")
-        parsed = [_uint32(seed, f"{name} seed") for seed in seeds]
+        if name == "training" and historical_training_uint64:
+            if len(seeds) != TRAINING_WORLD_COUNT:
+                raise StrictPromotionArtifactError(
+                    "v3 requires the exact historical training ID count"
+                )
+            if any(type(seed) is not int or not 0 <= seed < 2**64 for seed in seeds):
+                raise StrictPromotionArtifactError("historical training IDs must be uint64")
+            parsed = list(seeds)
+        else:
+            if historical_training_uint64 and len(seeds) > MAX_EXECUTABLE_SEEDS:
+                raise StrictPromotionArtifactError("v3 executable seed count exceeds its ceiling")
+            parsed = [_uint32(seed, f"{name} seed") for seed in seeds]
         if len(set(parsed)) != len(parsed) or seen.intersection(parsed):
             raise StrictPromotionArtifactError("seed namespaces must be unique and disjoint")
         seen.update(parsed)
@@ -620,6 +642,30 @@ def _serving_contract(value: Any, request: Mapping[str, Any]) -> Mapping[str, An
         "hero_terminal": True,
         "population_floor": expected_population_floor,
     }
+    compatibility = episode_lifecycle["compatibility"]
+    task_aligned = (
+        isinstance(compatibility, Mapping)
+        and compatibility.get("schema_version") == TASK_ALIGNED_LIVE_CONTRACT
+    )
+    if task_aligned:
+        expected_source_runtime = _task_aligned_source_runtime()
+        source = compatibility.get("source_descriptor")
+        if (
+            not isinstance(source, Mapping)
+            or source.get("schema_version") != "task-aligned-cz-inference/v1"
+            or policy_source["descriptor"].get("schema_version")
+            != "task-aligned-native-policy-source/v1"
+            or policy_source["descriptor"].get("descriptor") != source
+            or policy_source["descriptor"].get("descriptor_digest") != canonical_digest(source)
+            or episode_lifecycle["descriptor"].get("schema_version")
+            != "task-aligned-native-episode-lifecycle/v1"
+            or episode_lifecycle["descriptor"].get("source_runtime") != expected_source_runtime
+            or source_world["num_snakes"] != 6
+            or source_world["max_frames"] != 5000
+            or source_world["max_capacity"] != 10400
+            or source_world["normalization"]["max_frames"] != 5000
+        ):
+            raise StrictPromotionArtifactError("task-aligned serving contract is inconsistent")
     if (
         not isinstance(descriptor["mode"], str)
         or not descriptor["mode"]
@@ -634,7 +680,7 @@ def _serving_contract(value: Any, request: Mapping[str, Any]) -> Mapping[str, An
         or candidate_contracts["effective_world_digest"]
         != request["profile"]["descriptor"]["world_digest"]
         or {name: descriptor[name] for name in expected_source_runtime} != expected_source_runtime
-        or descriptor["reset_strategy"] not in PQN_TRAIN_RESET_STRATEGIES
+        or (not task_aligned and descriptor["reset_strategy"] not in PQN_TRAIN_RESET_STRATEGIES)
     ):
         raise StrictPromotionArtifactError("candidate serving metadata is inconsistent")
     return raw
@@ -833,6 +879,9 @@ def validate_materialized_rosters(
 
 
 def _request(value: Mapping[str, Any]) -> tuple[Mapping[str, Any], EvaluationProfile]:
+    version = value.get("schema_version") if isinstance(value, Mapping) else None
+    if version not in {STRICT_REQUEST_VERSION, STRICT_REQUEST_V3_VERSION}:
+        raise StrictPromotionArtifactError("unsupported strict request version")
     raw = _exact(
         value,
         {
@@ -850,11 +899,10 @@ def _request(value: Mapping[str, Any]) -> tuple[Mapping[str, Any], EvaluationPro
             "serving_contract",
             "roster_design",
             "materialized_rosters",
-        },
+        }
+        | ({"seed_provenance"} if version == STRICT_REQUEST_V3_VERSION else set()),
         "strict promotion request",
     )
-    if raw["schema_version"] != STRICT_REQUEST_VERSION:
-        raise StrictPromotionArtifactError("unsupported strict request version")
     if raw["engine"] != "live":
         raise StrictPromotionArtifactError("strict promotion is limited to the live engine")
     candidate = _checkpoint_agent(raw["candidate"], "candidate")
@@ -875,7 +923,15 @@ def _request(value: Mapping[str, Any]) -> tuple[Mapping[str, Any], EvaluationPro
     source = _source_closure(raw["evaluator_source"])
     del source
     _, profile = _profile(raw["profile"])
-    namespaces = _seed_namespaces(raw["seed_namespaces"])
+    namespaces = _seed_namespaces(
+        raw["seed_namespaces"], historical_training_uint64=version == STRICT_REQUEST_V3_VERSION
+    )
+    if version == STRICT_REQUEST_V3_VERSION:
+        manifest = raw["evaluator_source"]["source_manifest"]
+        if "src/evaluation/seed_provenance.py" not in manifest:
+            raise StrictPromotionArtifactError("v3 seed provenance source is not frozen")
+        if not isinstance(raw["seed_provenance"], Mapping):
+            raise StrictPromotionArtifactError("v3 requires a seed provenance descriptor")
     bindings = _exact(
         raw["artifact_bindings"], {"e0", "pilot", "calibration", "serving"}, "artifact bindings"
     )
@@ -1086,12 +1142,12 @@ def _candidate_checkpoint_contracts(
             f"E0 candidate lifecycle metadata is invalid: {exc}"
         ) from exc
     actual = {
-        "model_head_digest": metadata.get("model_head_digest"),
-        "run_provenance_digest": metadata.get("run_provenance_digest"),
-        "effective_world_digest": metadata.get("effective_world_digest"),
+        "model_head_digest": validated_metadata.get("model_head_digest"),
+        "run_provenance_digest": validated_metadata.get("run_provenance_digest"),
+        "effective_world_digest": validated_metadata.get("effective_world_digest"),
         "source_runtime": {
             "descriptor": dict(runtime_descriptor),
-            "digest": metadata.get("runtime_contract_digest"),
+            "digest": validated_metadata.get("runtime_contract_digest"),
         },
         "episode_lifecycle": {
             "descriptor": validated_metadata["_validated_lifecycle_fields"][
@@ -1116,8 +1172,8 @@ def _candidate_checkpoint_contracts(
     frozen = request["serving_contract"]["candidate_contracts"]
     if (
         actual != frozen
-        or source_runtime.digest != metadata.get("runtime_contract_digest")
-        or source_world.digest != metadata.get("effective_world_digest")
+        or source_runtime.digest != validated_metadata.get("runtime_contract_digest")
+        or source_world.digest != validated_metadata.get("effective_world_digest")
         or source_world.digest != request["profile"]["descriptor"]["world_digest"]
     ):
         raise StrictPromotionArtifactError(
@@ -1954,13 +2010,65 @@ def _serving(opened: _OpenedJSON, request: Mapping[str, Any]) -> list[str]:
     return receipt_hashes
 
 
+def _seed_provenance_for_request(request: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Authenticate v3's bounded recorded-world metadata; v2 never opens it."""
+    if request["schema_version"] == STRICT_REQUEST_VERSION:
+        return None
+    from src.evaluation.seed_provenance import (
+        MAX_METADATA_READS,
+        METADATA_BYTE_CAPS,
+        SOURCE_SHA256,
+        validate_seed_provenance,
+    )
+
+    reads = 0
+    consumed_roles: set[str] = set()
+
+    def read_metadata(path: str, expected_sha256: str) -> Mapping[str, Any]:
+        nonlocal reads
+        reads += 1
+        if reads > MAX_METADATA_READS:
+            raise StrictPromotionArtifactError("v3 provenance metadata read ceiling exceeded")
+        matches = [
+            role
+            for role, entry in request["seed_provenance"]["metadata_sources"].items()
+            if entry["path"] == path and entry["sha256"] == expected_sha256
+        ]
+        if len(matches) != 1 or matches[0] not in METADATA_BYTE_CAPS:
+            raise StrictPromotionArtifactError("metadata read lacks one named role binding")
+        role = matches[0]
+        if role in consumed_roles:
+            raise StrictPromotionArtifactError("metadata role may be read only once")
+        consumed_roles.add(role)
+        opened = _open_json(path, "v3 seed provenance metadata", max_bytes=METADATA_BYTE_CAPS[role])
+        if opened.byte_sha256 != _sha(expected_sha256, "seed provenance metadata SHA"):
+            raise StrictPromotionArtifactError("v3 seed provenance metadata bytes changed")
+        return opened.value
+
+    try:
+        result = validate_seed_provenance(
+            request["seed_provenance"],
+            seed_namespaces=request["seed_namespaces"],
+            source_checkpoint_sha256=SOURCE_SHA256,
+            serving_checkpoint_sha256=request["candidate"]["sha256"],
+            read_metadata=read_metadata,
+        )
+    except (ValueError, TypeError, KeyError) as exc:
+        raise StrictPromotionArtifactError(f"invalid v3 seed provenance: {exc}") from exc
+    if reads != MAX_METADATA_READS or consumed_roles != set(METADATA_BYTE_CAPS):
+        raise StrictPromotionArtifactError("v3 provenance did not authenticate its full inventory")
+    if not isinstance(result, dict):
+        raise StrictPromotionArtifactError("v3 provenance summary must be a JSON object")
+    return result
+
+
 def _validate_bound_inputs(
     request_opened: _OpenedJSON,
     e0_opened: _OpenedJSON,
     pilot_opened: _OpenedJSON,
     calibration_opened: _OpenedJSON,
     serving_opened: _OpenedJSON,
-) -> tuple[Mapping[str, Any], EvaluationProfile, Mapping[str, Any], list[str]]:
+) -> tuple[Mapping[str, Any], EvaluationProfile, Mapping[str, Any], list[str], dict | None]:
     request, profile = _request(request_opened.value)
     bindings = request["artifact_bindings"]
     actual = {
@@ -1973,6 +2081,7 @@ def _validate_bound_inputs(
         raise StrictPromotionArtifactError("pre-world artifact bytes differ from request bindings")
     candidate_path = _validate_e0(e0_opened, request, profile)
     _candidate_checkpoint_contracts(candidate_path, request)
+    seed_provenance = _seed_provenance_for_request(request)
     pilot_sizing = _pilot(pilot_opened, request)
     _calibration(calibration_opened, request)
     serving_receipts = _serving(serving_opened, request)
@@ -1980,7 +2089,7 @@ def _validate_bound_inputs(
         raise StrictPromotionArtifactError(
             "final worlds are below the recomputed pilot requirement"
         )
-    return request, profile, pilot_sizing, serving_receipts
+    return request, profile, pilot_sizing, serving_receipts, seed_provenance
 
 
 def freeze_strict_request(
@@ -1999,7 +2108,7 @@ def freeze_strict_request(
         "calibration": _open_json(calibration_artifact_path, "calibration artifact"),
         "serving": _open_json(serving_bundle_path, "serving bundle"),
     }
-    request, _, pilot_sizing, _ = _validate_bound_inputs(
+    request, _, pilot_sizing, _, _ = _validate_bound_inputs(
         opened["request"], opened["e0"], opened["pilot"], opened["calibration"], opened["serving"]
     )
     semantic = canonical_digest(dict(request))
@@ -2334,6 +2443,15 @@ def _behavioral_measurements(
     return output, all(entry["passes"] for entry in output)
 
 
+def _receipt_provenance_fields(request_version: str, summary: dict | None) -> dict[str, Any]:
+    """Version the receipt without changing the v2 evidence schema."""
+    if request_version == STRICT_REQUEST_VERSION and summary is None:
+        return {"schema_version": STRICT_FINAL_RECEIPT_VERSION}
+    if request_version == STRICT_REQUEST_V3_VERSION and isinstance(summary, dict):
+        return {"schema_version": STRICT_FINAL_RECEIPT_V3_VERSION, "seed_provenance": summary}
+    raise StrictPromotionArtifactError("request/receipt provenance version mismatch")
+
+
 def build_strict_final_receipt(
     request_token: StrictRequestToken,
     raw_token: StrictRawArtifactToken,
@@ -2368,7 +2486,7 @@ def build_strict_final_receipt(
         or raw_token.request_semantic_digest != request_semantic
     ):
         raise StrictPromotionArtifactError("request/raw artifact bytes changed after binding")
-    request, _, pilot_sizing, serving_receipts = _validate_bound_inputs(
+    request, _, pilot_sizing, serving_receipts, seed_provenance = _validate_bound_inputs(
         opened["request"], opened["e0"], opened["pilot"], opened["calibration"], opened["serving"]
     )
     if pilot_sizing["required_final_worlds"] != request_token.required_final_worlds:
@@ -2384,7 +2502,7 @@ def build_strict_final_receipt(
     )
     authority = bool(decision["valid"] and decision["passes"] and bands_pass)
     return {
-        "schema_version": STRICT_FINAL_RECEIPT_VERSION,
+        **_receipt_provenance_fields(request["schema_version"], seed_provenance),
         "strict_authority": authority,
         "release_action_authorized": False,
         "strict_request": {

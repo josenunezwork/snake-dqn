@@ -131,6 +131,15 @@ class InferenceAgent:
         """
         device = device or DeviceManager.get_device()
 
+        if isinstance(blob, dict) and str(blob.get("schema", "")).startswith(
+            "task-aligned-cz-full-state/"
+        ):
+            from src.model.task_aligned_network import build_task_aligned_network
+
+            network, metadata = build_task_aligned_network(blob)
+            metadata["checkpoint_path"] = checkpoint_path
+            return cls(network, device=device, metadata=metadata, obs_spec=RASTER31V3)
+
         state_dict = cls._extract_state_dict(blob)
         obs_spec = cls._detect_obs_spec(blob)
 
@@ -181,6 +190,11 @@ class InferenceAgent:
         """
         if not isinstance(blob, dict):
             return DEFAULT_OBS_SPEC
+        if str(blob.get("schema", "")).startswith("task-aligned-cz-full-state/"):
+            from src.model.task_aligned_network import validate_task_aligned_checkpoint
+
+            validate_task_aligned_checkpoint(blob)
+            return RASTER31V3
         obs_spec = blob.get(OBS_SPEC_KEY, DEFAULT_OBS_SPEC)
         # Contract v2 may nest metadata under apex_config/config.
         if OBS_SPEC_KEY not in blob:

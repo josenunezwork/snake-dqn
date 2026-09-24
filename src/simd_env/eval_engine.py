@@ -103,7 +103,14 @@ def _roster_identity(seed: int, specs: Sequence[AgentSpec], mix_id: str) -> Dict
 
 
 def validate_v3_checkpoint_for_profile(checkpoint_path: str, profile: EvaluationProfile) -> None:
-    """Reject a v3 checkpoint whose declared source world differs from evaluation."""
+    """Require the exact stock source world or explicit native deployment profile.
+
+    Native task-aligned metadata retains its mixed source lifecycle; the serving
+    bridge derives one fixed deployment independently of this requested profile.
+    Byte identity here binds metadata to this read, not a promotion authorization.
+    """
+    from io import BytesIO
+
     import torch
 
     from src.core.runtime_contract import EffectiveWorldConfig
@@ -113,7 +120,26 @@ def validate_v3_checkpoint_for_profile(checkpoint_path: str, profile: Evaluation
         raise ValueError("raster31v3 evaluation supports rectangular worlds only")
     if set(profile.world.normalization) != {"max_frames", "starvation_max", "max_length"}:
         raise ValueError("raster31v3 evaluation profile requires explicit normalization")
-    blob = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    payload = Path(checkpoint_path).read_bytes()
+    blob = torch.load(BytesIO(payload), map_location="cpu", weights_only=False)
+    if isinstance(blob, dict) and str(blob.get("schema", "")).startswith(
+        "task-aligned-cz-full-state/"
+    ):
+        # Lazy import avoids a module-level serving/evaluator dependency cycle.
+        from src.evaluation.protocol import promotion_v2_watch_rect
+        from web.backend.session import _validate_v3_serving_checkpoint
+
+        metadata = _validate_v3_serving_checkpoint(
+            blob, hashlib.sha256(payload).hexdigest(), checkpoint_path
+        )
+        deployed_world = EffectiveWorldConfig(**metadata["effective_world"])
+        expected_profile = promotion_v2_watch_rect(deployed_world)
+        if profile.descriptor() != expected_profile.descriptor():
+            raise ValueError(
+                "Task-aligned checkpoint requires its exact declared promotion-v2 deployment "
+                "profile, including world, normalization, runtime and horizons"
+            )
+        return
     if blob.get("obs_contract_digest") != RASTER31V3_CONTRACT.digest:
         raise ValueError("raster31v3 checkpoint observation contract does not match evaluator")
     raw_world = blob.get("effective_world")
