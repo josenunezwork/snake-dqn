@@ -6,12 +6,11 @@ import argparse
 import hashlib
 import json
 import os
-import threading
-import time
 from pathlib import Path
 from typing import Any
 
 from research.task_aligned_challenger_20260924.physical import COUNTERS, PhysicalLedger
+from research.task_aligned_challenger_20260924.heartbeat import StageHeartbeat
 from research.task_aligned_challenger_20260924.public_artifacts import json_native
 
 SCHEMA = "saved-prefix-recovery/v1"
@@ -653,17 +652,7 @@ def main() -> None:
     )
     stage = next(s for s in intent["stages"] if s["id"] == "handoff")
     ledger = PhysicalLedger(out, stage["counter_caps"], allowed_checkpoints=[])
-    stop = threading.Event()
-
-    def beat() -> None:
-        while not stop.is_set():
-            temporary = args.heartbeat.with_suffix(".tmp")
-            temporary.write_text(json.dumps({"stage_id": "handoff", "time": time.time()}))
-            temporary.replace(args.heartbeat)
-            stop.wait(5)
-
-    thread = threading.Thread(target=beat, daemon=True)
-    thread.start()
+    heartbeat = StageHeartbeat(args.heartbeat, "handoff")
     metadata_counts = {
         "metadata_open_attempts": 0,
         "metadata_read_calls": 0,
@@ -671,12 +660,11 @@ def main() -> None:
         "metadata_copy_writes": 0,
     }
     try:
+        heartbeat.start()
         fixtures = run_cases(out, ledger)
         records, copies, metadata_counts = load_prefix(intent["saved_prefix"], out, metadata_counts)
         handoff = build_handoff(intent, records, copies, out)
-        stop.set()
-        thread.join(timeout=6)
-        require(not thread.is_alive(), "heartbeat not stopped")
+        heartbeat.close()
         physical = ledger.finish("PASS")
         artifacts = [
             {
@@ -724,8 +712,7 @@ def main() -> None:
         )
         raise
     finally:
-        stop.set()
-        thread.join(timeout=6)
+        heartbeat.close(check=False)
 
 
 if __name__ == "__main__":

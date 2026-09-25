@@ -20,13 +20,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from research.task_aligned_challenger_20260924.admission import (
     authenticate_source_closure,
     validate_counter_schema,
-    validate_recovery_declaration,
+    validate_remaining_declaration,
 )
 
 STUDY = "task-aligned-bridge-qualification-20260924"
 STAGES = {
-    "handoff": 180,
-    "fixtures": 900,
+    "heartbeat": 60,
     "shakedown": 3600,
     "watch": 600,
     "play": 600,
@@ -52,7 +51,9 @@ def write(path: Path, value: dict) -> None:
         os.fsync(stream.fileno())
 
 
-def prepare(plan_path: Path, review_path: Path, campaign_path: Path, out: Path) -> None:
+def prepare(
+    plan_path: Path, review_path: Path, campaign_path: Path, out: Path, authorization_path: Path
+) -> None:
     plan, plan_sha = read(plan_path)
     review, review_sha = read(review_path)
     campaign, campaign_sha = read(campaign_path)
@@ -69,9 +70,9 @@ def prepare(plan_path: Path, review_path: Path, campaign_path: Path, out: Path) 
     if [s["id"] for s in plan["stages"]] != list(STAGES):
         raise ValueError("wrong qualification order")
     validate_counter_schema(plan)
-    validate_recovery_declaration(plan["saved_prefix"])
-    if plan.get("attempt_id") != "admission-v3":
-        raise ValueError("new saved-prefix attempt only")
+    validate_remaining_declaration(plan["remaining_qualification"])
+    if plan.get("attempt_id") != "admission-v4":
+        raise ValueError("new remaining-qualification attempt only")
     counter_keys = set(plan["counter_keys"])
     for stage in plan["stages"]:
         if set(stage["counter_caps"]) != counter_keys:
@@ -81,7 +82,7 @@ def prepare(plan_path: Path, review_path: Path, campaign_path: Path, out: Path) 
         if stage["counter_caps"]["optimizer_updates"] != 0:
             raise ValueError("no learning in bridge qualification")
     if plan["handoff_seconds"] != 120 or plan["elapsed_window_seconds"] != 7200:
-        raise ValueError("full six-stage caps plus separate handoff required")
+        raise ValueError("full five-stage caps plus separate handoff required")
     repo = Path(plan["repo"]).resolve()
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
     dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=repo, text=True)
@@ -112,17 +113,17 @@ def prepare(plan_path: Path, review_path: Path, campaign_path: Path, out: Path) 
         raise ValueError("explicit closed-window status is required")
     if Path(plan["output_root"]).resolve() != out.resolve() / "run":
         raise ValueError("admission output differs from reviewed plan and captured-input paths")
-    auth_binding = plan["saved_prefix"]["authorization"]
-    auth, auth_sha = read(Path(auth_binding["path"]))
+    auth, auth_sha = read(authorization_path)
+    auth_binding = {"path": str(authorization_path.resolve()), "sha256": auth_sha}
     if (
-        auth_sha != auth_binding["sha256"]
-        or auth.get("status") != "EXPLICIT_USER_AUTHORIZED_SAVED_PREFIX_RECOVERY"
-        or auth.get("attempt_id") != "admission-v3"
+        auth.get("plan_sha256") != plan_sha
+        or auth.get("status") != "EXPLICIT_USER_AUTHORIZED_REMAINING_BRIDGE_QUALIFICATION"
+        or auth.get("attempt_id") != "admission-v4"
         or auth.get("one_new_attempt_only") is not True
         or auth.get("further_automatic_retry_authorized") is not False
     ):
         raise ValueError("exact new user authorization is missing")
-    recovery = campaign.get("task_aligned_bridge_saved_prefix_recovery", {})
+    recovery = campaign.get("task_aligned_bridge_remaining_qualification", {})
     if (
         recovery.get("authorization") != auth_binding
         or recovery.get("numerical_execution_started") is not False
@@ -130,6 +131,9 @@ def prepare(plan_path: Path, review_path: Path, campaign_path: Path, out: Path) 
         raise ValueError("campaign does not authorize this unused recovery")
     frozen = datetime.now(timezone.utc)
     intent = dict(plan)
+    intent["remaining_qualification"] = dict(
+        plan["remaining_qualification"], authorization=auth_binding
+    )
     intent.update(
         admitted=True,
         frozen_utc=frozen.isoformat(),
@@ -162,8 +166,9 @@ def main() -> None:
     parser.add_argument("--review", type=Path, required=True)
     parser.add_argument("--campaign", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--authorization", type=Path, required=True)
     args = parser.parse_args()
-    prepare(args.plan, args.review, args.campaign, args.out)
+    prepare(args.plan, args.review, args.campaign, args.out, args.authorization)
 
 
 if __name__ == "__main__":

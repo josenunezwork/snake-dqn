@@ -6,12 +6,11 @@ import argparse
 import hashlib
 import json
 import os
-import threading
-import time
 from pathlib import Path
 from typing import Any
 
 from research.task_aligned_challenger_20260924.physical import PhysicalLedger
+from research.task_aligned_challenger_20260924.heartbeat import StageHeartbeat
 
 STUDY_ID = "task-aligned-bridge-qualification-20260924"
 TEST_MODULES = (
@@ -357,19 +356,10 @@ def main() -> int:
         allowed_checkpoints=[],
         synthetic_root=out / "pytest-tmp" if args.stage_id == "fixtures" else None,
     )
-    stop = threading.Event()
-
-    def heartbeat() -> None:
-        while not stop.is_set():
-            temporary = args.heartbeat.with_suffix(".tmp")
-            temporary.write_text(json.dumps({"stage_id": args.stage_id, "time": time.time()}))
-            temporary.replace(args.heartbeat)
-            stop.wait(5)
-
     args.heartbeat.parent.mkdir(parents=True, exist_ok=True)
-    thread = threading.Thread(target=heartbeat, daemon=True)
-    thread.start()
+    heartbeat = StageHeartbeat(args.heartbeat, args.stage_id)
     try:
+        heartbeat.start()
         os.environ["SNAKE_DQN_DEVICE"] = "cpu"
         import torch
 
@@ -381,7 +371,13 @@ def main() -> int:
             else:
                 from research.task_aligned_challenger_20260924 import public_artifacts
 
-                if "saved_prefix" in intent:
+                if "remaining_qualification" in intent:
+                    from research.task_aligned_challenger_20260924.remaining_qualification import (
+                        consume_carried,
+                    )
+
+                    resolved, inputs, allowed = consume_carried(intent, root, intent_sha256)
+                elif "saved_prefix" in intent:
                     from research.task_aligned_challenger_20260924.saved_prefix import (
                         consume_handoff,
                     )
@@ -415,10 +411,7 @@ def main() -> int:
                 ):
                     raise ValueError("Missing required existing-forward live parity samples")
                 write_json(out / "parity-report.json", parity)
-        stop.set()
-        thread.join(timeout=6)
-        if thread.is_alive():
-            raise RuntimeError("Heartbeat did not stop before sealing")
+        heartbeat.close()
         physical = ledger.finish("PASS")
         artifacts = [
             {
@@ -463,8 +456,7 @@ def main() -> int:
         )
         raise
     finally:
-        stop.set()
-        thread.join(timeout=6)
+        heartbeat.close(check=False)
 
 
 if __name__ == "__main__":

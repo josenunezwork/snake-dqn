@@ -12,10 +12,11 @@ import json
 import math
 import os
 import stat
-import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping
+
+from research.task_aligned_challenger_20260924.heartbeat import StageHeartbeat
 
 COUNTERS = (
     "episodes",
@@ -42,12 +43,15 @@ COUNTERS = (
     "parity_actions",
     "lifecycle_frames",
 )
-AUDIT_SCHEMA = "task-aligned-bridge-qualification-saved-prefix-audit/v1"
+AUDIT_SCHEMA = "task-aligned-bridge-remaining-qualification-audit/v1"
 MAX_JSON_BYTES = 64 * 1024 * 1024
 MAX_TOTAL_JSON_BYTES = 256 * 1024 * 1024
 STUDY = "task-aligned-bridge-qualification-20260924"
-STAGES = ("handoff", "fixtures", "shakedown", "watch", "play", "audit")
-STAGE_SECONDS = (180, 900, 3600, 600, 600, 900)
+STAGES = ("heartbeat", "shakedown", "watch", "play", "audit")
+STAGE_SECONDS = (60, 3600, 600, 600, 900)
+CARRIED_STAGES = ("handoff", "fixtures")
+ORIGIN_STAGES = ("handoff", "fixtures", "shakedown", "watch", "play", "audit")
+ORIGIN_SECONDS = (180, 900, 3600, 600, 600, 900)
 SOURCE_SHA256 = "8d67915ef1ea5dbb0804ffd8bf9874dedb27c95878bacdd5b5e5ae77682aa46f"
 CHAMPION_SHA256 = "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
 
@@ -100,7 +104,7 @@ class Records:
         source = source.resolve(strict=True)
         require(source.is_relative_to(self.root), "artifact escapes qualification root")
         require(
-            source.suffix in {".json", ".jsonl", ".yaml", ".yml"},
+            source.suffix in {".json", ".jsonl", ".yaml", ".yml", ".md"},
             "only saved JSON/config artifacts may be authenticated",
         )
         if source not in self.cache:
@@ -240,14 +244,34 @@ def source_authentication(intent: dict) -> dict[str, Any]:
     closure = intent["source_sha256"]
     require(isinstance(closure, dict) and 0 < len(closure) <= 1000, "source closure bound")
     require(str(Path(__file__).resolve()) in closure, "audit source was not frozen")
+    require(
+        str(Path(intent["repo"]) / "pytest.ini") in closure,
+        "new heartbeat pytest configuration was not frozen",
+    )
+    for relative in (
+        "research/task_aligned_challenger_20260924/counter-caps.json",
+        "research/task_aligned_challenger_20260924/remaining-contract.md",
+        "research/task_aligned_challenger_20260924/audit-contract.md",
+    ):
+        require(
+            str(Path(intent["repo"]) / relative) in closure,
+            "new qualification source missing: " + relative,
+        )
     total = 0
     for name, expected in closure.items():
         source = Path(name)
         require(
             source.is_absolute()
-            and source.suffix in {".py", ".md", ".yaml", ".yml", ".toml", ".txt"},
+            and source.suffix in {".py", ".md", ".yaml", ".yml", ".toml", ".txt", ".ini", ".json"},
             "non-source file in source closure",
         )
+        if source.suffix == ".json":
+            require(
+                source
+                == Path(intent["repo"])
+                / "research/task_aligned_challenger_20260924/counter-caps.json",
+                "only the frozen counter declaration is a JSON source",
+            )
         with source.open("rb") as stream:
             before = os.fstat(stream.fileno())
             require(stat.S_ISREG(before.st_mode), "source is not regular")
@@ -268,11 +292,12 @@ def source_authentication(intent: dict) -> dict[str, Any]:
 
 
 def validate_stages(intent: dict, intent_sha: str, records: Records) -> dict[str, dict]:
-    """Audit exactly five prior completed children; root closes this audit later."""
+    """Check four new completed children; root closes this audit separately."""
     require(
         intent["schema_version"] == 1
         and intent["study_id"] == STUDY
         and intent["admitted"] is True
+        and intent["attempt_id"] == "admission-v4"
         and intent["qualification_only"] is True,
         "qualification admission identity",
     )
@@ -286,8 +311,9 @@ def validate_stages(intent: dict, intent_sha: str, records: Records) -> dict[str
     require(intent["candidate_sha256"] == SOURCE_SHA256, "candidate substitution")
     require(set(intent["counter_keys"]) == set(COUNTERS), "controller counter inventory")
     stages = intent["stages"]
-    require([row["id"] for row in stages] == list(STAGES), "stage order")
-    require([row["cap_seconds"] for row in stages] == list(STAGE_SECONDS), "stage wall caps")
+    names, seconds = STAGES, STAGE_SECONDS
+    require([row["id"] for row in stages] == list(names), "stage order")
+    require([row["cap_seconds"] for row in stages] == list(seconds), "stage wall caps")
     frozen, deadline = _time(intent["frozen_utc"]), _time(intent["deadline"])
     require((deadline - frozen).total_seconds() == 7200, "prospective deadline interval")
     root_started = records.read("started.json")
@@ -328,7 +354,7 @@ def validate_stages(intent: dict, intent_sha: str, records: Records) -> dict[str
             start["device"] == "cpu" and start["cap_seconds"] == stage["cap_seconds"],
             "stage execution settings",
         )
-        expected_seconds = sum(STAGE_SECONDS[index:]) + 120
+        expected_seconds = sum(seconds[index:]) + 120
         require(start["remaining_required_seconds"] == expected_seconds, "remaining reservation")
         start_time, admitted_time, end_time = (
             _time(start["utc"]),
@@ -368,7 +394,7 @@ def validate_stages(intent: dict, intent_sha: str, records: Records) -> dict[str
                 path.is_relative_to(output) and str(path) not in paths, "artifact path/repetition"
             )
             require(
-                path.suffix in {".json", ".jsonl", ".yaml", ".yml"},
+                path.suffix in {".json", ".jsonl", ".yaml", ".yml", ".md"},
                 "audit accepts only saved metadata/config evidence",
             )
             records.read(path, artifact["sha256"])
@@ -403,412 +429,509 @@ def artifact(stage: dict, relative: str, records: Records) -> Any:
     return records.read(path, stage["artifacts"][str(path)])
 
 
-def bound_metadata_path(stage: dict, original: str) -> Path:
-    """Resolve an inherited JSON/config reference only through its new saved copy."""
-    if "inherited_paths" in stage:
-        require(original in stage["inherited_paths"], "unbound inherited metadata reference")
-        return Path(stage["inherited_paths"][original]).resolve(strict=True)
-    return Path(original).resolve(strict=True)
-
-
-def validate_capture(intent: dict, stage: dict, records: Records) -> dict:
-    """Inspect the one-pass byte-identity receipt without opening any payload."""
-    capture = artifact(stage, "capture/capture.json", records)
-    events = artifact(stage, "capture/capture-events.jsonl", records)
-    spec = intent["capture"]
-    require(
-        capture["schema_version"] == "task-aligned-challenger-byte-capture/v1"
-        and capture["study_id"] == STUDY
-        and capture["status"] == "PASS"
-        and capture["retry_authorized"] is False,
-        "capture identity/status",
+def validate_carried_stage(
+    previous: dict, previous_sha: str, name: str, saved: dict, bindings: dict
+) -> dict:
+    """Join already completed administrative receipts, without old journal replay."""
+    start, admitted, receipt, supervisor, report, physical = (
+        saved[name + "_" + suffix]
+        for suffix in ("started", "admitted", "completed", "supervisor", "report", "physical")
     )
-    require(capture["source_revision"] == intent["source_revision"], "captured source revision")
-    sources, snapshots = spec["sources"], capture["checkpoint_snapshots"]
-    require(len(sources) == len(snapshots) == 5, "five unique checkpoint captures required")
-    names = [row["name"] for row in sources]
+    spec = next(row for row in previous["stages"] if row["id"] == name)
     require(
-        names
-        == ["champion", "best_apex_fs", "best_apex_stage1_fs", "best_apex_pre_fs", "candidate"],
-        "fixed capture source order",
+        start["stage_id"] == receipt["stage_id"] == report["stage_id"] == name,
+        "carried stage identity",
     )
     require(
-        len({row["source_path"] for row in snapshots}) == 5
-        and len({row["snapshot_path"] for row in snapshots}) == 5,
-        "duplicate capture paths",
+        start["intent_sha256"] == receipt["intent_sha256"] == previous_sha,
+        "carried stage original intent",
     )
-    for source, snapshot in zip(sources, snapshots):
+    require(
+        report["study_id"] == STUDY and report["status"] == physical["status"] == "PASS",
+        "carried success was not complete",
+    )
+    require(
+        receipt["report_sha256"] == bindings[name + "_report"]["sha256"]
+        and receipt["supervisor_sha256"] == bindings[name + "_supervisor"]["sha256"],
+        "carried report/supervisor byte joins",
+    )
+    result = supervisor["result"]
+    require(
+        result.get("cause") is None
+        and result.get("confirmed_exit") is True
+        and result.get("termination") == "natural_exit"
+        and result.get("observed_returncode") == 0,
+        "carried stage was not natural success",
+    )
+    require(
+        type(result["elapsed_seconds"]) in (int, float)
+        and 0 <= result["elapsed_seconds"] <= spec["cap_seconds"],
+        "carried stage wall cap",
+    )
+    require(
+        start["device"] == "cpu" and start["cap_seconds"] == spec["cap_seconds"],
+        "carried execution settings",
+    )
+    require(
+        _time(previous["frozen_utc"])
+        <= _time(start["utc"])
+        <= _time(admitted["utc"])
+        <= _time(receipt["utc"])
+        < _time(previous["deadline"]),
+        "carried time interval",
+    )
+    counts = counters(report["counters"], "carried completed counts")
+    require(
+        counts == receipt["counters"] == physical["counters"]
+        and physical["caps"] == spec["counter_caps"]
+        and physical["error"] is None
+        and physical["retry_authorized"] is False
+        and counts["optimizer_updates"] == counts["episodes"] == counts["game_constructions"] == 0,
+        "carried physical report identity",
+    )
+    require(
+        all(counts[key] <= spec["counter_caps"][key] for key in COUNTERS), "carried cap exceeded"
+    )
+    output = Path(previous["output_root"]) / name / "output"
+    manifest = {}
+    for item in report["artifacts"]:
+        relative = Path(item["path"])
         require(
-            snapshot["artifact_kind"] == "checkpoints"
-            and snapshot["source_path"] == source["path"]
-            and snapshot["size_bytes"] == source["size_bytes"]
-            and snapshot["source_identity"]["size_bytes"] == source["size_bytes"],
-            "capture source inventory/size",
+            not relative.is_absolute() and ".." not in relative.parts, "carried artifact escape"
         )
-        require(_sha(snapshot["sha256"]), "newly captured SHA format")
-        if source["expected_sha256"] is not None:
-            require(source["expected_sha256"] == snapshot["sha256"], "known captured identity")
-        target = Path(snapshot["snapshot_path"])
+        original = str(output / relative)
         require(
-            target.is_absolute()
-            and target.parent == Path(stage["output"]) / "capture"
-            and target.name == snapshot["sha256"] + ".pth",
-            "snapshot namespace",
+            original not in manifest and _sha(item["sha256"]), "carried artifact duplicate/hash"
         )
-        # Deliberately no exists/stat/hash/open of target or source checkpoint paths.
+        manifest[original] = item["sha256"]
+    require(manifest == receipt["artifacts"], "carried original artifact inventory")
     require(
-        snapshots[0]["sha256"] == CHAMPION_SHA256 and snapshots[-1]["sha256"] == SOURCE_SHA256,
-        "frozen champion/candidate",
+        manifest[bindings[name + "_physical"]["path"]] == bindings[name + "_physical"]["sha256"],
+        "carried physical artifact binding",
     )
-    require(sum(row["size_bytes"] for row in snapshots) == 34_519_927, "capture bytes")
-    local = counters(capture["physical_counters"], "capture physical counters")
-    expected = dict.fromkeys(COUNTERS, 0)
-    expected.update(
-        checkpoint_file_opens=10,
-        checkpoint_read_calls=36,
-        checkpoint_bytes_reserved=34_519_927,
-        checkpoint_bytes_read=34_519_927,
-    )
-    require(local == expected, "single-pass capture physical counts")
-    totals = capture["capture_counters"]
-    expected_extra = dict.fromkeys(
-        (
-            "source_open_attempts",
-            "source_open_successes",
-            "snapshot_open_attempts",
-            "snapshot_open_successes",
-            "hash_passes_started",
-            "hash_passes_completed",
-            "snapshots_completed",
-        ),
-        5,
-    )
-    expected_extra.update(hash_bytes=34_519_927, snapshot_bytes_written=34_519_927)
-    require(totals == expected_extra, "capture copy/hash completion")
-    require(
-        events[0]["event"] == "started" and events[-1]["event"] == "completed",
-        "capture journal boundaries",
-    )
-    require(events[0]["declaration"] == spec, "capture started declaration")
-    require(
-        [row["snapshot"] for row in events if row["event"] == "snapshot_completed"] == snapshots,
-        "capture completion inventory",
-    )
-    require(
-        sum(row.get("bytes", 0) for row in events if row["event"] == "read_reserved") == 34_519_927,
-        "capture read reservations",
-    )
-    require(sum(row["event"] == "read_reserved" for row in events) == 36, "capture read-call count")
-    require(
-        sum(row["event"] == "started" for row in events) == 1
-        and sum(row["event"] == "completed" for row in events) == 1
-        and all(
-            row["event"]
-            in {
-                "started",
-                "completed",
-                "source_open_reserved",
-                "snapshot_open_reserved",
-                "read_reserved",
-                "snapshot_completed",
-            }
-            for row in events
-        ),
-        "capture restart/failure/unknown event",
-    )
-    require(events[-1]["capture_counters"] == totals, "capture terminal counters")
-    return capture
+    return {
+        "counters": counts,
+        "manifest": manifest,
+        "source_revision": previous["source_revision"],
+        "receipt_sha256": bindings[name + "_completed"]["sha256"],
+        "elapsed_seconds": result["elapsed_seconds"],
+        "historical_journal_reconstructed": False,
+    }
 
 
-def validate_handoff(intent: dict, stage: dict, records: Records) -> tuple[dict, dict, dict]:
-    """Validate new handoff copies, preserving the old failed enclosing attempt."""
-    binding = intent["saved_prefix"]
-    require(binding["schema_version"] == "saved-prefix-recovery/v1", "saved-prefix version")
-    inventory = json.loads(json.dumps(binding["inventory"]))
-    saved_inputs = artifact(stage, "prefix/inputs.json", records)
-    input_copy = str(Path(stage["output"]) / "prefix/inputs.json")
+def validate_remaining(intent: dict, stage: dict, records: Records) -> tuple[dict, dict, dict]:
+    """Authenticate carried successes and failure summaries solely from NEW copies."""
+    spec = intent["remaining_qualification"]
     require(
-        stage["artifacts"][input_copy] == inventory["inputs"]["sha256"],
-        "indirect bindings require authenticated copied inputs first",
+        spec["schema_version"] == "remaining-qualification/v1"
+        and spec["carried_stages"] == ["handoff", "fixtures"]
+        and spec["retired_shakedown_indices"] == [0, 1]
+        and spec["shakedown_seed_indices"] == [2, 3]
+        and spec["serving_seed_indices"] == {"watch": 2, "play": 3}
+        and spec["coverage"] == "shared-world-interface-qualification"
+        and spec["retry_authorized"] is False,
+        "fixed remaining scope",
     )
+    manifest = artifact(stage, "carry-forward.json", records)
     require(
-        inventory["e0"]["sha256_from"] == ["inputs", "e0", "sha256"]
-        and inventory["config"]["sha256_from"] == ["inputs", "config_sha256"]
-        and inventory["config"]["path_from"] == ["inputs", "config_path"],
-        "only fixed E0/config indirections are allowed",
+        manifest["schema_version"] == "remaining-qualification-carry/v1"
+        and manifest["status"] == "PASS",
+        "remaining carry identity",
     )
-    inventory["e0"]["sha256"] = saved_inputs["e0"]["sha256"]
-    inventory["config"]["sha256"] = saved_inputs["config_sha256"]
-    inventory["config"]["path"] = saved_inputs["config_path"]
-    origin = Path(binding["source_output_root"])
-    require(
-        inventory["e0"]["path"] == str(origin / "freeze/e0.json")
-        and saved_inputs["e0"]["path"] == inventory["e0"]["path"]
-        and inventory["config"]["within"] == str(origin / "freeze/config")
-        and Path(inventory["config"]["path"]).is_relative_to(origin / "freeze/config")
-        and Path(inventory["config"]["path"]).suffix in {".yaml", ".yml"}
-        and ".." not in Path(inventory["config"]["path"]).parts,
-        "indirect metadata path escaped fixed old prefix",
-    )
-    require(
-        binding["metadata_caps"]
-        == {"files": 15, "per_file_bytes": 1024**2, "total_bytes": 15 * 1024**2}
-        and binding["retry_authorized"] is False,
-        "fixed handoff metadata cap",
-    )
-    keys = {
-        "failed_intent",
-        "source_closeout",
-        "namespaces",
-        "namespace_intent",
-        "namespace_events",
-        "resolved_intent",
-        "capture",
-        "capture_events",
-        "physical",
-        "physical_events",
-        "failure",
+    names = {
+        "previous_intent",
+        "closeout",
+        "failure_attestation",
+        "tail_clarification",
+        "persisted_prefix_counters",
+        "handoff_manifest",
+        "handoff_fixtures",
+        "fixtures_results",
         "inputs",
+        "resolved_intent",
         "e0",
         "config",
-        "attestation",
     }
-    journals = {"namespace_events", "capture_events", "physical_events"}
-    require(set(inventory) == keys, "exact saved-prefix dependency inventory")
-    handoff = artifact(stage, "handoff.json", records)
-    require(
-        handoff["schema_version"] == binding["schema_version"]
-        and handoff["status"] == "PASS"
-        and handoff["inherited_status"] == "INVALID_STOP"
-        and handoff["checkpoint_payload_reauthenticated"] is False
-        and handoff["old_capture_completion_created"] is False
-        and handoff["retry_authorized"] is False,
-        "handoff status or inherited completion forgery",
+    names.update(
+        name + "_" + suffix
+        for name in CARRIED_STAGES
+        for suffix in ("started", "admitted", "completed", "supervisor", "report", "physical")
     )
-    copies = handoff["prefix_metadata"]
-    require(set(copies) == keys, "copied metadata inventory differs")
-    old: dict[str, Any] = {}
-    copied_paths: dict[str, str] = {}
-    byte_total = 0
-    for key in sorted(keys):
-        declared, copy = inventory[key], copies[key]
-        suffix = ".yaml" if key == "config" else ".jsonl" if key in journals else ".json"
-        target = Path(stage["output"]) / "prefix" / (key + suffix)
+    bindings, copies = spec["inventory"], manifest["inventory"]
+    require(set(bindings) == set(copies) == names and len(names) == 24, "24 carried metadata roles")
+    saved = {}
+    total_bytes = 0
+    for key in sorted(names):
+        declared, copy = bindings[key], copies[key]
+        suffix = ".yaml" if key == "config" else ".md" if key == "tail_clarification" else ".json"
+        target = Path(stage["output"]) / "carried" / (key + suffix)
         require(
-            copy["path"] == str(target)
-            and copy["source_path"] == declared["path"]
+            copy["source_path"] == declared["path"]
+            and copy["path"] == str(target)
             and copy["sha256"] == declared["sha256"]
-            and _sha(copy["sha256"]),
-            "prefix copy path/byte identity",
+            and stage["artifacts"].get(str(target)) == declared["sha256"],
+            "carried copy binding",
         )
         require(
-            type(declared["max_bytes"]) is int
-            and type(copy["size_bytes"]) is int
-            and 0 < copy["size_bytes"] <= declared["max_bytes"] <= 1024**2,
-            "copied metadata byte bound",
+            type(copy["size_bytes"]) is int
+            and 0 < copy["size_bytes"] == declared["size_bytes"] <= 1024**2,
+            "carried per-file size cap",
         )
-        old[key] = artifact(stage, "prefix/" + key + suffix, records)
-        require(stage["artifacts"][str(target)] == declared["sha256"], "copy manifest byte binding")
-        require(target.stat().st_size == copy["size_bytes"], "copy byte count")
-        require(declared["path"] not in copied_paths, "duplicate inherited metadata path")
-        copied_paths[declared["path"]] = str(target)
-        byte_total += copy["size_bytes"]
+        require(target.stat().st_size == copy["size_bytes"], "carried saved byte size")
+        saved[key] = artifact(stage, "carried/" + key + suffix, records)
         for field, expected in declared.get("required_fields", {}).items():
             require(
-                isinstance(old[key], dict) and old[key].get(field) == expected,
-                "bound inherited field differs: " + key + "." + field,
+                isinstance(saved[key], dict) and saved[key].get(field) == expected,
+                "carried required administrative field: " + key + "." + field,
             )
-    for key in ("source_closeout", "attestation", "failure"):
-        require(bool(inventory[key].get("required_fields")), "unbound failure/closure attestation")
-    require(byte_total <= 15 * 1024**2, "aggregate inherited metadata cap")
-    expected_metadata = {
-        "metadata_open_attempts": 15,
-        "metadata_read_calls": 15,
-        "metadata_bytes": byte_total,
-        "metadata_copy_writes": 15,
-    }
-    require(stage["report"]["metadata_counters"] == expected_metadata, "new metadata accounting")
-    old_intent = old["failed_intent"]
+        total_bytes += copy["size_bytes"]
     require(
-        old_intent["admitted"] is True
-        and old_intent["study_id"] == STUDY
-        and old_intent["source_revision"] == binding["failed_source_revision"]
-        and inventory["failed_intent"]["sha256"] == binding["failed_intent_sha256"],
-        "failed attempt identity",
-    )
-    aliases = {
-        "capture/capture.json": "capture",
-        "capture/capture-events.jsonl": "capture_events",
-        "resolved-intent.json": "resolved_intent",
-        "inputs.json": "inputs",
-        "freeze/inputs.json": "inputs",
-        "namespaces/namespace-materialization.json": "namespaces",
-        "namespaces/resolved-namespaces-intent.json": "namespace_intent",
-        "namespaces/events.jsonl": "namespace_events",
-    }
-    inherited = {
-        "output": binding["source_output_root"],
-        "artifacts": stage["artifacts"],
-        "inherited_paths": copied_paths,
-        "inherited_aliases": {alias: copies[key]["path"] for alias, key in aliases.items()},
-    }
-    # This is an explicit historical metadata context, not a synthetic PASS stage.
-    capture = validate_capture(old_intent, inherited, records)
-    original_producer, original_inputs = validate_inputs(old_intent, capture, inherited, records)
-    require(
-        old["namespaces"]["counters"] == binding["inherited_metadata_counters"],
-        "historical metadata cost changed",
-    )
-    require(old["failure"]["status"] == "INVALID_STOP", "failed capture relabeled success")
-    require(
-        old["failure"]["error"] == old["physical"]["error"]
-        and old["failure"]["retry_authorized"] is False,
-        "failed physical/outer error identity",
-    )
-    old_cap = next(row for row in old_intent["stages"] if row["id"] == "capture")
-    inherited_counts = validate_physical(
-        old["physical"], old["physical_events"], old_cap["counter_caps"], inherited_failure=True
-    )
-    expected_inherited = dict.fromkeys(COUNTERS, 0)
-    expected_inherited.update(
-        checkpoint_file_opens=16,
-        checkpoint_read_calls=42,
-        checkpoint_loads=1,
-        checkpoint_bytes_reserved=86_308_029,
-        checkpoint_bytes_read=86_308_029,
-    )
-    require(
-        inherited_counts
-        == expected_inherited
-        == binding["inherited_counters"]
-        == handoff["inherited_counters"]
-        == stage["report"]["inherited_counters"],
-        "inherited cost erased, repeated or changed",
-    )
-    require(stage["report"]["inherited_status"] == "INVALID_STOP", "outer failure status erased")
-    require(
-        handoff["inherited_metadata_counters"] == binding["inherited_metadata_counters"]
-        and handoff["inherited_guarded_seconds"] == binding["inherited_guarded_seconds"],
-        "inherited metadata/time summary changed",
-    )
-    current = dict.fromkeys(COUNTERS, 0)
-    current["test_cases"] = 4
-    require(stage["report"]["counters"] == current, "handoff performed undeclared numerical work")
-    require(
-        stage["report"]["costs"]
+        spec["metadata_caps"]
         == {
-            "inherited": inherited_counts,
-            "new": current,
-            "combined": {key: inherited_counts[key] + current[key] for key in COUNTERS},
+            "files": 24,
+            "per_file_bytes": 1024**2,
+            "total_bytes": total_bytes,
+            "max_read_bytes": total_bytes + 24,
         },
-        "inherited/new/combined cost separation",
+        "carried exact aggregate byte cap",
     )
-    resolved = artifact(stage, "resolved-intent.json", records)
-    inputs = artifact(stage, "inputs.json", records)
-    producer = resolved["producer"]
-    expected_template = json.loads(json.dumps(old_intent["producer"]))
-    expected_producer = json.loads(json.dumps(original_producer))
-    for key in ("evaluator_source", "config"):
-        expected_template[key] = intent["producer"][key]
-        expected_producer[key] = intent["producer"][key]
-    require(expected_template == intent["producer"], "new template changed old frozen science")
-    require(expected_producer == producer, "unapproved handoff resolved producer drift")
-    expected_resolved = json.loads(json.dumps(intent))
-    expected_resolved["producer"] = expected_producer
-    require(resolved == expected_resolved, "handoff changed new authority fields")
-    expected_config = dict(original_producer["config"])
-    expected_config["path"] = intent["producer"]["config"]["path"]
-    require(producer["config"] == expected_config, "only config path may change; bytes stay fixed")
-    executable = producer["evaluator_source"]
     require(
-        executable["git_commit"] == intent["source_revision"]
-        and executable["closure_sha256"] == digest(executable["source_manifest"])
-        and executable["evaluator_sha256"]
-        == executable["source_manifest"]["src/scripts/tournament_eval.py"],
-        "new executable provenance self-binding",
+        manifest["metadata_counters"]
+        == stage["report"]["metadata_counters"]
+        == {"reads": 24, "copies": 24, "bytes": total_bytes},
+        "carried metadata count",
     )
-    for name, sha in executable["source_manifest"].items():
-        relative = Path(name)
-        require(not relative.is_absolute() and ".." not in relative.parts, "source manifest path")
-        require(
-            intent["source_sha256"].get(str(Path(intent["repo"]) / relative)) == sha,
-            "executable source missing from authenticated new closure",
+    old = saved["previous_intent"]
+    require(
+        old["admitted"] is True
+        and old["attempt_id"] == "admission-v3"
+        and old["study_id"] == STUDY
+        and [row["id"] for row in old["stages"]] == list(ORIGIN_STAGES)
+        and [row["cap_seconds"] for row in old["stages"]] == list(ORIGIN_SECONDS),
+        "carried prior admission",
+    )
+    closeout = saved["closeout"]
+    require(
+        closeout["status"] == "CLOSED_INVALID_STOP_SHAKEDOWN_HEARTBEAT_SCHEMA"
+        and closeout["window_status"] == "CLOSED"
+        and closeout["completed_stages"] == list(CARRIED_STAGES)
+        and closeout["failed_stage"] == "shakedown"
+        and closeout["audit_executed"] is False
+        and closeout["qualification_passed"] is False
+        and closeout["retry_authorized"] is False
+        and closeout["failed_stage_exact_physical_counts_known"] is False
+        and closeout["source_revision"] == old["source_revision"]
+        and closeout["intent"]["sha256"] == bindings["previous_intent"]["sha256"]
+        and closeout["failure_attestation"]["sha256"] == bindings["failure_attestation"]["sha256"],
+        "carried failed attempt relabeled successful",
+    )
+    stages = {
+        name: validate_carried_stage(
+            old, bindings["previous_intent"]["sha256"], name, saved, bindings
         )
-    expected_inputs = json.loads(json.dumps(original_inputs))
-    expected_inputs["e0"] = {key: copies["e0"][key] for key in ("path", "sha256")}
-    expected_inputs["config_path"] = copies["config"]["path"]
-    expected_inputs["producer_sha256"] = digest(producer)
-    expected_inputs["serving_contract"]["source_closure_sha256"] = executable["closure_sha256"]
-    require(inputs == expected_inputs, "handoff changed unapproved saved input leaf")
-    require(
-        handoff["checkpoint_snapshots"] == capture["checkpoint_snapshots"], "snapshot substitution"
-    )
-    expected_rebindings = {
-        "original_template_producer_sha256": digest(old_intent["producer"]),
-        "new_template_producer_sha256": digest(intent["producer"]),
-        "saved_generated_fields_inherited": ["seed_namespaces", "seed_provenance", "serving_plan"],
-        "saved_checkpoint_pool_identities_inherited": True,
-        "original_producer_sha256": digest(original_producer),
-        "executable_producer_sha256": digest(producer),
-        "original_evaluator_source": original_producer["evaluator_source"],
-        "executable_evaluator_source": executable,
-        "original_config_path": original_inputs["config_path"],
-        "copied_config_path": inputs["config_path"],
-        "original_e0": original_inputs["e0"],
-        "inherited_e0_copy": inputs["e0"],
-        "input_changed_fields": [
-            "e0.path",
-            "config_path",
-            "producer_sha256",
-            "serving_contract.source_closure_sha256",
-        ],
+        for name in CARRIED_STAGES
     }
-    require(handoff["rebindings"] == expected_rebindings, "E0 origin/executable rebindings")
-    fixtures = artifact(stage, "handoff-fixtures.json", records)
-    cases = fixtures["cases"]
+    for key, name in (
+        ("handoff_manifest", "handoff"),
+        ("handoff_fixtures", "handoff"),
+        ("inputs", "handoff"),
+        ("resolved_intent", "handoff"),
+        ("e0", "handoff"),
+        ("config", "handoff"),
+        ("fixtures_results", "fixtures"),
+    ):
+        require(
+            stages[name]["manifest"].get(bindings[key]["path"]) == bindings[key]["sha256"],
+            "carried selected evidence absent from original manifest: " + key,
+        )
+    fixture_context = {
+        "report": saved["fixtures_report"],
+        "output": stage["output"],
+        "artifacts": stage["artifacts"],
+        "inherited_aliases": {"synthetic-results.json": copies["fixtures_results"]["path"]},
+    }
+    fixture_summary = validate_fixtures(old, fixture_context, records)
+    handoff_cases = saved["handoff_fixtures"]
     require(
-        fixtures["schema_version"] == 1
-        and fixtures["status"] == "PASS"
-        and fixtures["case_count"] == stage["report"]["synthetic_case_count"] == 4
-        and [row["name"] for row in cases]
+        handoff_cases["status"] == "PASS"
+        and handoff_cases["case_count"] == 4
+        and saved["handoff_report"]["synthetic_case_count"] == 4
+        and [row["name"] for row in handoff_cases["cases"]]
         == [
             "tuple-list-builder-write-read-consumer",
             "changed-contract-leaf-rejected",
             "missing-or-tampered-prefix-rejected",
             "inherited-new-counters-separated",
         ]
-        and all(row["status"] == "PASS" for row in cases)
-        and fixtures["model_or_game_work"] == 0
-        and fixtures["synthetic_file_reads"] == 14
-        and fixtures["synthetic_file_writes"] == 6
-        and fixtures["synthetic_bytes_ceiling"] == 1024**2,
-        "four complete new handoff fixtures",
+        and all(row["status"] == "PASS" for row in handoff_cases["cases"])
+        and stages["handoff"]["counters"]["test_cases"] == 4,
+        "carried four handoff cases",
     )
-    synthetic = [
-        Path(path)
-        for path in stage["artifacts"]
-        if Path(path).is_relative_to(Path(stage["output"]) / "synthetic-new-run")
-    ]
+    original = saved["inputs"]
+    previous_producer = saved["resolved_intent"]["producer"]
     require(
-        len(synthetic) == 5 and sum(path.stat().st_size for path in synthetic) <= 1024**2,
-        "synthetic saved metadata bound",
+        original["producer_sha256"] == digest(previous_producer)
+        and original["e0"]["sha256"] == bindings["e0"]["sha256"]
+        and original["config_sha256"] == bindings["config"]["sha256"],
+        "carried input origin",
     )
-    evidence = {
-        "inherited_status": "INVALID_STOP",
-        "inherited_counters": inherited_counts,
-        "inherited_namespace_counters": old["namespaces"]["counters"],
-        "inherited_guarded_seconds": binding["inherited_guarded_seconds"],
-        "inherited_closeout_sha256": copies["source_closeout"]["sha256"],
-        "inherited_attestation_sha256": copies["attestation"]["sha256"],
-        "new_handoff_counters": current,
-        "new_handoff_metadata_counters": expected_metadata,
-        "old_e0_sha256": copies["e0"]["sha256"],
-        "rebindings": expected_rebindings,
-        "old_capture_completion_created": False,
-        "checkpoint_payload_reads": 0,
-        "handoff_fixture_cases": [row["name"] for row in cases],
+    resolved, inputs = artifact(stage, "resolved-intent.json", records), artifact(
+        stage, "inputs.json", records
+    )
+    template = json.loads(json.dumps(old["producer"]))
+    producer = json.loads(json.dumps(previous_producer))
+    for key in ("evaluator_source", "config"):
+        template[key] = json.loads(json.dumps(intent["producer"][key]))
+        producer[key] = json.loads(json.dumps(intent["producer"][key]))
+    require(template == intent["producer"], "remaining unresolved template drift")
+    producer["config"]["path"] = copies["config"]["path"]
+    expected_resolved = json.loads(json.dumps(intent))
+    expected_resolved["producer"] = producer
+    require(resolved == expected_resolved, "remaining resolved producer/authority drift")
+    cfg = dict(previous_producer["config"])
+    cfg["path"] = producer["config"]["path"]
+    require(producer["config"] == cfg, "remaining config bytes/fields changed")
+    executable = producer["evaluator_source"]
+    require(
+        executable["git_commit"] == intent["source_revision"]
+        and executable["closure_sha256"] == digest(executable["source_manifest"]),
+        "new executable source",
+    )
+    for name, sha in executable["source_manifest"].items():
+        path = Path(name)
+        require(
+            not path.is_absolute()
+            and ".." not in path.parts
+            and intent["source_sha256"].get(str(Path(intent["repo"]) / path)) == sha,
+            "new executable source absent from authenticated closure",
+        )
+    expected_inputs = json.loads(json.dumps(original))
+    expected_inputs["e0"] = {key: copies["e0"][key] for key in ("path", "sha256")}
+    expected_inputs["config_path"] = copies["config"]["path"]
+    expected_inputs["producer_sha256"] = digest(producer)
+    expected_inputs["serving_contract"]["source_closure_sha256"] = executable["closure_sha256"]
+    require(inputs == expected_inputs, "remaining input changes exceeded exact four leaves")
+    prefix = saved["persisted_prefix_counters"]
+    lower, caps, tail = (
+        counters(prefix["persisted_counter_lower_bounds"], "failed prefix lower bounds"),
+        counters(prefix["stage_caps"], "failed prefix caps"),
+        prefix["pending_tail"],
+    )
+    require(
+        prefix["kind"] == "administrative_persisted_prefix_counter_summary"
+        and prefix["source_revision"] == old["source_revision"]
+        and prefix["episode_completed_count"] == prefix["finished_count"] == 0
+        and prefix["episode_phase"] == ["shakedown", "candidate-frozen-2748352694"]
+        and caps == next(row["counter_caps"] for row in old["stages"] if row["id"] == "shakedown")
+        and all(lower[key] <= caps[key] for key in COUNTERS),
+        "failed prefix administrative bounds",
+    )
+    require(
+        tail["exact_counts_known"] is False
+        and tail["exact_resume_supported"] is False
+        and tail["normal_unflushed_charge_calls_max"] == 1023
+        and tail["interrupted_threshold_flush_charge_calls_max"] == 1024
+        and tail["restorable_world_or_rng_state_in_journal"] is False
+        and tail["terminal_physical_report_present"] is False,
+        "unknown tail was erased",
+    )
+    attestation = saved["failure_attestation"]
+    require(
+        attestation["status"] == closeout["status"]
+        and attestation["source_revision"] == old["source_revision"]
+        and attestation["completed_stages"] == ["handoff", "fixtures"]
+        and attestation["failed_stage"] == "shakedown"
+        and attestation["unexecuted_stages"] == ["watch", "play", "audit"]
+        and attestation["independent_scientific_audit_executed"] is False
+        and attestation["qualification_passed"] is False
+        and attestation["promotion_authorized"] is False
+        and attestation["exact_failed_stage_counts_known"] is False
+        and attestation["failed_stage_persisted_lower_bounds"] == lower
+        and attestation["pending_tail"] == tail
+        and attestation["prefix_counter_record"]["sha256"]
+        == bindings["persisted_prefix_counters"]["sha256"]
+        and attestation["full_attempt_guarded_seconds"] is None
+        and attestation["full_failed_stage_elapsed_seconds"] is None
+        and attestation["retry_authorized"] is False,
+        "failed attempt administrative declarations changed",
+    )
+    stopped = attestation["supervisor_results"]["shakedown"]
+    require(
+        stopped["cause"] == "watchdog_timeout"
+        and stopped["confirmed_exit"] is True
+        and stopped["termination"] == "terminated"
+        and stopped["observed_returncode"] == -15,
+        "interrupted stage reclassified as success",
+    )
+    old_sources = {
+        (
+            str(Path(path).relative_to(old["repo"]))
+            if Path(path).is_relative_to(old["repo"])
+            else path
+        ): sha
+        for path, sha in old["source_sha256"].items()
     }
-    return producer, inputs, evidence
+    new_sources = {
+        (
+            str(Path(path).relative_to(intent["repo"]))
+            if Path(path).is_relative_to(intent["repo"])
+            else path
+        ): sha
+        for path, sha in intent["source_sha256"].items()
+    }
+    changed = {
+        path
+        for path in old_sources.keys() | new_sources.keys()
+        if old_sources.get(path) != new_sources.get(path)
+    }
+    allowed = {
+        "research/task_aligned_challenger_20260924/" + name
+        for name in (
+            "admission.py",
+            "assemble.py",
+            "prepare.py",
+            "runner.py",
+            "qualify.py",
+            "public_artifacts.py",
+            "saved_prefix.py",
+            "audit.py",
+            "audit-contract.md",
+            "heartbeat.py",
+            "remaining_qualification.py",
+            "protocol.md",
+            "remaining-contract.md",
+            "counter-caps.json",
+        )
+    }
+    allowed.update({"tests/test_bridge_heartbeat_contract.py", "pytest.ini"})
+    require(
+        changed <= allowed and manifest["source_changes"] == sorted(changed),
+        "carried tested production/fixture source changed",
+    )
+    worker = artifact(stage, "worker-result.json", records)
+    require(stage["report"]["worker"] == worker, "saved worker/report identity")
+    require(
+        set(worker)
+        == {
+            "subprocess_count",
+            "returncode",
+            "timeout_seconds",
+            "timed_out",
+            "same_process_group",
+            "rss_limit_bytes",
+            "peak_aggregate_rss_bytes",
+            "poll_seconds",
+            "confirmed_exit",
+            "termination",
+            "elapsed_seconds",
+        }
+        and worker["subprocess_count"] == 1
+        and worker["returncode"] == 0
+        and worker["timeout_seconds"] == 45
+        and worker["timed_out"] is False
+        and worker["same_process_group"] is True
+        and worker["confirmed_exit"] is True
+        and worker["termination"] == "natural_exit"
+        and worker["rss_limit_bytes"] == 8 * 1024**3
+        and type(worker["peak_aggregate_rss_bytes"]) is int
+        and 0 <= worker["peak_aggregate_rss_bytes"] <= worker["rss_limit_bytes"]
+        and worker["poll_seconds"] == 0.2
+        and type(worker["elapsed_seconds"]) in (int, float)
+        and math.isfinite(worker["elapsed_seconds"])
+        and 0 <= worker["elapsed_seconds"] <= 45,
+        "bounded isolated heartbeat worker/resource guard",
+    )
+    require(
+        manifest["inherited_stages"] == ["handoff", "fixtures"]
+        and manifest["inherited_counters"]
+        == {name: stages[name]["counters"] for name in CARRIED_STAGES}
+        and manifest["inherited_prefix_counters"] == saved["handoff_report"]["inherited_counters"]
+        and manifest["failed_shakedown"]
+        == {
+            "status": "INVALID_STOP",
+            "exact_counts_known": False,
+            "persisted_lower_bounds": prefix,
+            "tail_clarification": copies["tail_clarification"],
+        }
+        and manifest["original_e0"] == original["e0"]
+        and manifest["executable_source"] == executable
+        and manifest["input_rebindings"]
+        == ["e0.path", "config_path", "producer_sha256", "serving_contract.source_closure_sha256"]
+        and manifest["checkpoint_payload_reauthenticated"] is False
+        and manifest["retry_authorized"] is False,
+        "carry summary/provenance joins",
+    )
+    snapshots = saved["handoff_manifest"]["checkpoint_snapshots"]
+    require(manifest["checkpoint_snapshots"] == snapshots, "carried snapshot declarations changed")
+    require(
+        len(snapshots) == 5
+        and inputs["specs"]
+        == {row["sha256"]: ["checkpoint", row["snapshot_path"]] for row in snapshots},
+        "five inherited immutable policy paths",
+    )
+    return (
+        producer,
+        inputs,
+        {
+            "carried_stage_receipts": stages,
+            "carried_fixture_cases": fixture_summary,
+            "carried_handoff_cases": 4,
+            "carried_execution_source": old["source_revision"],
+            "original_e0_source": saved["e0"]["evaluator"],
+            "new_executable_source": executable,
+            "source_changes": sorted(changed),
+            "unexecuted_prior_stages": attestation["unexecuted_stages"],
+            "full_failed_attempt_elapsed_seconds": None,
+            "prior_final_audit_executed": False,
+            "old_journals_read_or_reconstructed": False,
+            "failed_stage_status": closeout["status"],
+            "failed_prefix_lower_bounds": lower,
+            "failed_stage_caps": caps,
+            "failed_pending_tail": tail,
+            "inherited_capture_counters": saved["handoff_report"]["inherited_counters"],
+            "carried_metadata_bytes": total_bytes,
+            "qualification_world_scope": "shakedown indices 2/3 shared with Watch/Play; no independence claim",
+        },
+    )
+
+
+def validate_heartbeat_cases(stage: dict, records: Records) -> dict:
+    """Check saved seven new heartbeat-only cases without running them again."""
+    results = artifact(stage, "heartbeat-results.json", records)
+    module = "tests/test_bridge_heartbeat_contract.py"
+    expected = {
+        "test_legacy_time_only_is_unrecognized_and_times_out_with_fake_clock",
+        "test_atomic_writer_is_recognized_by_actual_reader",
+        "test_initial_recognition_failure_prevents_work_and_thread",
+        "test_initial_record_precedes_thread_and_caller_work",
+        "test_repeated_updates_reset_actual_monitor_stale_reference",
+        "test_writer_rejects_invalid_timestamps_before_publication",
+        "test_background_failure_prevents_successful_close",
+    }
+    require(
+        results["status"] == "PASS"
+        and results["exit_code"] == 0
+        and results["collected"] == 7
+        and results["modules"] == [module],
+        "seven new heartbeat cases",
+    )
+    observed = {}
+    for row in results["results"]:
+        file, name = row["nodeid"].split("::", 1)
+        require(
+            file == module and name in expected and row["outcome"] == "passed",
+            "heartbeat case outcome",
+        )
+        observed.setdefault(name, []).append(row["when"])
+    require(
+        set(observed) == expected
+        and all(v == ["setup", "call", "teardown"] for v in observed.values()),
+        "heartbeat case missing/repeated phase",
+    )
+    counts = dict.fromkeys(COUNTERS, 0)
+    counts["test_cases"] = 7
+    require(stage["report"]["counters"] == counts, "heartbeat stage performed numerical work")
+    return {"cases": 7, "nodeids_sha256": digest(sorted(observed))}
 
 
 def validate_fixtures(intent: dict, stage: dict, records: Records) -> dict:
@@ -906,359 +1029,9 @@ def validate_parity(stage: dict, records: Records, expected: int, labels: set[st
     }
 
 
-def validate_inputs(
-    intent: dict, capture: dict, stage: dict, records: Records
-) -> tuple[dict, dict]:
-    """Tie newly resolved unknown pool hashes and E0 JSON to the capture receipt."""
-    resolved = artifact(stage, "resolved-intent.json", records)
-    inputs = artifact(stage, "inputs.json", records)
-    require(
-        {
-            key: value
-            for key, value in resolved.items()
-            if key not in {"producer", "namespace_materialization_receipt", "producer_resolution"}
-        }
-        == {key: value for key, value in intent.items() if key != "producer"},
-        "resolved intent changed outer authority fields",
-    )
-    for key in (
-        "study_id",
-        "source_revision",
-        "source_sha256",
-        "candidate_sha256",
-        "stages",
-        "qualification",
-        "device",
-        "frozen_utc",
-        "deadline",
-        "capture",
-    ):
-        require(resolved[key] == intent[key], "resolved authority drift: " + key)
-    p = resolved["producer"]
-    require(inputs["producer_sha256"] == digest(p), "resolved producer binding")
-    lookup = {
-        row["sha256"]: ["checkpoint", row["snapshot_path"]]
-        for row in capture["checkpoint_snapshots"]
-    }
-    require(inputs["specs"] == lookup, "inputs/captured checkpoint identities")
-    source_by_path = {row["source_path"]: row["sha256"] for row in capture["checkpoint_snapshots"]}
-    roles = [p["incumbent"], *p["checkpoint_pool"], p["candidate"]]
-    require(
-        len(roles) == 6
-        and [row["path"] for row in roles]
-        == [row["reference"] for row in capture["source_agents"]],
-        "fixed policy role order",
-    )
-    require(
-        all(source_by_path[row["path"]] == row["sha256"] for row in roles),
-        "resolved policy role hashes",
-    )
-    require(
-        p["candidate"]["sha256"] == SOURCE_SHA256 and p["incumbent"]["sha256"] == CHAMPION_SHA256,
-        "resolved candidate/incumbent",
-    )
-    profile = p["profile"]
-    require(
-        inputs["profile"] == profile and profile["digest"] == digest(profile["descriptor"]),
-        "profile identity",
-    )
-    d, w = profile["descriptor"], profile["descriptor"]["world"]
-    require(
-        d["name"] == "promotion-v2-watch-rect"
-        and d["scored_horizon"] == 5000
-        and d["observation_progress_horizon"] == 5000
-        and w["num_snakes"] == 6
-        and w["initial_food"] == 300
-        and w["max_capacity"] == 10400
-        and w["max_length"] == 150
-        and w["starvation_max_frames"] == 500,
-        "fixed declared deployment",
-    )
-    require(
-        w["normalization"] == {"max_frames": 5000.0, "max_length": 150.0, "starvation_max": 500.0}
-        and all(type(x) is float for x in w["normalization"].values()),
-        "deployment normalization encoding",
-    )
-    require(
-        d["world_digest"] == digest(w) and d["runtime_digest"] == digest(d["runtime"]),
-        "profile nested digests",
-    )
-    e0_path = bound_metadata_path(stage, inputs["e0"]["path"])
-    require(str(e0_path) in stage["artifacts"], "E0 omitted from capture artifacts")
-    e0 = records.read(e0_path, inputs["e0"]["sha256"])
-    require(
-        e0["checkpoint_snapshots"] == capture["checkpoint_snapshots"]
-        and e0["evaluation_profile"] == profile,
-        "E0 captured identities/profile",
-    )
-    require(
-        e0["evaluator"]["git"]
-        == {
-            "commit": intent["source_revision"],
-            "dirty": False,
-            "diff_sha256": hashlib.sha256(b"").hexdigest(),
-        },
-        "E0 clean committed source",
-    )
-    require(
-        e0["evaluator"]["source_manifest"] == p["evaluator_source"]["source_manifest"],
-        "E0 source manifest",
-    )
-    require(
-        inputs["config_sha256"] == p["config"]["sha256"] == e0["config"]["sha256"],
-        "deployment YAML binding",
-    )
-    config_path = bound_metadata_path(stage, inputs["config_path"])
-    require(str(config_path) in stage["artifacts"], "frozen config omitted from artifacts")
-    records.read(config_path, inputs["config_sha256"])
-    ns = p["seed_namespaces"]["shakedown"]
-    require(
-        len(ns) == 4 and len(set(ns)) == 4 and all(type(x) is int and 0 <= x < 2**32 for x in ns),
-        "four shakedown IDs",
-    )
-    require(artifact(stage, "freeze/inputs.json", records) == inputs, "copied input bundle differs")
-    freeze = dict.fromkeys(COUNTERS, 0)
-    freeze.update(
-        checkpoint_file_opens=6,
-        checkpoint_read_calls=6,
-        checkpoint_loads=1,
-        checkpoint_bytes_reserved=51_788_102,
-        checkpoint_bytes_read=51_788_102,
-    )
-    if "inherited_paths" not in stage:
-        require(
-            stage["report"]["byte_capture_counters"] == capture["physical_counters"]
-            and stage["report"]["input_freeze_counters"] == freeze,
-            "capture/freeze subphase accounting",
-        )
-        require(
-            stage["report"]["counters"]
-            == {key: freeze[key] + capture["physical_counters"][key] for key in COUNTERS},
-            "capture/freeze aggregate accounting",
-        )
-    validate_namespaces(intent, resolved, stage, records)
-    original = json.loads(json.dumps(intent["producer"]))
-    for key in ("seed_namespaces", "seed_provenance", "serving_plan"):
-        require(
-            original.get(key) is None or original[key] == p[key],
-            "materialized producer replaced a frozen field",
-        )
-        original[key] = p[key]
-    old_roles = [original["incumbent"], *original["checkpoint_pool"], original["candidate"]]
-    for old, new in zip(old_roles, roles):
-        require(
-            old["path"] == new["path"] and old["sha256"] in (None, new["sha256"]),
-            "capture selected a different policy",
-        )
-        old["sha256"] = new["sha256"]
-    require(original == p, "resolved producer changed unapproved fields")
-    middle = artifact(stage, "namespaces/resolved-namespaces-intent.json", records)
-    expected_resolved = json.loads(json.dumps(middle["producer"]))
-    middle_roles = [
-        expected_resolved["incumbent"],
-        *expected_resolved["checkpoint_pool"],
-        expected_resolved["candidate"],
-    ]
-    for role in middle_roles:
-        captured_sha = source_by_path[role["path"]]
-        require(
-            role["sha256"] is None or role["sha256"] == captured_sha,
-            "resolved hash replaced a known identity",
-        )
-        role["sha256"] = captured_sha
-    require(expected_resolved == p, "capture resolution changed non-hash producer fields")
-    require(
-        resolved["producer_resolution"]
-        == {
-            "schema_version": "task-aligned-captured-producer/v1",
-            "original_producer_sha256": digest(middle["producer"]),
-            "resolved_producer_sha256": digest(p),
-            "capture_snapshots_sha256": digest(capture["checkpoint_snapshots"]),
-            "rule": "replace-only-declared-null-checkpoint-hashes-by-exact-source-path",
-        },
-        "capture producer resolution receipt",
-    )
-    return p, inputs
-
-
-def validate_namespaces(intent: dict, resolved: dict, stage: dict, records: Records) -> None:
-    """Inspect new namespace receipts, preserving uint64 history without reopening it."""
-    receipt = artifact(stage, "namespaces/namespace-materialization.json", records)
-    middle = artifact(stage, "namespaces/resolved-namespaces-intent.json", records)
-    spec = intent["namespace_materialization"]
-    require(
-        {
-            key: value
-            for key, value in middle.items()
-            if key not in {"producer", "namespace_materialization_receipt"}
-        }
-        == {key: value for key, value in intent.items() if key != "producer"},
-        "namespace materialization changed outer authority fields",
-    )
-    require(
-        receipt["schema_version"] == "task-aligned-challenger-namespaces/v1"
-        and receipt["status"] == "PASS"
-        and receipt["namespace_spec_sha256"] == digest(spec)
-        and receipt["original_intent_semantic_sha256"] == digest(intent)
-        and receipt["original_producer_sha256"] == digest(intent["producer"]),
-        "namespace materialization identity",
-    )
-    require(
-        receipt
-        == middle["namespace_materialization_receipt"]
-        == resolved["namespace_materialization_receipt"],
-        "namespace receipt linkage",
-    )
-    require(
-        receipt["resolved_producer_sha256"] == digest(middle["producer"]),
-        "namespace producer digest",
-    )
-    expected_counts = {
-        "metadata_file_reads": 4,
-        "metadata_read_calls": 4,
-        "metadata_bytes": 6_339_153,
-        "metadata_hash_passes": 4,
-        "checkpoint_loads": 0,
-        "model_forwards": 0,
-        "optimizer_updates": 0,
-    }
-    require(
-        receipt["counters"] == expected_counts,
-        "bounded namespace metadata accounting",
-    )
-    require(receipt["metadata_bytes_ceiling"] == 11 * 1024**2, "namespace byte cap")
-    for role, binding in spec["metadata_sources"].items():
-        observed = receipt["metadata_sources"][role]
-        require(
-            all(observed[key] == binding[key] for key in ("path", "sha256", "size_bytes")),
-            "namespace named metadata identity",
-        )
-    events = artifact(stage, "namespaces/events.jsonl", records)
-    require(len(events) == 12, "four exact namespace open/read/authentication sequences")
-    reconstructed = dict.fromkeys(expected_counts, 0)
-    seen_roles = set()
-    for offset in range(0, 12, 3):
-        role = events[offset]["role"]
-        require(
-            role in spec["metadata_sources"] and role not in seen_roles,
-            "namespace repeated/unknown metadata role",
-        )
-        seen_roles.add(role)
-        for index, kind in enumerate(
-            ("before-metadata-open", "before-metadata-read", "metadata-authenticated")
-        ):
-            event = events[offset + index]
-            require(
-                event["event"] == kind and event["role"] == role,
-                "namespace metadata sequence failed or changed",
-            )
-            if index == 0:
-                reconstructed["metadata_file_reads"] += 1
-            elif index == 1:
-                reconstructed["metadata_read_calls"] += 1
-            else:
-                reconstructed["metadata_bytes"] += spec["metadata_sources"][role]["size_bytes"]
-                reconstructed["metadata_hash_passes"] += 1
-            require(event["counters"] == reconstructed, "namespace journal counter evolution")
-    require(
-        reconstructed == expected_counts and seen_roles == set(spec["metadata_sources"]),
-        "namespace journal final inventory",
-    )
-    p = resolved["producer"]
-    namespaces, provenance = p["seed_namespaces"], p["seed_provenance"]
-    projection = {
-        role: {key: binding[key] for key in ("path", "sha256", "fields")}
-        for role, binding in spec["metadata_sources"].items()
-    }
-    require(
-        provenance["metadata_sources"] == receipt["validation"]["metadata_sources"] == projection,
-        "provenance role/path/hash/field bindings",
-    )
-    original_middle = json.loads(json.dumps(intent["producer"]))
-    for key in ("seed_namespaces", "seed_provenance", "serving_plan"):
-        require(
-            original_middle.get(key) is None or original_middle[key] == middle["producer"][key],
-            "namespace overwrote a frozen producer field",
-        )
-        original_middle[key] = middle["producer"][key]
-    require(
-        original_middle == middle["producer"], "namespace changed non-namespace producer fields"
-    )
-    require(
-        namespaces == middle["producer"]["seed_namespaces"]
-        and provenance == middle["producer"]["seed_provenance"]
-        and digest(namespaces) == receipt["seed_namespaces_sha256"],
-        "namespace saved IDs",
-    )
-    counts = {"development": 16, "shakedown": 4, "pilot": 16, "final": 120, "serving": 50}
-    require(
-        spec["namespace_counts"] == counts and spec["collision_policy"] == "stop-no-repair",
-        "fixed namespace recipe",
-    )
-    history = namespaces["training"]
-    selection = provenance["selection_world_ids"]
-    require(
-        len(history) == len(set(history)) == 25087
-        and len(selection) == len(set(selection)) == 160
-        and all(type(x) is int and 0 <= x < 2**64 for x in history + selection),
-        "recorded uint64 history inventory",
-    )
-    used = set(history) | set(selection)
-    require(not set(history).intersection(selection), "recorded history overlaps selection")
-    for name, count in counts.items():
-        expected = [
-            int.from_bytes(
-                hashlib.sha256(
-                    f"task-aligned-challenger-20260924/original6102/v1|{name}|{index}".encode()
-                ).digest()[:4],
-                "big",
-            )
-            for index in range(count)
-        ]
-        require(
-            namespaces[name] == expected
-            and len(set(expected)) == count
-            and not used.intersection(expected),
-            "namespace derivation/collision",
-        )
-        used.update(expected)
-    validation = receipt["validation"]
-    require(
-        validation["training_world_count"] == 25087
-        and validation["selection_world_count"] == 160
-        and validation["training_world_ids_sha256"] == digest(sorted(history))
-        and validation["selection_world_ids_sha256"] == digest(sorted(selection))
-        and validation["executable_seed_counts"] == counts,
-        "namespace validation summary",
-    )
-    require(
-        provenance["coverage"]
-        == validation["coverage"]
-        == {
-            "training": "completed-three-lineage-task-aligned-union",
-            "ancestry": "incomplete",
-            "all_history_novelty": False,
-            "geometry_novelty": False,
-        },
-        "unwarranted history coverage claim",
-    )
-    require(
-        p["serving_plan"]
-        == [
-            {
-                "episode_id": f"serving-{index:02d}",
-                "serving_seed": seed,
-                "mode": "watch" if index == 0 else "play",
-            }
-            for index, seed in enumerate(namespaces["serving"])
-        ],
-        "fixed future serving plan",
-    )
-
-
 def validate_rollouts(p: dict, stage: dict, records: Records) -> list[str]:
-    """Check twelve completed cells and paired roster identities, not utility."""
-    seeds = p["seed_namespaces"]["shakedown"][:2]
+    """Check twelve new cells on saved indices 2/3; these also serve Watch/Play."""
+    seeds = p["seed_namespaces"]["shakedown"][2:4]
     labels = [
         f"{role}-{mix}-{seed}"
         for seed in seeds
@@ -1574,16 +1347,14 @@ def write_once(path: Path, value: dict) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def pulse(path: Path | None, phase: str) -> None:
+def pulse(heartbeat: StageHeartbeat | None, phase: str) -> None:
     """Update only this stage's declared heartbeat."""
-    if path is not None:
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps({"stage_id": "audit", "time": time.time(), "phase": phase}))
-        temporary.replace(path)
+    if heartbeat is not None:
+        heartbeat.pulse(phase)
 
 
 def audit_qualification(
-    intent_path: Path, root: Path, out: Path, heartbeat: Path | None = None
+    intent_path: Path, root: Path, out: Path, heartbeat: StageHeartbeat | None = None
 ) -> dict[str, Any]:
     """Audit saved qualification evidence once; root must close this audit's receipt."""
     intent_path = intent_path.resolve(strict=True)
@@ -1596,7 +1367,7 @@ def audit_qualification(
     )
     require(out.resolve(strict=True) == root.resolve() / "audit/output", "audit output boundary")
     require(
-        heartbeat is None or heartbeat.resolve() == out.resolve() / "heartbeat.json",
+        heartbeat is None or heartbeat.path.resolve() == out.resolve() / "heartbeat.json",
         "audit heartbeat boundary",
     )
     require(
@@ -1607,10 +1378,10 @@ def audit_qualification(
     sources = source_authentication(intent)
     records = Records(root)
     stages = validate_stages(intent, intent_sha, records)
-    pulse(heartbeat, "saved-prefix-handoff")
-    producer, inputs, handoff_evidence = validate_handoff(intent, stages["handoff"], records)
-    pulse(heartbeat, "fixtures-and-fourteen-cells")
-    fixture_summary = validate_fixtures(intent, stages["fixtures"], records)
+    pulse(heartbeat, "carried-receipts-and-new-heartbeat-cases")
+    producer, inputs, carry_evidence = validate_remaining(intent, stages["heartbeat"], records)
+    heartbeat_summary = validate_heartbeat_cases(stages["heartbeat"], records)
+    pulse(heartbeat, "fourteen-new-qualification-cells")
     cell_ids = validate_rollouts(producer, stages["shakedown"], records)
     for mode in ("watch", "play"):
         cell_ids.append(validate_serving(producer, inputs, stages[mode], records, mode))
@@ -1620,7 +1391,7 @@ def audit_qualification(
     }
     require(
         totals["episodes"] == 14
-        and totals["test_cases"] == 79
+        and totals["test_cases"] == 7
         and totals["frame_attempts"] <= 70000
         and totals["optimizer_updates"] == 0,
         "aggregate qualification physical scope",
@@ -1636,18 +1407,19 @@ def audit_qualification(
         "intent_sha256": intent_sha,
         "audited_prior_stages": list(STAGES[:-1]),
         "cell_ids": cell_ids,
-        "fixtures": fixture_summary,
-        "saved_prefix_handoff": handoff_evidence,
+        "new_heartbeat_cases": heartbeat_summary,
+        "carried_qualification_evidence": carry_evidence,
         "source_authentication": sources,
         "prior_physical_counters": totals,
         "new_attempt_physical_counters": totals,
-        "inherited_failed_prefix_counters": handoff_evidence["inherited_counters"],
+        "inherited_failed_prefix_counters": carry_evidence["inherited_capture_counters"],
+        "interrupted_stage_counters_are_lower_bounds": True,
         "audit_json_reads": len(records.cache) + len(intent_records.cache),
         "audit_json_bytes": records.bytes_read + intent_records.bytes_read,
         "checkpoint_payload_reads": 0,
         "model_imports": 0,
         "gameplay_replays": 0,
-        "receipt_scope": "five prior stages; root must reconcile this audit stage once",
+        "receipt_scope": "four new prior stages and two carried successes; root reconciles this audit once",
         "qualification_scope": "source, synthetic, interface, lifecycle and physical accounting",
         "behavioral_improvement_claim": False,
         "promotion_authority": False,
@@ -1666,8 +1438,10 @@ def audit_qualification(
         "promotion_authority": False,
         "artifacts": [{"path": "audit-evidence.json", "sha256": evidence_sha}],
     }
-    write_once(out / "report.json", report)
     pulse(heartbeat, "audit-complete-pending-root-closeout")
+    if heartbeat is not None:
+        heartbeat.close()
+    write_once(out / "report.json", report)
     return report
 
 
@@ -1679,7 +1453,8 @@ def main() -> None:
     parser.add_argument("--stage-id", choices=("audit",), required=True)
     args = parser.parse_args()
     try:
-        audit_qualification(args.intent, args.root, args.out, args.heartbeat)
+        with StageHeartbeat(args.heartbeat, "audit") as heartbeat:
+            audit_qualification(args.intent, args.root, args.out, heartbeat)
     except BaseException as exc:
         if args.out.is_dir() and not (args.out / "failure.json").exists():
             write_once(

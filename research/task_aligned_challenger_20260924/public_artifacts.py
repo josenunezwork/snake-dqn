@@ -619,12 +619,24 @@ def run_shakedown(
     out = Path(out)
     out.mkdir(parents=True, exist_ok=False)
     with ledger.phase("shakedown"):
-        for roster in _rosters(p, p["seed_namespaces"]["shakedown"][:2]):
+        indices = intent.get("remaining_qualification", {}).get("shakedown_seed_indices", [0, 1])
+        if "remaining_qualification" in intent and indices != [2, 3]:
+            raise ValueError(
+                "Remaining qualification must retire indices0/1 and share2/3 with serving"
+            )
+        selected = [p["seed_namespaces"]["shakedown"][index] for index in indices]
+        for roster in _rosters(p, selected):
             for role in ("candidate", "incumbent"):
                 _roll(intent, inputs, roster, role, ledger, out / "records")
         result = {
             "status": "PASS",
             "episodes": 12,
+            "seed_indices": indices,
+            "coverage": (
+                "shared-world-interface-qualification"
+                if "remaining_qualification" in intent
+                else "original-interface-qualification"
+            ),
             "purpose": "rollout bridge qualification only; separate Watch/Play receipts required",
         }
         _write(out / "shakedown.json", result)

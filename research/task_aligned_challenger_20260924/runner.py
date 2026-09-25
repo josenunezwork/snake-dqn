@@ -20,14 +20,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from research.task_aligned_challenger_20260924.admission import (
     authenticate_source_closure,
     validate_counter_schema,
-    validate_recovery_declaration,
+    validate_remaining_declaration,
 )
 from research.task_aligned_challenger_20260924.capture import capture_spec
 
 STUDY = "task-aligned-bridge-qualification-20260924"
 STAGE_CAPS = {
-    "handoff": 180,
-    "fixtures": 900,
+    "heartbeat": 60,
     "shakedown": 3600,
     "watch": 600,
     "play": 600,
@@ -103,10 +102,30 @@ def validate_intent(intent: dict[str, Any]) -> None:
     require(intent["recovery_seconds"] == 0, "no recovery")
     require(intent["handoff_seconds"] == 120, "separate handoff reserve")
     require(intent["elapsed_window_seconds"] == 7200, "two-hour elapsed window")
-    require(list(STAGE_CAPS) == [stage["id"] for stage in intent["stages"]], "six stages")
+    require(list(STAGE_CAPS) == [stage["id"] for stage in intent["stages"]], "five stages")
     validate_counter_schema(intent)
-    validate_recovery_declaration(intent["saved_prefix"])
-    require(intent.get("attempt_id") == "admission-v3", "new saved-prefix attempt only")
+    validate_remaining_declaration(intent["remaining_qualification"])
+    require(intent.get("attempt_id") == "admission-v4", "new remaining-qualification attempt only")
+    auth_binding = intent["remaining_qualification"]["authorization"]
+    require(isinstance(auth_binding, dict), "explicit new approval must replace placeholder")
+    auth_path = Path(auth_binding["path"])
+    require(
+        auth_path.is_absolute()
+        and not auth_path.is_symlink()
+        and auth_path.stat().st_size <= 1024**2,
+        "bounded approval metadata",
+    )
+    auth = read(auth_path)
+    require(digest(auth_path) == auth_binding["sha256"], "approval identity")
+    require(
+        auth.get("status") == "EXPLICIT_USER_AUTHORIZED_REMAINING_BRIDGE_QUALIFICATION"
+        and auth.get("attempt_id") == "admission-v4"
+        and auth.get("plan_sha256") == intent["preparation_plan_sha256"]
+        and auth.get("one_new_attempt_only") is True
+        and auth.get("further_automatic_retry_authorized") is False,
+        "exact unused remaining qualification approval",
+    )
+
     counters = intent["counter_keys"]
     require(isinstance(counters, list) and len(counters) == len(set(counters)), "counter keys")
     require("optimizer_updates" in counters, "missing forbidden-learning counter")
@@ -118,6 +137,32 @@ def validate_intent(intent: dict[str, Any]) -> None:
         for cap in stage["counter_caps"].values():
             require(type(cap) is int and cap >= 0, "invalid counter cap")
         require(bool(stage["argv"]) and all(isinstance(x, str) for x in stage["argv"]), "argv")
+        script = (
+            "remaining_qualification"
+            if stage["id"] == "heartbeat"
+            else "audit" if stage["id"] == "audit" else "qualify"
+        )
+        expected_argv = [
+            intent["python"],
+            *(["-I"] if stage["id"] == "heartbeat" else []),
+            str(
+                Path(intent["repo"])
+                / "research/task_aligned_challenger_20260924"
+                / (script + ".py")
+            ),
+            "--intent",
+            "{intent}",
+            "--root",
+            "{root}",
+            "--out",
+            "{out}",
+            "--heartbeat",
+            "{heartbeat}",
+            "--stage-id",
+            "{stage_id}",
+        ]
+        require(stage["argv"] == expected_argv, "canonical isolated stage command")
+
     require(sum(STAGE_CAPS.values()) + 120 <= 7200, "full reservation")
     frozen = timestamp(intent["frozen_utc"])
     deadline = timestamp(intent["deadline"])
@@ -267,7 +312,10 @@ def run(intent_path: Path, root: Path) -> None:
             require(
                 len(command) >= 2
                 and command[0] == intent["python"]
-                and command[1] in intent["source_sha256"],
+                and (
+                    command[2] if stage["id"] == "heartbeat" and command[1] == "-I" else command[1]
+                )
+                in intent["source_sha256"],
                 "unbound stage entrypoint",
             )
             durable(

@@ -1,90 +1,118 @@
-# Original 6102 bridge qualification and later strict challenge
+# Original 6102: remaining bridge qualification and later strict challenge
 
-Status: NEW SAVED-PREFIX RECOVERY SOURCE PREPARATION. The user explicitly
-approved the saved-prefix proposal after both admissions v1 and v2 closed.
-Those failed attempts and their consumed operations remain unchanged. This
-source is isolated in a third checkout. Exact implementation and plan review
-must precede a new admission-v3 deadline; this document alone admits nothing.
-The continuation is closed with a negative continuation screen; preserve the
-original nominated endpoint. No numerical job is active during preparation.
+Status: SOURCE PREPARATION FOR ADMISSION V4; NOT AUTHORIZED OR ADMITTED.
+All three previous attempts are closed. The approval for v3 covered one attempt
+with no further retry; v3 passed four boundary cases and 75 fixtures, then its
+first live shakedown was interrupted by an incompatible heartbeat schema.
+A new direct user decision, exact source/plan review and prospective deadline
+are required. A generic recurring Continue message is not that decision.
+No numerical work, new deadline or recovery allowance follows from this source.
 
 ## Scope and order
 
-The original nominated 6102 endpoint (global update 35613, SHA256
-8d67915ef1ea5dbb0804ffd8bf9874dedb27c95878bacdd5b5e5ae77682aa46f) remains the
-candidate regardless of the separate continuation's outcome. Its nomination was
-outcome-informed after an INCONCLUSIVE_SCREEN. Those worlds are selection data.
-Apex remains incumbent. The full strict public tournament alone can produce a
-replacement receipt; even a passing receipt is not automatic deployment.
+Preserve original nominated 6102, global update 35613, SHA256
+8d67915ef1ea5dbb0804ffd8bf9874dedb27c95878bacdd5b5e5ae77682aa46f.
+The separate continuation closed with a negative result; its child is not
+substituted. Nomination followed an INCONCLUSIVE_SCREEN and was outcome-informed;
+those screen worlds are selection evidence. Apex remains incumbent. Only the
+strict shared tournament gate may support replacement, never automatic deployment.
 
-First independently review this recovery implementation and exact plan. A new
-7200-second elapsed window reserves handoff authentication180, fixtures900,
-shakedown3600, Watch600, Play600 and audit900 seconds (6780 stage seconds), plus
-an additional120-second administrative handoff reserve. No capture stage runs.
-The new first stage executes exactly four small stdlib synthetic cases through
-the real JSON write/read/consumer boundary before authenticating the fifteen
-named saved metadata dependencies once (at most1MiB each /15MiB aggregate).
-It preserves byte-identical metadata copies for the later independent audit.
-No checkpoint payload, historical metadata source, namespace generator or old
-controller is accessed in this handoff. Missing or inconsistent prefix evidence
-closes this attempt. The four cases check roundtrip, substantive leaf mutation,
-missing/tampered dependencies, and inherited/new accounting separately.
+The proposed new fixed stages are heartbeat60, shakedown3600, Watch600, Play600
+and audit900 seconds: 5760 stage seconds plus a separate 120-second handoff
+reserve inside a NEW 7200-second elapsed window. The remaining 1320 seconds is
+setup/administrative margin, not additional work, tests or recovery. Every
+admission must fit all remaining caps and handoff, also after acquiring locks.
 
-Only the unexecuted75 fixtures, twelve live shakedown rollouts (two saved new
-worlds x three mixes x two roles), one Watch, one Play, and saved-output audit
-follow. Preserve every failure prefix and stop with zero automatic retries,
-recovery, resampling or shortened episodes. The user-approved recovery does not
-reset old consumed operation allowances or authorize another replacement.
-The qualification has at most fourteen H5000 episodes / 70,000 native world
-frames. It has zero optimizer updates. It is interface and hardware evidence,
-not a challenger-versus-Apex utility test or a promotion result.
+The heartbeat stage first performs bounded metadata carry-forward, then exactly
+seven new heartbeat cases in one isolated pytest worker. The local synchronous
+barrier writes an atomic finite monotonic heartbeat and checks it through the
+actual frozen monitor reader before metadata/test/model/game work. It confirms
+local parser recognition, not parent-process acknowledgment. Five-second updates
+continue during long stages; writer failures prevent successful report sealing.
+The supervisor retains its original watchdog and resource limits.
 
-Only after successful qualified timing and audit may a separate prospective
-strict challenge be admitted. Use the same captured checkpoint identities,
-qualified serving implementation and scientific choices below. Do not repeat
-qualification. Timing may set a finite wall budget or stop for lack of fit; it
-must not select the candidate, opponent pool, world mechanics, effect margins,
-seed count bounds or behavioral thresholds. No source or criterion may adapt to
-shakedown food, survival or mass outcomes. A source bug or contract failure
-closes the zero-recovery qualification rather than authorizing a quiet fix/run.
+The seven cases cover legacy-schema rejection, atomic publication, failed
+startup, startup ordering, repeated freshness updates, invalid timestamps and
+background-writer failure. Fake clocks/processes exercise the actual extracted
+reader and monitor loop; no Torch-dependent monitor module is imported. Their
+source-accounted successful path has eleven tiny heartbeat writes, twenty-one
+heartbeat reads and nine monitor-source reads bounded to 2 MiB plus one overflow
+probe each. These counts describe the seven cases, not the stage's additional
+periodic heartbeat I/O. All seven case model/game/checkpoint/optimizer counts
+are zero. No prior case is repeated. The single actual pytest harness worker
+has a 45-second ceiling inside heartbeat60, shares the stage process group and
+has parent-plus-descendant RSS checks against 8 GiB. Plugin environment variables
+are cleared, plugin auto-loading and conftest are disabled, and only the exact
+new test file is selected. Its real subprocess is harness overhead, distinct
+from the tests' simulated process actions.
 
-## Inputs fixed before any checkpoint payload access
+After PASS, run candidate/incumbent x frozen/scripted/mixed x two saved worlds:
+twelve complete H5000 shakedown episodes, then original Watch and Play and an
+independent saved-evidence audit. The proposed shakedown pair is saved namespace
+indices 2 and 3. These already belong to Watch and Play respectively: they are
+not spare worlds. Keep Watch/Play assignments unchanged, deliberately sharing
+two IDs across interface checks. This reduces unique-world coverage from the
+original design and provides no independent performance/generalization evidence.
+Retire original shakedown indices 0 and 1; never replay the interrupted first
+cell or invent/regenerate/search for IDs. Receipt-backed unexecuted status is
+required; no behavioral result was used to choose this pair.
 
-Retain the existing default frozen opponent pool in this order: champion_a5,
-best_apex_fs, best_apex_stage1_fs, best_apex_pre_fs. The champion deliberately
-appears as both baseline and a pool member. All four paths are absolute paths
-under the main repository's saved_snakes; the isolated worktree has no copies.
-The candidate path is the existing original 6102 artifact, never the child.
-Admission-v2 already copied exactly five unique files /34,519,927 bytes and
-completed namespace materialization. Its full capture stage failed at a JSON
-tuple/list comparison after saving E0/inputs; it never published a successful
-capture-stage receipt. The permanent inherited totals are16 checkpoint opens,
-42 reads,86,308,029 read/reserved bytes and one candidate metadata deserialization,
-with no models, forwards, fixtures, games or updates. Four historical metadata
-files consumed6,339,153 bytes in four reads/hashes and generated206 namespace IDs.
-Do not repeat those operations or manufacture a successful old capture receipt.
+Maximum new live scope is fourteen H5000 episodes / 70,000 world frames with
+zero optimizer updates. Any failed or ambiguous child closes the new attempt.
+No recovery, partial resume, resampling, shortened episode or automatic retry.
+This is interface/accounting/hardware qualification, not challenger utility.
 
-The new plan binds the old failed intent, administrative closeout/attestation,
-namespace receipts/journal, resolved intents, byte-copy receipt/journal, physical
-failure receipt/journal, saved failure, inputs, E0 and YAML. E0/config identities
-are resolved only from the authenticated old inputs. The five old captured
-checkpoint paths are retained; later live-stage authentication and inference
-loads remain new counted operations. The handoff does not claim present payload
-identity without those later counted reads. Sourceconfigured capacity400,
-sourceallocated2448, and deployment10400 remain distinct.
+## Preserved inputs and completed evidence
 
-Old E0 retains its original source revision and evaluator closure. New execution
-uses the new reviewed source closure. A handoff receipt explicitly authenticates
-this relationship and changes only input references/producer execution metadata,
-never model bytes, profile, generated IDs, pool order, criteria or scientific
-settings. The public producer now returns a detached JSON-native object; tuple
-versus list is normalized but substantive contract changes are rejected.
+Reuse the original four-checkpoint pool in order: champion_a5, best_apex_fs,
+best_apex_stage1_fs, best_apex_pre_fs. The champion is also baseline. Candidate,
+pool, native profile, masks and scientific settings remain fixed. The five
+checkpoint snapshots already captured under admission-v2 remain the only live
+payload paths; do not copy/capture them again. Later required live authentication
+and inference loads remain charged to their stages.
 
-The25,087 uint64 training IDs and160 selection IDs remain partial named history.
-The already materialized uint32 namespaces have development16/shakedown4/pilot16/
-final120/serving50. No history rereads, regeneration, all-history exclusion or
-geometric novelty claim is permitted. All old qualification worlds and candidate
-selection provenance remain as previously declared.
+V2's failed capture permanently consumed sixteen checkpoint opens, 42 reads,
+86,308,029 read/reserved bytes and one candidate metadata deserialization; its
+four historical-source reads consumed 6,339,153 bytes. It never earned a successful
+capture receipt. V3's handoff subsequently passed four synthetic cases and copied
+fifteen metadata files; its 75 fixtures passed under their original executable
+source. Preserve those successful receipts without rerunning either stage or
+reconstructing their old raw journals. They are carried evidence, not new tests
+of the current source, and do not make the enclosing v3 attempt successful.
+
+The heartbeat carry-forward opens exactly 24 named JSON/YAML/Markdown records
+from the successful v3 metadata, receipts/reports and administrative closeout.
+The frozen inventory declares expected total 1,288,737 bytes, at most 1 MiB each,
+and hard read ceiling 1,288,761 bytes including one growth-detection byte per
+record. Copies are byte-identical. No original journal, historical dataset,
+checkpoint payload or namespace generator is opened by this operation.
+Later consumers authenticate only the new copied metadata. Declared metadata
+inventory/read bounds and source dependencies are in remaining-contract.md;
+source/controller authentication and configuration-loader reads are additional
+bounded administrative work, not part of the 24 original carry reads.
+
+Keep original E0 and original successful fixture provenance separate from the
+new execution closure. Permit only the explicit metadata-path/executable-source
+rebindings, and report the source changes. Bind the old failed status, completed
+stage counters, interrupted persisted lower bounds and unknown tail separately
+from new exact completed work. V3's partial first cell has persisted lower bounds
+of 1967 frame attempts, 1966 completed frames and 11802 forwards. It has no exact
+restorable world/RNG state and no full elapsed time through termination/reaping.
+The unknown tail cannot be inferred in counter units from buffered charge calls.
+Do not reparse that interrupted journal or convert its lower bounds into exact
+costs. Old admitted per-counter ceilings remain conservative upper limits.
+
+The already materialized uint32 namespaces remain development16/shakedown4/
+pilot16/final120/serving50; the 25,087 uint64 training and 160 selection IDs are
+partial named history. No all-history or geometric novelty claim is made. Only
+the disclosed shakedown index selection changes; future strict-challenge
+namespaces and criteria below remain unchanged.
+
+Only after successful qualified timing and audit may a separately reviewed strict
+challenge be admitted. Timing may determine a finite wall budget or lack of fit;
+it cannot change candidates, checkpoint pool, mechanics, statistical margins,
+seed-count bounds or behavior thresholds. No criterion adapts to shakedown food,
+survival or mass outcomes. Successful qualification is not a promotion receipt.
 
 ## Fixed scientific choices for the later strict challenge
 
@@ -125,37 +153,31 @@ No training, model selection, source substitution or deployment occurs here.
 
 ## Admission and accounting requirements
 
-All execution must have a new reviewed create-only intent and finite deadline.
-The controller checks UTC before every stage and after obtaining the shared
-Mac locks, reserving the full remaining stage caps, audit and separate 120-second
-handoff. No second controller, partial-stage resume, or implicit retries.
-Use the existing Mac supervisor, CPU two intraop / one interop, RSS <= 8 GiB,
-MPS <= 24 GiB and available RAM >= 9.6 GiB. This bridge qualification is CPU-only.
+Use exactly one create-only controller and the existing shared Mac locks and
+supervisor. CPU is two intraop threads / one interop; RSS <= 8 GiB, MPS <= 24 GiB,
+and available RAM >= 9.6 GiB. The qualification is CPU-only. New direct user
+approval binds the exact reviewed plan before prepare creates a fresh deadline.
+Source preparation must not fabricate authorization or reuse an old deadline.
 
-Count actual attempted operations before dispatch and preserve an append-only
-physical journal on failure. Count model constructors and forward computations
-(including direct base-forward and activation routes), rows, torch loads,
-checkpoint byte opens/read calls/bytes, game construction, native update
-attempts, fixture cases and optimizer steps. Initial disposable Apex game
-models, per-world policy cache/header/profile/inference loads, and Play's initial
-Watch construction are not free. All forbidden operation caps are zero. Do not
-claim precise physical counts from filenames or scored frames alone.
+The complete conservative source closure binds src, web/backend, research and
+test Python; configuration sources; the monitor/supervisor; pytest.ini; the exact
+counter-caps.json; protocol.md, audit-contract.md and remaining-contract.md.
+The checkout must be clean and committed. Source review, executed new cases,
+carried prior cases, live qualification and later strict utility stay separate.
 
-The NEW executable manifest must bind a clean committed isolated checkout and conservative complete
-Python closure under src and web/backend, the new research modules, all actual
-new test modules, configuration sources and supervisor/monitor. Default artifact
-source lists are insufficient. Root must reconcile the independent audit's own
-receipt once, without re-auditing completed science. Final outputs must separate
-source review, synthetic checks, live qualification, timing and strict utility.
+Preserve every existing live construction, load/read, forward, row, parity,
+lifecycle and transition cap. The live ceilings remain 370,000 forwards and
+720,000 forwarded rows, at most fifteen GameState constructions including Play's
+unstepped Watch bootstrap. Initial Apex construction, policy cache/header/profile
+and inference loads, direct-base/activation paths and respawn roster slots count.
+There are no optimizer updates or new checkpoint saves. The seven new heartbeat
+cases are the only new fixture cases. Counter definitions and per-stage caps are
+frozen in counter-caps.json and embedded in the plan.
 
-The reviewed cap source is counter-caps.json, embedded into the eventual plan.
-The unchanged unexecuted fixture suite has75 prospective cases, in addition to
-the four new stdlib handoff cases. Its bounds are 21 forward computations and
-129 forwarded rows, six raster model constructions, three activation forwards,
-one disposable synthetic save and a conservative ceiling of two loads. Live
-ceilings are 370,000 forwards and 720,000 rows; actual calls are reported. The
-14 episodes require at most 15 GameState constructions including Play bootstrap.
-Actor-transition counters reserve every roster slot, covering native respawns;
-they are not measured alive-actor transition totals. The compact journal may
-lose up to 1,023 pending charge calls after abrupt process death. Such evidence
-is incomplete and can never PASS or authorize retry.
+Append-only physical journals preserve attempted reservations and exact completed
+new totals only when terminal evidence exists. Ordinary buffering can leave 1023
+unflushed charge calls; termination during a threshold flush can lose the full
+1024-call batch. This is not a bound on frames, bytes or other counter units.
+Incomplete evidence cannot PASS or authorize another retry. The new audit uses
+new journals and copied administrative old evidence; it never reconstructs old
+raw journals. Root separately reconciles the audit's own receipt once.
