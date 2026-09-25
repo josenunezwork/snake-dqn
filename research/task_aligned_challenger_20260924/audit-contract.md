@@ -1,4 +1,4 @@
-# Bridge qualification saved-output audit
+# Saved-prefix recovery qualification audit
 
 Status: source preparation only. This contract does not admit execution, repeat
 completed science, authorize a strict challenge, or promote the candidate.
@@ -19,7 +19,7 @@ JSONL and YAML artifact suffixes are allowed; YAML bytes are hashed, not parsed.
 Source closure entries are limited to code/document/config suffixes. No source
 or artifact allowlist admits `.pth`, `.pt`, checkpoint content or trajectory
 files. The audit never opens, stats or hashes any checkpoint source or snapshot.
-Checkpoint identity is evidence from the admitted one-pass capture and its
+Checkpoint identity is inherited evidence from the saved one-pass capture and its
 instrumented input-freeze phase, not an independently repeated payload read.
 
 Each named JSON/config artifact is cached after its first read and exact-byte
@@ -32,13 +32,14 @@ records actual audit metadata reads/bytes and zero model/game/checkpoint reads.
 
 ## Required completion evidence
 
-Five prior stages, in fixed order: capture, fixtures, shakedown, Watch, Play.
+Five prior NEW stages, in fixed order: handoff, fixtures, shakedown, Watch, Play.
 Their started/admitted/supervisor/completed/report records must bind the same
 intent, source and stage. Require natural zero exit, stage wall cap, sequential
 UTC intervals, the full remaining-stage reservation plus120-second handoff,
 all23 physical counter keys and zero optimizer updates. An existing root
 failure/closeout, repeated stage, altered artifact or incomplete receipt stops
-the audit. No recovery, retry, shortened rollout or source replacement is allowed.
+the audit. This is the one explicitly authorized saved-prefix recovery. No further recovery, retry,
+shortened rollout or unbound source replacement is allowed.
 
 Reconstruct every compact `reserved` delta in each new physical journal; totals
 must equal the unique final physical report and the controller receipt. Reject
@@ -47,20 +48,54 @@ episode labels and unfinished frames. Compact batches are bounded producer
 accounting; a hard-killed prefix with unflushed work cannot PASS. Counters denote
 attempts reserved before work, not an inferred count from scored frames.
 
-Capture must contain five source-path identities with original candidate and
-champion digests fixed. Pure copy/hash phase:10 opens,36 reads,34,519,927 bytes,
-zero loads. Input freeze:6 opens,6 reads,51,788,102 bytes,one load. Full capture
-stage:16 opens,42 reads,86,308,029 bytes,one load; zero games/forwards/updates.
-The resolved producer may add the declared seed materialization and replace
-three previously null pool hashes by the captured identities, without changing
-paths, role order, world, thresholds or scientific choices.
+## Failed prefix versus new handoff
 
-Inspect new namespace receipts and their saved uint64 training/selection IDs;
-never reopen the four historical metadata sources. Check their named hashes,
-sizes and4-read/4-hash/6,339,153-byte receipt, the11MiB cap,25087 training IDs,
-160 selection IDs, frozen SHA256 uint32 namespace derivation and all declared
-non-overlap checks. Preserve explicit incomplete ancestry and absence of
-all-history/geometric-novelty claims.
+The original failed attempt remains `INVALID_STOP`. There is no manufactured
+capture completion or PASS receipt. The new handoff authenticates the specifically
+bound prefix metadata once and saves unchanged copies under its new output root.
+The auditor reads those copies only, never the original prefix, checkpoint bytes,
+or the four historical metadata sources. The fixed15 metadata copies are each at most1MiB and at most15MiB aggregate.
+The E0 SHA and config SHA/path are resolved only through the already authenticated
+copy of saved inputs; the E0 path is fixed and config must stay in the declared
+old freeze/config directory. Each old E0/config/intent reference must
+resolve through the exact copied-metadata inventory; no reference grants arbitrary
+filesystem access.
+
+Validate the saved byte-capture subphase's five identities, original source paths,
+unchanged snapshot paths, candidate/champion hashes, journal and completion. Its
+subphase PASS does not make the enclosing failed stage PASS. Preserve10 opens,
+36 reads and34,519,927 bytes for that copy/hash phase. Reconstruct the old terminal
+INVALID_STOP physical journal:16 opens,42 reads,86,308,029 bytes and one metadata
+load, with zero models, forwards, tests, episodes, gameplay or optimizer updates.
+The old failure must remain recorded. None of these costs are relabeled new work.
+
+Inspect the copied namespace receipts, event journal and saved uint64 IDs without
+reopening history. Check the four named hashes/sizes,4-read/4-hash/6,339,153-byte
+receipt,11MiB cap,25087 training IDs,160 selection IDs, the frozen206 executable
+uint32 IDs and declared non-overlap rules. Preserve incomplete ancestry and the
+absence of all-history/geometric-novelty claims. Reuse their existing values;
+never regenerate a namespace after a collision or choose new IDs.
+
+Old E0 retains its authentic old evaluator git revision and source manifest.
+The new executable source closure is independently authenticated against the new
+intent. Only the explicitly declared handoff projection may relocate metadata
+references and bind the new executable producer; policy identities, five snapshot
+paths, profile, rosters, seeds and scientific choices stay fixed. The old E0 is
+origin evidence, not a statement that the old code executed the new stages.
+
+The new intent retains the original unresolved template. Compare that template to
+the old admitted template, allowing only the declared evaluator source and config
+path to change. Inherit the saved resolved IDs and pool hashes unchanged; do not
+replace them by unresolved values or newly generated values.
+
+The new handoff has four bounded standard-library fixture cases and no checkpoint,
+model or game operations. The joined builder/write/read/consumer fixture and the
+tampered saved-input rejection are new wrapper checks. They reserve14 synthetic
+reads and6 writes, leave exactly five tiny JSON files with at most1MiB aggregate,
+and do not authenticate old prefix files. Its report and manifest separate inherited failure/costs
+from newly reserved physical counters. The independent audit's own physical counters
+remain zero. Aggregate NEW stage costs never include inherited costs a second time;
+both inventories remain visible in audit evidence.
 
 Require75 prospective synthetic cases across the five named new modules, each
 with one passing setup/call/teardown and no skips/retries. Inspect saved results

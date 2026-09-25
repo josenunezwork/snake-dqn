@@ -381,7 +381,14 @@ def main() -> int:
             else:
                 from research.task_aligned_challenger_20260924 import public_artifacts
 
-                resolved, inputs, allowed = captured_inputs(intent, root, intent_sha256)
+                if "saved_prefix" in intent:
+                    from research.task_aligned_challenger_20260924.saved_prefix import (
+                        consume_handoff,
+                    )
+
+                    resolved, inputs, allowed = consume_handoff(intent, root, intent_sha256)
+                else:
+                    resolved, inputs, allowed = captured_inputs(intent, root, intent_sha256)
                 ledger.allowed.update(allowed)
                 probe = LiveParityProbe(ledger)
                 ledger.parity_probe = probe

@@ -28,6 +28,11 @@ def _digest(value: Any) -> str:
     ).hexdigest()
 
 
+def json_native(value: Any) -> Any:
+    """Return detached JSON-native data; reject non-JSON or nonfinite values."""
+    return json.loads(json.dumps(value, sort_keys=True, allow_nan=False))
+
+
 def _write(path: Path, value: Any) -> dict[str, str]:
     """Create once; a failed/partial attempt cannot be silently retried."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -293,6 +298,7 @@ def freeze_inputs(
             "serving_contract": contract,
             "producer_sha256": _digest(p),
         }
+        result = json_native(result)
         _write(out / "inputs.json", result)
         return result
 

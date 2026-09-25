@@ -20,12 +20,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from research.task_aligned_challenger_20260924.admission import (
     authenticate_source_closure,
     validate_counter_schema,
+    validate_recovery_declaration,
 )
 from research.task_aligned_challenger_20260924.capture import capture_spec
 
 STUDY = "task-aligned-bridge-qualification-20260924"
 STAGE_CAPS = {
-    "capture": 180,
+    "handoff": 180,
     "fixtures": 900,
     "shakedown": 3600,
     "watch": 600,
@@ -104,6 +105,8 @@ def validate_intent(intent: dict[str, Any]) -> None:
     require(intent["elapsed_window_seconds"] == 7200, "two-hour elapsed window")
     require(list(STAGE_CAPS) == [stage["id"] for stage in intent["stages"]], "six stages")
     validate_counter_schema(intent)
+    validate_recovery_declaration(intent["saved_prefix"])
+    require(intent.get("attempt_id") == "admission-v3", "new saved-prefix attempt only")
     counters = intent["counter_keys"]
     require(isinstance(counters, list) and len(counters) == len(set(counters)), "counter keys")
     require("optimizer_updates" in counters, "missing forbidden-learning counter")

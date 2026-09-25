@@ -20,11 +20,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from research.task_aligned_challenger_20260924.admission import (
     authenticate_source_closure,
     validate_counter_schema,
+    validate_recovery_declaration,
 )
 
 STUDY = "task-aligned-bridge-qualification-20260924"
 STAGES = {
-    "capture": 180,
+    "handoff": 180,
     "fixtures": 900,
     "shakedown": 3600,
     "watch": 600,
@@ -68,6 +69,9 @@ def prepare(plan_path: Path, review_path: Path, campaign_path: Path, out: Path) 
     if [s["id"] for s in plan["stages"]] != list(STAGES):
         raise ValueError("wrong qualification order")
     validate_counter_schema(plan)
+    validate_recovery_declaration(plan["saved_prefix"])
+    if plan.get("attempt_id") != "admission-v3":
+        raise ValueError("new saved-prefix attempt only")
     counter_keys = set(plan["counter_keys"])
     for stage in plan["stages"]:
         if set(stage["counter_caps"]) != counter_keys:
@@ -108,6 +112,22 @@ def prepare(plan_path: Path, review_path: Path, campaign_path: Path, out: Path) 
         raise ValueError("explicit closed-window status is required")
     if Path(plan["output_root"]).resolve() != out.resolve() / "run":
         raise ValueError("admission output differs from reviewed plan and captured-input paths")
+    auth_binding = plan["saved_prefix"]["authorization"]
+    auth, auth_sha = read(Path(auth_binding["path"]))
+    if (
+        auth_sha != auth_binding["sha256"]
+        or auth.get("status") != "EXPLICIT_USER_AUTHORIZED_SAVED_PREFIX_RECOVERY"
+        or auth.get("attempt_id") != "admission-v3"
+        or auth.get("one_new_attempt_only") is not True
+        or auth.get("further_automatic_retry_authorized") is not False
+    ):
+        raise ValueError("exact new user authorization is missing")
+    recovery = campaign.get("task_aligned_bridge_saved_prefix_recovery", {})
+    if (
+        recovery.get("authorization") != auth_binding
+        or recovery.get("numerical_execution_started") is not False
+    ):
+        raise ValueError("campaign does not authorize this unused recovery")
     frozen = datetime.now(timezone.utc)
     intent = dict(plan)
     intent.update(

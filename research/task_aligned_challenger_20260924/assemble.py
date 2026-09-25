@@ -1,7 +1,7 @@
 """Assemble an UNADMITTED source plan after review and prior-study closure.
 
 No checkpoint, historical provenance JSON, fixture, model, or game is opened.
-World namespaces remain an unexecuted recipe until the capture stage. This does
+The already captured namespace and checkpoint prefix is inherited explicitly. This does
 not create a deadline or start a controller. Independently review its output
 before using prepare.py.
 """
@@ -16,14 +16,17 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from research.task_aligned_challenger_20260924.admission import mandatory_sources
+from research.task_aligned_challenger_20260924.admission import (
+    mandatory_sources,
+    validate_recovery_declaration,
+)
 from research.task_aligned_challenger_20260924.capture import CHECKPOINT_SOURCES, capture_spec
 from research.task_aligned_challenger_20260924.namespaces import namespace_spec
 from research.task_aligned_challenger_20260924.physical import COUNTERS
 
 STUDY = "task-aligned-bridge-qualification-20260924"
 STAGES = {
-    "capture": 180,
+    "handoff": 180,
     "fixtures": 900,
     "shakedown": 3600,
     "watch": 600,
@@ -95,7 +98,13 @@ def profile() -> dict:
     return {"descriptor": descriptor, "digest": digest(descriptor)}
 
 
-def assemble(run_root: Path, prior_closeout: Path, closed_field: str, out: Path) -> None:
+def assemble(
+    run_root: Path, prior_closeout: Path, closed_field: str, out: Path, recovery_bindings: Path
+) -> None:
+    if recovery_bindings.stat().st_size > 1024**2:
+        raise ValueError("oversized saved-prefix declaration")
+    saved_prefix = json.loads(recovery_bindings.read_bytes())
+    validate_recovery_declaration(saved_prefix)
     repo = Path(__file__).resolve().parents[2]
     local = Path(__file__).resolve().parent
     if subprocess.check_output(["git", "status", "--porcelain"], cwd=repo, text=True).strip():
@@ -138,7 +147,9 @@ def assemble(run_root: Path, prior_closeout: Path, closed_field: str, out: Path)
     python = "/Users/josenunez/Projects/ml/snake-dqn/venv/bin/python"
     stages = []
     for name, seconds in STAGES.items():
-        script = name if name in {"capture", "audit"} else "qualify"
+        script = (
+            "saved_prefix" if name == "handoff" else ("audit" if name == "audit" else "qualify")
+        )
         stages.append(
             {
                 "id": name,
@@ -179,14 +190,16 @@ def assemble(run_root: Path, prior_closeout: Path, closed_field: str, out: Path)
         counter_keys=list(COUNTERS),
         stages=stages,
         capture=capture,
+        saved_prefix=saved_prefix,
+        attempt_id="admission-v3",
         output_root=str(run_root),
         candidate_sha256=sources[-1]["sha256"],
         namespace_materialization=namespace_spec(),
         qualification={
             "allowed_checkpoint_paths": [],
             "expected_test_cases": 75,
-            "resolved_intent_path": str(run_root / "capture/output/resolved-intent.json"),
-            "inputs_path": str(run_root / "capture/output/inputs.json"),
+            "resolved_intent_path": str(run_root / "handoff/output/resolved-intent.json"),
+            "inputs_path": str(run_root / "handoff/output/inputs.json"),
         },
         prior_continuation_closeout={
             "path": str(prior_closeout.resolve()),
@@ -227,8 +240,11 @@ def main() -> None:
     parser.add_argument("--prior-closeout", type=Path, required=True)
     parser.add_argument("--closed-field", required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--recovery-bindings", type=Path, required=True)
     args = parser.parse_args()
-    assemble(args.run_root, args.prior_closeout, args.closed_field, args.out)
+    assemble(
+        args.run_root, args.prior_closeout, args.closed_field, args.out, args.recovery_bindings
+    )
 
 
 if __name__ == "__main__":

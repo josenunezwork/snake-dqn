@@ -1,9 +1,12 @@
 # Original 6102 bridge qualification and later strict challenge
 
-Status: SOURCE PREPARATION ONLY. No intent, deadline or numerical admission exists.
-The active root-checkout continuation remains the only numerical controller.
-This directory is isolated from its bound source. None of these preparation
-files authorizes execution by itself.
+Status: NEW SAVED-PREFIX RECOVERY SOURCE PREPARATION. The user explicitly
+approved the saved-prefix proposal after both admissions v1 and v2 closed.
+Those failed attempts and their consumed operations remain unchanged. This
+source is isolated in a third checkout. Exact implementation and plan review
+must precede a new admission-v3 deadline; this document alone admits nothing.
+The continuation is closed with a negative continuation screen; preserve the
+original nominated endpoint. No numerical job is active during preparation.
 
 ## Scope and order
 
@@ -14,13 +17,24 @@ outcome-informed after an INCONCLUSIVE_SCREEN. Those worlds are selection data.
 Apex remains incumbent. The full strict public tournament alone can produce a
 replacement receipt; even a passing receipt is not automatic deployment.
 
-First finish and independently review this bridge implementation, all physical
-counters, new fixtures, capture and audit. After the active continuation closes
-and releases shared locks, admit a NEW finite bridge qualification: identity
-capture; exactly the newly prepared synthetic test cases; twelve public live
-shakedown rollouts (two new worlds x three mixes x two roles); one Watch and one
-Play serving episode; and independent saved-output audit. Preserve failure
-prefixes and stop; zero retries, recovery, resampling or shortened episodes.
+First independently review this recovery implementation and exact plan. A new
+7200-second elapsed window reserves handoff authentication180, fixtures900,
+shakedown3600, Watch600, Play600 and audit900 seconds (6780 stage seconds), plus
+an additional120-second administrative handoff reserve. No capture stage runs.
+The new first stage executes exactly four small stdlib synthetic cases through
+the real JSON write/read/consumer boundary before authenticating the fifteen
+named saved metadata dependencies once (at most1MiB each /15MiB aggregate).
+It preserves byte-identical metadata copies for the later independent audit.
+No checkpoint payload, historical metadata source, namespace generator or old
+controller is accessed in this handoff. Missing or inconsistent prefix evidence
+closes this attempt. The four cases check roundtrip, substantive leaf mutation,
+missing/tampered dependencies, and inherited/new accounting separately.
+
+Only the unexecuted75 fixtures, twelve live shakedown rollouts (two saved new
+worlds x three mixes x two roles), one Watch, one Play, and saved-output audit
+follow. Preserve every failure prefix and stop with zero automatic retries,
+recovery, resampling or shortened episodes. The user-approved recovery does not
+reset old consumed operation allowances or authorize another replacement.
 The qualification has at most fourteen H5000 episodes / 70,000 native world
 frames. It has zero optimizer updates. It is interface and hardware evidence,
 not a challenger-versus-Apex utility test or a promotion result.
@@ -41,34 +55,36 @@ best_apex_fs, best_apex_stage1_fs, best_apex_pre_fs. The champion deliberately
 appears as both baseline and a pool member. All four paths are absolute paths
 under the main repository's saved_snakes; the isolated worktree has no copies.
 The candidate path is the existing original 6102 artifact, never the child.
-Capture exactly five unique files, 34,519,927 bytes at the recorded sizes, using
-one stable file descriptor and same-byte hash/copy per source. Candidate and
-champion must match their prior bound hashes; the champion hash is
-43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93.
-The other three digests are honestly unknown until admitted capture. Freeze
-them in the capture receipt before gameplay; do not substitute files on failure.
-The byte-copy phase does not deserialize a checkpoint or create a model.
-The full capture stage first reads the four named provenance JSON sources,
-then copies the five checkpoint sources, reauthenticates their snapshots and
-loads the candidate metadata once to construct E0. Full-stage checkpoint
-ceilings are 16 opens, 42 read calls, 86,308,029 read bytes and one deserialization,
-with zero model constructions or games. Later inference loads are counted again.
+Admission-v2 already copied exactly five unique files /34,519,927 bytes and
+completed namespace materialization. Its full capture stage failed at a JSON
+tuple/list comparison after saving E0/inputs; it never published a successful
+capture-stage receipt. The permanent inherited totals are16 checkpoint opens,
+42 reads,86,308,029 read/reserved bytes and one candidate metadata deserialization,
+with no models, forwards, fixtures, games or updates. Four historical metadata
+files consumed6,339,153 bytes in four reads/hashes and generated206 namespace IDs.
+Do not repeat those operations or manufacture a successful old capture receipt.
 
-Bind the four exact historical JSON metadata files in capture-contract.md and
-the producer contract, never discover old raw data. CZ's named report is
-5,621,722 bytes, so the earlier unexecuted 4 MiB per-file proposal is superseded
-prospectively by CZ <= 8 MiB, each other source <= 1 MiB, aggregate <= 11 MiB per
-validation. The public CLI's three validation passes reserve twelve named reads
-and 33 MiB, with actual reads reported. No earlier audit is repeated.
-The exact 25,087 uint64 training IDs and 160 selection IDs are partial named
-history; executable namespaces remain uint32. No all-history or geometric
-novelty claim is permitted. Generate new namespaces only in the admitted capture phase using the first four
-SHA256 bytes (big-endian uint32) of UTF-8
-`task-aligned-challenger-20260924/original6102/v1|{namespace}|{index}`, with zero-based
-indices and counts development16/shakedown4/pilot16/final120/serving50. Stop on
-any collision; do not repair it. Historical metadata is read and hashed once
-per named source in that phase (6,339,153 bytes); validation reuses those exact
-cached objects and makes no second physical read.
+The new plan binds the old failed intent, administrative closeout/attestation,
+namespace receipts/journal, resolved intents, byte-copy receipt/journal, physical
+failure receipt/journal, saved failure, inputs, E0 and YAML. E0/config identities
+are resolved only from the authenticated old inputs. The five old captured
+checkpoint paths are retained; later live-stage authentication and inference
+loads remain new counted operations. The handoff does not claim present payload
+identity without those later counted reads. Sourceconfigured capacity400,
+sourceallocated2448, and deployment10400 remain distinct.
+
+Old E0 retains its original source revision and evaluator closure. New execution
+uses the new reviewed source closure. A handoff receipt explicitly authenticates
+this relationship and changes only input references/producer execution metadata,
+never model bytes, profile, generated IDs, pool order, criteria or scientific
+settings. The public producer now returns a detached JSON-native object; tuple
+versus list is normalized but substantive contract changes are rejected.
+
+The25,087 uint64 training IDs and160 selection IDs remain partial named history.
+The already materialized uint32 namespaces have development16/shakedown4/pilot16/
+final120/serving50. No history rereads, regeneration, all-history exclusion or
+geometric novelty claim is permitted. All old qualification worlds and candidate
+selection provenance remain as previously declared.
 
 ## Fixed scientific choices for the later strict challenge
 
@@ -125,7 +141,7 @@ models, per-world policy cache/header/profile/inference loads, and Play's initia
 Watch construction are not free. All forbidden operation caps are zero. Do not
 claim precise physical counts from filenames or scored frames alone.
 
-E0 must bind a clean committed isolated checkout and conservative complete
+The NEW executable manifest must bind a clean committed isolated checkout and conservative complete
 Python closure under src and web/backend, the new research modules, all actual
 new test modules, configuration sources and supervisor/monitor. Default artifact
 source lists are insufficient. Root must reconcile the independent audit's own
@@ -133,7 +149,8 @@ receipt once, without re-auditing completed science. Final outputs must separate
 source review, synthetic checks, live qualification, timing and strict utility.
 
 The reviewed cap source is counter-caps.json, embedded into the eventual plan.
-The new fixture suite has 75 prospective cases, 21 forward computations and
+The unchanged unexecuted fixture suite has75 prospective cases, in addition to
+the four new stdlib handoff cases. Its bounds are 21 forward computations and
 129 forwarded rows, six raster model constructions, three activation forwards,
 one disposable synthetic save and a conservative ceiling of two loads. Live
 ceilings are 370,000 forwards and 720,000 rows; actual calls are reported. The

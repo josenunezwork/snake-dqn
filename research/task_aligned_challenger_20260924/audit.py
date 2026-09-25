@@ -42,11 +42,11 @@ COUNTERS = (
     "parity_actions",
     "lifecycle_frames",
 )
-AUDIT_SCHEMA = "task-aligned-bridge-qualification-audit/v1"
+AUDIT_SCHEMA = "task-aligned-bridge-qualification-saved-prefix-audit/v1"
 MAX_JSON_BYTES = 64 * 1024 * 1024
 MAX_TOTAL_JSON_BYTES = 256 * 1024 * 1024
 STUDY = "task-aligned-bridge-qualification-20260924"
-STAGES = ("capture", "fixtures", "shakedown", "watch", "play", "audit")
+STAGES = ("handoff", "fixtures", "shakedown", "watch", "play", "audit")
 STAGE_SECONDS = (180, 900, 3600, 600, 600, 900)
 SOURCE_SHA256 = "8d67915ef1ea5dbb0804ffd8bf9874dedb27c95878bacdd5b5e5ae77682aa46f"
 CHAMPION_SHA256 = "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
@@ -148,15 +148,24 @@ def counters(value: Any, label: str) -> dict[str, int]:
     return value
 
 
-def validate_physical(report: dict, events: list[dict], caps: dict) -> dict[str, int]:
+def validate_physical(
+    report: dict, events: list[dict], caps: dict, *, inherited_failure: bool = False
+) -> dict[str, int]:
     """Reconstruct every reservation and compare its unique terminal receipt."""
     counters(caps, "physical caps")
     actual = counters(report["counters"], "physical report")
-    require(report["caps"] == caps and report["status"] == "PASS", "physical terminal status")
+    expected_status = "INVALID_STOP" if inherited_failure else "PASS"
+    require(
+        report["caps"] == caps and report["status"] == expected_status, "physical terminal status"
+    )
     require(
         report["counter_semantics"] == "attempts_reserved_before_operations"
         and report["retry_authorized"] is False
-        and report["error"] is None,
+        and (
+            isinstance(report["error"], str) and bool(report["error"])
+            if inherited_failure
+            else report["error"] is None
+        ),
         "physical semantics or recovery",
     )
     require(
@@ -388,9 +397,18 @@ def validate_stages(intent: dict, intent_sha: str, records: Records) -> dict[str
 
 def artifact(stage: dict, relative: str, records: Records) -> Any:
     """Return one authenticated producer artifact, never discover a new input."""
-    path = (Path(stage["output"]) / relative).resolve(strict=True)
+    path = Path(stage.get("inherited_aliases", {}).get(relative, Path(stage["output"]) / relative))
+    path = path.resolve(strict=True)
     require(str(path) in stage["artifacts"], "unbound producer artifact: " + relative)
     return records.read(path, stage["artifacts"][str(path)])
+
+
+def bound_metadata_path(stage: dict, original: str) -> Path:
+    """Resolve an inherited JSON/config reference only through its new saved copy."""
+    if "inherited_paths" in stage:
+        require(original in stage["inherited_paths"], "unbound inherited metadata reference")
+        return Path(stage["inherited_paths"][original]).resolve(strict=True)
+    return Path(original).resolve(strict=True)
 
 
 def validate_capture(intent: dict, stage: dict, records: Records) -> dict:
@@ -500,6 +518,297 @@ def validate_capture(intent: dict, stage: dict, records: Records) -> dict:
     )
     require(events[-1]["capture_counters"] == totals, "capture terminal counters")
     return capture
+
+
+def validate_handoff(intent: dict, stage: dict, records: Records) -> tuple[dict, dict, dict]:
+    """Validate new handoff copies, preserving the old failed enclosing attempt."""
+    binding = intent["saved_prefix"]
+    require(binding["schema_version"] == "saved-prefix-recovery/v1", "saved-prefix version")
+    inventory = json.loads(json.dumps(binding["inventory"]))
+    saved_inputs = artifact(stage, "prefix/inputs.json", records)
+    input_copy = str(Path(stage["output"]) / "prefix/inputs.json")
+    require(
+        stage["artifacts"][input_copy] == inventory["inputs"]["sha256"],
+        "indirect bindings require authenticated copied inputs first",
+    )
+    require(
+        inventory["e0"]["sha256_from"] == ["inputs", "e0", "sha256"]
+        and inventory["config"]["sha256_from"] == ["inputs", "config_sha256"]
+        and inventory["config"]["path_from"] == ["inputs", "config_path"],
+        "only fixed E0/config indirections are allowed",
+    )
+    inventory["e0"]["sha256"] = saved_inputs["e0"]["sha256"]
+    inventory["config"]["sha256"] = saved_inputs["config_sha256"]
+    inventory["config"]["path"] = saved_inputs["config_path"]
+    origin = Path(binding["source_output_root"])
+    require(
+        inventory["e0"]["path"] == str(origin / "freeze/e0.json")
+        and saved_inputs["e0"]["path"] == inventory["e0"]["path"]
+        and inventory["config"]["within"] == str(origin / "freeze/config")
+        and Path(inventory["config"]["path"]).is_relative_to(origin / "freeze/config")
+        and Path(inventory["config"]["path"]).suffix in {".yaml", ".yml"}
+        and ".." not in Path(inventory["config"]["path"]).parts,
+        "indirect metadata path escaped fixed old prefix",
+    )
+    require(
+        binding["metadata_caps"]
+        == {"files": 15, "per_file_bytes": 1024**2, "total_bytes": 15 * 1024**2}
+        and binding["retry_authorized"] is False,
+        "fixed handoff metadata cap",
+    )
+    keys = {
+        "failed_intent",
+        "source_closeout",
+        "namespaces",
+        "namespace_intent",
+        "namespace_events",
+        "resolved_intent",
+        "capture",
+        "capture_events",
+        "physical",
+        "physical_events",
+        "failure",
+        "inputs",
+        "e0",
+        "config",
+        "attestation",
+    }
+    journals = {"namespace_events", "capture_events", "physical_events"}
+    require(set(inventory) == keys, "exact saved-prefix dependency inventory")
+    handoff = artifact(stage, "handoff.json", records)
+    require(
+        handoff["schema_version"] == binding["schema_version"]
+        and handoff["status"] == "PASS"
+        and handoff["inherited_status"] == "INVALID_STOP"
+        and handoff["checkpoint_payload_reauthenticated"] is False
+        and handoff["old_capture_completion_created"] is False
+        and handoff["retry_authorized"] is False,
+        "handoff status or inherited completion forgery",
+    )
+    copies = handoff["prefix_metadata"]
+    require(set(copies) == keys, "copied metadata inventory differs")
+    old: dict[str, Any] = {}
+    copied_paths: dict[str, str] = {}
+    byte_total = 0
+    for key in sorted(keys):
+        declared, copy = inventory[key], copies[key]
+        suffix = ".yaml" if key == "config" else ".jsonl" if key in journals else ".json"
+        target = Path(stage["output"]) / "prefix" / (key + suffix)
+        require(
+            copy["path"] == str(target)
+            and copy["source_path"] == declared["path"]
+            and copy["sha256"] == declared["sha256"]
+            and _sha(copy["sha256"]),
+            "prefix copy path/byte identity",
+        )
+        require(
+            type(declared["max_bytes"]) is int
+            and type(copy["size_bytes"]) is int
+            and 0 < copy["size_bytes"] <= declared["max_bytes"] <= 1024**2,
+            "copied metadata byte bound",
+        )
+        old[key] = artifact(stage, "prefix/" + key + suffix, records)
+        require(stage["artifacts"][str(target)] == declared["sha256"], "copy manifest byte binding")
+        require(target.stat().st_size == copy["size_bytes"], "copy byte count")
+        require(declared["path"] not in copied_paths, "duplicate inherited metadata path")
+        copied_paths[declared["path"]] = str(target)
+        byte_total += copy["size_bytes"]
+        for field, expected in declared.get("required_fields", {}).items():
+            require(
+                isinstance(old[key], dict) and old[key].get(field) == expected,
+                "bound inherited field differs: " + key + "." + field,
+            )
+    for key in ("source_closeout", "attestation", "failure"):
+        require(bool(inventory[key].get("required_fields")), "unbound failure/closure attestation")
+    require(byte_total <= 15 * 1024**2, "aggregate inherited metadata cap")
+    expected_metadata = {
+        "metadata_open_attempts": 15,
+        "metadata_read_calls": 15,
+        "metadata_bytes": byte_total,
+        "metadata_copy_writes": 15,
+    }
+    require(stage["report"]["metadata_counters"] == expected_metadata, "new metadata accounting")
+    old_intent = old["failed_intent"]
+    require(
+        old_intent["admitted"] is True
+        and old_intent["study_id"] == STUDY
+        and old_intent["source_revision"] == binding["failed_source_revision"]
+        and inventory["failed_intent"]["sha256"] == binding["failed_intent_sha256"],
+        "failed attempt identity",
+    )
+    aliases = {
+        "capture/capture.json": "capture",
+        "capture/capture-events.jsonl": "capture_events",
+        "resolved-intent.json": "resolved_intent",
+        "inputs.json": "inputs",
+        "freeze/inputs.json": "inputs",
+        "namespaces/namespace-materialization.json": "namespaces",
+        "namespaces/resolved-namespaces-intent.json": "namespace_intent",
+        "namespaces/events.jsonl": "namespace_events",
+    }
+    inherited = {
+        "output": binding["source_output_root"],
+        "artifacts": stage["artifacts"],
+        "inherited_paths": copied_paths,
+        "inherited_aliases": {alias: copies[key]["path"] for alias, key in aliases.items()},
+    }
+    # This is an explicit historical metadata context, not a synthetic PASS stage.
+    capture = validate_capture(old_intent, inherited, records)
+    original_producer, original_inputs = validate_inputs(old_intent, capture, inherited, records)
+    require(
+        old["namespaces"]["counters"] == binding["inherited_metadata_counters"],
+        "historical metadata cost changed",
+    )
+    require(old["failure"]["status"] == "INVALID_STOP", "failed capture relabeled success")
+    require(
+        old["failure"]["error"] == old["physical"]["error"]
+        and old["failure"]["retry_authorized"] is False,
+        "failed physical/outer error identity",
+    )
+    old_cap = next(row for row in old_intent["stages"] if row["id"] == "capture")
+    inherited_counts = validate_physical(
+        old["physical"], old["physical_events"], old_cap["counter_caps"], inherited_failure=True
+    )
+    expected_inherited = dict.fromkeys(COUNTERS, 0)
+    expected_inherited.update(
+        checkpoint_file_opens=16,
+        checkpoint_read_calls=42,
+        checkpoint_loads=1,
+        checkpoint_bytes_reserved=86_308_029,
+        checkpoint_bytes_read=86_308_029,
+    )
+    require(
+        inherited_counts
+        == expected_inherited
+        == binding["inherited_counters"]
+        == handoff["inherited_counters"]
+        == stage["report"]["inherited_counters"],
+        "inherited cost erased, repeated or changed",
+    )
+    require(stage["report"]["inherited_status"] == "INVALID_STOP", "outer failure status erased")
+    require(
+        handoff["inherited_metadata_counters"] == binding["inherited_metadata_counters"]
+        and handoff["inherited_guarded_seconds"] == binding["inherited_guarded_seconds"],
+        "inherited metadata/time summary changed",
+    )
+    current = dict.fromkeys(COUNTERS, 0)
+    current["test_cases"] = 4
+    require(stage["report"]["counters"] == current, "handoff performed undeclared numerical work")
+    require(
+        stage["report"]["costs"]
+        == {
+            "inherited": inherited_counts,
+            "new": current,
+            "combined": {key: inherited_counts[key] + current[key] for key in COUNTERS},
+        },
+        "inherited/new/combined cost separation",
+    )
+    resolved = artifact(stage, "resolved-intent.json", records)
+    inputs = artifact(stage, "inputs.json", records)
+    producer = resolved["producer"]
+    expected_template = json.loads(json.dumps(old_intent["producer"]))
+    expected_producer = json.loads(json.dumps(original_producer))
+    for key in ("evaluator_source", "config"):
+        expected_template[key] = intent["producer"][key]
+        expected_producer[key] = intent["producer"][key]
+    require(expected_template == intent["producer"], "new template changed old frozen science")
+    require(expected_producer == producer, "unapproved handoff resolved producer drift")
+    expected_resolved = json.loads(json.dumps(intent))
+    expected_resolved["producer"] = expected_producer
+    require(resolved == expected_resolved, "handoff changed new authority fields")
+    expected_config = dict(original_producer["config"])
+    expected_config["path"] = intent["producer"]["config"]["path"]
+    require(producer["config"] == expected_config, "only config path may change; bytes stay fixed")
+    executable = producer["evaluator_source"]
+    require(
+        executable["git_commit"] == intent["source_revision"]
+        and executable["closure_sha256"] == digest(executable["source_manifest"])
+        and executable["evaluator_sha256"]
+        == executable["source_manifest"]["src/scripts/tournament_eval.py"],
+        "new executable provenance self-binding",
+    )
+    for name, sha in executable["source_manifest"].items():
+        relative = Path(name)
+        require(not relative.is_absolute() and ".." not in relative.parts, "source manifest path")
+        require(
+            intent["source_sha256"].get(str(Path(intent["repo"]) / relative)) == sha,
+            "executable source missing from authenticated new closure",
+        )
+    expected_inputs = json.loads(json.dumps(original_inputs))
+    expected_inputs["e0"] = {key: copies["e0"][key] for key in ("path", "sha256")}
+    expected_inputs["config_path"] = copies["config"]["path"]
+    expected_inputs["producer_sha256"] = digest(producer)
+    expected_inputs["serving_contract"]["source_closure_sha256"] = executable["closure_sha256"]
+    require(inputs == expected_inputs, "handoff changed unapproved saved input leaf")
+    require(
+        handoff["checkpoint_snapshots"] == capture["checkpoint_snapshots"], "snapshot substitution"
+    )
+    expected_rebindings = {
+        "original_template_producer_sha256": digest(old_intent["producer"]),
+        "new_template_producer_sha256": digest(intent["producer"]),
+        "saved_generated_fields_inherited": ["seed_namespaces", "seed_provenance", "serving_plan"],
+        "saved_checkpoint_pool_identities_inherited": True,
+        "original_producer_sha256": digest(original_producer),
+        "executable_producer_sha256": digest(producer),
+        "original_evaluator_source": original_producer["evaluator_source"],
+        "executable_evaluator_source": executable,
+        "original_config_path": original_inputs["config_path"],
+        "copied_config_path": inputs["config_path"],
+        "original_e0": original_inputs["e0"],
+        "inherited_e0_copy": inputs["e0"],
+        "input_changed_fields": [
+            "e0.path",
+            "config_path",
+            "producer_sha256",
+            "serving_contract.source_closure_sha256",
+        ],
+    }
+    require(handoff["rebindings"] == expected_rebindings, "E0 origin/executable rebindings")
+    fixtures = artifact(stage, "handoff-fixtures.json", records)
+    cases = fixtures["cases"]
+    require(
+        fixtures["schema_version"] == 1
+        and fixtures["status"] == "PASS"
+        and fixtures["case_count"] == stage["report"]["synthetic_case_count"] == 4
+        and [row["name"] for row in cases]
+        == [
+            "tuple-list-builder-write-read-consumer",
+            "changed-contract-leaf-rejected",
+            "missing-or-tampered-prefix-rejected",
+            "inherited-new-counters-separated",
+        ]
+        and all(row["status"] == "PASS" for row in cases)
+        and fixtures["model_or_game_work"] == 0
+        and fixtures["synthetic_file_reads"] == 14
+        and fixtures["synthetic_file_writes"] == 6
+        and fixtures["synthetic_bytes_ceiling"] == 1024**2,
+        "four complete new handoff fixtures",
+    )
+    synthetic = [
+        Path(path)
+        for path in stage["artifacts"]
+        if Path(path).is_relative_to(Path(stage["output"]) / "synthetic-new-run")
+    ]
+    require(
+        len(synthetic) == 5 and sum(path.stat().st_size for path in synthetic) <= 1024**2,
+        "synthetic saved metadata bound",
+    )
+    evidence = {
+        "inherited_status": "INVALID_STOP",
+        "inherited_counters": inherited_counts,
+        "inherited_namespace_counters": old["namespaces"]["counters"],
+        "inherited_guarded_seconds": binding["inherited_guarded_seconds"],
+        "inherited_closeout_sha256": copies["source_closeout"]["sha256"],
+        "inherited_attestation_sha256": copies["attestation"]["sha256"],
+        "new_handoff_counters": current,
+        "new_handoff_metadata_counters": expected_metadata,
+        "old_e0_sha256": copies["e0"]["sha256"],
+        "rebindings": expected_rebindings,
+        "old_capture_completion_created": False,
+        "checkpoint_payload_reads": 0,
+        "handoff_fixture_cases": [row["name"] for row in cases],
+    }
+    return producer, inputs, evidence
 
 
 def validate_fixtures(intent: dict, stage: dict, records: Records) -> dict:
@@ -674,7 +983,7 @@ def validate_inputs(
         d["world_digest"] == digest(w) and d["runtime_digest"] == digest(d["runtime"]),
         "profile nested digests",
     )
-    e0_path = Path(inputs["e0"]["path"]).resolve(strict=True)
+    e0_path = bound_metadata_path(stage, inputs["e0"]["path"])
     require(str(e0_path) in stage["artifacts"], "E0 omitted from capture artifacts")
     e0 = records.read(e0_path, inputs["e0"]["sha256"])
     require(
@@ -699,7 +1008,7 @@ def validate_inputs(
         inputs["config_sha256"] == p["config"]["sha256"] == e0["config"]["sha256"],
         "deployment YAML binding",
     )
-    config_path = Path(inputs["config_path"]).resolve(strict=True)
+    config_path = bound_metadata_path(stage, inputs["config_path"])
     require(str(config_path) in stage["artifacts"], "frozen config omitted from artifacts")
     records.read(config_path, inputs["config_sha256"])
     ns = p["seed_namespaces"]["shakedown"]
@@ -716,16 +1025,17 @@ def validate_inputs(
         checkpoint_bytes_reserved=51_788_102,
         checkpoint_bytes_read=51_788_102,
     )
-    require(
-        stage["report"]["byte_capture_counters"] == capture["physical_counters"]
-        and stage["report"]["input_freeze_counters"] == freeze,
-        "capture/freeze subphase accounting",
-    )
-    require(
-        stage["report"]["counters"]
-        == {key: freeze[key] + capture["physical_counters"][key] for key in COUNTERS},
-        "capture/freeze aggregate accounting",
-    )
+    if "inherited_paths" not in stage:
+        require(
+            stage["report"]["byte_capture_counters"] == capture["physical_counters"]
+            and stage["report"]["input_freeze_counters"] == freeze,
+            "capture/freeze subphase accounting",
+        )
+        require(
+            stage["report"]["counters"]
+            == {key: freeze[key] + capture["physical_counters"][key] for key in COUNTERS},
+            "capture/freeze aggregate accounting",
+        )
     validate_namespaces(intent, resolved, stage, records)
     original = json.loads(json.dumps(intent["producer"]))
     for key in ("seed_namespaces", "seed_provenance", "serving_plan"):
@@ -796,8 +1106,7 @@ def validate_namespaces(intent: dict, resolved: dict, stage: dict, records: Reco
     require(
         receipt
         == middle["namespace_materialization_receipt"]
-        == resolved["namespace_materialization_receipt"]
-        == stage["report"]["namespace_materialization"],
+        == resolved["namespace_materialization_receipt"],
         "namespace receipt linkage",
     )
     require(
@@ -814,7 +1123,7 @@ def validate_namespaces(intent: dict, resolved: dict, stage: dict, records: Reco
         "optimizer_updates": 0,
     }
     require(
-        receipt["counters"] == expected_counts == stage["report"]["metadata_counters"],
+        receipt["counters"] == expected_counts,
         "bounded namespace metadata accounting",
     )
     require(receipt["metadata_bytes_ceiling"] == 11 * 1024**2, "namespace byte cap")
@@ -1298,9 +1607,8 @@ def audit_qualification(
     sources = source_authentication(intent)
     records = Records(root)
     stages = validate_stages(intent, intent_sha, records)
-    pulse(heartbeat, "captured-inputs")
-    capture = validate_capture(intent, stages["capture"], records)
-    producer, inputs = validate_inputs(intent, capture, stages["capture"], records)
+    pulse(heartbeat, "saved-prefix-handoff")
+    producer, inputs, handoff_evidence = validate_handoff(intent, stages["handoff"], records)
     pulse(heartbeat, "fixtures-and-fourteen-cells")
     fixture_summary = validate_fixtures(intent, stages["fixtures"], records)
     cell_ids = validate_rollouts(producer, stages["shakedown"], records)
@@ -1312,6 +1620,7 @@ def audit_qualification(
     }
     require(
         totals["episodes"] == 14
+        and totals["test_cases"] == 79
         and totals["frame_attempts"] <= 70000
         and totals["optimizer_updates"] == 0,
         "aggregate qualification physical scope",
@@ -1328,8 +1637,11 @@ def audit_qualification(
         "audited_prior_stages": list(STAGES[:-1]),
         "cell_ids": cell_ids,
         "fixtures": fixture_summary,
+        "saved_prefix_handoff": handoff_evidence,
         "source_authentication": sources,
         "prior_physical_counters": totals,
+        "new_attempt_physical_counters": totals,
+        "inherited_failed_prefix_counters": handoff_evidence["inherited_counters"],
         "audit_json_reads": len(records.cache) + len(intent_records.cache),
         "audit_json_bytes": records.bytes_read + intent_records.bytes_read,
         "checkpoint_payload_reads": 0,
