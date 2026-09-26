@@ -50,7 +50,7 @@ subtest provenance. The corrected validator reports
 `subtest_provenance: "schema1-structural-inference"` for this evidence, and any
 closeout must carry that label.
 
-## 3. Source correction (commit `4a4a21f`, branch `task-aligned-subtest-report-boundary`)
+## 3. Source correction (branch `task-aligned-subtest-report-boundary`: `4a4a21f` plus review fixes `ae9c7b6`)
 
 Isolated checkout: `/Users/josenunez/.codex/worktrees/task-aligned-subtest-report-boundary/snake-dqn`,
 based on the frozen `344a7974544669194889caca93f8ef8c4590a664`. The frozen
@@ -58,7 +58,10 @@ checkout is unchanged.
 
 - **Producer** `qualify.run_synthetic`: writes `schema_version: 2`. Every row adds
   `report_type` (`type(report).__name__`) and `subtest`, which is either
-  `{msg, kwargs: {k: repr(v)}}` or `null`.
+  `{msg, kwargs: {k: repr(v)}}` or `null`, with `msg` stored as `str` or `null`.
+  It also runs pytest with `xfail_strict=true`, and sets `status` from the rows
+  as well as the exit code, because a skipped subtest leaves pytest's exit code
+  at 0.
 - **Consumer** `audit.fixture_case_rows` plus `validate_fixtures`:
   - Each node's rows must be contiguous, in the form
     `setup, N × subtest call, one outer call, teardown`.
@@ -69,7 +72,9 @@ checkout is unchanged.
   - The summary adds `subtest_reports` and `subtest_provenance`.
   - **Schema 2**: outer rows must be `TestReport` with `subtest: null`. Subtest
     rows must be `SubtestReport` with contexts equal, in order, to
-    `intent.qualification.expected_subtests[node]`.
+    `intent.qualification.expected_subtests[node]`. A missing inventory is a
+    `require` failure. No admitted intent declares one yet, so schema 2 is
+    producer-side only until a future admission does.
   - **Schema 1**: subtest rows must be integer `0`, and the outer call must be a
     float. Counts come only from `LEGACY_SUBTEST_COUNTS`, which applies only when
     the authenticated intent pins `tests/test_strict_seed_provenance.py` to
@@ -78,7 +83,7 @@ checkout is unchanged.
   module has no subTest), the stage physical-count binding, and every other
   audit check.
 
-## 4. Focused synthetic coverage (`tests/test_fixture_subtest_reports.py`, 37 cases)
+## 4. Focused synthetic coverage (`tests/test_fixture_subtest_reports.py`, 39 cases)
 
 No saved evidence, checkpoint, model, game, or frozen qualification module is
 read or run.
@@ -99,13 +104,34 @@ read or run.
   `SubtestReport` in an outer position; an outer row with context; a repeated,
   missing or unknown-type context; an undeclared schema-2 inventory; an unknown
   schema version.
+- Producer end to end: a skipped subtest is saved as `status FAIL` despite
+  exit code 0; an unexpected xfail pass is rejected (`xfail_strict`).
 - Documented producer behavior: on a failing subtest, pytest flips the outer
   outcome only later (`pytest_report_teststatus`), so the logged outer call row
   still reads `passed`. Rejection relies on the `failed` SubtestReport row, the
   exit code and the status, and the audit checks all three.
 
 Runtime check executed: `pytest tests/test_fixture_subtest_reports.py` →
-37 passed, 3 of 3 repeats.
+39 passed, stable across repeats.
+
+### Independent review record
+
+- **Lane A** (read-only, frozen source against the saved v4 records): found no
+  content failure after `validate_fixtures`, and five blockers to rerunning under
+  v4 (§5). Its read-set estimate is used in §6.
+- **Lane B** (adversarial review of `4a4a21f`, synthetic probes only) found no
+  blocker. The schema-1 int-zero fingerprint held under probe, and the source pin
+  was judged not to overclaim. Fixes applied in `ae9c7b6`:
+  - xfail/xpass accepted as a pass → `xfail_strict=true`.
+  - Saved `status` PASS on a skipped subtest → status derived from rows.
+  - Schema-2 missing inventory raised `KeyError` → `require`.
+  - Non-string `msg` → coerced to `str`.
+
+  Not changed: `repr` kwargs are unambiguous for the pinned values and fail
+  closed for address-bearing reprs. Subtests from the `subtests` fixture have
+  float durations and are rejected under schema 1, which is fail-closed and
+  irrelevant to the pinned `self.subTest` nodes.
+- The review fixes in `ae9c7b6` have not had a second independent review.
 
 ## 5. Why the corrected validator cannot simply be rerun as the v4 audit
 
@@ -133,7 +159,7 @@ on the saved records, but:
 - New attempt ID (for example `audit-only-v5`) and a **new output root** outside
   `admission-v4/`. It writes nothing under `admission-v4/`.
 - New intent binding:
-  - the corrected audit source closure (commit `4a4a21f` plus the wrapper);
+  - the corrected audit source closure (`ae9c7b6` plus the wrapper);
   - the v4 intent, read-only, by sha `8bda18fb…`;
   - `run/started.json`, the four completed stage receipts, and their artifact
     manifests;
