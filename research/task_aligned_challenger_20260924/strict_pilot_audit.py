@@ -43,6 +43,12 @@ MAX_FINAL_WORLDS = 120
 REL_TOL = 1e-9
 WORLD_NAMESPACE = "evaluation-world/v1"
 RECORD_NAME = re.compile(r"^(candidate|incumbent)-(frozen|scripted|mixed)-(0|[1-9][0-9]*)\.json$")
+# Compared pair and evaluation identity, pinned from the sealed admission-v4 intent
+# (sha256 8bda18fb...) whose resolved producer the numeric stages consume.
+ORIGINAL_6102 = "8d67915ef1ea5dbb0804ffd8bf9874dedb27c95878bacdd5b5e5ae77682aa46f"
+APEX_INCUMBENT = "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+PROFILE_DIGEST = "d396d3ed93e3a264d050674887eb47e59de67d3c6696c2c41fa5f8b145ea0e8b"
+SOURCE_CLOSURE = "d2aabb4e907c0c17eb78ff9ae35f18bb4c4871510d7a9e15381aff198ce97e3b"
 OUTCOME_DEV_STOP = "DEVELOPMENT_STOP_NONPOSITIVE_REFERENCE"
 OUTCOME_PILOT_STOP = "PILOT_STOP_INFEASIBLE_AT_FIXED_MDE"
 OUTCOME_PILOT_PASS = "PILOT_PASS_FINAL_NOT_AUTHORIZED"
@@ -219,6 +225,10 @@ def load_records(producer: Path, roles: tuple[str, ...]) -> dict[tuple[str, str,
         check(identity.get("roster_id") == digest({"slots": slots}), f"{path.name}: roster_id")
         for field in ("mass_integral", "survival_fraction"):
             check(_real(record.get(field)), f"{path.name}: {field} must be a finite real")
+        check(
+            record.get("evaluation_profile_digest") == PROFILE_DIGEST,
+            f"{path.name}: evaluation_profile_digest is not the pinned profile",
+        )
         scored = (record.get("denominators") or {}).get("scored_frames")
         check(scored == HORIZON, f"{path.name}: scored_frames must be {HORIZON}")
         records[(role, mix, seed)] = record
@@ -264,6 +274,11 @@ def stage_evidence(root: Path, stage: str, *, expect_pass: bool) -> dict:
             _real(value) and 0 <= value <= spec["frames"],
             f"{stage}: {key} {value} exceeds {spec['frames']}",
         )
+        # rollout always steps the full horizon, so a completed stage is exact.
+        check(
+            not expect_pass or value == spec["frames"],
+            f"{stage}: {key} {value} != {spec['frames']} for a completed stage",
+        )
     caps = physical.get("caps")
     if isinstance(caps, dict):
         for key, value in counters.items():
@@ -281,12 +296,13 @@ def stage_evidence(root: Path, stage: str, *, expect_pass: bool) -> dict:
             check(report["counters"] == counters, f"{stage}: report counters != physical")
         artifacts = report.get("artifacts")
         check(isinstance(artifacts, list), f"{stage}: report artifacts must be a list")
-        verified = 0
+        listed: dict[str, str] = {}
         for item in artifacts:
             relative = str(item.get("path", ""))
             # Only producer files and the ledger report are in this audit's read scope.
             if not (relative.startswith("producer/") or relative == "physical-report.json"):
                 continue
+            check(relative not in listed, f"{stage}: report lists {relative} twice")
             target = (stage_dir / relative).resolve()
             check(
                 target.is_relative_to(stage_dir.resolve()) and target.is_file(),
@@ -294,9 +310,21 @@ def stage_evidence(root: Path, stage: str, *, expect_pass: bool) -> dict:
             )
             _, sha = load(target)
             check(sha == item.get("sha256"), f"{stage}: artifact {relative} hash differs")
-            verified += 1
+            listed[relative] = sha
+        # The report must bind every file this audit recomputes from, not a subset.
+        present = {"physical-report.json"} | {
+            path.relative_to(stage_dir).as_posix()
+            for path in (stage_dir / "producer").rglob("*")
+            if path.is_file() or path.is_symlink()
+        }
+        check(
+            set(listed) == present,
+            f"{stage}: report artifacts do not cover exactly the producer evidence: "
+            f"unlisted {sorted(present - set(listed))}, missing {sorted(set(listed) - present)}",
+        )
+        summary["artifact_sha256"] = listed
         summary["report_status"] = report["status"]
-        summary["artifacts_verified"] = verified
+        summary["artifacts_verified"] = len(listed)
     else:
         check(
             not report_path.exists() or load(report_path)[0].get("status") != "PASS",
@@ -335,6 +363,13 @@ def audit_development(root: Path) -> dict:
     cal, cal_sha = load(calibration_path)
     check(cal.get("schema_version") == "strict-calibration/v1", "calibration schema_version")
     check(cal.get("seed_namespace") == "development", "calibration seed_namespace")
+    reference = cal.get("reference_checkpoint_sha256")
+    check(
+        reference == APEX_INCUMBENT and reference != ORIGINAL_6102,
+        f"calibration reference_checkpoint_sha256 {reference!r} is not the Apex incumbent",
+    )
+    check(cal.get("profile_digest") == PROFILE_DIGEST, "calibration profile_digest")
+    check(cal.get("source_closure_sha256") == SOURCE_CLOSURE, "calibration source closure")
     listed = cal.get("seeds")
     check(isinstance(listed, list) and len(listed) == WORLDS_PER_MIX, "calibration seeds count")
     check(sorted(listed) == seeds, "calibration seeds differ from the record seeds")
@@ -372,14 +407,22 @@ def audit_development(root: Path) -> dict:
         check(band.get("bound_source_sha256") == source, f"band source for {m}")
         check(close(band.get("lower"), survival[m] + SURVIVAL_LOWER_OFFSET), f"band lower {m}")
         check(close(band.get("upper"), survival[m] + SURVIVAL_UPPER_OFFSET), f"band upper {m}")
+    stage = stage_evidence(root, "development", expect_pass=True)
+    check(
+        stage["artifact_sha256"].get("producer/calibration.json") == cal_sha,
+        "development report does not bind the audited calibration",
+    )
     return {
         **base,
         "outcome": "CALIBRATED",
         "calibration_sha256": cal_sha,
+        "reference_checkpoint_sha256": reference,
+        "profile_digest": cal["profile_digest"],
+        "source_closure_sha256": cal["source_closure_sha256"],
         "mde_by_mix": mde,
         "absolute_delta_ni": ni,
         "survival_means": survival,
-        "stage": stage_evidence(root, "development", expect_pass=True),
+        "stage": stage,
     }
 
 
@@ -397,6 +440,16 @@ def audit_pilot(root: Path, development: dict) -> dict:
     check(pilot.get("sizing_method") == SIZING_METHOD, "pilot sizing_method")
     check(pilot.get("declared_per_mix_power") == POWER, "pilot declared power")
     check(pilot.get("family_alpha") == FAMILY_ALPHA, "pilot family alpha")
+    check(
+        pilot.get("candidate_sha256") == ORIGINAL_6102,
+        f"pilot candidate_sha256 {pilot.get('candidate_sha256')!r} is not ORIGINAL 6102",
+    )
+    check(
+        pilot.get("incumbent_sha256") == development["reference_checkpoint_sha256"],
+        "pilot incumbent differs from the development calibration reference",
+    )
+    for key in ("profile_digest", "source_closure_sha256"):
+        check(pilot.get(key) == development[key], f"pilot {key} differs from calibration")
     mde = pilot.get("mde_by_mix")
     check(isinstance(mde, dict) and set(mde) == set(MIXES), "pilot mde_by_mix mixes")
     for m in MIXES:
@@ -429,7 +482,7 @@ def audit_pilot(root: Path, development: dict) -> dict:
         }
     final_n = max(FLOOR, max(row["recommended_n"] for row in per_mix.values()))
     status = "PASS" if final_n <= MAX_FINAL_WORLDS else "STOP"
-    sizing_file, _ = load(producer / "sizing.json")
+    sizing_file, sizing_sha = load(producer / "sizing.json")
     check(sizing_file.get("status") == status, f"sizing status {sizing_file.get('status')!r}")
     check(sizing_file.get("final_n") == final_n, f"sizing final_n {sizing_file.get('final_n')}")
     check((sizing_file.get("artifact") or {}).get("sha256") == pilot_sha, "sizing pilot hash")
@@ -445,15 +498,22 @@ def audit_pilot(root: Path, development: dict) -> dict:
         check(close(row.get("paired_delta_std"), per_mix[m]["paired_delta_std"]), f"sd {m}")
         check(close(row.get("mde"), per_mix[m]["mde"]), f"sizing mde for {m}")
     outcome = OUTCOME_PILOT_PASS if status == "PASS" else OUTCOME_PILOT_STOP
+    stage = stage_evidence(root, "pilot", expect_pass=True)
+    bound = stage["artifact_sha256"]
+    check(bound.get("producer/pilot.json") == pilot_sha, "pilot report does not bind pilot.json")
+    check(bound.get("producer/sizing.json") == sizing_sha, "pilot report does not bind sizing")
     return {
         "records": len(records),
         "seeds": seeds,
         "pilot_sha256": pilot_sha,
+        "sizing_sha256": sizing_sha,
+        "candidate_sha256": pilot["candidate_sha256"],
+        "incumbent_sha256": pilot["incumbent_sha256"],
         "per_mix": per_mix,
         "final_n": final_n,
         "status": status,
         "outcome": outcome,
-        "stage": stage_evidence(root, "pilot", expect_pass=True),
+        "stage": stage,
     }
 
 

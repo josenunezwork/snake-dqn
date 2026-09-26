@@ -55,10 +55,22 @@ def world(tmp_path):
         path.write_text(f"# fake {relative}\n")
     (repo / "src").mkdir()
     (repo / "src" / "module.py").write_text("VALUE = 1\n")
+    (repo / "configs").mkdir()
+    (repo / "configs" / "default.yaml").write_text("seed: 1\n")
     v4 = tmp_path / "admission-v4"
     supervisor = tmp_path / "supervise.py"
     supervisor.write_bytes(FAKE_SUPERVISOR)
-    v4_sha = _write(v4 / "intent.json", {"source_sha256": {str(supervisor): _sha(FAKE_SUPERVISOR)}})
+    manifest = {
+        name: _sha((repo / name).read_bytes())
+        for name in ("src/module.py", "configs/default.yaml", *sp.QUALIFIED_RESEARCH)
+    }
+    v4_sha = _write(
+        v4 / "intent.json",
+        {
+            "source_sha256": {str(supervisor): _sha(FAKE_SUPERVISOR)},
+            "producer": {"evaluator_source": {"source_manifest": manifest}},
+        },
+    )
     seal_sha = _write(v4 / "final-seal.json", {"sealed": True})
     report_sha = _write(
         v4 / sp.V4_SHAKEDOWN_REPORT_RELATIVE,
@@ -84,6 +96,7 @@ def world(tmp_path):
         "report_sha": report_sha,
         "supervisor_sha": _sha(FAKE_SUPERVISOR),
         "prereg_sha": _sha(prereg.read_bytes()),
+        "manifest": manifest,
     }
 
 
@@ -285,7 +298,10 @@ def test_caps_follow_the_declared_derivation():
     for name in sp.FORCED_ZERO_COUNTERS:
         assert dev[name] == pilot[name] == 0
     assert (dev["checkpoint_loads"], pilot["checkpoint_loads"]) == (522, 1044)
-    assert dev["hero_transition_attempts"] == -(-19131 * 48 * 3 // 24)
+    # Survival-dependent: bounded by the frame horizon, not the 12-episode sample.
+    assert (dev["hero_transition_attempts"], pilot["hero_transition_attempts"]) == (240000, 480000)
+    assert caps["counter_derivation"]["horizon_bounded"] == ["hero_transition_attempts"]
+    assert dev["model_forwards"] == -(-197175 * 48 * 3 // 24)
     assert (caps["development_seconds"], caps["pilot_seconds"]) == (2400, 4800)
     assert sp.total_remaining_seconds(caps, sp.STAGES) == 2400 + 4800 + 900 + 120
 
@@ -335,6 +351,81 @@ def test_source_tamper_is_refused_before_any_record(world, fakes):
         sp.run(path, sha, pins=world["pins"], now=lambda: T0)
     assert not (world["pins"].output_root / "output").exists()
     assert fakes[0]["stages"] == []
+
+
+def test_qualified_closure_binds_the_v4_manifest(world):
+    repo, manifest = world["repo"], world["manifest"]
+    assert sp.verify_qualified_closure(repo, manifest)["qualified_files"] == len(manifest)
+    with pytest.raises(ValueError, match="differs from the qualified closure: src/module.py"):
+        sp.verify_qualified_closure(repo, {**manifest, "src/module.py": "0" * 64})
+    with pytest.raises(ValueError, match="lacks producer files"):
+        sp.verify_qualified_closure(
+            repo, {k: v for k, v in manifest.items() if not k.endswith("physical.py")}
+        )
+    (repo / "src" / "unqualified.py").write_text("X = 1\n")
+    with pytest.raises(ValueError, match="unqualified python source in a bound tree"):
+        sp.verify_qualified_closure(repo, manifest)
+
+
+def test_config_drift_from_the_qualified_closure_is_refused_before_any_record(world, fakes):
+    path, sha = _admit(world)
+    (world["repo"] / "configs" / "default.yaml").write_text("seed: 2\n")
+    with pytest.raises(ValueError, match="qualified closure: configs/default.yaml"):
+        sp.run(path, sha, pins=world["pins"], now=lambda: T0)
+    assert not (world["pins"].output_root / "output").exists()
+    assert fakes[0]["stages"] == []
+
+
+class _Supervisor:
+    """Stand-in for the verified supervisor module with injectable refusals."""
+
+    def __init__(self, fail: str | None = None):
+        self.fail, self.calls = fail, []
+
+    def capacity_environment(self, threads):
+        return {"OMP_NUM_THREADS": str(threads), "TORCH_NUM_INTEROP_THREADS": "1"}
+
+    def capacity_preflight(self, reserve_gib):
+        self.calls.append("preflight")
+        if self.fail == "preflight":
+            raise RuntimeError("available RAM below the reserve")
+        return {"available_gib": 64.0}
+
+    def acquire_all_slots(self, timeout_seconds=180.0):
+        self.calls.append("acquire")
+        if self.fail == "acquire":
+            raise TimeoutError("shared slots busy")
+        return ["slot"]
+
+    def close_slots(self, handles):
+        self.calls.append("close")
+
+
+@pytest.mark.parametrize("fail, error", [("preflight", RuntimeError), ("acquire", TimeoutError)])
+def test_capacity_refusal_does_not_spend_the_attempt(world, fakes, monkeypatch, fail, error):
+    supervisor = _Supervisor(fail)
+    monkeypatch.setattr(sp, "load_verified_supervisor", lambda intent: supervisor)
+    path, sha = _admit(world)
+    with pytest.raises(error):
+        sp.run(path, sha, pins=world["pins"], now=lambda: T0)
+    assert not (world["pins"].output_root / "output").exists()
+    assert fakes[0]["stages"] == [] and "close" not in supervisor.calls
+    # The condition clears: the one attempt is still available and runs normally.
+    supervisor.fail = None
+    closeout = sp.run(path, sha, pins=world["pins"], now=lambda: T0)
+    assert closeout["status"] == "PILOT_PASS_FINAL_NOT_AUTHORIZED"
+    assert supervisor.calls.count("acquire") == 1 + (fail == "acquire")
+    assert supervisor.calls[-1] == "close"
+
+
+def test_existing_output_is_refused_before_touching_capacity(world, fakes, monkeypatch):
+    supervisor = _Supervisor()
+    monkeypatch.setattr(sp, "load_verified_supervisor", lambda intent: supervisor)
+    path, sha = _admit(world)
+    (world["pins"].output_root / "output").mkdir()
+    with pytest.raises(FileExistsError):
+        sp.run(path, sha, pins=world["pins"], now=lambda: T0)
+    assert supervisor.calls == []
 
 
 def test_deadline_that_cannot_fit_every_cap_is_refused(world, fakes):
@@ -497,7 +588,34 @@ def child_world(world, monkeypatch):
     producers = types.SimpleNamespace(
         build_final_request=None, run_serving=None, assemble_serving_bundle=None
     )
-    monkeypatch.setattr(sp, "_load_carried", lambda intent: ({}, {}, set()))
+    # No test file can hash to ORIGINAL 6102, so the real stream hash is aliased for
+    # exactly the fixture's untampered candidate bytes; any other bytes hash truly.
+    real_stream_sha256 = sp.stream_sha256
+    candidate_bytes = b"fake candidate checkpoint"
+    incumbent_bytes = b"fake incumbent checkpoint"
+    capture = world["pins"].output_root.parent / "capture"
+    capture.mkdir(parents=True)
+    snapshots = {
+        "candidate": (sp.ORIGINAL_6102, capture / f"{sp.ORIGINAL_6102}.pth"),
+        "incumbent": (_sha(incumbent_bytes), capture / f"{_sha(incumbent_bytes)}.pth"),
+    }
+    snapshots["candidate"][1].write_bytes(candidate_bytes)
+    snapshots["incumbent"][1].write_bytes(incumbent_bytes)
+
+    def stream_sha256(file):
+        digest, size = real_stream_sha256(file)
+        return (sp.ORIGINAL_6102 if digest == _sha(candidate_bytes) else digest), size
+
+    monkeypatch.setattr(sp, "stream_sha256", stream_sha256)
+    resolved = {
+        "producer": {
+            "candidate": {"sha256": snapshots["candidate"][0]},
+            "incumbent": {"sha256": snapshots["incumbent"][0]},
+            "evaluator_source": {"source_manifest": world["manifest"]},
+        }
+    }
+    carried = {"specs": {sha: ["checkpoint", str(file)] for sha, file in snapshots.values()}}
+    monkeypatch.setattr(sp, "_load_carried", lambda intent: (resolved, carried, set()))
     monkeypatch.setattr(sp, "_configure_torch", lambda caps: None)
     monkeypatch.setattr(sp, "_producer_module", lambda: producers)
     monkeypatch.setattr(sp, "verify_sources", lambda *args, **kwargs: {})
@@ -508,6 +626,9 @@ def child_world(world, monkeypatch):
         "nonce": nonce,
         "stage_dir": stage_dir,
         "producers": producers,
+        "snapshots": snapshots,
+        "resolved": resolved,
+        "resolved_specs": carried["specs"],
     }
 
 
@@ -539,6 +660,63 @@ def test_stage_child_writes_a_report_the_parent_classifies_as_pass(world, child_
     assert {"producer/calibration.json", "physical-report.json", "physical-events.jsonl"} <= paths
     intent = json.loads(child_world["path"].read_text())
     assert sp.classify_stage("development", _supervision(0), stage_dir, intent) == "PASS"
+    checked = report["evidence"]["checkpoints_verified_before_and_after"]
+    assert checked["candidate_sha256"] == sp.ORIGINAL_6102
+    assert set(checked["snapshot_bytes_by_sha256"]) == set(child_world["resolved_specs"])
+
+
+def _must_not_run(resolved, inputs, out, ledger):
+    raise AssertionError("the producer must not run")
+
+
+def _child_fails(world, child_world, fragment: str) -> dict:
+    code = sp.stage_child(
+        "development",
+        child_world["path"],
+        child_world["sha"],
+        child_world["nonce"],
+        pins=world["pins"],
+    )
+    stage_dir = child_world["stage_dir"]
+    failure = json.loads((stage_dir / "failure.json").read_text())
+    assert code == 1 and fragment in failure["error"], failure["error"]
+    assert not (stage_dir / "report.json").exists()
+    intent = json.loads(child_world["path"].read_text())
+    assert sp.classify_stage("development", _supervision(1), stage_dir, intent) == "INVALID_STOP"
+    return failure
+
+
+def test_stage_child_refuses_a_tampered_snapshot_before_any_load(world, child_world):
+    child_world["producers"].run_development = _must_not_run
+    child_world["snapshots"]["candidate"][1].write_bytes(b"some other model")
+    _child_fails(world, child_world, "snapshot bytes differ from their sha256")
+    # Refused before the ledger exists: nothing was charged or instrumented.
+    assert not (child_world["stage_dir"] / "physical-report.json").exists()
+
+
+def test_stage_child_refuses_a_candidate_that_is_not_6102(world, child_world):
+    child_world["producers"].run_development = _must_not_run
+    child_world["resolved"]["producer"]["candidate"]["sha256"] = "f" * 64
+    _child_fails(world, child_world, "resolved candidate is not ORIGINAL 6102")
+    assert not (child_world["stage_dir"] / "physical-report.json").exists()
+
+
+def test_stage_child_detects_a_snapshot_changed_during_the_stage(world, child_world):
+    run_development = _fake_development(child_world["producers"])
+
+    def swap_then_run(resolved, inputs, out, ledger):
+        child_world["snapshots"]["incumbent"][1].write_bytes(b"swapped mid-stage")
+        return run_development(resolved, inputs, out, ledger)
+
+    child_world["producers"].run_development = swap_then_run
+    _child_fails(world, child_world, "snapshot bytes differ from their sha256")
+
+
+def test_stage_child_refuses_drift_from_the_qualified_closure(world, child_world):
+    child_world["producers"].run_development = _must_not_run
+    manifest = child_world["resolved"]["producer"]["evaluator_source"]["source_manifest"]
+    manifest["configs/default.yaml"] = "0" * 64
+    _child_fails(world, child_world, "differs from the qualified closure: configs/default.yaml")
 
 
 def test_stage_child_blocks_final_and_serving_producers(world, child_world):

@@ -24,6 +24,7 @@ PILOT_SEEDS = list(range(2000, 2016))
 DEV_BASE = {"frozen": 3.5, "scripted": 2.0, "mixed": 2.75}
 PATTERN = [(-1.0) ** i * (1.0 + 0.1 * i) for i in range(16)]
 SCRIPT = Path(spa.__file__)
+INCUMBENT = spa.APEX_INCUMBENT
 
 
 def _write(path: Path, value) -> dict:
@@ -48,7 +49,7 @@ def _record(mix: str, seed: int, mass: float, survival: float) -> dict:
     return {
         "deaths": 1,
         "denominators": {"alive_frames": 441, "decision_frames": 442, "scored_frames": 5000},
-        "evaluation_profile_digest": "d" * 64,
+        "evaluation_profile_digest": spa.PROFILE_DIGEST,
         "kills": 0,
         "mass_integral": mass,
         "max_mass": 75.0,
@@ -112,7 +113,7 @@ def build(tmp_path: Path, *, offsets=None, scale=None, dev_counters=None, pilot=
             record = _record(mix, seed, _dev_mass(mix, i, offsets), 0.1 + 0.001 * i)
             _write(dev / "producer" / "records" / f"incumbent-{mix}-{seed}.json", record)
             rows.append(
-                {"mix": mix, "world_seed": seed, "checkpoint_sha256": "a" * 64, "record": record}
+                {"mix": mix, "world_seed": seed, "checkpoint_sha256": INCUMBENT, "record": record}
             )
     means = {
         m: sum(r["record"]["mass_integral"] for r in rows if r["mix"] == m) / 16 for m in MIXES
@@ -146,7 +147,9 @@ def build(tmp_path: Path, *, offsets=None, scale=None, dev_counters=None, pilot=
     calibration = {
         "schema_version": "strict-calibration/v1",
         "reference_source_sha256": source,
-        "reference_checkpoint_sha256": "a" * 64,
+        "reference_checkpoint_sha256": INCUMBENT,
+        "profile_digest": spa.PROFILE_DIGEST,
+        "source_closure_sha256": spa.SOURCE_CLOSURE,
         "seed_namespace": "development",
         "seeds": DEV_SEEDS,
         "absolute_delta_ni_fraction": 0.05,
@@ -183,8 +186,10 @@ def _build_pilot(root: Path, mde: dict, scale: dict, pilot_counters=None) -> Non
             )
     value = {
         "schema_version": "strict-paired-pilot/v1",
-        "candidate_sha256": "c" * 64,
-        "incumbent_sha256": "a" * 64,
+        "candidate_sha256": spa.ORIGINAL_6102,
+        "incumbent_sha256": INCUMBENT,
+        "profile_digest": spa.PROFILE_DIGEST,
+        "source_closure_sha256": spa.SOURCE_CLOSURE,
         "sizing_method": eval_stats.PAIRED_DELTA_PILOT_METHOD,
         "declared_per_mix_power": eval_stats.PAIRED_DELTA_PILOT_POWER,
         "family_alpha": eval_stats.PAIRED_DELTA_PILOT_FAMILY_ALPHA,
@@ -327,6 +332,116 @@ def test_pilot_after_development_stop_fails(tmp_path):
 
 
 # --- tamper detection ---
+
+
+def _rebind(stage_dir: Path, keep=lambda relative: True) -> None:
+    """Recompute a stage report's artifact rows after a deliberate, consistent tamper."""
+    report = json.loads((stage_dir / "report.json").read_text())
+    report["artifacts"] = [
+        {"path": rel, "sha256": hashlib.sha256((stage_dir / rel).read_bytes()).hexdigest()}
+        for rel in sorted(
+            path.relative_to(stage_dir).as_posix() for path in stage_dir.rglob("*.json")
+        )
+        if (rel.startswith("producer/") or rel == "physical-report.json") and keep(rel)
+    ]
+    (stage_dir / "report.json").write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
+
+
+# --- compared pair identity ---
+
+
+@pytest.mark.parametrize(
+    "relative, change, fragment",
+    [
+        (
+            "pilot/producer/pilot.json",
+            lambda v: v.update(candidate_sha256="c" * 64),
+            "is not ORIGINAL 6102",
+        ),
+        (
+            "pilot/producer/pilot.json",
+            lambda v: v.update(incumbent_sha256="e" * 64),
+            "pilot incumbent differs from the development calibration reference",
+        ),
+        (
+            "pilot/producer/pilot.json",
+            lambda v: v.update(profile_digest="f" * 64),
+            "pilot profile_digest differs from calibration",
+        ),
+        (
+            "pilot/producer/pilot.json",
+            lambda v: v.update(source_closure_sha256="f" * 64),
+            "pilot source_closure_sha256 differs from calibration",
+        ),
+        (
+            "development/producer/calibration.json",
+            lambda v: v.update(profile_digest="f" * 64),
+            "calibration profile_digest",
+        ),
+        (
+            "development/producer/calibration.json",
+            lambda v: v.update(source_closure_sha256="f" * 64),
+            "calibration source closure",
+        ),
+        (
+            "pilot/producer/records/incumbent-frozen-2004.json",
+            lambda v: v.update(evaluation_profile_digest="f" * 64),
+            "evaluation_profile_digest is not the pinned profile",
+        ),
+    ],
+)
+def test_detects_wrong_compared_pair_or_profile(tmp_path, relative, change, fragment):
+    root = build(tmp_path)
+    _edit(root / "output" / relative, change)
+    for stage in ("development", "pilot"):
+        _rebind(root / "output" / stage)
+    _fails(root, fragment)
+
+
+def test_detects_calibration_on_a_different_incumbent(tmp_path):
+    """A consistent calibration of the wrong reference (rows included) still fails."""
+    root = build(tmp_path)
+
+    def swap(value):
+        value["reference_checkpoint_sha256"] = spa.ORIGINAL_6102
+        for row in value["reference_records"]:
+            row["checkpoint_sha256"] = spa.ORIGINAL_6102
+
+    _edit(root / "output/development/producer/calibration.json", swap)
+    _rebind(root / "output" / "development")
+    _fails(root, "is not the Apex incumbent")
+
+
+# --- report coverage of the recomputed evidence ---
+
+
+def test_detects_empty_artifact_lists(tmp_path):
+    root = build(tmp_path)
+    for stage in ("development", "pilot"):
+        _rebind(root / "output" / stage, keep=lambda relative: False)
+    _fails(root, "do not cover exactly the producer evidence")
+
+
+def test_detects_consistent_tamper_with_dropped_report_rows(tmp_path):
+    root = build(tmp_path)
+    pilot = root / "output" / "pilot"
+    _rebind(pilot, keep=lambda relative: not relative.startswith("producer/records/cand"))
+    _fails(root, "unlisted ['producer/records/candidate-frozen-2000.json'")
+
+
+def test_detects_unlisted_extra_producer_file(tmp_path):
+    root = build(tmp_path)
+    _write(root / "output/pilot/producer/notes.json", {"extra": True})
+    _fails(root, "unlisted ['producer/notes.json']")
+
+
+def test_detects_partial_frames_in_a_completed_stage(tmp_path):
+    root = build(tmp_path, pilot=False)
+    cal = json.loads((root / "output/development/producer/calibration.json").read_text())
+    _build_pilot(root, cal["mde_by_mix"], {}, pilot_counters={"frames_completed": 1})
+    _fails(root, "pilot: frames_completed 1 != 480000 for a completed stage")
+    dev = build(tmp_path / "dev", dev_counters={"lifecycle_frames": 239_999})
+    _fails(dev, "development: lifecycle_frames 239999 != 240000")
 
 
 def test_detects_tampered_record_mass(tmp_path):

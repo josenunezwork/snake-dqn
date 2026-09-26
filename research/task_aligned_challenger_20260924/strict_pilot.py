@@ -74,6 +74,19 @@ SOURCE_RELATIVE = tuple(
 )
 AUDIT_RELATIVE = f"{PACKAGE_RELATIVE}/strict_pilot_audit.py"
 BOUND_TREES = ("src", "web/backend")
+# The executing producer must be the qualified v4 evaluator closure it stamps into
+# calibration.json / pilot.json (resolved producer evaluator_source.source_manifest).
+QUALIFIED_PREFIXES = ("src/", "web/backend/", "configs/")
+QUALIFIED_RESEARCH = tuple(
+    f"{PACKAGE_RELATIVE}/{name}"
+    for name in (
+        "public_artifacts.py",
+        "physical.py",
+        "heartbeat.py",
+        "remaining_qualification.py",
+    )
+)
+CHECKPOINT_CHUNK = 8 * 1024**2
 
 # v4 shakedown completed counters (12 episodes), cross-checked against the sealed
 # physical-report.json at prepare time.
@@ -107,6 +120,10 @@ HORIZON = 5000
 STAGE_EPISODES = {"development": 48, "pilot": 96}
 SAFETY_FACTOR_NUMERATOR, SAFETY_FACTOR_DENOMINATOR = 3, 2  # 1.5
 EXACT_FRAME_COUNTERS = ("frame_attempts", "frames_completed", "lifecycle_frames")
+# Survival-dependent counters that can never exceed frame_attempts (the ledger charges
+# int(hero alive) per frame): capped at the physical horizon bound, not the 12-episode
+# sample, so a long-surviving hero cannot void the single no-retry attempt.
+HORIZON_BOUNDED_COUNTERS = ("hero_transition_attempts",)
 FORCED_ZERO_COUNTERS = (
     "optimizer_updates",
     "checkpoint_saves",
@@ -325,14 +342,17 @@ def _snapshot_summary(snapshot: dict) -> dict[str, Any]:
 
 
 def derive_counter_caps(shakedown: Mapping[str, int], episodes: int) -> dict[str, int]:
-    """Frames/lifecycle/episodes exact; forced zeros; else ceil(c / 12 * episodes * 1.5)."""
+    """Frames/episodes exact; hero transitions at the horizon; forced zeros; else sampled.
+
+    Sampled counters are ``ceil(c / 12 * episodes * 1.5)``.
+    """
     require(shakedown.get("episodes") == SHAKEDOWN_EPISODES, "shakedown episode count")
     caps: dict[str, int] = {}
     for name, value in sorted(shakedown.items()):
         require(type(value) is int and value >= 0, "shakedown counter " + name)
         if name == "episodes":
             caps[name] = episodes
-        elif name in EXACT_FRAME_COUNTERS:
+        elif name in EXACT_FRAME_COUNTERS or name in HORIZON_BOUNDED_COUNTERS:
             caps[name] = HORIZON * episodes
         elif name in FORCED_ZERO_COUNTERS:
             caps[name] = 0
@@ -356,6 +376,11 @@ def build_caps() -> dict[str, Any]:
             "formula": "ceil(shakedown_counter / 12 * stage_episodes * 1.5)",
             "exact": ["episodes", *EXACT_FRAME_COUNTERS],
             "exact_formula": "episodes = stage_episodes; frames = 5000 * stage_episodes",
+            "horizon_bounded": list(HORIZON_BOUNDED_COUNTERS),
+            "horizon_bounded_formula": (
+                "5000 * stage_episodes (charged at most once per frame; the sampled "
+                "formula left ~2% spurious-breach risk per attempt)"
+            ),
             "forced_zero": list(FORCED_ZERO_COUNTERS),
             "stage_episodes": dict(STAGE_EPISODES),
         },
@@ -407,6 +432,46 @@ def src_tree_sha256(repo: Path) -> str:
     return digest(rows)
 
 
+def verify_qualified_closure(repo: Path, manifest: Any) -> dict[str, Any]:
+    """Require the executing src/web-backend/configs and producer research files to be the
+    bytes of the qualified v4 evaluator manifest, with no unqualified ``*.py`` in the trees."""
+    repo = Path(repo)
+    require(isinstance(manifest, dict) and manifest, "qualified source manifest")
+    missing = [name for name in QUALIFIED_RESEARCH if name not in manifest]
+    require(not missing, "qualified manifest lacks producer files: " + ", ".join(missing))
+    bound = sorted(
+        name
+        for name in manifest
+        if name.startswith(QUALIFIED_PREFIXES) or name in QUALIFIED_RESEARCH
+    )
+    for name in bound:
+        require(_sha(manifest[name]), "qualified manifest hash format: " + name)
+        payload = _read_regular(repo / name, MAX_SOURCE_BYTES)
+        require(
+            hashlib.sha256(payload).hexdigest() == manifest[name],
+            "executing source differs from the qualified closure: " + name,
+        )
+    extra = sorted(
+        str(path.relative_to(repo))
+        for tree in BOUND_TREES
+        if (repo / tree).is_dir()
+        for path in (repo / tree).rglob("*.py")
+        if "__pycache__" not in path.parts and str(path.relative_to(repo)) not in manifest
+    )
+    require(not extra, "unqualified python source in a bound tree: " + ", ".join(extra))
+    return {
+        "qualified_files": len(bound),
+        "qualified_digest": digest({n: manifest[n] for n in bound}),
+    }
+
+
+def v4_manifest(intent: dict) -> dict[str, str]:
+    """The qualified evaluator manifest from the hash-pinned admission-v4 intent."""
+    binding = intent["inputs"]["v4_intent"]
+    v4_intent, _ = read_json(Path(binding["path"]), binding["sha256"])
+    return v4_intent["producer"]["evaluator_source"]["source_manifest"]
+
+
 def verify_sources(intent: dict, pins: Pins, *, loaded: bool = False) -> dict[str, Any]:
     """Byte identity of the executing closure (and, in a child, of loaded research modules)."""
     files = intent["source"]["files"]
@@ -416,6 +481,7 @@ def verify_sources(intent: dict, pins: Pins, *, loaded: bool = False) -> dict[st
         src_tree_sha256(Path(pins.repo)) == intent["source"]["src_tree_sha256"],
         "src tree byte identity differs",
     )
+    qualified = verify_qualified_closure(Path(pins.repo), v4_manifest(intent))
     if loaded:
         modules = {
             str(Path(module.__file__).resolve())
@@ -425,7 +491,7 @@ def verify_sources(intent: dict, pins: Pins, *, loaded: bool = False) -> dict[st
             and name.count(".") >= 2
         }
         require(modules <= set(files), "a loaded research module is outside the closure")
-    return {"files": len(files), "closure_sha256": digest(files), **intent["source"]}
+    return {"files": len(files), "closure_sha256": digest(files), **qualified, **intent["source"]}
 
 
 # --------------------------------------------------------------------------- intent
@@ -855,6 +921,62 @@ def _load_carried(intent: dict) -> tuple[dict, dict, set[Path]]:
     return consume_carried(v4_intent, Path(intent["inputs"]["v4_run_root"]), sha)
 
 
+def stream_sha256(path: Path) -> tuple[str, int]:
+    """Chunked SHA-256 of one regular, non-symlink file whose identity is stable."""
+    path = Path(path)
+    require(path.is_absolute(), "path must be absolute: " + str(path))
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode), "not a regular file: " + str(path))
+    hasher, size = hashlib.sha256(), 0
+    with path.open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        while chunk := stream.read(CHECKPOINT_CHUNK):
+            hasher.update(chunk)
+            size += len(chunk)
+        after = os.fstat(stream.fileno())
+
+    def signature(row: os.stat_result) -> tuple:
+        return (row.st_dev, row.st_ino, row.st_size, row.st_mtime_ns)
+
+    require(
+        signature(before) == signature(after) == signature(info) and size == info.st_size,
+        "file changed while hashed: " + str(path),
+    )
+    return hasher.hexdigest(), size
+
+
+def verify_compared_checkpoints(resolved: Mapping[str, Any], inputs: Mapping[str, Any]) -> dict:
+    """Bind the compared pair and every snapshot's bytes before any load or episode.
+
+    ``consume_carried`` checks only snapshot path shapes and the rollout hashes only
+    opponent slots, so the hero bytes (ORIGINAL 6102 never appears as an opponent)
+    are otherwise loaded by path alone.
+    """
+    producer = resolved["producer"]
+    candidate = producer["candidate"]["sha256"]
+    incumbent = producer["incumbent"]["sha256"]
+    require(candidate == ORIGINAL_6102, "resolved candidate is not ORIGINAL 6102")
+    require(_sha(incumbent) and incumbent != ORIGINAL_6102, "resolved incumbent identity")
+    specs = inputs["specs"]
+    require(candidate in specs and incumbent in specs, "compared pair lacks a snapshot")
+    verified = {}
+    for sha, spec in sorted(specs.items()):
+        require(
+            _sha(sha) and list(spec[:1]) == ["checkpoint"] and len(spec) == 2,
+            "snapshot spec " + str(sha),
+        )
+        path = Path(spec[1])
+        require(path.stem == sha and path.suffix == ".pth", "snapshot name is not its sha256")
+        actual, size = stream_sha256(path)
+        require(actual == sha, f"snapshot bytes differ from their sha256: {path}")
+        verified[sha] = size
+    return {
+        "candidate_sha256": candidate,
+        "incumbent_sha256": incumbent,
+        "snapshot_bytes_by_sha256": verified,
+    }
+
+
 def _configure_torch(caps: Mapping[str, Any]) -> None:
     os.environ["SNAKE_DQN_DEVICE"] = "cpu"
     import torch
@@ -967,6 +1089,11 @@ def stage_child(
         caps = intent["caps"]
         verify_sources(intent, pins)
         resolved, inputs, allowed = _load_carried(intent)
+        verify_qualified_closure(
+            Path(pins.repo), resolved["producer"]["evaluator_source"]["source_manifest"]
+        )
+        # Hashed before the ledger exists, so these reads are not charged against caps.
+        checkpoints = verify_compared_checkpoints(resolved, inputs)
         _configure_torch(caps)
         producers = _producer_module()
         for name in FORBIDDEN_PRODUCERS:
@@ -979,6 +1106,10 @@ def stage_child(
         with ledger.instrument():
             details = _run_stage(stage, producers, resolved, inputs, stage_dir, ledger, pins)
         verify_sources(intent, pins, loaded=True)
+        require(
+            verify_compared_checkpoints(resolved, inputs) == checkpoints,
+            "a snapshot changed during the stage",
+        )
         heartbeat.close()
         physical = ledger.finish("PASS")
         check_stage_counters(stage, physical["counters"], caps["counters"][stage])
@@ -997,6 +1128,7 @@ def stage_child(
                 "evidence": {
                     "physical_report": "physical-report.json",
                     "physical_events": "physical-events.jsonl",
+                    "checkpoints_verified_before_and_after": checkpoints,
                 },
                 "retry_authorized": False,
             },
@@ -1202,7 +1334,9 @@ def run(
     """Admit and run the pilot-v1 attempt exactly once; return its closeout.
 
     Refusals before ``output/`` exists (intent/source identity, deadline fit, output
-    boundary, an existing ``output/``) raise and leave no record.
+    boundary, an existing ``output/``, supervisor identity, capacity preflight and the
+    shared-slot acquisition) raise and leave no record, so a transient shortage never
+    spends the single attempt.
     """
     started = time.monotonic()
     intent_path = Path(os.path.abspath(intent_path))
@@ -1215,14 +1349,29 @@ def run(
         "development, pilot, audit and handoff reserve do not fit before the deadline",
     )
     out = _check_output_boundary(intent, pins, intent_path)
+    if os.path.lexists(out):
+        raise FileExistsError("strict-pilot: output already exists (no retry): " + str(out))
+    caps = intent["caps"]
+    supervisor = load_verified_supervisor(intent)
+    capacity = supervisor.capacity_environment(caps["cpu_intraop_threads"])
+    require(
+        capacity.get("TORCH_NUM_INTEROP_THREADS") == str(caps["cpu_interop_threads"]),
+        "interop thread cap",
+    )
+    supervisor.capacity_preflight(caps["min_available_ram_gib"])
+    slots = {"supervisor": supervisor, "capacity": capacity, "handles": []}
     state: dict[str, Any] = {"armed": True, "signal": None, "ignored_signals": []}
     previous = _install_interrupts(state)
     try:
+        slots["handles"] = list(supervisor.acquire_all_slots())
         out.mkdir(parents=False, exist_ok=False)  # write-once: a second run always refuses
         return _closed_attempt(
-            intent, intent_path, intent_sha, out, sources, state, now, pins, started
+            intent, intent_path, intent_sha, out, sources, state, now, pins, started, slots
         )
     finally:
+        if slots["handles"]:
+            handles, slots["handles"] = slots["handles"], []
+            supervisor.close_slots(handles)
         for sig, handler in previous.items():
             signal.signal(sig, handler)
 
@@ -1235,23 +1384,28 @@ def _numeric_stages(
     closeout: dict,
     now: Callable[[], datetime],
     pins: Pins,
+    slots: dict,
 ) -> tuple[str, dict]:
-    """Hold all shared slots across development then pilot; return (outcome, capacity)."""
+    """Hold the pre-admission shared slots across development then pilot.
+
+    Returns (outcome, capacity); supervisor identity and capacity are re-checked here.
+    """
     caps = intent["caps"]
-    supervisor = load_verified_supervisor(intent)
+    # Same verified instance that holds the slots (a re-exec would reset its state);
+    # its source bytes are re-checked against the intent.
+    binding = intent["supervisor_source"]
+    payload = _read_regular(Path(binding["path"]), MAX_SOURCE_BYTES)
+    require(hashlib.sha256(payload).hexdigest() == binding["sha256"], "supervisor identity")
+    supervisor = slots["supervisor"]
     capacity = supervisor.capacity_environment(caps["cpu_intraop_threads"])
-    require(
-        capacity.get("TORCH_NUM_INTEROP_THREADS") == str(caps["cpu_interop_threads"]),
-        "interop thread cap",
-    )
+    require(capacity == slots["capacity"], "capacity environment changed after admission")
     supervisor.capacity_preflight(caps["min_available_ram_gib"])
     v4_root = Path(intent["inputs"]["v4_admission_root"])
     before = tree_snapshot(v4_root)
     closeout["v4_snapshot_before"] = _snapshot_summary(before)
-    handles: list[Any] = []
     outcome = "INVALID_STOP"
     try:
-        handles = supervisor.acquire_all_slots()
+        require(bool(slots["handles"]), "shared slots are not held")
         nonces = {stage: secrets.token_hex(16) for stage in STAGES}
         _durable(
             out / "admitted.json",
@@ -1296,8 +1450,9 @@ def _numeric_stages(
                 break
             require(stage == "development", "pilot cannot classify as a bare PASS")
     finally:
-        if handles:
-            supervisor.close_slots(handles)
+        if slots["handles"]:
+            handles, slots["handles"] = slots["handles"], []
+            slots["supervisor"].close_slots(handles)
         after = tree_snapshot(v4_root)
         closeout["v4_snapshot_after"] = _snapshot_summary(after)
         closeout["v4_tree_unchanged"] = before["entries"] == after["entries"]
@@ -1358,6 +1513,7 @@ def _closed_attempt(
     now: Callable[[], datetime],
     pins: Pins,
     started: float,
+    slots: dict,
 ) -> dict[str, Any]:
     """Everything after ``output/`` exists ends in exactly one closeout.json."""
     closeout: dict[str, Any] = {
@@ -1386,7 +1542,7 @@ def _closed_attempt(
             },
         )
         outcome, capacity = _numeric_stages(
-            intent, intent_path, intent_sha, out, closeout, now, pins
+            intent, intent_path, intent_sha, out, closeout, now, pins, slots
         )
         producer_outcome = outcome
         if producer_outcome != "INVALID_STOP":
@@ -1456,6 +1612,7 @@ def prepare(
     )
     v4 = Path(pins.v4_admission_root)
     v4_intent, _ = read_json(v4 / "intent.json", pins.v4_intent_sha256)
+    verify_qualified_closure(repo, v4_intent["producer"]["evaluator_source"]["source_manifest"])
     read_json(v4 / "final-seal.json", pins.v4_final_seal_sha256)
     shakedown, shakedown_sha = read_json(v4 / V4_SHAKEDOWN_REPORT_RELATIVE)
     require(
