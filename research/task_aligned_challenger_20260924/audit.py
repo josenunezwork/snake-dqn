@@ -69,6 +69,11 @@ LEGACY_SUBTEST_COUNTS = {
 }
 FIXTURE_ROW_V1 = {"nodeid", "when", "outcome", "duration"}
 FIXTURE_ROW_V2 = FIXTURE_ROW_V1 | {"report_type", "subtest"}
+# The admission-v4 root closed with exactly this controller record after its audit
+# child failed. Only a separately admitted audit-only run may accept it, by pinned
+# bytes; the default audit still rejects any root closeout.
+ROOT_FAILURE_KEYS = {"error", "retry_authorized", "status", "utc"}
+ROOT_FAILURE_ERROR = "RuntimeError: failed or ambiguous child"
 SOURCE_SHA256 = "8d67915ef1ea5dbb0804ffd8bf9874dedb27c95878bacdd5b5e5ae77682aa46f"
 CHAMPION_SHA256 = "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
 
@@ -256,11 +261,17 @@ def _time(value: Any) -> datetime:
     return result
 
 
-def source_authentication(intent: dict) -> dict[str, Any]:
-    """Hash only the explicitly frozen source/config inventory, never payloads."""
+def source_authentication(intent: dict, *, audit_source: Path | None = None) -> dict[str, Any]:
+    """Hash only the explicitly frozen source/config inventory, never payloads.
+
+    ``audit_source`` defaults to this file. A separately admitted audit-only run,
+    whose own audit source is authenticated by its own intent, names the frozen
+    audit.py instead; the whole frozen closure is still re-hashed either way.
+    """
     closure = intent["source_sha256"]
     require(isinstance(closure, dict) and 0 < len(closure) <= 1000, "source closure bound")
-    require(str(Path(__file__).resolve()) in closure, "audit source was not frozen")
+    audit_path = Path(__file__) if audit_source is None else Path(audit_source)
+    require(str(audit_path.resolve()) in closure, "audit source was not frozen")
     require(
         str(Path(intent["repo"]) / "pytest.ini") in closure,
         "new heartbeat pytest configuration was not frozen",
@@ -308,8 +319,16 @@ def source_authentication(intent: dict) -> dict[str, Any]:
     return {"files": len(closure), "bytes": total, "closure_sha256": digest(closure)}
 
 
-def validate_stages(intent: dict, intent_sha: str, records: Records) -> dict[str, dict]:
-    """Check four new completed children; root closes this audit separately."""
+def validate_stages(
+    intent: dict, intent_sha: str, records: Records, *, expected_root_failure: str | None = None
+) -> dict[str, dict]:
+    """Check four new completed children; root closes this audit separately.
+
+    By default any root closeout is rejected. ``expected_root_failure`` is only
+    for a separately admitted audit-only run: it is the pinned sha256 of the
+    known root INVALID_STOP record, which must then exist with exactly that
+    content, after every completed stage and before the deadline.
+    """
     require(
         intent["schema_version"] == 1
         and intent["study_id"] == STUDY
@@ -339,11 +358,26 @@ def validate_stages(intent: dict, intent_sha: str, records: Records) -> dict[str
         "root start identity",
     )
     require(frozen <= _time(root_started["utc"]) < deadline, "root start outside interval")
-    require(
-        not (records.root / "failure.json").exists()
-        and not (records.root / "completed.json").exists(),
-        "prior root closeout/recovery",
-    )
+    if expected_root_failure is None:
+        require(
+            not (records.root / "failure.json").exists()
+            and not (records.root / "completed.json").exists(),
+            "prior root closeout/recovery",
+        )
+        root_failure = None
+    else:
+        require(_sha(expected_root_failure), "pinned prior root failure identity")
+        require(not (records.root / "completed.json").exists(), "prior root closeout/recovery")
+        require((records.root / "failure.json").is_file(), "pinned prior root failure missing")
+        root_failure = records.read("failure.json", expected_root_failure)
+        require(
+            isinstance(root_failure, dict)
+            and set(root_failure) == ROOT_FAILURE_KEYS
+            and root_failure["status"] == "INVALID_STOP"
+            and root_failure["error"] == ROOT_FAILURE_ERROR
+            and root_failure["retry_authorized"] is False,
+            "prior root failure is not the known INVALID_STOP record",
+        )
     prior_end = _time(root_started["utc"])
     results: dict[str, dict] = {}
     for index, stage in enumerate(stages[:-1]):
@@ -435,6 +469,11 @@ def validate_stages(intent: dict, intent_sha: str, records: Records) -> dict[str
             "artifacts": paths,
             "output": str(output),
         }
+    if root_failure is not None:
+        require(
+            prior_end <= _time(root_failure["utc"]) < deadline,
+            "prior root failure outside its admission interval",
+        )
     return results
 
 
@@ -1441,31 +1480,27 @@ def pulse(heartbeat: StageHeartbeat | None, phase: str) -> None:
         heartbeat.pulse(phase)
 
 
-def audit_qualification(
-    intent_path: Path, root: Path, out: Path, heartbeat: StageHeartbeat | None = None
+def validate_saved_qualification(
+    intent: dict,
+    intent_sha: str,
+    root: Path,
+    heartbeat: StageHeartbeat | None = None,
+    *,
+    records: Records | None = None,
+    audit_source: Path | None = None,
+    expected_root_failure: str | None = None,
 ) -> dict[str, Any]:
-    """Audit saved qualification evidence once; root must close this audit's receipt."""
-    intent_path = intent_path.resolve(strict=True)
-    intent_records = Records(intent_path.parent)
-    intent = intent_records.read(intent_path)
-    intent_sha = intent_records.cache[intent_path][0]
-    require(
-        root.resolve(strict=True) == Path(intent["output_root"]).resolve(strict=True),
-        "qualification output root differs",
-    )
-    require(out.resolve(strict=True) == root.resolve() / "audit/output", "audit output boundary")
-    require(
-        heartbeat is None or heartbeat.path.resolve() == out.resolve() / "heartbeat.json",
-        "audit heartbeat boundary",
-    )
-    require(
-        not (out / "report.json").exists() and not (out / "audit-evidence.json").exists(),
-        "audit already attempted",
-    )
+    """Run every saved-evidence validator in order; write nothing.
+
+    Keyword arguments default to the strict admission-v4 audit. Only the
+    separately admitted audit-only wrapper supplies them.
+    """
     pulse(heartbeat, "source-authentication")
-    sources = source_authentication(intent)
-    records = Records(root)
-    stages = validate_stages(intent, intent_sha, records)
+    sources = source_authentication(intent, audit_source=audit_source)
+    records = Records(root) if records is None else records
+    stages = validate_stages(
+        intent, intent_sha, records, expected_root_failure=expected_root_failure
+    )
     pulse(heartbeat, "carried-receipts-and-new-heartbeat-cases")
     producer, inputs, carry_evidence = validate_remaining(intent, stages["heartbeat"], records)
     heartbeat_summary = validate_heartbeat_cases(stages["heartbeat"], records)
@@ -1488,6 +1523,42 @@ def audit_qualification(
         (root / "audit/completed.json").exists() is False,
         "audit cannot certify its own controller closeout",
     )
+    return {
+        "sources": sources,
+        "records": records,
+        "stages": stages,
+        "cell_ids": cell_ids,
+        "heartbeat_summary": heartbeat_summary,
+        "carry_evidence": carry_evidence,
+        "totals": totals,
+    }
+
+
+def audit_qualification(
+    intent_path: Path, root: Path, out: Path, heartbeat: StageHeartbeat | None = None
+) -> dict[str, Any]:
+    """Audit saved qualification evidence once; root must close this audit's receipt."""
+    intent_path = intent_path.resolve(strict=True)
+    intent_records = Records(intent_path.parent)
+    intent = intent_records.read(intent_path)
+    intent_sha = intent_records.cache[intent_path][0]
+    require(
+        root.resolve(strict=True) == Path(intent["output_root"]).resolve(strict=True),
+        "qualification output root differs",
+    )
+    require(out.resolve(strict=True) == root.resolve() / "audit/output", "audit output boundary")
+    require(
+        heartbeat is None or heartbeat.path.resolve() == out.resolve() / "heartbeat.json",
+        "audit heartbeat boundary",
+    )
+    require(
+        not (out / "report.json").exists() and not (out / "audit-evidence.json").exists(),
+        "audit already attempted",
+    )
+    saved = validate_saved_qualification(intent, intent_sha, root, heartbeat)
+    sources, records, totals = saved["sources"], saved["records"], saved["totals"]
+    cell_ids, heartbeat_summary = saved["cell_ids"], saved["heartbeat_summary"]
+    carry_evidence = saved["carry_evidence"]
     evidence = {
         "schema_version": AUDIT_SCHEMA,
         "study_id": STUDY,
