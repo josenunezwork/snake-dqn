@@ -294,12 +294,24 @@ def run_synthetic(intent: dict, out: Path, ledger: PhysicalLedger) -> dict:
             ledger.charge("test_cases")
 
         def pytest_runtest_logreport(self, report: Any) -> None:
+            # Pytest 9 also logs each unittest.subTest through this hook as a
+            # SubtestReport "call"; keep its class and context so the audit can
+            # tell it from a repeated outer call.
+            report_type = type(report).__name__
+            subtest = None
+            if report_type == "SubtestReport":
+                subtest = {
+                    "msg": report.context.msg,
+                    "kwargs": {str(k): repr(v) for k, v in report.context.kwargs.items()},
+                }
             self.rows.append(
                 {
                     "nodeid": report.nodeid,
                     "when": report.when,
                     "outcome": report.outcome,
                     "duration": report.duration,
+                    "report_type": report_type,
+                    "subtest": subtest,
                 }
             )
             ledger.flush()
@@ -318,7 +330,7 @@ def run_synthetic(intent: dict, out: Path, ledger: PhysicalLedger) -> dict:
         plugins=[results],
     )
     result = {
-        "schema_version": 1,
+        "schema_version": 2,
         "status": "PASS" if int(code) == 0 else "FAIL",
         "exit_code": int(code),
         "collected": results.collected,

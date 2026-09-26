@@ -52,6 +52,23 @@ STAGE_SECONDS = (60, 3600, 600, 600, 900)
 CARRIED_STAGES = ("handoff", "fixtures")
 ORIGIN_STAGES = ("handoff", "fixtures", "shakedown", "watch", "play", "audit")
 ORIGIN_SECONDS = (180, 900, 3600, 600, 600, 900)
+# Pytest 9 logs each passed unittest.subTest as an extra "call" report (a
+# SubtestReport built with an integer zero duration) before the outer call
+# report. Schema-1 fixture rows dropped the report class, so only these
+# source-pinned nodes may carry that shape, and only in exactly this count. The
+# match is structural inference from saved rows, not recorded provenance.
+LEGACY_SUBTEST_SOURCE = (
+    "tests/test_strict_seed_provenance.py",
+    "e1f7ed4f9b6ebc5d98d78d4d912d0bbe0c990c278ccbb5bf35f333a02c3fa4de",
+)
+LEGACY_SUBTEST_COUNTS = {
+    "tests/test_strict_seed_provenance.py::StrictSeedProvenanceTests::"
+    "test_rejects_duplicate_and_cross_namespace_ids": 3,
+    "tests/test_strict_seed_provenance.py::StrictSeedProvenanceTests::"
+    "test_rejects_narrowing_and_noninteger_ids_before_reads": 4,
+}
+FIXTURE_ROW_V1 = {"nodeid", "when", "outcome", "duration"}
+FIXTURE_ROW_V2 = FIXTURE_ROW_V1 | {"report_type", "subtest"}
 SOURCE_SHA256 = "8d67915ef1ea5dbb0804ffd8bf9874dedb27c95878bacdd5b5e5ae77682aa46f"
 CHAMPION_SHA256 = "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
 
@@ -934,13 +951,78 @@ def validate_heartbeat_cases(stage: dict, records: Records) -> dict:
     return {"cases": 7, "nodeids_sha256": digest(sorted(observed))}
 
 
+def fixture_case_rows(
+    rows: list, modules: list[str], subtests: Mapping[str, Any], explicit: bool
+) -> dict[str, int]:
+    """Group each node's contiguous rows as setup, declared subtests, one call, teardown.
+
+    Schema-2 rows name their report class and subtest context, which must equal
+    the declared ordered contexts. Schema-1 rows have neither, so a subtest is
+    only accepted as an integer-zero call before a measured outer call, at the
+    declared count. Returns the subtest report count for every collected node.
+    """
+    groups: dict[str, list[dict]] = {}
+    previous = None
+    for row in rows:
+        require(
+            isinstance(row, dict) and set(row) == (FIXTURE_ROW_V2 if explicit else FIXTURE_ROW_V1),
+            "fixture row provenance fields",
+        )
+        require(
+            row["outcome"] == "passed" and row["when"] in {"setup", "call", "teardown"},
+            "failed/skipped/recovered fixture",
+        )
+        node = row["nodeid"]
+        require(isinstance(node, str) and node.split("::", 1)[0] in modules, "unfrozen test module")
+        require(
+            type(row["duration"]) in (int, float)
+            and math.isfinite(row["duration"])
+            and row["duration"] >= 0,
+            "fixture duration",
+        )
+        if node != previous:
+            require(node not in groups, "fixture rows interleaved or repeated")
+            groups[node] = []
+            previous = node
+        groups[node].append(row)
+    require(set(subtests) <= set(groups), "declared subtest node not collected")
+    counts = {}
+    for node, group in groups.items():
+        declared = subtests.get(node, [] if explicit else 0)
+        count = len(declared) if explicit else declared
+        require(
+            [row["when"] for row in group] == ["setup", *["call"] * (count + 1), "teardown"],
+            "fixture repeated or missing phase",
+        )
+        inner, outer = group[1:-2], (group[0], group[-2], group[-1])
+        if explicit:
+            require(
+                all(row["report_type"] == "TestReport" and row["subtest"] is None for row in outer),
+                "outer fixture report provenance",
+            )
+            require(
+                all(row["report_type"] == "SubtestReport" for row in inner)
+                and [row["subtest"] for row in inner] == list(declared),
+                "undeclared or ambiguous subtest provenance",
+            )
+        else:
+            require(
+                type(group[-2]["duration"]) is float
+                and all(type(row["duration"]) is int and row["duration"] == 0 for row in inner),
+                "legacy subtest report shape",
+            )
+        counts[node] = count
+    return counts
+
+
 def validate_fixtures(intent: dict, stage: dict, records: Records) -> dict:
     """Require all new tests once, including setup/call/teardown; never rerun them."""
     result = artifact(stage, "synthetic-results.json", records)
     expected = intent["qualification"]["expected_test_cases"]
     require(type(expected) is int and expected == 75, "fixed prospective fixture inventory")
+    explicit = result["schema_version"] == 2
     require(
-        result["schema_version"] == 1
+        result["schema_version"] in (1, 2)
         and result["status"] == "PASS"
         and result["exit_code"] == 0
         and result["collected"] == expected,
@@ -957,28 +1039,33 @@ def validate_fixtures(intent: dict, stage: dict, records: Records) -> dict:
         set(result["modules"]) == set(modules) and len(result["modules"]) == 5,
         "synthetic module inventory",
     )
-    nodeids: dict[str, list[str]] = {}
-    for row in result["results"]:
+    if explicit:
+        subtests = intent["qualification"]["expected_subtests"]
         require(
-            row["outcome"] == "passed" and row["when"] in {"setup", "call", "teardown"},
-            "failed/skipped/recovered fixture",
+            isinstance(subtests, dict)
+            and all(isinstance(contexts, list) and contexts for contexts in subtests.values()),
+            "declared subtest inventory",
         )
-        node = row["nodeid"]
-        require(node.split("::", 1)[0] in modules, "unfrozen test module")
-        require(type(row["duration"]) in (int, float) and row["duration"] >= 0, "fixture duration")
-        nodeids.setdefault(node, []).append(row["when"])
-    require(
-        len(nodeids) == expected
-        and all(parts == ["setup", "call", "teardown"] for parts in nodeids.values()),
-        "fixture repeated or missing phase",
-    )
+        provenance = "recorded-report-type"
+    else:
+        manifest = intent["producer"]["evaluator_source"]["source_manifest"]
+        pinned = manifest.get(LEGACY_SUBTEST_SOURCE[0]) == LEGACY_SUBTEST_SOURCE[1]
+        subtests = LEGACY_SUBTEST_COUNTS if pinned else {}
+        provenance = "schema1-structural-inference" if pinned else "none-permitted"
+    counts = fixture_case_rows(result["results"], modules, subtests, explicit)
+    require(len(counts) == expected, "fixture repeated or missing phase")
     require(stage["report"]["counters"]["test_cases"] == expected, "fixture physical count")
     require(
         stage["report"]["counters"]["episodes"] == 0
         and stage["report"]["counters"]["game_constructions"] == 0,
         "synthetic fixtures constructed gameplay",
     )
-    return {"cases": expected, "nodeids_sha256": digest(sorted(nodeids))}
+    return {
+        "cases": expected,
+        "nodeids_sha256": digest(sorted(counts)),
+        "subtest_reports": {node: count for node, count in counts.items() if count},
+        "subtest_provenance": provenance,
+    }
 
 
 def validate_parity(stage: dict, records: Records, expected: int, labels: set[str]) -> dict:
