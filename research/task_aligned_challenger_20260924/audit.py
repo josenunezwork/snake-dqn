@@ -1040,7 +1040,8 @@ def validate_fixtures(intent: dict, stage: dict, records: Records) -> dict:
         "synthetic module inventory",
     )
     if explicit:
-        subtests = intent["qualification"]["expected_subtests"]
+        # Producer-only until an admitted intent declares this inventory.
+        subtests = intent["qualification"].get("expected_subtests")
         require(
             isinstance(subtests, dict)
             and all(isinstance(contexts, list) and contexts for contexts in subtests.values()),

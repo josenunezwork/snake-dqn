@@ -294,7 +294,7 @@ def test_validate_fixtures_physical_count_still_binds(monkeypatch):
 
 def test_validate_fixtures_schema2_requires_declared_inventory(monkeypatch):
     stage = fixture_stage(explicit_rows(), monkeypatch, schema=2)
-    with pytest.raises(KeyError):
+    with pytest.raises(ValueError, match="declared subtest inventory"):
         audit.validate_fixtures(fixture_intent(), stage, None)
     summary = audit.validate_fixtures(fixture_intent(subtests=CONTEXTS), stage, None)
     assert summary["subtest_provenance"] == "recorded-report-type"
@@ -387,3 +387,27 @@ def test_producer_rejects_failed_subtest(tmp_path, monkeypatch):
     assert saved["exit_code"] != 0 and saved["status"] == "FAIL"
     with pytest.raises(ValueError, match="failed/skipped"):
         audit.fixture_case_rows(rows, [module], {}, explicit=True)
+
+
+def test_producer_skipped_subtest_is_not_saved_as_pass(tmp_path, monkeypatch):
+    body = SYNTHETIC.replace(
+        "self.assertTrue(name)", "self.skipTest(name) if name == 'b' else None"
+    )
+    run, intent, out, ledger, module = produce(tmp_path, monkeypatch, body)
+    with pytest.raises(ValueError, match="failed or skipped"):
+        run(intent, out, ledger)
+    saved = json.loads((out / "synthetic-results.json").read_text())
+    # Pytest exits 0 here; the saved status must still say FAIL.
+    assert saved["exit_code"] == 0 and saved["status"] == "FAIL"
+    skipped = [r for r in saved["results"] if r["outcome"] == "skipped"]
+    assert [r["report_type"] for r in skipped] == ["SubtestReport"]
+
+
+def test_producer_unexpected_xfail_pass_is_rejected(tmp_path, monkeypatch):
+    body = "import pytest\n\n\n@pytest.mark.xfail(reason='x')\ndef test_a():\n    pass\n\n\n"
+    body += "def test_b():\n    pass\n"
+    run, intent, out, ledger, _ = produce(tmp_path, monkeypatch, body)
+    with pytest.raises(ValueError, match="failed or skipped"):
+        run(intent, out, ledger)
+    saved = json.loads((out / "synthetic-results.json").read_text())
+    assert saved["status"] == "FAIL" and saved["exit_code"] != 0

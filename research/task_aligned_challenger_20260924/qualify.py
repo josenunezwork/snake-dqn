@@ -301,7 +301,7 @@ def run_synthetic(intent: dict, out: Path, ledger: PhysicalLedger) -> dict:
             subtest = None
             if report_type == "SubtestReport":
                 subtest = {
-                    "msg": report.context.msg,
+                    "msg": None if report.context.msg is None else str(report.context.msg),
                     "kwargs": {str(k): repr(v) for k, v in report.context.kwargs.items()},
                 }
             self.rows.append(
@@ -323,22 +323,27 @@ def run_synthetic(intent: dict, out: Path, ledger: PhysicalLedger) -> dict:
             "-q",
             "-p",
             "no:cacheprovider",
+            # An unexpected xfail pass would otherwise log as an ordinary pass.
+            "-o",
+            "xfail_strict=true",
             "--basetemp",
             str(out / "pytest-tmp"),
             *TEST_MODULES,
         ],
         plugins=[results],
     )
+    # A skipped subtest leaves pytest's exit code 0, so rows decide status too.
+    passed = int(code) == 0 and all(row["outcome"] == "passed" for row in results.rows)
     result = {
         "schema_version": 2,
-        "status": "PASS" if int(code) == 0 else "FAIL",
+        "status": "PASS" if passed else "FAIL",
         "exit_code": int(code),
         "collected": results.collected,
         "modules": list(TEST_MODULES),
         "results": results.rows,
     }
     write_json(out / "synthetic-results.json", result)
-    if int(code) != 0 or any(row["outcome"] != "passed" for row in results.rows):
+    if not passed:
         raise ValueError("Synthetic qualification failed or skipped; no retry authorized")
     return result
 
