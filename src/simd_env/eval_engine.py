@@ -611,6 +611,8 @@ def run_simd_eval(
     vector61_trace: Callable[[Mapping[str, object]], None] | None = None,
     hero_safety_veto_lambda: float | None = None,
     hero_safety_veto_reference_lambda: float | None = None,
+    hero_safety_veto_forecast_frames: int | None = None,
+    hero_safety_veto_hazard: str | None = None,
 ) -> List[Dict[str, object]]:
     """Run one hero over all ``seeds`` of one opponent mix in a single batch.
 
@@ -649,12 +651,17 @@ def run_simd_eval(
             ``"v7"`` / ``"v8"`` run the live ``SpacePreferenceVeto`` /
             ``SpaceAndHeadVeto`` hook (one per env) on BatchSim row views; they
             need ``hero_safety_veto_lambda`` and add ``veto_diagnostics`` too.
+            ``"v9"`` runs the live ``OpponentForecastVeto`` the same way and
+            also needs ``hero_safety_veto_forecast_frames`` and ``_hazard``.
         vector61_forward: ``"rowwise"`` (bit-exact batch-1 forwards, default) or
             ``"batched"`` (one forward per policy per frame).
         vector61_trace: Optional diagnostic callable (see ``Vector61Runtime``).
         hero_safety_veto_lambda: v7/v8 only (required there): the live ``lambda``.
-        hero_safety_veto_reference_lambda: v8 only (optional): the live
+        hero_safety_veto_reference_lambda: v8/v9 only (optional): the live
             diagnostic-only ``reference_lambda`` (the v8 screens set it to 4.0).
+        hero_safety_veto_forecast_frames: v9 only (required there): the live
+            ``OpponentForecastVeto`` forecast horizon ``k``.
+        hero_safety_veto_hazard: v9 only (required there): ``"hard"``/``"soft"``.
 
     Returns:
         One per-seed metric dict per seed, in ``seeds`` order, with the same
@@ -706,7 +713,11 @@ def run_simd_eval(
     if vector61 and profile is None:
         raise ValueError("vector61 SIMD evaluation requires an explicit evaluation profile")
     veto_spec = resolve_safety_veto_spec(
-        hero_safety_veto, hero_safety_veto_lambda, hero_safety_veto_reference_lambda
+        hero_safety_veto,
+        hero_safety_veto_lambda,
+        hero_safety_veto_reference_lambda,
+        hero_safety_veto_forecast_frames,
+        hero_safety_veto_hazard,
     )
     veto_variant = None if veto_spec is None else veto_spec.variant
     # Built (and the forward mode validated) up front; copied into each record.
@@ -716,6 +727,8 @@ def run_simd_eval(
             hero_safety_veto,
             hero_safety_veto_lambda,
             hero_safety_veto_reference_lambda,
+            hero_safety_veto_forecast_frames,
+            hero_safety_veto_hazard,
         )
         if vector61
         else None
@@ -813,6 +826,8 @@ def run_simd_eval(
                         veto_variant=hero_veto.variant if hero_veto else "v2",
                         veto_lambda=hero_veto.lam if hero_veto else None,
                         veto_reference_lambda=(hero_veto.reference_lambda if hero_veto else None),
+                        veto_forecast_frames=(hero_veto.forecast_frames if hero_veto else None),
+                        veto_hazard=hero_veto.hazard if hero_veto else None,
                     )
                 return vector61_cache[key]
         if spec[0] != "checkpoint":
@@ -1006,7 +1021,7 @@ def run_simd_eval(
                 hero_policy = hero_policies[e]
                 assert isinstance(hero_policy, Vector61SimdPolicy)
                 record.setdefault("probes", {})["safety_veto"] = hero_policy.veto_record(int(e))
-                if veto_variant in ("v5", "v7", "v8"):
+                if veto_variant in ("v5", "v7", "v8", "v9"):
                     record["veto_diagnostics"] = hero_policy.veto_diagnostics(int(e))
             if vector61_record is not None:
                 record["vector61_policy"] = dict(vector61_record)

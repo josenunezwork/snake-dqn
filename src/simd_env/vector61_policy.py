@@ -55,6 +55,10 @@ Live call sequence reproduced (see ``docs/research/simd_vector61_plan_2026-09-26
   v2 flood counts as the free-space features (``count / cap``, which the live
   ``round(feature * cap)`` recovers exactly). Probe and diagnostics are the live
   ``record()`` and ``diagnostics_record()`` of that env's hook.
+* **v9 veto (opt-in, ``veto_variant="v9"`` with a ``lambda``, forecast frames ``k``
+  and a hazard mode).** The opponent-aware enclosure-forecasting veto of
+  :mod:`src.evaluation.safety_veto_v9` (``OpponentForecastVeto``), run exactly like
+  v7/v8: the live hook object on :class:`SimRowSnake` views, one per env.
 """
 
 from __future__ import annotations
@@ -108,9 +112,12 @@ FORWARD_MODES = ("rowwise", "batched")
 # Hero veto variants: "v2" = safety_veto.FreeSpaceVeto (``hero_safety_veto=True``),
 # "v5" = safety_veto_v5.BoostAwareFreeSpaceVeto (opt-in, ``hero_safety_veto="v5"``),
 # "v7" = safety_veto_v7.SpacePreferenceVeto(lambda) and "v8" =
-# safety_veto_v8.SpaceAndHeadVeto(lambda[, reference_lambda]) (opt-in, need a lambda).
-SAFETY_VETO_VARIANTS = ("v2", "v5", "v7", "v8")
-LAMBDA_VETO_VARIANTS = ("v7", "v8")
+# safety_veto_v8.SpaceAndHeadVeto(lambda[, reference_lambda]) (opt-in, need a lambda);
+# "v9" = safety_veto_v9.OpponentForecastVeto(lambda, k, hazard[, reference_lambda]).
+SAFETY_VETO_VARIANTS = ("v2", "v5", "v7", "v8", "v9")
+LAMBDA_VETO_VARIANTS = ("v7", "v8", "v9")
+REFERENCE_VETO_VARIANTS = ("v8", "v9")
+FORECAST_VETO_VARIANTS = ("v9",)
 # Relative action direction (0 left, 1 straight, 2 right) -> CARDINAL index delta.
 _TURN_DELTA = (-1, 0, 1)
 
@@ -133,15 +140,18 @@ def resolve_safety_veto(value: object) -> Optional[str]:
 
 @dataclass(frozen=True)
 class SafetyVetoSpec:
-    """A resolved hero veto: its variant and (v7/v8 only) ``lambda`` parameters.
+    """A resolved hero veto: its variant and (v7/v8/v9 only) ``lambda`` parameters.
 
     ``reference_lambda`` is v8's diagnostic-only reference v7 (``None`` = off),
-    exactly the live ``SpaceAndHeadVeto(reference_lambda=...)`` argument.
+    exactly the live ``SpaceAndHeadVeto(reference_lambda=...)`` argument, or v9's
+    reference v8. ``forecast_frames`` (``k``) and ``hazard`` are v9's only.
     """
 
     variant: str
     lam: Optional[float] = None
     reference_lambda: Optional[float] = None
+    forecast_frames: Optional[int] = None
+    hazard: Optional[str] = None
 
     @property
     def method(self) -> str:
@@ -154,6 +164,10 @@ class SafetyVetoSpec:
             from src.evaluation.safety_veto_v8 import method_for
 
             return method_for(self.lam)
+        if self.variant == "v9":
+            from src.evaluation.safety_veto_v9 import method_for
+
+            return method_for(self.lam, self.forecast_frames, self.hazard)
         if self.variant == "v5":
             from src.evaluation.safety_veto_v5 import VETO_METHOD_V5
 
@@ -167,14 +181,26 @@ def resolve_safety_veto_spec(
     value: object,
     lam: Optional[float] = None,
     reference_lambda: Optional[float] = None,
+    forecast_frames: Optional[int] = None,
+    hazard: Optional[str] = None,
 ) -> Optional[SafetyVetoSpec]:
     """Resolve ``hero_safety_veto`` plus its parameters (``None`` = no veto).
 
-    ``"v7"`` and ``"v8"`` require ``lam`` (validated as the live
+    ``"v7"``, ``"v8"`` and ``"v9"`` require ``lam`` (validated as the live
     ``validate_lambda``: finite, ``>= 0``); ``reference_lambda`` is accepted for
-    ``"v8"`` only. Off, v2 and v5 take no parameters. Anything else raises.
+    ``"v8"`` and ``"v9"`` only. ``"v9"`` also requires ``forecast_frames`` (``k``,
+    the live ``validate_forecast_frames``) and ``hazard`` (``"hard"``/``"soft"``),
+    which no other variant accepts. Off, v2 and v5 take no parameters. Anything
+    else raises.
     """
     variant = resolve_safety_veto(value)
+    if variant not in FORECAST_VETO_VARIANTS and (
+        forecast_frames is not None or hazard is not None
+    ):
+        raise ValueError(
+            f"forecast_frames/hazard apply only to {FORECAST_VETO_VARIANTS}, "
+            f"got variant {variant!r}"
+        )
     if variant not in LAMBDA_VETO_VARIANTS:
         if lam is not None or reference_lambda is not None:
             raise ValueError(
@@ -185,17 +211,29 @@ def resolve_safety_veto_spec(
 
     if lam is None:
         raise ValueError(f"the {variant} veto requires a lambda")
-    if reference_lambda is not None and variant != "v8":
-        raise ValueError("reference_lambda applies only to the v8 veto")
-    return SafetyVetoSpec(
-        variant,
-        validate_lambda(lam),
-        None if reference_lambda is None else validate_lambda(reference_lambda),
-    )
+    if reference_lambda is not None and variant not in REFERENCE_VETO_VARIANTS:
+        raise ValueError("reference_lambda applies only to the v8 and v9 vetoes")
+    reference = None if reference_lambda is None else validate_lambda(reference_lambda)
+    if variant in FORECAST_VETO_VARIANTS:
+        from src.evaluation.safety_veto_v9 import (
+            validate_forecast_frames,
+            validate_hazard,
+        )
+
+        if forecast_frames is None or hazard is None:
+            raise ValueError(f"the {variant} veto requires forecast_frames and hazard")
+        return SafetyVetoSpec(
+            variant,
+            validate_lambda(lam),
+            reference,
+            validate_forecast_frames(forecast_frames),
+            validate_hazard(hazard),
+        )
+    return SafetyVetoSpec(variant, validate_lambda(lam), reference)
 
 
 def live_veto_hook(spec: SafetyVetoSpec) -> Any:
-    """A fresh live v7/v8 hook object for ``spec`` (the screens' installer arguments)."""
+    """A fresh live v7/v8/v9 hook object for ``spec`` (the screens' installer arguments)."""
     if spec.variant == "v7":
         from src.evaluation.safety_veto_v7 import SpacePreferenceVeto
 
@@ -206,6 +244,12 @@ def live_veto_hook(spec: SafetyVetoSpec) -> Any:
         return SpaceAndHeadVeto(
             spec.lam, head_avoidance=True, reference_lambda=spec.reference_lambda
         )
+    if spec.variant == "v9":
+        from src.evaluation.safety_veto_v9 import OpponentForecastVeto
+
+        return OpponentForecastVeto(
+            spec.lam, spec.forecast_frames, spec.hazard, reference_lambda=spec.reference_lambda
+        )
     raise ValueError(f"no live hook object for veto variant {spec.variant!r}")
 
 
@@ -214,6 +258,8 @@ def vector61_provenance(
     hero_safety_veto: object,
     lam: Optional[float] = None,
     reference_lambda: Optional[float] = None,
+    forecast_frames: Optional[int] = None,
+    hazard: Optional[str] = None,
 ) -> Dict[str, object]:
     """SIMD-only record provenance for a ``run_simd_eval(vector61=True)`` run.
 
@@ -222,11 +268,14 @@ def vector61_provenance(
     ``"rowwise"`` call shape (``"batched"`` is never gate evidence). With the v5,
     v7 or v8 veto it also names the veto method (v7/v8: the live ``method_for``
     string, which carries ``lambda``; v8 adds ``safety_veto_reference_lambda``
-    when its reference diagnostic is on). The v2 and no-veto dicts are unchanged.
+    when its reference diagnostic is on; v9's method also carries ``k`` and the
+    hazard mode). The v2 and no-veto dicts are unchanged.
     """
     if forward not in FORWARD_MODES:
         raise ValueError(f"forward must be one of {FORWARD_MODES}, got {forward!r}")
-    spec = resolve_safety_veto_spec(hero_safety_veto, lam, reference_lambda)
+    spec = resolve_safety_veto_spec(
+        hero_safety_veto, lam, reference_lambda, forecast_frames, hazard
+    )
     out: Dict[str, object] = {
         "engine": "simd",
         "policy": "Vector61SimdPolicy",
@@ -663,10 +712,13 @@ class Vector61SimdPolicy:
             ``"batched"``.
         veto_variant: ``"v2"`` (default, ``FreeSpaceVeto``), ``"v5"``
             (``BoostAwareFreeSpaceVeto``), ``"v7"`` (``SpacePreferenceVeto``) or
-            ``"v8"`` (``SpaceAndHeadVeto``) for the ``veto_slots`` rows.
-        veto_lambda: v7/v8 only (required there): the live ``lambda``.
-        veto_reference_lambda: v8 only (optional): the live diagnostic-only
+            ``"v8"`` (``SpaceAndHeadVeto``) or ``"v9"`` (``OpponentForecastVeto``)
+            for the ``veto_slots`` rows.
+        veto_lambda: v7/v8/v9 only (required there): the live ``lambda``.
+        veto_reference_lambda: v8/v9 only (optional): the live diagnostic-only
             ``reference_lambda``.
+        veto_forecast_frames: v9 only (required there): the live ``k``.
+        veto_hazard: v9 only (required there): ``"hard"`` or ``"soft"``.
     """
 
     def __init__(
@@ -679,6 +731,8 @@ class Vector61SimdPolicy:
         veto_variant: str = "v2",
         veto_lambda: Optional[float] = None,
         veto_reference_lambda: Optional[float] = None,
+        veto_forecast_frames: Optional[int] = None,
+        veto_hazard: Optional[str] = None,
     ) -> None:
         import torch
 
@@ -686,7 +740,14 @@ class Vector61SimdPolicy:
 
         if forward not in FORWARD_MODES:
             raise ValueError(f"forward must be one of {FORWARD_MODES}, got {forward!r}")
-        self._configure_veto(veto_slots, veto_variant, veto_lambda, veto_reference_lambda)
+        self._configure_veto(
+            veto_slots,
+            veto_variant,
+            veto_lambda,
+            veto_reference_lambda,
+            veto_forecast_frames,
+            veto_hazard,
+        )
         if not checkpoint_is_vector61(checkpoint_path):
             raise ValueError(f"{checkpoint_path!r} is not a vector61 checkpoint")
         policy = build_policy_from_checkpoint(checkpoint_path)
@@ -708,13 +769,17 @@ class Vector61SimdPolicy:
         veto_variant: str,
         veto_lambda: Optional[float] = None,
         veto_reference_lambda: Optional[float] = None,
+        veto_forecast_frames: Optional[int] = None,
+        veto_hazard: Optional[str] = None,
     ) -> None:
         """Validate the veto arguments and reset all veto bookkeeping."""
         if veto_variant not in SAFETY_VETO_VARIANTS:
             raise ValueError(
                 f"veto_variant must be one of {SAFETY_VETO_VARIANTS}, got {veto_variant!r}"
             )
-        spec = resolve_safety_veto_spec(veto_variant, veto_lambda, veto_reference_lambda)
+        spec = resolve_safety_veto_spec(
+            veto_variant, veto_lambda, veto_reference_lambda, veto_forecast_frames, veto_hazard
+        )
         assert spec is not None
         self.veto_slots = frozenset(int(s) for s in veto_slots)
         self.veto_variant = veto_variant
@@ -723,8 +788,8 @@ class Vector61SimdPolicy:
         self.veto_counters: Dict[int, object] = {}
         # Per-env v5 bookkeeping (safety_veto_v5.BoostAwareCounters); v5 only.
         self.boost_counters: Dict[int, object] = {}
-        # Per-env live v7/v8 hook objects (live_veto_hook); v7/v8 only. Keyed by env
-        # alone, like the v2/v5 counters: the engine vetoes one slot (the hero, slot 0).
+        # Per-env live v7/v8/v9 hook objects (live_veto_hook); v7/v8/v9 only. Keyed by
+        # env alone, like the v2/v5 counters: the engine vetoes one slot (the hero, slot 0).
         self.live_vetoes: Dict[int, object] = {}
         self.last_veto: Optional[Dict[str, np.ndarray]] = None
 
@@ -906,7 +971,7 @@ class Vector61SimdPolicy:
         mask_rows: np.ndarray,
         actions: np.ndarray,
     ) -> np.ndarray:
-        """v7/v8: the live hook's ``apply`` on :class:`SimRowSnake` views of each row.
+        """v7/v8/v9: the live hook's ``apply`` on :class:`SimRowSnake` views of each row.
 
         Same call as ``AISnake.update`` makes (masked Q row, hard mask, masked
         argmax), on the env's own live hook object, so its probe counters and
@@ -957,7 +1022,7 @@ class Vector61SimdPolicy:
         """The live ``diagnostics_record()`` for one env (v5, v7 and v8 only).
 
         v5: ``BoostAwareCounters.to_dict()`` (``apply_seconds_*`` time only the
-        per-row rule). v7/v8: the env's live hook's own ``diagnostics_record()``.
+        per-row rule). v7/v8/v9: the env's live hook's own ``diagnostics_record()``.
         Wall-clock ``*_seconds_*`` fields are never comparable to live.
         """
         from src.evaluation.safety_veto_v5 import BoostAwareCounters
@@ -966,5 +1031,5 @@ class Vector61SimdPolicy:
             hook = self.live_vetoes.get(int(env)) or live_veto_hook(self.veto_spec)
             return hook.diagnostics_record()
         if self.veto_variant != "v5":
-            raise ValueError("veto diagnostics exist only for the v5 veto (and v7/v8)")
+            raise ValueError("veto diagnostics exist only for the v5 veto (and v7/v8/v9)")
         return self.boost_counters.get(int(env), BoostAwareCounters()).to_dict()

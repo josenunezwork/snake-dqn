@@ -766,7 +766,7 @@ def test_pocket_fuzz_matches_live_and_reaches_reranks_and_head_vetoes(v2_world, 
 
 
 def test_variants_outside_v7_v8_never_build_live_hooks(v2_world):
-    assert LAMBDA_VETO_VARIANTS == ("v7", "v8")
+    assert LAMBDA_VETO_VARIANTS == ("v7", "v8", "v9")
     policy = simd_hook(SafetyVetoSpec("v7", 4.0))
     fresh = policy.veto_record(3)  # an env that never decided: a fresh hook's record
     assert fresh == live_veto_hook(SafetyVetoSpec("v7", 4.0)).record()
