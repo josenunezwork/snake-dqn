@@ -18,7 +18,7 @@ Writes a JSON report (``--out``) and exits 1 unless everything is disjoint.
 Usage::
 
     ./venv/bin/python -m research.v8_refbank_longh_20261003.preflight \\
-        --refbank-worlds 150 --longh-worlds 20 --out preflight.json
+        --refbank-worlds 150 --longh-worlds 40 --out preflight.json
 """
 
 from __future__ import annotations
@@ -51,6 +51,8 @@ NEWER_DOMAINS: Dict[str, Sequence[str]] = {
     "apex-veto-v8-census-smoke-v1": _W,
     "apex-veto-v9-dev-v1": _W,
     "apex-veto-v9-dev-smoke-v1": _W,
+    "apex-veto-v9-screen-v1": _W,
+    "apex-veto-v9-screen-smoke-v1": _W,
     "apex-growth-ceiling-v1": _W,
     "apex-growth-ceiling-smoke-v1": _W,
 }
@@ -84,31 +86,35 @@ def collect(value: Any, out: set, under: bool = False) -> None:
 
 
 def scan_artifacts(
-    root: Path = ARTIFACTS, names: Iterable[str] = SCAN_ROOTS, skip: Iterable[Path] = ()
+    root: Path = ARTIFACTS, names: Iterable[str] | None = None, skip: Iterable[Path] = ()
 ) -> Dict[str, Any]:
-    """name -> {"files": n, "seeds": sorted list}; missing roots are reported, not skipped."""
+    """name -> {"files", "seeds", "skipped"}; missing roots are reported, not skipped."""
+    names = SCAN_ROOTS if names is None else names
     skip_resolved = [Path(p).resolve() for p in skip]
     out: Dict[str, Any] = {}
     for name in names:
         base = Path(root) / name
         if not base.is_dir():
-            out[name] = {"missing": True, "files": 0, "seeds": []}
+            out[name] = {"missing": True, "files": 0, "seeds": [], "skipped": []}
             continue
         seeds: set = set()
         files = 0
+        skipped: List[str] = []
         for path in sorted(base.rglob("*.json")):
             resolved = path.resolve()
             if any(resolved.is_relative_to(s) for s in skip_resolved):
                 continue
             if path.stat().st_size > SCAN_MAX_BYTES:
+                skipped.append(f"too large: {path}")
                 continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (ValueError, UnicodeDecodeError):
+                skipped.append(f"unparseable: {path}")
                 continue
             files += 1
             collect(data, seeds)
-        out[name] = {"missing": False, "files": files, "seeds": sorted(seeds)}
+        out[name] = {"missing": False, "files": files, "seeds": sorted(seeds), "skipped": skipped}
     return out
 
 
@@ -156,7 +162,10 @@ def disjointness(
     return report
 
 
-def build_report(refbank_worlds: int, longh_worlds: int) -> Dict[str, Any]:
+def build_report(
+    refbank_worlds: int, longh_worlds: int, allow_missing: bool = False
+) -> Dict[str, Any]:
+    """``*_worlds`` are bank prefix lengths: every index jobgen may use (world_start + worlds)."""
     from research.apex_veto_v8_strict_20261003 import spec as v8spec
 
     excluded: Dict[str, List[int]] = dict(v8spec.excluded_seeds())
@@ -173,10 +182,19 @@ def build_report(refbank_worlds: int, longh_worlds: int) -> Dict[str, Any]:
     }
     report = disjointness(banks, excluded)
     report["scan"] = {
-        name: {"files": row["files"], "seeds": len(row["seeds"]), "missing": row["missing"]}
+        name: {
+            "files": row["files"],
+            "seeds": len(row["seeds"]),
+            "missing": row["missing"],
+            "skipped": len(row["skipped"]),
+        }
         for name, row in scanned.items()
     }
     report["scan_missing_roots"] = missing
+    report["scan_skipped_files"] = [f for row in scanned.values() for f in row["skipped"]]
+    if missing and not allow_missing:
+        report["disjoint"] = False
+        report["refused"] = f"scan roots missing: {missing} (pass --allow-missing to accept)"
     report["excluded_seed_total"] = len({s for v in excluded.values() for s in v})
     report["recipe"] = "dev_screen.screen_seeds(count, domain, 'worlds') (uint32 sha256 prefix)"
     return report
@@ -184,11 +202,12 @@ def build_report(refbank_worlds: int, longh_worlds: int) -> Dict[str, Any]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("--refbank-worlds", type=int, default=150)
-    p.add_argument("--longh-worlds", type=int, default=20)
+    p.add_argument("--refbank-worlds", type=int, default=150, help="bank prefix length")
+    p.add_argument("--longh-worlds", type=int, default=40, help="bank prefix length")
+    p.add_argument("--allow-missing", action="store_true")
     p.add_argument("--out", type=Path, required=True)
     a = p.parse_args(argv)
-    report = build_report(a.refbank_worlds, a.longh_worlds)
+    report = build_report(a.refbank_worlds, a.longh_worlds, a.allow_missing)
     with a.out.open("x") as fh:
         json.dump(report, fh, indent=1, sort_keys=True)
         fh.write("\n")

@@ -129,8 +129,11 @@ class TrajectoryRecorder:
 
     Samples are taken after frames ``stride, 2*stride, ...`` while the hero is alive.
     Cumulative counters (alive frames only): ``food`` (pellets eaten), ``boost`` (frames
-    with an executed boost), ``kills`` and ``mass_lost`` (sum of per-frame logical-mass
-    decreases, i.e. boost burn). ``death_frame`` is the 1-based frame of the hero's death
+    with an executed boost), ``kills``, ``mass_lost`` (burn: per frame ``food - (mass_t -
+    mass_{t-1})``, since each pellet adds exactly 1, so a boost-and-eat frame still counts
+    its burn), ``unexplained_gain`` (frames where mass grew by more than the pellets eaten;
+    expected 0) and ``mass_sum`` (sum of post-frame alive mass, i.e. the mass-integral
+    numerator up to that frame). ``death_frame`` is the 1-based frame of the hero's death
     (``None`` if it survived), ``death_mass`` its pre-death mass (the last alive mass) and
     ``initial_mass`` the hero's mass before its first decision.
     """
@@ -142,9 +145,16 @@ class TrajectoryRecorder:
         self.horizon = int(horizon)
         self.frames: list = []
         self.series: Dict[str, list] = {
-            k: [] for k in ("mass", "segments", "food", "boost", "kills", "mass_lost")
+            k: [] for k in ("mass", "segments", "food", "boost", "kills", "mass_lost", "mass_sum")
         }
-        self.cum = {"food": 0, "boost": 0, "kills": 0, "mass_lost": 0}
+        self.cum = {
+            "food": 0,
+            "boost": 0,
+            "kills": 0,
+            "mass_lost": 0,
+            "mass_sum": 0,
+            "unexplained_gain": 0,
+        }
         self.last_mass: int | None = None
         self.initial_mass: int | None = None
         self.max_frames_since_food = 0
@@ -163,8 +173,9 @@ class TrajectoryRecorder:
         if self.last_mass is None:
             self.last_mass = self.initial_mass = int(pre["logical_mass"][0])
         valid = bool(post["transition_valid"][0])
+        food = int(post["food_ate"][0]) if valid else 0
         if valid:
-            self.cum["food"] += int(post["food_ate"][0])
+            self.cum["food"] += food
             self.cum["boost"] += int(bool(post["boosted"][0]))
             self.cum["kills"] += int(post["kills"][0])
         if not bool(post["alive"][0]):
@@ -172,7 +183,12 @@ class TrajectoryRecorder:
             self.death_mass = int(self.last_mass)
             return
         mass = int(post["logical_mass"][0])
-        self.cum["mass_lost"] += max(0, self.last_mass - mass)
+        burn = food - (mass - self.last_mass)
+        if burn >= 0:
+            self.cum["mass_lost"] += burn
+        else:
+            self.cum["unexplained_gain"] += 1
+        self.cum["mass_sum"] += mass
         self.last_mass = mass
         self.max_frames_since_food = max(
             self.max_frames_since_food, int(post["frames_since_food"][0])
@@ -181,12 +197,12 @@ class TrajectoryRecorder:
             self.frames.append(frame)
             self.series["mass"].append(mass)
             self.series["segments"].append(int(post["segment_count"][0]))
-            for key in ("food", "boost", "kills", "mass_lost"):
+            for key in ("food", "boost", "kills", "mass_lost", "mass_sum"):
                 self.series[key].append(int(self.cum[key]))
 
     def result(self) -> Dict[str, Any]:
         return {
-            "schema": "runpod-fanout-trajectory/v1",
+            "schema": "runpod-fanout-trajectory/v2",
             "stride": self.stride,
             "horizon": self.horizon,
             "frames": list(self.frames),
@@ -206,6 +222,11 @@ def run(spec_ep: Mapping[str, Any], ckpt_dir: Path) -> Dict[str, Any]:
 
     ds._configure_torch()
     horizon = int(spec_ep["horizon"])
+    wrapper = WRAPPERS[spec_ep["wrapper"]]
+    if horizon > int(wrapper.get("max_horizon", jobspec.MAX_HORIZON)):
+        raise SystemExit(f"horizon {horizon} above the wrapper's max_horizon")
+    if spec_ep["engine"] not in wrapper.get("engines", jobspec.ENGINES):
+        raise SystemExit(f"wrapper does not run engine {spec_ep['engine']!r}")
     profile = load_profile(ds, horizon)
     spec = build_spec(spec_ep["wrapper"])
     needed = {HERO_SHA256} | {
@@ -238,7 +259,6 @@ def run(spec_ep: Mapping[str, Any], ckpt_dir: Path) -> Dict[str, Any]:
             )
     from src.simd_env.eval_engine import run_simd_eval
 
-    wrapper = WRAPPERS[spec_ep["wrapper"]]
     variant, lam, ref = wrapper["simd"][spec_ep["arm"]]
     roster = [lookup[s] for s in spec_ep["roster_member_sha256s"]]
     seed = int(spec_ep["world_seed"])

@@ -197,14 +197,20 @@ def sequential_planning(
     """N_max per mix for MDE grid and MDE per mix for N_max grid (OBF 4 looks, alpha .05/3)."""
     from src.evaluation.sequential_gate import sequential_gate_plan
 
-    ref_plan = sequential_gate_plan(243, mde=30.0)
-    thetas = {p: group_sequential_theta(ref_plan, p) for p in POWERS}
+    # Boundaries depend (weakly) on n_max through the rounded look fractions: theta per n.
+    plans = {n: sequential_gate_plan(n, mde=30.0) for n in sorted({243, *N_MAX_GRID})}
+    thetas_n = {n: {p: group_sequential_theta(plans[n], p) for p in POWERS} for n in plans}
+    thetas = thetas_n[243]
     out: Dict[str, Any] = {
         "design": "sequential_gate_plan defaults: looks 0.25/0.5/0.75/1, Lan-DeMets OBF, "
         "family alpha 0.05 Bonferroni across 3 mixes (one-sided 0.0167 per mix), "
-        "per-mix power for a true paired mean delta = MDE with the observed paired SD",
+        "per-mix power for a true paired mean delta = MDE with the observed paired SD; "
+        "z (known-SD) approximation, theta computed per n_max",
         "theta_and_inflation": {
-            str(p): {"theta": th, "inflation_vs_fixed_n": inf} for p, (th, inf) in thetas.items()
+            str(n): {
+                str(p): {"theta": th, "inflation_vs_fixed_n": inf} for p, (th, inf) in row.items()
+            }
+            for n, row in thetas_n.items()
         },
         "n_max_for_mde": {},
         "mde_for_n_max": {},
@@ -223,13 +229,13 @@ def sequential_planning(
             }
         out["n_max_for_mde"][mix] = rows
         out["mde_for_n_max"][mix] = {
-            str(n): {f"mde_power_{p:g}": thetas[p][0] * sd / math.sqrt(n) for p in POWERS}
-            | {
+            str(n): {
+                **{f"mde_power_{p:g}": thetas_n[n][p][0] * sd / math.sqrt(n) for p in POWERS},
                 "mde_power_0.8_pct_of_v8_mean": 100
-                * thetas[0.8][0]
+                * thetas_n[n][0.8][0]
                 * sd
                 / math.sqrt(n)
-                / v8_means[mix]
+                / v8_means[mix],
             }
             for n in N_MAX_GRID
         }
@@ -288,7 +294,8 @@ def refbank(run_dirs: Sequence[Path], out_dir: Path, reps: int) -> Dict[str, Any
                 "n": len(surv),
                 "survival_fraction": moments(surv),
                 "death_causes": dict(sorted(causes.items())),
-                "death_frame_quantiles": moments([5000 * s for s in surv if s < 1.0]).get(
+                # survival_fraction = alive frames / H, so the death frame is 5000 s + 1.
+                "death_frame_quantiles": moments([5000 * s + 1 for s in surv if s < 1.0]).get(
                     "quantiles"
                 ),
             }
@@ -306,11 +313,12 @@ def refbank(run_dirs: Sequence[Path], out_dir: Path, reps: int) -> Dict[str, Any
         ma = [a[s]["record"]["mass_integral"] for s in seeds]
         mb = [b[s]["record"]["mass_integral"] for s in seeds]
         mo = moments(d)
-        tcrit = 1.959964 if len(d) > 30 else None
         report["paired_v8_minus_v7"][mix] = {
             "mass_integral_delta": mo,
             "ci95_normal": (
-                [mo["mean"] - 1.96 * mo["se"], mo["mean"] + 1.96 * mo["se"]] if tcrit else None
+                [mo["mean"] - 1.96 * mo["se"], mo["mean"] + 1.96 * mo["se"]]
+                if len(d) > 30
+                else None
             ),
             "identical_worlds": int(sum(1 for x in d if x == 0)),
             "arm_correlation_pearson": pearson(ma, mb),
@@ -376,12 +384,20 @@ def refbank(run_dirs: Sequence[Path], out_dir: Path, reps: int) -> Dict[str, Any
 
     delta_ni = NI_FRACTION * v8_means["scripted"]
     report["skew_resample_check"] = {"delta_ni": delta_ni, "per_mix": {}}
-    for mix in MIXES:
-        for n_max in (243,):
-            res = skew_probe.part_resample(
-                str(out_dir / f"deltas_{mix}.json"), reps, n_max, delta_ni, (0.25, 0.5, 0.75, 1.0)
-            )
-            report["skew_resample_check"]["per_mix"][f"{mix}@{n_max}"] = res
+    saved = (skew_probe.N_MAX, skew_probe.DELTA_NI)  # part_resample mutates these globals
+    try:
+        for mix in MIXES:
+            for n_max in (243,):
+                res = skew_probe.part_resample(
+                    str(out_dir / f"deltas_{mix}.json"),
+                    reps,
+                    n_max,
+                    delta_ni,
+                    (0.25, 0.5, 0.75, 1.0),
+                )
+                report["skew_resample_check"]["per_mix"][f"{mix}@{n_max}"] = res
+    finally:
+        skew_probe.N_MAX, skew_probe.DELTA_NI = saved
     return report
 
 
@@ -426,76 +442,81 @@ def longh(run_dirs: Sequence[Path], out_dir: Path) -> Dict[str, Any]:  # noqa: A
             n = len(t_lo["frames"])
             same = all(
                 t_lo[k] == t_hi[k][:n]
-                for k in ("mass", "segments", "food", "boost", "kills", "mass_lost")
+                for k in ("mass", "segments", "food", "boost", "kills", "mass_lost", "mass_sum")
             )
             d_lo, d_hi = t_lo["death_frame"], t_hi["death_frame"]
             same &= (d_lo == d_hi) if d_lo is not None else (d_hi is None or d_hi > lo)
             if not same:
                 prefix["mismatches"].append(f"H{lo}/H{hi} {key[0]}-{key[1]}")
     report["prefix_consistency"] = prefix
+    report["record_checks"] = record_checks(entries.values())
+    # One episode per (mix, world): its longest horizon (prefix-check duplicates dropped).
+    longest: Dict[Tuple[str, int], Mapping[str, Any]] = {}
+    for h in hs:
+        longest.update(by_h[h])
+    eps = list(longest.values())
     H = hs[-1]
-    eps = list(by_h[H].values())
+    report["horizon_max"] = H
+    report["estimator"] = (
+        "frame-f statistics use every episode whose horizon >= f (n reported per row); "
+        "death frame = trajectory.death_frame (1-based)"
+    )
     groups = {"pooled": eps, **{m: [e for e in eps if e["mix"] == m] for m in MIXES}}
     grid = list(range(WINDOW, H + 1, WINDOW))
-    report["horizon"] = H
-    report["survival_curve"] = {
-        g: {
-            "n": len(rows),
-            "alive_at": {
-                str(f): sum(
-                    1
-                    for e in rows
-                    if e["trajectory"]["death_frame"] is None or e["trajectory"]["death_frame"] > f
-                )
-                / max(len(rows), 1)
-                for f in [0, *grid]
-            },
-        }
-        for g, rows in groups.items()
-    }
-    mass_rows: Dict[str, Any] = {}
+
+    def hz(e: Mapping[str, Any]) -> int:
+        return horizon_of(e)
+
+    def death(e: Mapping[str, Any]) -> int | None:
+        return e["trajectory"]["death_frame"]
+
+    report["survival_curve"] = {}
+    report["mass_trajectory"] = {}
+    report["window_rates"] = {}
+    report["deaths_by_window"] = {}
     for g, rows in groups.items():
-        per_f = {}
+        curve, per_f, per_w, per_d = {}, {}, {}, {}
+        for f in [0, *grid]:
+            elig = [e for e in rows if hz(e) >= f]
+            alive_n = sum(1 for e in elig if death(e) is None or death(e) > f)
+            curve[str(f)] = {"n": len(elig), "alive_fraction": alive_n / max(len(elig), 1)}
         for f in grid:
+            elig = [e for e in rows if hz(e) >= f]
             alive = [
-                v for v in (_traj_value(e["trajectory"], "mass", f) for e in rows) if v is not None
+                v for v in (_traj_value(e["trajectory"], "mass", f) for e in elig) if v is not None
             ]
-            dead0 = alive + [0.0] * (len(rows) - len(alive))
+            dead0 = alive + [0.0] * (len(elig) - len(alive))
             per_f[str(f)] = {
+                "n": len(elig),
                 "n_alive": len(alive),
                 "mean_mass_dead_0": float(np.mean(dead0)) if dead0 else None,
                 "mean_mass_alive": float(np.mean(alive)) if alive else None,
                 "median_mass_alive": float(np.median(alive)) if alive else None,
                 "arena_fill_alive_mean": float(np.mean(alive)) / ARENA_CELLS if alive else None,
             }
-        mass_rows[g] = per_f
-    report["mass_trajectory"] = mass_rows
-    # Per-window rates among episodes alive through the whole window.
-    rates: Dict[str, Any] = {}
-    for g, rows in groups.items():
-        per_w = {}
-        for f in grid:
             start = f - WINDOW
-            vals = {k: [] for k in ("growth", "food", "boost", "mass_lost", "kills")}
-            for e in rows:
+            vals: Dict[str, List[float]] = {
+                k: [] for k in ("growth", "food", "boost", "mass_lost", "kills")
+            }
+            for e in elig:
                 tr = e["trajectory"]
                 end_mass = _traj_value(tr, "mass", f)
                 if end_mass is None:
                     continue
                 if start == 0:
                     s_mass = float(tr["initial_mass"])
-                    s = {k: 0.0 for k in ("food", "boost", "mass_lost", "kills")}
+                    s0 = {k: 0.0 for k in ("food", "boost", "mass_lost", "kills")}
                 else:
                     s_mass = _traj_value(tr, "mass", start)
-                    s = {
+                    s0 = {
                         k: _traj_value(tr, k, start)
                         for k in ("food", "boost", "mass_lost", "kills")
                     }
                 vals["growth"].append((end_mass - s_mass) / WINDOW)
                 for k in ("food", "boost", "mass_lost", "kills"):
-                    vals[k].append((_traj_value(tr, k, f) - s[k]) / WINDOW)
+                    vals[k].append((_traj_value(tr, k, f) - s0[k]) / WINDOW)
             per_w[f"{start}-{f}"] = {
-                "n": len(vals["growth"]),
+                "n_alive_through": len(vals["growth"]),
                 **{
                     f"{k}_per_frame_mean": (float(np.mean(v)) if v else None)
                     for k, v in vals.items()
@@ -504,69 +525,73 @@ def longh(run_dirs: Sequence[Path], out_dir: Path) -> Dict[str, Any]:  # noqa: A
                     float(np.median(vals["growth"])) if vals["growth"] else None
                 ),
             }
-        rates[g] = per_w
-    report["window_rates"] = rates
-    deaths: Dict[str, Any] = {}
-    for g, rows in groups.items():
-        per = {}
         for lo, hi in DEATH_WINDOWS:
-            if lo >= H:
+            if hi > H:
                 continue
-            at_risk = [
-                e
-                for e in rows
-                if e["trajectory"]["death_frame"] is None or e["trajectory"]["death_frame"] > lo
-            ]
-            died = [
-                e
-                for e in at_risk
-                if e["trajectory"]["death_frame"] is not None
-                and e["trajectory"]["death_frame"] <= hi
-            ]
+            elig = [e for e in rows if hz(e) >= hi]
+            at_risk = [e for e in elig if death(e) is None or death(e) > lo]
+            died = [e for e in at_risk if death(e) is not None and death(e) <= hi]
+            exposure = sum(min(death(e) or hi, hi) - lo for e in at_risk)
             causes = Counter(str(e["record"]["probes"].get("death_cause")) for e in died)
-            per[f"{lo}-{hi}"] = {
+            per_d[f"{lo}-{hi}"] = {
+                "n": len(elig),
                 "at_risk": len(at_risk),
                 "died": len(died),
-                "hazard_per_1000_frames": (
-                    (len(died) / len(at_risk) / ((hi - lo) / 1000)) if at_risk else None
-                ),
+                "window_death_probability": (len(died) / len(at_risk)) if at_risk else None,
+                "hazard_per_1000_alive_frames": (1000 * len(died) / exposure) if exposure else None,
                 "causes": dict(sorted(causes.items())),
                 "mass_at_death_mean": (
                     float(np.mean([e["trajectory"]["death_mass"] for e in died])) if died else None
                 ),
             }
-        deaths[g] = per
-    report["deaths_by_window"] = deaths
-    report["final"] = {
-        g: {
-            "mass_integral": moments([e["record"]["mass_integral"] for e in rows]),
-            "max_mass": moments([e["record"]["max_mass"] for e in rows]),
-            "survivors_final_mass": moments(
-                [
-                    e["trajectory"]["final_mass"]
-                    for e in rows
-                    if e["trajectory"]["death_frame"] is None
-                ]
-            ),
-            "kills": moments([e["trajectory"]["final"]["kills"] for e in rows]),
-            "max_frames_since_food": moments(
-                [e["trajectory"]["max_frames_since_food"] for e in rows]
-            ),
+        report["survival_curve"][g] = curve
+        report["mass_trajectory"][g] = per_f
+        report["window_rates"][g] = per_w
+        report["deaths_by_window"][g] = per_d
+    report["final_by_horizon"] = {}
+    for h in hs:
+        hrows = [e for e in eps if hz(e) == h]
+        report["final_by_horizon"][str(h)] = {
+            g: {
+                "n": len(rows),
+                "survived": sum(1 for e in rows if death(e) is None),
+                "mass_integral": moments([e["record"]["mass_integral"] for e in rows]),
+                "max_mass": moments([e["record"]["max_mass"] for e in rows]),
+                "survivors_final_mass": moments(
+                    [e["trajectory"]["final_mass"] for e in rows if death(e) is None]
+                ),
+                "kills": moments([e["trajectory"]["final"]["kills"] for e in rows]),
+                "max_frames_since_food": moments(
+                    [e["trajectory"]["max_frames_since_food"] for e in rows]
+                ),
+            }
+            for g, rows in {
+                "pooled": hrows,
+                **{m: [e for e in hrows if e["mix"] == m] for m in MIXES},
+            }.items()
         }
-        for g, rows in groups.items()
-    }
-    # Per-horizon summary (each horizon's own records).
-    report["by_horizon"] = {
-        str(h): {
-            "n": len(rows),
-            "mass_integral_mean": float(
-                np.mean([e["record"]["mass_integral"] for e in rows.values()])
-            ),
-            "survived": sum(1 for e in rows.values() if e["record"]["survival_fraction"] >= 1.0),
-        }
-        for h, rows in sorted(by_h.items())
-    }
     return report
+
+
+def record_checks(entries: Iterable[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Trajectory totals vs the record's own counters, for every record."""
+    bad: List[str] = []
+    n = 0
+    unexplained = 0
+    for e in entries:
+        n += 1
+        tr, rec = e["trajectory"], e["record"]
+        h = horizon_of(e)
+        ok = (
+            tr["final"]["food"] == rec["probes"]["food_eaten"]
+            and tr["final"]["boost"] == rec["denominators"]["boost_executed_frames"]
+            and abs(tr["final"]["mass_sum"] / h - rec["mass_integral"]) < 1e-3
+            and (tr["death_frame"] is None) == (rec["probes"].get("death_cause") is None)
+        )
+        unexplained += int(tr["final"].get("unexplained_gain", 0))
+        if not ok:
+            bad.append(f"H{h} {e['mix']}-{e['world_seed']}")
+    return {"checked": n, "mismatches": bad, "unexplained_gain_frames": unexplained}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

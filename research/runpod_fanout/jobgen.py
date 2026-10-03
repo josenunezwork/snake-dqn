@@ -45,7 +45,8 @@ def build_job(a: argparse.Namespace) -> dict:
     mixes = [m for m in a.mixes.split(",") if m]
     arms = [x for x in a.arms.split(",") if x]
     rows = [r for r in ds._design_rows(seeds[a.world_start :]) if r["mix"] in mixes]
-    horizons = [int(h) for h in str(a.horizon).split(",") if h]
+    # Longest horizon first, so the slowest episodes are not the stragglers.
+    horizons = sorted({int(h) for h in str(a.horizon).split(",") if h}, reverse=True)
     episodes, used = [], {HERO_SHA256}
     for horizon in horizons:
         for row in rows:
@@ -92,7 +93,7 @@ def main(argv=None) -> int:
     p.add_argument("--world-start", type=int, default=0)
     p.add_argument("--domain", default=None)
     p.add_argument("--namespace", default="worlds")
-    p.add_argument("--horizon", default="5000", help="horizon, or a comma list (H-major)")
+    p.add_argument("--horizon", default="5000", help="horizon, or a comma list (longest first)")
     p.add_argument("--engine", choices=jobspec.ENGINES, default="live")
     p.add_argument("--commit", default="HEAD")
     p.add_argument("--max-wall-minutes", type=float, default=60)

@@ -128,7 +128,7 @@ def test_jobgen_uses_wrapper_domain_and_horizon_list(tmp_path):
     j = jobgen.build_job(_gen_args(tmp_path))
     jobspec.validate_job(j, policy(), jobspec.load_allowlist())
     seeds = ds.screen_seeds(2, LONGH_DOMAIN, "worlds")
-    assert [e["horizon"] for e in j["episodes"]] == [10000] * 6 + [20000] * 6
+    assert [e["horizon"] for e in j["episodes"]] == [20000] * 6 + [10000] * 6
     assert {e["world_seed"] for e in j["episodes"]} == set(seeds)
     assert {e["mix"] for e in j["episodes"]} == {"frozen", "scripted", "mixed"}
     # Rosters are the strict balanced rows of those seeds.
@@ -174,21 +174,35 @@ def _payload(frame, pre_alive, post_alive, mass_pre, mass_post, food=0, boost=Fa
 def test_trajectory_recorder_samples_counts_and_death():
     rec = episode_mod.TrajectoryRecorder(2, 10)
     rec(_payload(0, True, True, 10, 11, food=1))
-    rec(_payload(1, True, True, 11, 10, boost=True))  # boost burn
+    rec(_payload(1, True, True, 11, 10, boost=True))  # boost burn 1
     rec(_payload(2, True, True, 10, 12, food=2, kills=1))
-    rec(_payload(3, True, True, 12, 12))
+    rec(_payload(3, True, True, 12, 12, food=1, boost=True))  # eat 1 + burn 1 same frame
     rec(_payload(4, True, False, 12, 0, food=1))  # dies at frame 5
     rec(_payload(5, False, False, 0, 0))
     out = rec.result()
     assert out["frames"] == [2, 4]
     assert out["mass"] == [10, 12]
-    assert out["food"] == [1, 3] and out["boost"] == [1, 1] and out["kills"] == [0, 1]
-    assert out["mass_lost"] == [1, 1]
+    assert out["food"] == [1, 4] and out["boost"] == [1, 2] and out["kills"] == [0, 1]
+    assert out["mass_lost"] == [1, 2]
+    assert out["mass_sum"] == [21, 45]
     assert out["death_frame"] == 5 and out["death_mass"] == 12
     assert out["final_mass"] == 0 and out["initial_mass"] == 10
-    assert out["final"] == {"food": 4, "boost": 1, "kills": 1, "mass_lost": 1}
+    assert out["final"] == {
+        "food": 5,
+        "boost": 2,
+        "kills": 1,
+        "mass_lost": 2,
+        "mass_sum": 45,
+        "unexplained_gain": 0,
+    }
     with pytest.raises(ValueError):
         episode_mod.TrajectoryRecorder(0, 10)
+
+
+def test_trajectory_recorder_flags_unexplained_gain():
+    rec = episode_mod.TrajectoryRecorder(1, 3)
+    rec(_payload(0, True, True, 10, 13, food=1))
+    assert rec.result()["final"]["unexplained_gain"] == 1
 
 
 @pytest.mark.skipif(
@@ -204,7 +218,7 @@ def test_longh_episode_is_refbank_episode_plus_trajectory(tmp_path):
     j = jobgen.build_job(
         _gen_args(tmp_path, worlds=1, mixes="scripted", horizon="60,120", domain="unit-smoke")
     )
-    e60, e120 = j["episodes"]
+    e120, e60 = j["episodes"]  # longest horizon first
     long_entry = episode_mod.run(e120, ck)
     short_entry = episode_mod.run(e60, ck)
     ref_entry = episode_mod.run(dict(e120, wrapper=REFBANK), ck)
@@ -217,10 +231,12 @@ def test_longh_episode_is_refbank_episode_plus_trajectory(tmp_path):
     for k in ("mass", "food", "boost", "kills", "mass_lost", "segments"):
         assert t120[k][: len(t60[k])] == t60[k]
     rec = long_entry["record"]
-    if t120["death_frame"] is None:
-        assert t120["final"]["food"] == rec["probes"]["food_eaten"]
-        assert t120["final"]["boost"] == rec["denominators"]["boost_executed_frames"]
-        assert t120["final_mass"] == rec["max_mass"] or t120["final_mass"] <= rec["max_mass"]
+    # Totals equal the record's own counters whether or not the hero survived.
+    assert t120["final"]["food"] == rec["probes"]["food_eaten"]
+    assert t120["final"]["boost"] == rec["denominators"]["boost_executed_frames"]
+    assert t120["final"]["mass_sum"] / 120 == pytest.approx(rec["mass_integral"], abs=1e-3)
+    assert t120["final"]["unexplained_gain"] == 0
+    assert analyze.record_checks([long_entry])["mismatches"] == []
 
 
 # ---------------------------------------------------------------- preflight
@@ -247,12 +263,20 @@ def test_new_domains_are_not_earlier_domains():
         assert domain not in preflight.NEWER_DOMAINS
 
 
+def test_missing_scan_root_refuses(monkeypatch):
+    monkeypatch.setattr(preflight, "SCAN_ROOTS", ("no-such-root-xyz",))
+    rep = preflight.build_report(3, 3)
+    assert not rep["disjoint"] and "refused" in rep
+    assert preflight.build_report(3, 3, allow_missing=True)["disjoint"]
+
+
 def test_scan_artifacts_reads_seeds_and_reports_missing(tmp_path):
     (tmp_path / "r1" / "sub").mkdir(parents=True)
     (tmp_path / "r1" / "sub" / "a.json").write_text(json.dumps({"world_seed": 42}))
     (tmp_path / "r1" / "bad.json").write_text("{not json")
     out = preflight.scan_artifacts(tmp_path, ("r1", "r2"))
     assert out["r1"]["seeds"] == [42] and out["r1"]["files"] == 1
+    assert out["r1"]["skipped"] and "unparseable" in out["r1"]["skipped"][0]
     assert out["r2"]["missing"]
 
 
@@ -295,12 +319,13 @@ def _write(root, wrapper, h, arm, mix, seed, index, record, trajectory=None, pid
     path.write_text(json.dumps(entry))
 
 
-def _rec(h, mass, surv, cause=None):
+def _rec(h, mass, surv, cause=None, food=0, boost=0):
     return {
         "mass_integral": mass,
         "max_mass": mass * 1.5,
         "survival_fraction": surv,
-        "probes": {"death_cause": cause},
+        "probes": {"death_cause": cause, "food_eaten": food},
+        "denominators": {"boost_executed_frames": boost},
         "evaluation_profile": {"scored_horizon": h},
     }
 
@@ -329,7 +354,7 @@ def test_refbank_analysis_on_synthetic_records(tmp_path):
     assert json.loads((out / "deltas_scripted.json").read_text())
     plan = rep["sequential_planning"]
     n80 = plan["n_max_for_mde"]["scripted"]["5%"]["n_max_power_0.8"]
-    theta = plan["theta_and_inflation"]["0.8"]["theta"]
+    theta = plan["theta_and_inflation"]["243"]["0.8"]["theta"]
     sd = rep["paired_v8_minus_v7"]["scripted"]["mass_integral_delta"]["sd"]
     mean_b = rep["per_arm"]["B"]["scripted"]["mass_integral"]["mean"]
     assert n80 == math.ceil((theta * sd / (0.05 * mean_b)) ** 2)
@@ -359,8 +384,9 @@ def _traj(h, stride, death=None, growth=0.2):
         "boost": [f // 10 for f in frames],
         "kills": [0 for _ in frames],
         "mass_lost": [f // 30 for f in frames],
+        "mass_sum": [f * 100 for f in frames],
         "initial_mass": 10,
-        "final": {"food": 0, "boost": 0, "kills": 0, "mass_lost": 0},
+        "final": {"food": 0, "boost": 0, "kills": 0, "mass_lost": 0, "mass_sum": 100 * h},
         "final_mass": 0 if death else mass[-1],
         "max_frames_since_food": 5,
         "death_frame": death,
@@ -387,18 +413,36 @@ def test_longh_analysis_on_synthetic_records(tmp_path):
                 _rec(h, 100.0, surv, cause),
                 _traj(h, 50, d),
             )
+    # A disjoint H10000-only world that dies at 7000 counts up to frame 10000 only.
+    _write(
+        run,
+        analyze.LONGH_WRAPPER,
+        10000,
+        "B",
+        "frozen",
+        99,
+        9,
+        _rec(10000, 100.0, 0.7, "head_on"),
+        _traj(10000, 50, 7000),
+    )
     rep = analyze.longh([run], tmp_path)
     assert rep["prefix_consistency"]["pairs"] == 3 and not rep["prefix_consistency"]["mismatches"]
-    curve = rep["survival_curve"]["frozen"]["alive_at"]
-    assert curve["0"] == 1.0 and curve["5000"] == pytest.approx(2 / 3)
-    assert curve["20000"] == pytest.approx(1 / 3)
+    assert rep["record_checks"]["checked"] == 7
+    curve = rep["survival_curve"]["frozen"]
+    assert curve["0"] == {"n": 4, "alive_fraction": 1.0}
+    assert curve["5000"]["alive_fraction"] == pytest.approx(3 / 4)
+    assert curve["10000"]["alive_fraction"] == pytest.approx(2 / 4)
+    assert curve["20000"] == {"n": 3, "alive_fraction": pytest.approx(1 / 3)}
     w = rep["deaths_by_window"]["frozen"]
-    assert w["0-5000"]["died"] == 1 and w["10000-15000"]["died"] == 1
-    assert w["10000-15000"]["causes"] == {"self": 1}
+    assert w["0-5000"]["died"] == 1 and w["5000-10000"]["causes"] == {"head_on": 1}
+    assert w["10000-15000"]["n"] == 3 and w["10000-15000"]["causes"] == {"self": 1}
+    # 2 at risk over 10000-15000: one alive 5000 frames, one dies at 12000 (2000 frames).
+    assert w["10000-15000"]["hazard_per_1000_alive_frames"] == pytest.approx(1000 / 7000)
     r = rep["window_rates"]["frozen"]["0-1000"]
     assert r["growth_per_frame_mean"] == pytest.approx(0.2, abs=0.01)
     m = rep["mass_trajectory"]["frozen"]["20000"]
-    assert m["n_alive"] == 1 and m["mean_mass_alive"] == pytest.approx(4010)
+    assert m["n"] == 3 and m["n_alive"] == 1 and m["mean_mass_alive"] == pytest.approx(4010)
+    assert rep["final_by_horizon"]["20000"]["frozen"]["n"] == 3
 
 
 def test_longh_prefix_mismatch_detected(tmp_path):
