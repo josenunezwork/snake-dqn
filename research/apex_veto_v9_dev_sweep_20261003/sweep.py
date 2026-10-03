@@ -88,6 +88,7 @@ MAX_WALL_SECONDS = 3 * 3600
 EXCLUSION_PREFIX = 1000
 SLOT_POOL = 3
 THERMAL_KEY = "shard"
+ARTIFACTS_DIRNAME = "snake-dqn-artifacts"  # real runs only; smokes stay outside
 # Reserved now so the sweep can never consume them: a future v9 screen and its smoke.
 SCREEN_DOMAINS = ("apex-veto-v9-screen-v1", "apex-veto-v9-screen-smoke-v1")
 # Beyond the census's check: the v8 DEV sweep (also in the v8 serving report), the growth
@@ -192,8 +193,21 @@ def simd_kwargs(arm: str) -> Dict[str, Any]:
     }
 
 
-def source_sha256s(paths: Sequence[str] = VETO_SOURCES + SIMD_SOURCES) -> Dict[str, str]:
-    return {path: dev_screen.sha256_file(REPO / path) for path in paths}
+def source_sha256s(
+    paths: Sequence[str] = VETO_SOURCES + SIMD_SOURCES, commit: str | None = None
+) -> Dict[str, str]:
+    """sha256 of each source file in the working tree, or as committed at ``commit``."""
+    if commit is None:
+        return {path: dev_screen.sha256_file(REPO / path) for path in paths}
+    import hashlib
+
+    out = {}
+    for path in paths:
+        blob = subprocess.run(
+            ["git", "-C", str(REPO), "show", f"{commit}:{path}"], capture_output=True, check=True
+        ).stdout
+        out[path] = hashlib.sha256(blob).hexdigest()
+    return out
 
 
 def arm_identity(arm: str, sources: Mapping[str, str] | None = None) -> Dict[str, Any]:
@@ -293,12 +307,17 @@ def plan_keys(plan: Sequence[Tuple[str, Mapping[str, Any]]]) -> List[List[Any]]:
     return [[arm, row["mix"], int(row["world_seed"])] for arm, row in plan]
 
 
-def episode_specs(seeds: Sequence[int], engine: str, horizon: int = HORIZON) -> List[Dict]:
-    """The episode list: one self-describing spec per planned episode (stable order)."""
+def episode_specs(
+    seeds: Sequence[int], engine: str, horizon: int = HORIZON, commit: str | None = None
+) -> List[Dict]:
+    """The episode list: one self-describing spec per planned episode (stable order).
+
+    Source hashes are the working tree's, or ``commit``'s when given (the job's commit).
+    """
     if engine not in ENGINES:
         raise ValueError(f"engine must be one of {ENGINES}")
     index = {int(seed): i for i, seed in enumerate(seeds)}
-    sources = source_sha256s()
+    sources = source_sha256s(commit=commit)
     identities = {arm: arm_identity(arm, sources) for arm in ALL_ARMS}
     out = []
     for shard, arm, row in full_plan(seeds):
@@ -319,6 +338,55 @@ def episode_specs(seeds: Sequence[int], engine: str, horizon: int = HORIZON) -> 
     return out
 
 
+RUNNER_KEYS = ("arm", "mix", "world_seed", "world_index", "horizon", "engine")
+RUNNER_FILES = (
+    "research/runpod_fanout/episode.py",
+    "research/runpod_fanout/jobspec.py",
+    "research/runpod_fanout/wrappers.py",
+)
+
+
+def runner_episode(spec: Mapping[str, Any]) -> Dict[str, Any]:
+    """One job-file episode (exactly the runner's keys) for an episode spec."""
+    return {
+        "wrapper": SWEEP_ID,
+        **{k: spec[k] for k in RUNNER_KEYS},
+        "roster_member_sha256s": list(spec["roster_member_sha256s"]),
+    }
+
+
+def runner_spec_sha256(spec: Mapping[str, Any]) -> str:
+    """The runner's ``fanout.spec_sha256`` of an episode (``research/runpod_fanout``)."""
+    import hashlib
+
+    payload = json.dumps(runner_episode(spec), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def runner_problems(commit: str) -> List[str]:
+    """Why the fan-out runner would refuse a job at ``commit`` (empty = it can run it).
+
+    The runner archives the job's commit, so that commit must hold the runner's pod code
+    and a wrapper registry that names :data:`SWEEP_ID`, as well as this package.
+    """
+    problems = []
+    for path in (*RUNNER_FILES, "research/apex_veto_v9_dev_sweep_20261003/sweep.py"):
+        found = subprocess.run(
+            ["git", "-C", str(REPO), "cat-file", "-e", f"{commit}:{path}"], capture_output=True
+        )
+        if found.returncode != 0:
+            problems.append(f"commit {commit[:12]} lacks {path}")
+    if not problems:
+        registry = subprocess.run(
+            ["git", "-C", str(REPO), "show", f"{commit}:{RUNNER_FILES[2]}"],
+            capture_output=True,
+            text=True,
+        ).stdout
+        if f'"{SWEEP_ID}"' not in registry:
+            problems.append(f"{RUNNER_FILES[2]} at {commit[:12]} does not register {SWEEP_ID}")
+    return problems
+
+
 def runpod_job(
     specs: Sequence[Mapping[str, Any]], job_id: str, commit: str, max_wall_minutes: float
 ) -> Dict[str, Any]:
@@ -328,15 +396,7 @@ def runpod_job(
     registry entry (module ``research.apex_veto_v9_dev_sweep_20261003.sweep``, spec
     ``SPEC``, arms :data:`ALL_ARMS`) the runner must hold before it accepts the job.
     """
-    keys = ("arm", "mix", "world_seed", "world_index", "horizon", "engine")
-    episodes = [
-        {
-            "wrapper": SWEEP_ID,
-            **{k: spec[k] for k in keys},
-            "roster_member_sha256s": list(spec["roster_member_sha256s"]),
-        }
-        for spec in specs
-    ]
+    episodes = [runner_episode(spec) for spec in specs]
     from src.evaluation.strict_promotion import scripted_agent
 
     scripted = {scripted_agent(n)["sha256"] for n in ("greedy_food", "random_safe")}
@@ -622,6 +682,12 @@ def counter_report(entries: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
             row["mean_apply_seconds_per_decision"] = (
                 totals["apply_seconds_total"] / decisions if decisions else None
             )
+            row["rescue_switch_rate_per_decision"] = (
+                totals["rescue_switches"] / decisions if decisions else None
+            )
+            row["no_spacious_rate_per_decision"] = (
+                totals["no_spacious"] / decisions if decisions else None
+            )
             row["max_apply_seconds"] = peak
         out[arm] = row
     return {"by_arm": out, "gating": False}
@@ -762,6 +828,11 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     export.add_argument("--commit", default="HEAD")
     export.add_argument("--max-wall-minutes", type=float, default=180.0)
     export.add_argument("--pilot-output", type=Path, default=dev_screen.DEFAULT_PILOT_OUTPUT)
+    export.add_argument(
+        "--draft",
+        action="store_true",
+        help="commit lacks the runner or its v9 wrapper: write runpod_job.DRAFT.json anyway",
+    )
     run = sub.add_parser("run", help="play one local shard (needs the slot/guard flags)")
     run.add_argument("--out", required=True, type=Path, help="new output dir (must not exist)")
     run.add_argument("--shard", type=int, required=True)
@@ -859,7 +930,11 @@ def export_main(args: argparse.Namespace) -> int:
         text=True,
         check=True,
     ).stdout.strip()
-    specs = episode_specs(seeds, args.engine)
+    problems = runner_problems(commit)
+    if problems and not args.draft:
+        print(json.dumps({"runner_not_ready": problems}), file=sys.stderr)
+        return 2
+    specs = episode_specs(seeds, args.engine, commit=commit)
     doc = {
         "schema": EPISODES_SCHEMA,
         "sweep_id": SWEEP_ID,
@@ -875,13 +950,26 @@ def export_main(args: argparse.Namespace) -> int:
         "config_sha256": dev_screen.CONFIG_SHA256,
         "selection_rule": SELECTION_RULE,
         "disjointness_passed": True,
+        "runner_ready": not problems,
+        "runner_problems": problems,
         "episodes": specs,
     }
     out.mkdir(parents=True)
     dev_screen.write_new_json(out / "episodes.json", dev_screen.json_safe(doc))
     job = runpod_job(specs, args.job_id, commit, args.max_wall_minutes)
-    dev_screen.write_new_json(out / "runpod_job.json", job)
-    print(json.dumps({"episodes": len(specs), "out_dir": str(out), "repo_commit": commit}))
+    name = "runpod_job.json" if not problems else "runpod_job.DRAFT.json"
+    dev_screen.write_new_json(out / name, job)
+    print(
+        json.dumps(
+            {
+                "episodes": len(specs),
+                "out_dir": str(out),
+                "job_file": name,
+                "repo_commit": commit,
+                "runner_problems": problems,
+            }
+        )
+    )
     return 0
 
 
@@ -908,6 +996,8 @@ def run_refusal(args: argparse.Namespace, now: datetime) -> str | None:
     out = Path(args.out).resolve()
     if out.exists() or dev_screen.FORBIDDEN_OUTPUT_ROOT in out.parts:
         return f"--out {out} exists or is inside a forbidden root"
+    if smoke and ARTIFACTS_DIRNAME in out.parts:
+        return f"a smoke must write outside {ARTIFACTS_DIRNAME}"
     if not smoke:
         dirty = v7sweep.tracked_modifications(dev_screen._git_state().get("dirty_paths"))
         if dirty:
@@ -1259,13 +1349,36 @@ FANOUT_STAMPS = ("platform", "fanout")
 
 
 def load_fanout_records(root: Path) -> List[Dict[str, Any]]:
-    """Every ``*.json`` record under ``root`` (any depth), fan-out stamps removed."""
+    """Every ``*.json`` record of this sweep under ``root`` (any depth), stamps kept."""
     out = []
     for path in sorted(Path(root).rglob("*.json")):
         entry = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(entry, Mapping) and entry.get("screen") == SWEEP_ID:
-            out.append({k: v for k, v in entry.items() if k not in FANOUT_STAMPS})
+            out.append(dict(entry))
     return out
+
+
+def provenance_problems(entries: Sequence[Mapping[str, Any]], doc: Mapping[str, Any]) -> List[str]:
+    """Fan-out stamps that do not match the exported plan (commit, wrapper, spec bytes)."""
+    specs = {(e["arm"], e["mix"], int(e["world_seed"])): e for e in doc["episodes"]}
+    problems = []
+    for entry in entries:
+        key = (entry.get("arm"), entry.get("mix"), int(entry.get("world_seed", -1)))
+        stamp = entry.get("fanout") if isinstance(entry.get("fanout"), Mapping) else None
+        name = "-".join(map(str, key))
+        if stamp is None:
+            problems.append(f"{name}: no fanout stamp")
+        elif key not in specs:
+            problems.append(f"{name}: not in the plan")
+        elif stamp.get("repo_commit") != doc["repo_commit"]:
+            problems.append(
+                f"{name}: ran at {stamp.get('repo_commit')}, plan is {doc['repo_commit']}"
+            )
+        elif stamp.get("wrapper") != SWEEP_ID:
+            problems.append(f"{name}: wrapper {stamp.get('wrapper')!r}")
+        elif stamp.get("spec_sha256") != runner_spec_sha256(specs[key]):
+            problems.append(f"{name}: spec_sha256 differs from the exported episode")
+    return problems
 
 
 def merge_records_refusal(doc: Mapping[str, Any]) -> str | None:
@@ -1300,11 +1413,11 @@ def merge_records_main(args: argparse.Namespace) -> int:
         print(refusal, file=sys.stderr)
         return 2
     planned = [[e["arm"], e["mix"], int(e["world_seed"])] for e in doc["episodes"]]
-    wanted = {tuple(k) for k in planned}
-    extra = [e for e in entries if (e["arm"], e["mix"], int(e["world_seed"])) not in wanted]
-    if extra:
-        print(f"{len(extra)} records are not in the plan", file=sys.stderr)
+    problems = provenance_problems(entries, doc)
+    if problems:
+        print(json.dumps({"provenance_refusal": problems[:20], "count": len(problems)}))
         return 2
+    entries = [{k: v for k, v in e.items() if k not in FANOUT_STAMPS} for e in entries]
     engines = {e.get("engine", "live") for e in entries}
     if engines and engines != {doc["engine"]}:
         print(f"records ran on {sorted(engines)}, the plan says {doc['engine']}", file=sys.stderr)

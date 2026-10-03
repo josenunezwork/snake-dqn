@@ -184,18 +184,41 @@ class TestExport:
         assert sweep.main(["export-jobs", "--out-dir", str(tmp_path / "y")]) == 2
         assert not (tmp_path / "y").exists()
 
+    def test_runner_readiness_is_checked_at_the_job_commit(self, tmp_path, monkeypatch):
+        """This branch's HEAD does not hold the runner: export refuses unless --draft."""
+        problems = sweep.runner_problems("HEAD")
+        assert any("research/runpod_fanout" in p for p in problems)
+        _preflight_ok(monkeypatch)
+        assert sweep.main(["export-jobs", "--out-dir", str(tmp_path / "j")]) == 2
+        assert not (tmp_path / "j").exists()
+        assert sweep.main(["export-jobs", "--out-dir", str(tmp_path / "j"), "--draft"]) == 0
+        doc = json.loads((tmp_path / "j" / "episodes.json").read_text())
+        assert doc["runner_ready"] is False and doc["runner_problems"]
+        assert (tmp_path / "j" / "runpod_job.DRAFT.json").is_file()
+        assert not (tmp_path / "j" / "runpod_job.json").exists()
+        # Source hashes are the job commit's, not the working tree's.
+        assert doc["episodes"][0]["arm_identity"]["source_sha256s"] == sweep.source_sha256s(
+            commit="HEAD"
+        )
+
     def test_export_writes_both_files(self, tmp_path, monkeypatch):
-        ok = {"disjoint": True, "strict_pilot_observed": {}, "recipe_reproduces_pilot": True}
-        monkeypatch.setattr(sweep, "disjointness", lambda *a: ok)
-        monkeypatch.setattr(dev_screen, "preflight_failures", lambda *a: [])
-        monkeypatch.setattr(dev_screen, "roster_parity_report", lambda *a: {})
+        _preflight_ok(monkeypatch)
+        monkeypatch.setattr(sweep, "runner_problems", lambda commit: [])
         assert sweep.main(["export-jobs", "--out-dir", str(tmp_path / "jobs")]) == 0
         doc = json.loads((tmp_path / "jobs" / "episodes.json").read_text())
         job = json.loads((tmp_path / "jobs" / "runpod_job.json").read_text())
+        assert doc["runner_ready"] is True
         assert doc["schema"] == sweep.EPISODES_SCHEMA and len(doc["episodes"]) == 123
         assert len(job["episodes"]) == 123 and len(job["repo_commit"]) == 40
         assert sweep.merge_records_refusal(doc) is None
         assert sweep.merge_records_refusal({**doc, "episodes": doc["episodes"][1:]})
+
+
+def _preflight_ok(monkeypatch):
+    ok = {"disjoint": True, "strict_pilot_observed": {}, "recipe_reproduces_pilot": True}
+    monkeypatch.setattr(sweep, "disjointness", lambda *a: ok)
+    monkeypatch.setattr(dev_screen, "preflight_failures", lambda *a: [])
+    monkeypatch.setattr(dev_screen, "roster_parity_report", lambda *a: {})
 
 
 # ---------------------------------------------------------------- selection rule
@@ -448,6 +471,14 @@ class TestRunGuards:
                 sweep.main(self._argv(tmp_path, "--shards", "1", *extra))
         assert not (tmp_path / "o").exists()
 
+    def test_a_smoke_never_writes_into_the_artifacts_root(self, tmp_path):
+        out = tmp_path / "snake-dqn-artifacts" / "smoke"
+        argv = self._argv(
+            tmp_path, "--shards", "1", "--smoke-frames", "500", "--worlds-per-mix", "1"
+        )
+        argv[argv.index("--out") + 1] = str(out)
+        assert sweep.main(argv) == 2 and not out.exists()
+
     def test_power_unsafe_refuses_before_the_lock(self, setup_config, tmp_path, monkeypatch):
         monkeypatch.setattr(dev_screen, "_configure_torch", lambda: None)
         monkeypatch.setattr(sweep, "power_safe", lambda: False)
@@ -631,20 +662,20 @@ class TestMerge:
         assert not (tmp_path / "m").exists()
 
     def test_merge_records_from_a_fanout_tree(self, tmp_path, monkeypatch):
-        ok = {"disjoint": True, "strict_pilot_observed": {}, "recipe_reproduces_pilot": True}
-        monkeypatch.setattr(sweep, "disjointness", lambda *a: ok)
-        monkeypatch.setattr(dev_screen, "preflight_failures", lambda *a: [])
-        monkeypatch.setattr(dev_screen, "roster_parity_report", lambda *a: {})
+        _preflight_ok(monkeypatch)
+        monkeypatch.setattr(sweep, "runner_problems", lambda commit: [])
         assert sweep.main(["export-jobs", "--out-dir", str(tmp_path / "jobs")]) == 0
         episodes = tmp_path / "jobs" / "episodes.json"
         doc = json.loads(episodes.read_text())
         group = tmp_path / "out" / f"{sweep.SWEEP_ID}__h5000__live"
         group.mkdir(parents=True)
+        stamp = {"repo_commit": doc["repo_commit"], "wrapper": sweep.SWEEP_ID}
         for spec in doc["episodes"]:
             arm = spec["arm"]
             mass = MASS["K8H" if arm == "R" else arm]
             entry = _entry(arm, spec["mix"], spec["world_seed"], mass, changes=2)
-            entry.update(screen=sweep.SWEEP_ID, platform={"x": 1}, fanout={"job_id": "j"})
+            fanout = dict(stamp, spec_sha256=sweep.runner_spec_sha256(spec))
+            entry.update(screen=sweep.SWEEP_ID, platform={"x": 1}, fanout=fanout)
             name = f"{arm}-{spec['mix']}-{spec['world_seed']}.json"
             (group / name).write_text(json.dumps(entry))
         argv = ["merge-records", "--records-root", str(tmp_path / "out")]
@@ -652,8 +683,24 @@ class TestMerge:
         assert sweep.main(argv) == 0
         summary = json.loads((tmp_path / "merged" / "summary.json").read_text())
         assert summary["complete"] and summary["selection"]["selected_arm"] == "K8H"
+        first = group / f"A-{doc['episodes'][0]['mix']}-{doc['episodes'][0]['world_seed']}.json"
+        original = first.read_text()
+        for bad in (
+            {"repo_commit": "e" * 40},
+            {"wrapper": "apex-veto-v8-dev-v1"},
+            {"spec_sha256": "0" * 64},
+        ):
+            entry = json.loads(original)
+            entry["fanout"].update(bad)
+            first.write_text(json.dumps(entry))
+            argv[-1] = str(tmp_path / f"m-{len(bad)}-{sorted(bad)[0]}")
+            assert sweep.main(argv) == 2
+        entry = json.loads(original)
+        del entry["fanout"]
+        first.write_text(json.dumps(entry))
+        assert sweep.main([*argv[:-1], str(tmp_path / "m-nostamp")]) == 2
+        first.write_text(original)
         # A record outside the plan is refused.
-        stray = dict(_entry("A", "frozen", 1, 1.0), screen=sweep.SWEEP_ID)
+        stray = dict(_entry("A", "frozen", 1, 1.0), screen=sweep.SWEEP_ID, fanout=stamp)
         (group / "A-frozen-1.json").write_text(json.dumps(stray))
-        argv[-1] = str(tmp_path / "merged2")
-        assert sweep.main(argv) == 2
+        assert sweep.main([*argv[:-1], str(tmp_path / "merged2")]) == 2

@@ -41,7 +41,10 @@ the hero would win that head-on under v6's 1.15x rule). It is used (a) in v7's s
 check, and (c) in a new `no_spacious` rescue: the base action is replaced by the
 masked-legal action with the largest forecast area when that area is strictly larger.
 `hazard = hard` makes closed cells impassable (forecast closures cut connectivity);
-`hazard = soft` keeps them passable at weight 1/2. `k = 0` is v8 decision for decision
+`hazard = soft` keeps them passable at weight 1/2. In both modes a move whose own new head
+cell (or, for a boost, first traversed cell) is closed at frame 1 scores 0: that is v6's
+head risk against an opponent the hero would not beat, never softened, so no v9 rule (the
+rescue included) prefers a losing head-on to a move with any area. `k = 0` is v8 decision for decision
 (tested). `lambda` stays 8 (the released value) in every arm; this sweep does not vary it.
 
 Questions: does opponent-aware forecasting add mass over the released v8(8), and at which
@@ -134,7 +137,11 @@ read from each v9 episode's `veto_diagnostics` (`action_differs_from_reference`,
 Only `SELECTED` allows a v9 screen to be written (`summary.selection.passes = true`). The
 summary also records `source.commit` and `source.dirty_paths`. Everything else (per-mix means
 of each arm, wins and losses, death causes, survival, rescue switches, eligibility
-tightenings, v9 counters, per-decision cost, wall time) is reported only. No significance
+tightenings, v9 counters including the per-arm `no_spacious` and rescue-switch rates per
+decision (a rescue that changes the action is still recorded as `fallback_no_spacious` in
+the v2-shaped probe, so these two rates are the headline for how often the rescue acted),
+per-decision cost (which on v9 arms includes the reference v8, about +0.6 ms), wall time) is
+reported only. No significance
 test is run.
 
 ## Self-checks (gating)
@@ -159,11 +166,11 @@ thread; no reference diagnostic) on the operator's Mac, 2026-10-03, 400 states:
 
 | Arm | p50 ms | p90 ms | p99 ms | max ms | p99 ms at L = 900 |
 |---|---:|---:|---:|---:|---:|
-| A = v8(8) | 0.59 | 1.31 | 1.65 | 2.57 | 2.42 |
-| K4H | 1.38 | 2.15 | 2.59 | 2.82 | 2.70 |
-| K8H | 1.69 | 2.41 | 3.02 | 3.72 | 3.20 |
-| K16H | 2.35 | 2.95 | 3.56 | 3.71 | 3.69 |
-| K8S | 1.95 | 2.77 | 3.64 | 4.15 | 3.90 |
+| A = v8(8) | 0.63 | 1.35 | 1.76 | 2.65 | 2.57 |
+| K4H | 1.49 | 2.36 | 2.80 | 3.01 | 2.95 |
+| K8H | 1.84 | 2.63 | 3.23 | 3.89 | 3.53 |
+| K16H | 2.55 | 3.20 | 3.88 | 4.09 | 4.06 |
+| K8S | 2.11 | 3.01 | 3.88 | 4.20 | 3.94 |
 
 All arms meet the p99 < 10 ms target (raw numbers: `latency.json` beside this file). The
 sweep's v9 arms also run the reference v8 (about +0.6 ms p50). The same states also show how
@@ -204,32 +211,40 @@ sweep measures whether that costs intake.
   reason). The slowdown key is the whole shard (as in the v8 sweep).
 - Output: real runs write only under
   `snake-dqn-artifacts/apex-veto-v9-dev-sweep-20261003/run-v1/{shard-0,shard-1,shard-2,merged}`;
-  smokes stay outside `snake-dqn-artifacts`.
+  `run` refuses a smoke whose `--out` is inside `snake-dqn-artifacts`.
 - Test safety: every unit test that calls `sweep.main` first replaces
   `tournament_eval.rollout` and `dev_screen.run_episode` with functions that raise.
 
 ## Fan-out (RunPod) path
 
-`sweep.py export-jobs --out-dir <dir> [--engine live|simd]` runs the same disjointness and
-roster preflight, then writes (create-only):
+`sweep.py export-jobs --out-dir <dir> --commit <C> [--engine live|simd] [--draft]` runs the
+same disjointness and roster preflight, then writes (create-only):
 
 - `episodes.json` (`apex-veto-v9-dev-episodes/v1`): the 123 episode specs in plan order with
-  each arm's full identity, the commit, this file's sha256, seeds, profile and engine;
+  each arm's full identity (source sha256s read from commit `C`, not the working tree), the
+  commit, this file's sha256, seeds, profile, engine and `runner_ready`;
 - `runpod_job.json` (`runpod-fanout-job/v1`, the schema of
   `research/runpod_fanout/jobspec.py`): wrapper id `apex-veto-v9-dev-v1`, the same episodes
-  with only the runner's keys, the checkpoints the rosters use.
+  with only the runner's keys, the checkpoints the rosters use, `repo_commit = C`.
 
-The runner must register the wrapper before it accepts the job:
+The runner archives commit `C` and imports its pod code from it, so `C` must contain
+`research/runpod_fanout/{episode,jobspec,wrappers}.py` (the runner's own, reviewed version),
+this package, and a `wrappers.py` that registers this sweep. `export-jobs` checks this and
+refuses (exit 2) otherwise; `--draft` writes the job as `runpod_job.DRAFT.json` instead (with
+`runner_ready: false`), for review only: a draft is never dispatched. In practice `C` is a
+commit on which the runner branch and this branch are both merged and the registry entry
+below is added. The entry is:
 `"apex-veto-v9-dev-v1": {"module": "research.apex_veto_v9_dev_sweep_20261003.sweep",
 "spec": "SPEC", "arms": ("A", "K4H", "K8H", "K16H", "K8S", "R"), "simd": None,
 "tier": "tier1"}`. With `engine: live` its pod side calls `dev_screen.run_episode` with this
 file's `SPEC`, so each entry equals a local shard's. `engine: simd` needs the runner's SIMD
 mapping to pass v9's `k` and hazard (`sweep.simd_kwargs(arm)`), which the v1 runner's
-`(variant, lambda, reference_lambda)` tuple cannot express; use `live` until it does. The
-job's `repo_commit` must be a commit that contains this package. Results are summarized with
-`sweep.py merge-records --records-root <runner out-root> --episodes <dir>/episodes.json --out
-<dir>/merged` under the same selection rule (all records must come from the plan and one
-engine).
+`(variant, lambda, reference_lambda)` tuple cannot express; use `live` until it does.
+Results are summarized with `sweep.py merge-records --records-root <runner out-root>
+--episodes <dir>/episodes.json --out <dir>/merged` under the same selection rule. It refuses
+(exit 2, no output) unless every record carries the runner's `fanout` stamp with
+`repo_commit = C`, `wrapper = apex-veto-v9-dev-v1` and a `spec_sha256` equal to the exported
+episode's, every record is in the plan, and all records ran on the plan's engine.
 
 ## Operator commands
 
@@ -256,8 +271,11 @@ for K in 0 1 2; do
     > $A-shard-$K.log 2>&1 &
 done; wait
 $PY $S merge --shard-dirs $A/shard-0 $A/shard-1 $A/shard-2 --out $A/merged
-# Fan-out alternative: export the job (then dispatch with the runner; see above).
-$PY $S export-jobs --out-dir /Users/josenunez/Projects/ml/snake-dqn-artifacts/apex-veto-v9-dev-sweep-20261003/jobs-v1 --engine live
+# Fan-out alternative: on a commit C that holds the runner + its v9 registry entry + this
+# package (see "Fan-out"), export the job, dispatch it with the runner, then merge-records.
+J=/Users/josenunez/Projects/ml/snake-dqn-artifacts/apex-veto-v9-dev-sweep-20261003/jobs-v1
+$PY $S export-jobs --out-dir $J --commit C --engine live
+$PY $S merge-records --records-root <runner out-root> --episodes $J/episodes.json --out $J/merged
 ```
 
 ## Non-claims

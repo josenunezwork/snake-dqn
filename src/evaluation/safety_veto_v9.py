@@ -43,9 +43,12 @@ earlier opponent always closes the cell (its body follows its head). Cells no op
 reaches within ``k`` frames are never closed (static beyond the horizon).
 
 **Hazard modes.** ``hard``: a closed cell is impassable and not counted (forecast
-closures cut connectivity, so a region being sealed by opponents scores small); a boost
-whose first traversed cell is closed at frame 1 counts 0. ``soft``: a closed cell stays
-passable and counts ``1/2`` (contested area is discounted, connectivity is not cut).
+closures cut connectivity, so a region being sealed by opponents scores small). ``soft``: a
+closed cell stays passable and counts ``1/2`` (contested area is discounted, connectivity
+is not cut). In BOTH modes a move whose own head cell (the flood's start) or, for a boost,
+first traversed cell is closed at frame 1 counts 0: that is exactly v6's head risk against
+an opponent the hero would not beat, which is never softened (so no rule of v9, the rescue
+included, prefers a head-on the hero loses over a move that has any area).
 
 **Where the model applies** (``k >= 1``). With ``need``/``cap`` v2's:
 
@@ -160,8 +163,11 @@ FORECAST_RULE = (
     "ties the head-on, v6 rule vs opponent_logical + arrival) or T > arrival (hero wins)"
 )
 HAZARD_RULE = {
-    HAZARD_HARD: "closed cells impassable and uncounted; boost with a closed first cell = 0",
-    HAZARD_SOFT: f"closed cells passable, counted with weight {SOFT_WEIGHT}",
+    HAZARD_HARD: "closed cells impassable and uncounted; closed head or boost first cell = 0",
+    HAZARD_SOFT: (
+        f"closed cells passable, counted with weight {SOFT_WEIGHT}; closed head or boost "
+        "first cell = 0"
+    ),
 }
 ELIGIBILITY_RULE_V9 = (
     "spacious iff v2 static count >= need and forecast one-step count (pre-move body and "
@@ -365,8 +371,9 @@ def forecast_reachable(
 
     v3's :func:`~src.evaluation.safety_veto_v3.tail_aware_reachable` (same visit order,
     cap loop and release rule) plus the hazard rule: a cell with ``block[x][y] <= frame``
-    is impassable (``hard``) or counts :data:`SOFT_WEIGHT` (``soft``). With ``block=None``
-    the result is exactly ``tail_aware_reachable(start, 0, blocked, release, ...)``.
+    is impassable (``hard``) or counts :data:`SOFT_WEIGHT` (``soft``), except that a
+    closed ``start`` counts 0 in both modes (a frame-1 head risk). With ``block=None`` the
+    result is exactly ``tail_aware_reachable(start, 0, blocked, release, ...)``.
     """
     soft = hazard == HAZARD_SOFT
 
@@ -382,7 +389,7 @@ def forecast_reachable(
         return 2
 
     first = state(start, 0)
-    if not first:
+    if first != 2:
         return 0
     seen = {start}
     queue = [(start, 0, first)]
@@ -519,8 +526,8 @@ class _Model:
         return forecast_score(area, cap)
 
     def _first_cell_closed(self, move: Any, block: List[List[int]]) -> bool:
-        """``hard`` only: a boost whose first traversed cell is closed at frame 1."""
-        if self.ctx is None or self.ctx.hazard != HAZARD_HARD or len(move.traversed) < 2:
+        """A boost whose first traversed cell is closed at frame 1 (both modes)."""
+        if self.ctx is None or len(move.traversed) < 2:
             return False
         x, y = self.grid.to_cell(*move.traversed[0])
         if not self.grid.in_bounds((x, y)):
@@ -538,7 +545,10 @@ class ForecastCounters:
     Identities: ``decisions == kept + vetoes_applied + no_spacious`` (the probe's
     ``kept_base``/``vetoes_applied``/``fallback_no_spacious``); ``rescue_switches <=
     rescue_decisions <= no_spacious``; ``head_risky_decisions == head_risky_vetoes +
-    head_risky_kept_no_alternative``; ``no_spacious_forecast_only <= no_spacious``;
+    head_risky_kept_no_alternative``; ``no_spacious_forecast_only <= no_spacious`` (it counts
+    no_spacious decisions where some masked-legal action's direction was statically
+    spacious, i.e. the forecast eligibility emptied the set; a boost that failed only the
+    forecast landing check is not counted there);
     ``forecast_builds == 0`` when ``k == 0``. ``*_seconds_*`` are wall-clock.
     """
 

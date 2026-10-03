@@ -398,6 +398,45 @@ class TestForecastBehaviour:
         assert rescue_choice(q, mask, 1, flat.__getitem__) == 1  # nobody strictly larger
         assert rescue_choice(q, [False] * 6, 4, areas.__getitem__) == 4
 
+    @pytest.mark.parametrize("hazard", HAZARD_MODES)
+    def test_rescue_never_switches_into_a_losing_head_on(self, setup_config, hazard):
+        """A v6-risky action (head-on the hero loses next frame) has forecast area 0 in both
+        modes, so the rescue can never prefer it to the base action."""
+        from src.evaluation.safety_veto_v3 import grid_for
+        from src.evaluation.safety_veto_v6 import head_risky_actions
+
+        veto = OpponentForecastVeto(8.0, 8, hazard)
+        switches = 0
+        for me, roster, q, mask, base in random_states(61, 400):
+            before = veto.v9.rescue_switches
+            action = veto.apply(me, roster, q, mask, base)
+            if veto.v9.rescue_switches > before:
+                switches += 1
+                grid = grid_for(me)
+                risky, _ = head_risky_actions(me, opponent_head_reach(me, roster, grid), grid)
+                assert not risky[action]
+        assert switches > 0
+
+    def test_soft_closed_start_counts_zero(self, setup_config):
+        block = [[NEVER] * 3 for _ in range(3)]
+        block[1][1] = 1
+        in_bounds = lambda c: 0 <= c[0] < 3 and 0 <= c[1] < 3  # noqa: E731
+        for hazard in HAZARD_MODES:
+            assert forecast_reachable((1, 1), set(), {}, block, in_bounds, 9, hazard) == 0
+        block[1][1], block[0][1] = NEVER, 1
+        assert forecast_reachable((1, 1), set(), {}, block, in_bounds, 9, "soft") == 8.5
+        assert forecast_reachable((1, 1), set(), {}, block, in_bounds, 9, "hard") == 8
+
+    def test_reference_never_changes_decisions(self, setup_config):
+        for k, hazard in ((4, "hard"), (8, "soft")):
+            plain = OpponentForecastVeto(8.0, k, hazard)
+            referenced = OpponentForecastVeto(8.0, k, hazard, reference_lambda=8.0)
+            for me, roster, q, mask, base in random_states(62, 150):
+                assert plain.apply(me, roster, q, mask, base) == referenced.apply(
+                    me, roster, q, mask, base
+                )
+            assert plain.record() == referenced.record()
+
     def test_rescue_fires_only_with_forecast_and_stays_no_spacious(self, setup_config):
         """Random coiled heroes: the rescue only ever changes no_spacious decisions."""
         v8 = SpaceAndHeadVeto(8.0)
