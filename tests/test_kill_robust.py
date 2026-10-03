@@ -250,3 +250,31 @@ def test_jobgen_builds_valid_jobs(wid, arms, worlds):
     job = jobgen.build_job(a)
     jobspec.validate_job(job, jobspec.load_policy(), jobspec.load_allowlist())
     assert len(job["episodes"]) == 3 * worlds * len(arms.split(","))
+
+
+def test_actual_kill_attribution():
+    hero, opp, third = corner_world()
+    census = kc.KillCensus()
+    legal = [True] * 3 + [False] * 3
+    census.observe(hero, [opp, third], RULES, legal, legal, [1.0] * 3, 1, 1)  # takes the cut
+    census.observe_kills([2])  # frame 1's credit, read at frame 2
+    census.observe(hero, [third], RULES, legal, legal, [1.0] * 3, 1, 1)
+    out = census.finalize()
+    (kill,) = out["kills"]
+    assert kill["sid"] == 2 and kill["t"] == 1 and kill["near"] and kill["corpse"] == 4
+    assert "forced_m1" in kill["taken_flags"]
+    assert out["counts"]["actual_kills"] == 1 and out["counts"]["actual_kills_flagged"] == 1
+
+
+def test_find_game_state_walks_frames():
+    class GS:
+        pass
+
+    gs = GS()
+    hero = object()
+    gs.snakes = [hero]
+
+    def inner():
+        return kc.find_game_state(hero)
+
+    assert inner() is gs

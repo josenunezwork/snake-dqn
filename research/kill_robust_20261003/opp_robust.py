@@ -25,7 +25,6 @@ pinned profile.
 
 from __future__ import annotations
 
-import sys
 from typing import Any, Callable, Dict, List
 
 from research.apex_safety_20260926 import dev_screen
@@ -68,23 +67,12 @@ class PassThroughVeto:
         return {"decisions": self.decisions}
 
 
-def find_roster(hero: Any, max_depth: int = 12) -> List[Any]:
-    """The live ``GameState.snakes`` list holding ``hero`` (from the calling rollout frame).
+def find_roster(hero: Any) -> List[Any]:
+    """The live roster (``GameState.snakes``) holding ``hero``; the vetoes must go on the real
+    objects because snakes observe each other through per-frame shallow copies."""
+    from research.kill_robust_20261003.kill_census import find_game_state
 
-    Snakes see each other through per-frame shallow copies (``_snapshot_snake_for_observation``),
-    so the opponent vetoes must go on the real roster objects: the installer runs inside
-    ``tournament_eval.rollout``, whose local ``gs`` owns them.
-    """
-    frame = sys._getframe(1)
-    for _ in range(max_depth):
-        if frame is None:
-            break
-        for value in list(frame.f_locals.values()):
-            snakes = getattr(value, "snakes", None)
-            if isinstance(snakes, list) and any(s is hero for s in snakes):
-                return snakes
-        frame = frame.f_back
-    raise RuntimeError("could not find the live roster that holds the hero")
+    return find_game_state(hero, max_depth=14).snakes
 
 
 class OpponentV8Hook:

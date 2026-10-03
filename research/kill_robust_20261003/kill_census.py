@@ -41,6 +41,7 @@ slot 0 and moves first), for every opponent whose head is within :data:`NEAR_CEL
 
 from __future__ import annotations
 
+import sys
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -315,6 +316,9 @@ class KillCensus:
         self.pending: List[Dict[str, Any]] = []
         self.history: List[Dict[int, Tuple[Tuple[Cell, ...], bool]]] = []
         self.rules: Optional[Rules] = None
+        self.taken: List[Tuple[int, int, str]] = []
+        self.kills: List[Dict[str, Any]] = []
+        self.prev: Optional[Tuple[View, Dict[int, View]]] = None
 
     def bump(self, key: str, n: int = 1) -> None:
         self.counts[key] = self.counts.get(key, 0) + int(n)
@@ -363,6 +367,7 @@ class KillCensus:
                 self._score_pair(
                     hero, opp, lines, survive, hero_static, legal, safe, space, chosen, base
                 )
+        self.prev = (hero, snapshot)
         self.analysis_seconds += time.perf_counter() - started
 
     def _score_pair(
@@ -388,6 +393,7 @@ class KillCensus:
                 if chosen in kill:
                     self.bump(f"forced_taken_m{m}")
                     self.add_corpse(f"forced_taken_m{m}", corpse)
+                    self.taken.append((self.frame, opp.sid, f"forced_m{m}"))
                 flags[f"f{m}"] = 1
         # Replay is resolved when the next DEPTH frames are known.
         cand = sorted(set(safe_actions) | {int(chosen)})
@@ -473,6 +479,7 @@ class KillCensus:
             if kill and item["chosen"] in kill:
                 any_flag = True
                 self.bump(f"replay_taken_m{m}")
+                self.taken.append((ev["t"], ev["sid"], f"replay_m{m}"))
         if gone is not None and gone <= DEPTH:
             self.bump("near_pairs_opponent_gone_within4")
         if any_flag:
@@ -481,11 +488,51 @@ class KillCensus:
             else:
                 self.events_dropped += 1
 
+    def observe_kills(self, victims: Sequence[int]) -> None:
+        """Hero kill credits of the previous frame (``gs.frame_kills[hero]``), read-only.
+
+        Called before :meth:`observe` of the current frame, so ``self.prev`` is the world
+        the fatal frame started from.
+        """
+        if not victims or self.prev is None:
+            return
+        hero, opps = self.prev
+        for sid in victims:
+            v = opps.get(int(sid))
+            dist = manhattan(v.cells[0], hero.cells[0]) if v is not None else -1
+            body = min((manhattan(v.cells[0], c) for c in hero.cells), default=-1) if v else -1
+            self.kills.append(
+                {
+                    "t": self.frame,  # the fatal frame (the last observed decision)
+                    "sid": int(sid),
+                    "head_dist": dist,
+                    "body_dist": body,
+                    "corpse": len(v.cells) if v is not None else 0,
+                    "near": bool(v is not None and 0 <= dist <= NEAR_CELLS),
+                }
+            )
+
+    def _classify_kills(self) -> None:
+        for kill in self.kills:
+            flags = sorted(
+                {
+                    tag
+                    for t, sid, tag in self.taken
+                    if sid == kill["sid"] and kill["t"] - DEPTH < t <= kill["t"]
+                }
+            )
+            kill["taken_flags"] = flags
+            self.bump("actual_kills")
+            self.add_corpse("actual_kills", kill["corpse"])
+            self.bump("actual_kills_near", int(kill["near"]))
+            self.bump("actual_kills_flagged", int(bool(flags)))
+
     def finalize(self) -> Dict[str, Any]:
         for item in self.pending:  # censored at the hero's death / horizon: partial replay
             self.bump("replay_censored")
             self._resolve(item, self.rules)
         self.pending = []
+        self._classify_kills()
         return {
             "schema": SCHEMA,
             "depth": DEPTH,
@@ -499,6 +546,7 @@ class KillCensus:
             "corpse": dict(sorted(self.corpse.items())),
             "events": self.events,
             "events_dropped": self.events_dropped,
+            "kills": self.kills,
             "analysis_seconds": self.analysis_seconds,
         }
 
@@ -553,11 +601,12 @@ def safe_actions(snake: Any, others: Sequence[Any], legal: Sequence[bool]) -> Tu
 class KillCensusVeto:
     """v8 (lambda 8) whose decisions are untouched; the census reads the world afterwards."""
 
-    def __init__(self, lam: float = LAMBDA) -> None:
+    def __init__(self, lam: float = LAMBDA, game_state: Any = None) -> None:
         from src.evaluation.safety_veto_v8 import SpaceAndHeadVeto
 
         self.inner = SpaceAndHeadVeto(lam)
         self.census = KillCensus()
+        self.game_state = game_state
 
     def reset(self) -> None:
         self.inner.reset()
@@ -571,6 +620,9 @@ class KillCensusVeto:
         grid, rules = _grid_rules(snake)
         hero = view_of(snake, grid)
         opps = [view_of(o, grid) for o in others]
+        if self.game_state is not None:
+            kills = getattr(self.game_state, "frame_kills", None) or {}
+            self.census.observe_kills(list(kills.get(snake.id, [])))
         hh = hero.cells[0]
         if any(manhattan(v.cells[0], hh) <= NEAR_CELLS for v in opps):
             safe, space = safe_actions(snake, others, legal)
@@ -591,6 +643,24 @@ class KillCensusVeto:
         return out
 
 
+def find_game_state(hero: Any, max_depth: int = 12) -> Any:
+    """The live ``GameState`` whose ``snakes`` list holds ``hero`` (a calling frame's local).
+
+    Snakes observe each other through per-frame shallow copies, and kill credits live only on
+    the game state, so installers running inside ``tournament_eval.rollout`` look it up here.
+    """
+    frame = sys._getframe(1)
+    for _ in range(max_depth):
+        if frame is None:
+            break
+        for value in list(frame.f_locals.values()):
+            snakes = getattr(value, "snakes", None)
+            if isinstance(snakes, list) and any(s is hero for s in snakes):
+                return value
+        frame = frame.f_back
+    raise RuntimeError("could not find the live game state that holds the hero")
+
+
 def _as_list(values: Any) -> List[Any]:
     tolist = getattr(values, "tolist", None)
     return list(tolist() if callable(tolist) else values)
@@ -599,7 +669,7 @@ def _as_list(values: Any) -> List[Any]:
 def install_kill_census(hero: Any) -> KillCensusVeto:
     if not hasattr(hero, "safety_veto"):
         raise TypeError("the census veto installs only on an AISnake")
-    veto = KillCensusVeto(LAMBDA)
+    veto = KillCensusVeto(LAMBDA, game_state=find_game_state(hero))
     hero.safety_veto = veto
     return veto
 
