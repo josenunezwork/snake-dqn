@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+"""Analysis of the v8 reference bank and v8 long-horizon RunPod records (Tier-1, diagnostic).
+
+Reads fan-out run directories (``<run>/records/<wrapper>__h<H>__simd/<arm>-<mix>-<seed>.json``)
+or a merged tree; duplicates across directories must be deterministic-equal
+(:func:`research.runpod_fanout.jobspec.deterministic_bytes`). Pure, numpy only; no game.
+
+Usage::
+
+    ./venv/bin/python -m research.v8_refbank_longh_20261003.analyze refbank RUN_DIR... \\
+        --out DIR [--reps 100000]
+    ./venv/bin/python -m research.v8_refbank_longh_20261003.analyze longh RUN_DIR... --out DIR
+
+``refbank`` writes ``refbank_stats.json`` and ``deltas_<mix>.json`` (v8 - v7 paired mass
+deltas, the input of ``research/sequential_gate_validation_20261002/skew_probe.py --part
+resample``, whose check it also runs). ``longh`` writes ``longh_stats.json``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from collections import Counter
+from pathlib import Path
+from statistics import NormalDist
+from typing import Any, Dict, Iterable, List, Mapping, Sequence, Tuple
+
+import numpy as np
+
+REPO = Path(__file__).resolve().parents[2]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from research.runpod_fanout import jobspec  # noqa: E402
+
+MIXES = ("frozen", "scripted", "mixed")
+REFBANK_WRAPPER = "apex-veto-v8-refbank-v1"
+LONGH_WRAPPER = "apex-veto-v8-longh-v1"
+V8_ARM, V7_ARM = "B", "A"
+POWERS = (0.8, 0.9)
+MDE_FRACTIONS = (0.01, 0.02, 0.03, 0.05, 0.10)
+N_MAX_GRID = (61, 122, 150, 243, 300)
+NI_FRACTION = 0.03  # delta_NI = 0.03 x incumbent scripted mean (v7/v8 strict convention)
+ARENA_CELLS = 145 * 83  # 1450 x 830 px at segment 10 (walls not subtracted)
+_N = NormalDist()
+
+
+# ---------------------------------------------------------------- loading
+
+
+def load_entries(run_dirs: Sequence[Path], wrapper: str) -> Dict[str, Dict[str, Any]]:
+    """key -> entry for one wrapper; refuses a non-deterministic duplicate."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for d in run_dirs:
+        root = Path(d) / "records"
+        if not root.is_dir():
+            raise SystemExit(f"{d}: no records/ directory")
+        for p in sorted(root.glob(f"{wrapper}__h*__simd/*.json")):
+            if p.name.startswith("."):
+                continue
+            entry = json.loads(p.read_text(encoding="utf-8"))
+            key = str(p.relative_to(root))
+            if key in out and jobspec.deterministic_bytes(out[key]) != jobspec.deterministic_bytes(
+                entry
+            ):
+                raise SystemExit(f"duplicate {key} differs between run directories")
+            out.setdefault(key, entry)
+    if not out:
+        raise SystemExit(f"no {wrapper} records found")
+    return out
+
+
+def horizon_of(entry: Mapping[str, Any]) -> int:
+    return int(entry["record"]["evaluation_profile"]["scored_horizon"])
+
+
+def platforms(entries: Iterable[Mapping[str, Any]]) -> List[str]:
+    return sorted({(e.get("platform") or {}).get("platform_id", "MISSING") for e in entries})
+
+
+# ---------------------------------------------------------------- statistics
+
+
+def moments(values: Sequence[float]) -> Dict[str, Any]:
+    """n, mean, sd (n-1), se, adjusted skewness G1, excess kurtosis G2, quantiles."""
+    x = np.asarray(values, dtype=float)
+    n = int(x.size)
+    if n == 0:
+        return {"n": 0}
+    mean = float(x.mean())
+    sd = float(x.std(ddof=1)) if n > 1 else 0.0
+    out: Dict[str, Any] = {"n": n, "mean": mean, "sd": sd, "se": sd / math.sqrt(n) if n else None}
+    m2 = float(np.mean((x - mean) ** 2))
+    if n > 2 and m2 > 0:
+        g1 = float(np.mean((x - mean) ** 3)) / m2**1.5
+        out["skew"] = g1 * math.sqrt(n * (n - 1)) / (n - 2)
+    else:
+        out["skew"] = None
+    if n > 3 and m2 > 0:
+        g2 = float(np.mean((x - mean) ** 4)) / m2**2 - 3.0
+        out["excess_kurtosis"] = ((n + 1) * g2 + 6) * (n - 1) / ((n - 2) * (n - 3))
+    else:
+        out["excess_kurtosis"] = None
+    q = np.quantile(x, [0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0])
+    out["quantiles"] = dict(
+        zip(("min", "p10", "p25", "median", "p75", "p90", "max"), map(float, q))
+    )
+    return out
+
+
+def pearson(a: Sequence[float], b: Sequence[float]) -> float | None:
+    x, y = np.asarray(a, float), np.asarray(b, float)
+    if x.size < 3 or x.std() == 0 or y.std() == 0:
+        return None
+    return float(np.corrcoef(x, y)[0, 1])
+
+
+def spearman(a: Sequence[float], b: Sequence[float]) -> float | None:
+    def ranks(v: np.ndarray) -> np.ndarray:
+        order = np.argsort(v, kind="mergesort")
+        r = np.empty(v.size, float)
+        r[order] = np.arange(v.size, dtype=float)
+        for value in np.unique(v):  # average ties
+            idx = v == value
+            r[idx] = r[idx].mean()
+        return r
+
+    x, y = np.asarray(a, float), np.asarray(b, float)
+    if x.size < 3:
+        return None
+    return pearson(ranks(x), ranks(y))
+
+
+def group_sequential_theta(
+    plan: Any, power: float, reps: int = 200_000, seed: int = 11
+) -> Tuple[float, float]:
+    """Drift ``theta = delta sqrt(n_max) / sd`` giving ``power`` under the plan's z boundaries.
+
+    Canonical joint normal: Z_k = (W(t_k) + theta t_k) / sqrt(t_k) at the plan's actual
+    fractions; crossing = any Z_k >= c_k. Returns (theta, inflation vs fixed-N).
+    """
+    rng = np.random.default_rng(seed)
+    t = np.asarray(plan.fractions, float)
+    c = np.asarray(plan.efficacy_boundaries, float)
+    inc = np.diff(np.concatenate([[0.0], t]))
+    w = np.cumsum(rng.standard_normal((reps, t.size)) * np.sqrt(inc), axis=1)
+
+    def pw(theta: float) -> float:
+        z = (w + theta * t) / np.sqrt(t)
+        return float(np.mean(np.any(z >= c, axis=1)))
+
+    lo, hi = 0.0, 10.0
+    for _ in range(50):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if pw(mid) < power else (lo, mid)
+    theta = 0.5 * (lo + hi)
+    fixed = _N.inv_cdf(1 - plan.efficacy_alpha_per_mix) + _N.inv_cdf(power)
+    return theta, (theta / fixed) ** 2
+
+
+def bootstrap_power(
+    deltas: Sequence[float], shift: float, plan: Any, reps: int, seed: int
+) -> float:
+    """Any-look efficacy crossing rate of resampled (centred + ``shift``) deltas, t-based."""
+    from src.scripts.eval_stats import student_t_isf
+
+    data = np.asarray(deltas, float)
+    centred = data - data.mean()
+    sizes = plan.look_sizes
+    crit = [student_t_isf(p, n - 1) for p, n in zip(plan.efficacy_nominal_p, sizes)]
+    rng = np.random.default_rng(seed)
+    hits = 0
+    chunk = 5000
+    done = 0
+    while done < reps:
+        k = min(chunk, reps - done)
+        x = rng.choice(centred, size=(k, plan.n_max), replace=True) + shift
+        s1, s2 = np.cumsum(x, axis=1), np.cumsum(x * x, axis=1)
+        hit = np.zeros(k, bool)
+        for look, n in enumerate(sizes):
+            mean = s1[:, n - 1] / n
+            sd = np.sqrt(np.maximum(s2[:, n - 1] - n * mean * mean, 0.0) / (n - 1))
+            hit |= mean >= crit[look] * sd / math.sqrt(n)
+        hits += int(hit.sum())
+        done += k
+    return hits / reps
+
+
+def sequential_planning(
+    delta_sd: Mapping[str, float],
+    v8_means: Mapping[str, float],
+    deltas: Mapping[str, Sequence[float]],
+    boot_reps: int,
+) -> Dict[str, Any]:
+    """N_max per mix for MDE grid and MDE per mix for N_max grid (OBF 4 looks, alpha .05/3)."""
+    from src.evaluation.sequential_gate import sequential_gate_plan
+
+    ref_plan = sequential_gate_plan(243, mde=30.0)
+    thetas = {p: group_sequential_theta(ref_plan, p) for p in POWERS}
+    out: Dict[str, Any] = {
+        "design": "sequential_gate_plan defaults: looks 0.25/0.5/0.75/1, Lan-DeMets OBF, "
+        "family alpha 0.05 Bonferroni across 3 mixes (one-sided 0.0167 per mix), "
+        "per-mix power for a true paired mean delta = MDE with the observed paired SD",
+        "theta_and_inflation": {
+            str(p): {"theta": th, "inflation_vs_fixed_n": inf} for p, (th, inf) in thetas.items()
+        },
+        "n_max_for_mde": {},
+        "mde_for_n_max": {},
+        "bootstrap_power_check": {},
+    }
+    for mix, sd in delta_sd.items():
+        rows = {}
+        for frac in MDE_FRACTIONS:
+            mde = frac * v8_means[mix]
+            rows[f"{frac:.0%}"] = {
+                "mde_mass": mde,
+                **{
+                    f"n_max_power_{p:g}": int(math.ceil((thetas[p][0] * sd / mde) ** 2))
+                    for p in POWERS
+                },
+            }
+        out["n_max_for_mde"][mix] = rows
+        out["mde_for_n_max"][mix] = {
+            str(n): {f"mde_power_{p:g}": thetas[p][0] * sd / math.sqrt(n) for p in POWERS}
+            | {
+                "mde_power_0.8_pct_of_v8_mean": 100
+                * thetas[0.8][0]
+                * sd
+                / math.sqrt(n)
+                / v8_means[mix]
+            }
+            for n in N_MAX_GRID
+        }
+    # Skew-aware check: resampled deltas at the normal-theory MDE for N_max = 243 (power .8).
+    plan = sequential_gate_plan(243, mde=30.0)
+    for i, (mix, d) in enumerate(deltas.items()):
+        mde = thetas[0.8][0] * delta_sd[mix] / math.sqrt(243)
+        out["bootstrap_power_check"][mix] = {
+            "n_max": 243,
+            "mde": mde,
+            "normal_theory_power": 0.8,
+            "bootstrap_power": bootstrap_power(d, mde, plan, boot_reps, 100 + i),
+            "reps": boot_reps,
+        }
+    return out
+
+
+# ---------------------------------------------------------------- reference bank
+
+
+def refbank(run_dirs: Sequence[Path], out_dir: Path, reps: int) -> Dict[str, Any]:
+    entries = load_entries(run_dirs, REFBANK_WRAPPER)
+    horizons = {horizon_of(e) for e in entries.values()}
+    if horizons != {5000}:
+        raise SystemExit(f"reference bank must be H5000 only, found {sorted(horizons)}")
+    table: Dict[Tuple[str, str], Dict[int, Mapping[str, Any]]] = {}
+    for e in entries.values():
+        table.setdefault((e["arm"], e["mix"]), {})[int(e["world_seed"])] = e
+    report: Dict[str, Any] = {
+        "wrapper": REFBANK_WRAPPER,
+        "records": len(entries),
+        "platform_ids": platforms(entries.values()),
+        "note": "RunPod x86 records: fine for planning; strict gates still run on one "
+        "declared platform.",
+        "arms": {V8_ARM: "v8 lambda 8 (released)", V7_ARM: "v7 lambda 4"},
+        "per_arm": {},
+        "paired_v8_minus_v7": {},
+        "cross_mix_correlation": {},
+        "survival": {},
+    }
+    for arm in (V8_ARM, V7_ARM):
+        report["per_arm"][arm] = {}
+        for mix in MIXES:
+            rows = table.get((arm, mix), {})
+            mass = [r["record"]["mass_integral"] for r in rows.values()]
+            report["per_arm"][arm][mix] = {
+                "mass_integral": moments(mass),
+                "max_mass": moments([r["record"]["max_mass"] for r in rows.values()]),
+            }
+            surv = [r["record"]["survival_fraction"] for r in rows.values()]
+            causes = Counter(
+                str(r["record"]["probes"].get("death_cause") or "survived") for r in rows.values()
+            )
+            report["survival"].setdefault(arm, {})[mix] = {
+                "survived_h5000": sum(1 for s in surv if s >= 1.0),
+                "n": len(surv),
+                "survival_fraction": moments(surv),
+                "death_causes": dict(sorted(causes.items())),
+                "death_frame_quantiles": moments([5000 * s for s in surv if s < 1.0]).get(
+                    "quantiles"
+                ),
+            }
+    deltas: Dict[str, List[float]] = {}
+    seeds_by_mix: Dict[str, List[int]] = {}
+    for mix in MIXES:
+        a, b = table.get((V7_ARM, mix), {}), table.get((V8_ARM, mix), {})
+        seeds = sorted(set(a) & set(b), key=lambda s: int(b[s]["world_index"]))
+        seeds_by_mix[mix] = seeds
+        d = [b[s]["record"]["mass_integral"] - a[s]["record"]["mass_integral"] for s in seeds]
+        ds = [
+            b[s]["record"]["survival_fraction"] - a[s]["record"]["survival_fraction"] for s in seeds
+        ]
+        deltas[mix] = d
+        ma = [a[s]["record"]["mass_integral"] for s in seeds]
+        mb = [b[s]["record"]["mass_integral"] for s in seeds]
+        mo = moments(d)
+        tcrit = 1.959964 if len(d) > 30 else None
+        report["paired_v8_minus_v7"][mix] = {
+            "mass_integral_delta": mo,
+            "ci95_normal": (
+                [mo["mean"] - 1.96 * mo["se"], mo["mean"] + 1.96 * mo["se"]] if tcrit else None
+            ),
+            "identical_worlds": int(sum(1 for x in d if x == 0)),
+            "arm_correlation_pearson": pearson(ma, mb),
+            "variance_reduction_vs_unpaired": (
+                (np.var(ma, ddof=1) + np.var(mb, ddof=1)) / np.var(d, ddof=1)
+                if len(d) > 1 and np.var(d, ddof=1) > 0
+                else None
+            ),
+            "survival_fraction_delta": moments(ds),
+        }
+        (out_dir / f"deltas_{mix}.json").write_text(json.dumps(d) + "\n")
+    # Cross-mix correlation over shared world seeds (mixes share seeds, rosters differ).
+    for label, values in (
+        (
+            "v8_mass",
+            {
+                m: {s: e["record"]["mass_integral"] for s, e in table.get((V8_ARM, m), {}).items()}
+                for m in MIXES
+            },
+        ),
+        (
+            "v7_mass",
+            {
+                m: {s: e["record"]["mass_integral"] for s, e in table.get((V7_ARM, m), {}).items()}
+                for m in MIXES
+            },
+        ),
+        ("delta", {m: dict(zip(seeds_by_mix[m], deltas[m])) for m in MIXES}),
+    ):
+        rows = {}
+        for i, m1 in enumerate(MIXES):
+            for m2 in MIXES[i + 1 :]:
+                common = sorted(set(values[m1]) & set(values[m2]))
+                x = [values[m1][s] for s in common]
+                y = [values[m2][s] for s in common]
+                rows[f"{m1}|{m2}"] = {
+                    "n": len(common),
+                    "pearson": pearson(x, y),
+                    "spearman": spearman(x, y),
+                }
+        report["cross_mix_correlation"][label] = rows
+    # Pooled (equal-weight) delta and its SE with and without the cross-mix covariance.
+    common = sorted(set.intersection(*(set(seeds_by_mix[m]) for m in MIXES)))
+    if len(common) > 2:
+        mat = np.array(
+            [[dict(zip(seeds_by_mix[m], deltas[m]))[s] for m in MIXES] for s in common], float
+        )
+        cov = np.cov(mat, rowvar=False)
+        w = np.full(len(MIXES), 1 / len(MIXES))
+        report["pooled_delta"] = {
+            "n_worlds_all_mixes": len(common),
+            "mean": float(mat.mean(axis=0) @ w),
+            "se_with_cross_mix_cov": float(math.sqrt(w @ cov @ w / len(common))),
+            "se_assuming_independent_mixes": float(
+                math.sqrt(float(np.sum(np.diag(cov))) / 9 / len(common))
+            ),
+        }
+    v8_means = {m: report["per_arm"][V8_ARM][m]["mass_integral"]["mean"] for m in MIXES}
+    delta_sd = {m: report["paired_v8_minus_v7"][m]["mass_integral_delta"]["sd"] for m in MIXES}
+    report["sequential_planning"] = sequential_planning(delta_sd, v8_means, deltas, reps)
+    # The amendment's pre-registered resampling check on these deltas (skew_probe).
+    from research.sequential_gate_validation_20261002 import skew_probe
+
+    delta_ni = NI_FRACTION * v8_means["scripted"]
+    report["skew_resample_check"] = {"delta_ni": delta_ni, "per_mix": {}}
+    for mix in MIXES:
+        for n_max in (243,):
+            res = skew_probe.part_resample(
+                str(out_dir / f"deltas_{mix}.json"), reps, n_max, delta_ni, (0.25, 0.5, 0.75, 1.0)
+            )
+            report["skew_resample_check"]["per_mix"][f"{mix}@{n_max}"] = res
+    return report
+
+
+# ---------------------------------------------------------------- long horizon
+
+WINDOW = 1000
+DEATH_WINDOWS = ((0, 5000), (5000, 10000), (10000, 15000), (15000, 20000))
+
+
+def _traj_value(tr: Mapping[str, Any], key: str, frame: int) -> float | None:
+    """Sampled value at ``frame`` (a multiple of the stride) or None if not alive then."""
+    stride = int(tr["stride"])
+    i = frame // stride - 1
+    if frame % stride or i < 0 or i >= len(tr["frames"]):
+        return None
+    return float(tr[key][i])
+
+
+def longh(run_dirs: Sequence[Path], out_dir: Path) -> Dict[str, Any]:  # noqa: ARG001
+    entries = load_entries(run_dirs, LONGH_WRAPPER)
+    by_h: Dict[int, Dict[Tuple[str, int], Mapping[str, Any]]] = {}
+    for e in entries.values():
+        by_h.setdefault(horizon_of(e), {})[(e["mix"], int(e["world_seed"]))] = e
+    report: Dict[str, Any] = {
+        "wrapper": LONGH_WRAPPER,
+        "records": len(entries),
+        "horizons": {str(h): len(v) for h, v in sorted(by_h.items())},
+        "platform_ids": platforms(entries.values()),
+        "note": "RunPod x86 records (Tier-1 diagnostic). Beyond frame 5000 the observation "
+        "progress input is clipped at 1 (observation_progress_horizon stays 5000).",
+    }
+    # Prefix consistency: each shorter-horizon trajectory must equal the longer one's prefix.
+    hs = sorted(by_h)
+    prefix = {"pairs": 0, "mismatches": []}
+    for lo, hi in zip(hs, hs[1:]):
+        for key, e_lo in by_h[lo].items():
+            e_hi = by_h[hi].get(key)
+            if e_hi is None:
+                continue
+            prefix["pairs"] += 1
+            t_lo, t_hi = e_lo["trajectory"], e_hi["trajectory"]
+            n = len(t_lo["frames"])
+            same = all(
+                t_lo[k] == t_hi[k][:n]
+                for k in ("mass", "segments", "food", "boost", "kills", "mass_lost")
+            )
+            d_lo, d_hi = t_lo["death_frame"], t_hi["death_frame"]
+            same &= (d_lo == d_hi) if d_lo is not None else (d_hi is None or d_hi > lo)
+            if not same:
+                prefix["mismatches"].append(f"H{lo}/H{hi} {key[0]}-{key[1]}")
+    report["prefix_consistency"] = prefix
+    H = hs[-1]
+    eps = list(by_h[H].values())
+    groups = {"pooled": eps, **{m: [e for e in eps if e["mix"] == m] for m in MIXES}}
+    grid = list(range(WINDOW, H + 1, WINDOW))
+    report["horizon"] = H
+    report["survival_curve"] = {
+        g: {
+            "n": len(rows),
+            "alive_at": {
+                str(f): sum(
+                    1
+                    for e in rows
+                    if e["trajectory"]["death_frame"] is None or e["trajectory"]["death_frame"] > f
+                )
+                / max(len(rows), 1)
+                for f in [0, *grid]
+            },
+        }
+        for g, rows in groups.items()
+    }
+    mass_rows: Dict[str, Any] = {}
+    for g, rows in groups.items():
+        per_f = {}
+        for f in grid:
+            alive = [
+                v for v in (_traj_value(e["trajectory"], "mass", f) for e in rows) if v is not None
+            ]
+            dead0 = alive + [0.0] * (len(rows) - len(alive))
+            per_f[str(f)] = {
+                "n_alive": len(alive),
+                "mean_mass_dead_0": float(np.mean(dead0)) if dead0 else None,
+                "mean_mass_alive": float(np.mean(alive)) if alive else None,
+                "median_mass_alive": float(np.median(alive)) if alive else None,
+                "arena_fill_alive_mean": float(np.mean(alive)) / ARENA_CELLS if alive else None,
+            }
+        mass_rows[g] = per_f
+    report["mass_trajectory"] = mass_rows
+    # Per-window rates among episodes alive through the whole window.
+    rates: Dict[str, Any] = {}
+    for g, rows in groups.items():
+        per_w = {}
+        for f in grid:
+            start = f - WINDOW
+            vals = {k: [] for k in ("growth", "food", "boost", "mass_lost", "kills")}
+            for e in rows:
+                tr = e["trajectory"]
+                end_mass = _traj_value(tr, "mass", f)
+                if end_mass is None:
+                    continue
+                if start == 0:
+                    s_mass = float(tr["initial_mass"])
+                    s = {k: 0.0 for k in ("food", "boost", "mass_lost", "kills")}
+                else:
+                    s_mass = _traj_value(tr, "mass", start)
+                    s = {
+                        k: _traj_value(tr, k, start)
+                        for k in ("food", "boost", "mass_lost", "kills")
+                    }
+                vals["growth"].append((end_mass - s_mass) / WINDOW)
+                for k in ("food", "boost", "mass_lost", "kills"):
+                    vals[k].append((_traj_value(tr, k, f) - s[k]) / WINDOW)
+            per_w[f"{start}-{f}"] = {
+                "n": len(vals["growth"]),
+                **{
+                    f"{k}_per_frame_mean": (float(np.mean(v)) if v else None)
+                    for k, v in vals.items()
+                },
+                "growth_per_frame_median": (
+                    float(np.median(vals["growth"])) if vals["growth"] else None
+                ),
+            }
+        rates[g] = per_w
+    report["window_rates"] = rates
+    deaths: Dict[str, Any] = {}
+    for g, rows in groups.items():
+        per = {}
+        for lo, hi in DEATH_WINDOWS:
+            if lo >= H:
+                continue
+            at_risk = [
+                e
+                for e in rows
+                if e["trajectory"]["death_frame"] is None or e["trajectory"]["death_frame"] > lo
+            ]
+            died = [
+                e
+                for e in at_risk
+                if e["trajectory"]["death_frame"] is not None
+                and e["trajectory"]["death_frame"] <= hi
+            ]
+            causes = Counter(str(e["record"]["probes"].get("death_cause")) for e in died)
+            per[f"{lo}-{hi}"] = {
+                "at_risk": len(at_risk),
+                "died": len(died),
+                "hazard_per_1000_frames": (
+                    (len(died) / len(at_risk) / ((hi - lo) / 1000)) if at_risk else None
+                ),
+                "causes": dict(sorted(causes.items())),
+                "mass_at_death_mean": (
+                    float(np.mean([e["trajectory"]["death_mass"] for e in died])) if died else None
+                ),
+            }
+        deaths[g] = per
+    report["deaths_by_window"] = deaths
+    report["final"] = {
+        g: {
+            "mass_integral": moments([e["record"]["mass_integral"] for e in rows]),
+            "max_mass": moments([e["record"]["max_mass"] for e in rows]),
+            "survivors_final_mass": moments(
+                [
+                    e["trajectory"]["final_mass"]
+                    for e in rows
+                    if e["trajectory"]["death_frame"] is None
+                ]
+            ),
+            "kills": moments([e["trajectory"]["final"]["kills"] for e in rows]),
+            "max_frames_since_food": moments(
+                [e["trajectory"]["max_frames_since_food"] for e in rows]
+            ),
+        }
+        for g, rows in groups.items()
+    }
+    # Per-horizon summary (each horizon's own records).
+    report["by_horizon"] = {
+        str(h): {
+            "n": len(rows),
+            "mass_integral_mean": float(
+                np.mean([e["record"]["mass_integral"] for e in rows.values()])
+            ),
+            "survived": sum(1 for e in rows.values() if e["record"]["survival_fraction"] >= 1.0),
+        }
+        for h, rows in sorted(by_h.items())
+    }
+    return report
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("which", choices=("refbank", "longh"))
+    p.add_argument("runs", nargs="+", type=Path)
+    p.add_argument("--out", required=True, type=Path)
+    p.add_argument("--reps", type=int, default=100_000)
+    a = p.parse_args(argv)
+    a.out.mkdir(parents=True, exist_ok=True)
+    if a.which == "refbank":
+        report = refbank(a.runs, a.out, a.reps)
+    else:
+        report = longh(a.runs, a.out)
+    dest = a.out / f"{a.which}_stats.json"
+    with dest.open("x") as fh:
+        json.dump(report, fh, indent=1, sort_keys=True, default=float)
+        fh.write("\n")
+    print(dest)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

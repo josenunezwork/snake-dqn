@@ -30,7 +30,7 @@ ALLOWLIST_PATH = HERE / "checkpoint_allowlist.json"
 JOB_SCHEMA = "runpod-fanout-job/v1"
 MIXES = ("frozen", "scripted", "mixed")
 ENGINES = ("live", "simd")
-MAX_HORIZON = 5000
+MAX_HORIZON = 5000  # default; a wrapper may raise it with ``max_horizon`` (wrappers.py)
 ROSTER_WIDTH = 5
 JOB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,23}$")
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -120,12 +120,14 @@ def _check_episode(i: int, ep: Any, ckpts: set) -> List[str]:
         errors.append(f"{where} mix {ep['mix']!r}")
     if ep["engine"] not in ENGINES:
         errors.append(f"{where} engine {ep['engine']!r}")
+    elif ep["engine"] not in wrapper.get("engines", ENGINES):
+        errors.append(f"{where} wrapper {ep['wrapper']!r} does not run engine {ep['engine']!r}")
     elif ep["engine"] == "simd" and not (wrapper.get("simd") or {}).get(ep["arm"]):
         errors.append(f"{where} wrapper/arm has no SIMD mapping")
     for name, lo, hi in (
         ("world_seed", 0, 2**32 - 1),
         ("world_index", 0, 10**6),
-        ("horizon", 1, MAX_HORIZON),
+        ("horizon", 1, int(wrapper.get("max_horizon", MAX_HORIZON))),
     ):
         value = ep[name]
         if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:

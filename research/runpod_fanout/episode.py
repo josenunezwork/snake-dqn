@@ -9,9 +9,13 @@ Usage (from a checkout or ``git archive`` of the job's commit)::
 ``SPEC.json`` is one job-file episode. Live episodes call the wrapper's own
 ``dev_screen.run_episode`` with the wrapper's ``ScreenSpec``, so the entry equals what a
 local screen writes; the file additionally carries ``platform`` and ``fanout`` stamps.
-SIMD episodes mirror the RunPod x86 check's ``run_simd_eval`` call. A horizon below
-5000 uses the promotion-v2-watch-rect profile with only ``scored_horizon`` shortened
-(its digest therefore differs from the pinned H5000 digest; it is recorded).
+SIMD episodes mirror the RunPod x86 check's ``run_simd_eval`` call. A horizon other than
+5000 (below it, or above it for a wrapper with ``max_horizon``) uses the pinned
+promotion-v2-watch-rect profile with only ``scored_horizon`` replaced (its digest
+therefore differs from the pinned H5000 digest; it is recorded). The observation
+progress normalizer stays 5000, so beyond frame 5000 the progress input is clipped at 1.
+A wrapper with ``trajectory_stride`` adds ``entry["trajectory"]`` (see
+:class:`TrajectoryRecorder`); the observer is read-only and changes no action.
 
 The record is written create-only to ``<out-root>/<group>/<arm>-<mix>-<seed>.json``.
 If that file already exists, the new result must equal it after
@@ -120,6 +124,82 @@ def load_profile(ds: Any, horizon: int) -> Any:
     return profile
 
 
+class TrajectoryRecorder:
+    """``frame_observer`` for a one-env ``run_simd_eval``: hero facts every ``stride`` frames.
+
+    Samples are taken after frames ``stride, 2*stride, ...`` while the hero is alive.
+    Cumulative counters (alive frames only): ``food`` (pellets eaten), ``boost`` (frames
+    with an executed boost), ``kills`` and ``mass_lost`` (sum of per-frame logical-mass
+    decreases, i.e. boost burn). ``death_frame`` is the 1-based frame of the hero's death
+    (``None`` if it survived), ``death_mass`` its pre-death mass (the last alive mass) and
+    ``initial_mass`` the hero's mass before its first decision.
+    """
+
+    def __init__(self, stride: int, horizon: int):
+        if stride < 1:
+            raise ValueError("trajectory stride must be >= 1")
+        self.stride = int(stride)
+        self.horizon = int(horizon)
+        self.frames: list = []
+        self.series: Dict[str, list] = {
+            k: [] for k in ("mass", "segments", "food", "boost", "kills", "mass_lost")
+        }
+        self.cum = {"food": 0, "boost": 0, "kills": 0, "mass_lost": 0}
+        self.last_mass: int | None = None
+        self.initial_mass: int | None = None
+        self.max_frames_since_food = 0
+        self.death_frame: int | None = None
+        self.death_mass: int | None = None
+
+    def __call__(self, payload: Mapping[str, Any]) -> None:
+        if self.death_frame is not None:
+            return
+        frame = int(payload["frame"]) + 1
+        pre, post = payload["pre"], payload["post"]
+        if len(post["alive"]) != 1:
+            raise ValueError("TrajectoryRecorder expects exactly one env")
+        if not bool(pre["alive"][0]):
+            return
+        if self.last_mass is None:
+            self.last_mass = self.initial_mass = int(pre["logical_mass"][0])
+        valid = bool(post["transition_valid"][0])
+        if valid:
+            self.cum["food"] += int(post["food_ate"][0])
+            self.cum["boost"] += int(bool(post["boosted"][0]))
+            self.cum["kills"] += int(post["kills"][0])
+        if not bool(post["alive"][0]):
+            self.death_frame = frame
+            self.death_mass = int(self.last_mass)
+            return
+        mass = int(post["logical_mass"][0])
+        self.cum["mass_lost"] += max(0, self.last_mass - mass)
+        self.last_mass = mass
+        self.max_frames_since_food = max(
+            self.max_frames_since_food, int(post["frames_since_food"][0])
+        )
+        if frame % self.stride == 0:
+            self.frames.append(frame)
+            self.series["mass"].append(mass)
+            self.series["segments"].append(int(post["segment_count"][0]))
+            for key in ("food", "boost", "kills", "mass_lost"):
+                self.series[key].append(int(self.cum[key]))
+
+    def result(self) -> Dict[str, Any]:
+        return {
+            "schema": "runpod-fanout-trajectory/v1",
+            "stride": self.stride,
+            "horizon": self.horizon,
+            "frames": list(self.frames),
+            **{k: list(v) for k, v in self.series.items()},
+            "initial_mass": self.initial_mass,
+            "final": dict(self.cum),
+            "final_mass": self.last_mass if self.death_frame is None else 0,
+            "max_frames_since_food": self.max_frames_since_food,
+            "death_frame": self.death_frame,
+            "death_mass": self.death_mass,
+        }
+
+
 def run(spec_ep: Mapping[str, Any], ckpt_dir: Path) -> Dict[str, Any]:
     """Play the episode; return the entry (without platform/fanout stamps)."""
     from research.apex_safety_20260926 import dev_screen as ds
@@ -158,9 +238,12 @@ def run(spec_ep: Mapping[str, Any], ckpt_dir: Path) -> Dict[str, Any]:
             )
     from src.simd_env.eval_engine import run_simd_eval
 
-    variant, lam, ref = WRAPPERS[spec_ep["wrapper"]]["simd"][spec_ep["arm"]]
+    wrapper = WRAPPERS[spec_ep["wrapper"]]
+    variant, lam, ref = wrapper["simd"][spec_ep["arm"]]
     roster = [lookup[s] for s in spec_ep["roster_member_sha256s"]]
     seed = int(spec_ep["world_seed"])
+    stride = wrapper.get("trajectory_stride")
+    recorder = TrajectoryRecorder(int(stride), horizon) if stride else None
     started = time.monotonic()
     records = run_simd_eval(
         lookup[HERO_SHA256],
@@ -170,6 +253,7 @@ def run(spec_ep: Mapping[str, Any], ckpt_dir: Path) -> Dict[str, Any]:
         profile=profile,
         opponent_specs_by_world={seed: roster},
         mix_id=spec_ep["mix"],
+        frame_observer=recorder,
         vector61=True,
         hero_safety_veto=variant,
         vector61_forward="rowwise",
@@ -177,7 +261,7 @@ def run(spec_ep: Mapping[str, Any], ckpt_dir: Path) -> Dict[str, Any]:
         hero_safety_veto_reference_lambda=ref,
     )
     record = json.loads(json.dumps(records[0]))
-    return {
+    entry = {
         "schema_version": spec.schema,
         "authority": spec.authority,
         "arm": spec_ep["arm"],
@@ -194,6 +278,9 @@ def run(spec_ep: Mapping[str, Any], ckpt_dir: Path) -> Dict[str, Any]:
         "veto_diagnostics": record.get("veto_diagnostics"),
         "engine": "simd",
     }
+    if recorder is not None:
+        entry["trajectory"] = recorder.result()
+    return entry
 
 
 def entry_bytes(entry: Mapping[str, Any]) -> bytes:
