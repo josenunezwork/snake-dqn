@@ -69,6 +69,10 @@ SCAN_ROOTS = (
     "runpod-xcheck-20261003",
     "simd-v7v8-parity-20261003",
 )
+# This study's own job files and run directories (they necessarily list its seeds).
+OWN_OUTPUTS = tuple(
+    ARTIFACTS / "runpod-fanout" / name for name in ("rp-bank-long-jobs", "v8refbank-a", "v8longh-b")
+)
 SCAN_KEYS = ("world_seed", "seeds", "paired_seeds", "world_seeds", "final_seeds", "seed")
 SCAN_MAX_BYTES = 8 << 20
 
@@ -170,7 +174,7 @@ def build_report(
 
     excluded: Dict[str, List[int]] = dict(v8spec.excluded_seeds())
     excluded.update(domain_prefixes(NEWER_DOMAINS))
-    scanned = scan_artifacts()
+    scanned = scan_artifacts(skip=OWN_OUTPUTS)
     missing = [name for name, row in scanned.items() if row["missing"]]
     for name, row in scanned.items():
         excluded[f"saved:{name}"] = row["seeds"]
