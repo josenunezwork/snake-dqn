@@ -6,9 +6,9 @@ Fan-out wrappers (``research/runpod_fanout/wrappers.py``), paired on the same wo
 * ``opp-robust-base-v1``  (module :mod:`.opp_robust_base`): opponents as rostered.
 * ``opp-robust-oppv8-v1`` (module :mod:`.opp_robust_oppv8`): every checkpoint opponent
   (an ``AISnake``; scripted anchors are untouched) also runs
-  ``free-space-veto/v8-space-and-head(lambda=8.0)`` on its own greedy Q-values. The veto is
-  installed on the hero's first decision (the hero is slot 0 and moves first, so before
-  any opponent's first action) and persists across opponent respawns.
+  ``free-space-veto/v8-space-and-head(lambda=8.0)`` on its own greedy Q-values. The vetoes
+  are installed with the hero's (before frame 1, on the live roster objects found in the
+  calling ``rollout`` frame) and persist across opponent respawns.
 
 Hero arms (identical in both configurations except for the opponent hook):
 
@@ -25,6 +25,7 @@ pinned profile.
 
 from __future__ import annotations
 
+import sys
 from typing import Any, Callable, Dict, List
 
 from research.apex_safety_20260926 import dev_screen
@@ -67,23 +68,40 @@ class PassThroughVeto:
         return {"decisions": self.decisions}
 
 
+def find_roster(hero: Any, max_depth: int = 12) -> List[Any]:
+    """The live ``GameState.snakes`` list holding ``hero`` (from the calling rollout frame).
+
+    Snakes see each other through per-frame shallow copies (``_snapshot_snake_for_observation``),
+    so the opponent vetoes must go on the real roster objects: the installer runs inside
+    ``tournament_eval.rollout``, whose local ``gs`` owns them.
+    """
+    frame = sys._getframe(1)
+    for _ in range(max_depth):
+        if frame is None:
+            break
+        for value in list(frame.f_locals.values()):
+            snakes = getattr(value, "snakes", None)
+            if isinstance(snakes, list) and any(s is hero for s in snakes):
+                return snakes
+        frame = frame.f_back
+    raise RuntimeError("could not find the live roster that holds the hero")
+
+
 class OpponentV8Hook:
-    """Wraps the hero's veto; on the first hero decision installs v8 on AISnake opponents."""
+    """Wraps the hero's veto; installs v8 on every AISnake opponent of the live roster."""
 
     def __init__(self, inner: Any, lam: float = OPPONENT_LAMBDA) -> None:
         self.inner = inner
         self.lam = float(lam)
         self.opponent_vetoes: List[Any] = []
-        self.installed = False
         self.skipped: List[str] = []
 
-    def _install(self, snake: Any, other_snakes: Any) -> None:
+    def install_on(self, hero: Any, roster: List[Any]) -> None:
         from src.evaluation.safety_veto_v8 import install_space_and_head_veto
         from src.game.ai_snake import AISnake
 
-        self.installed = True
-        for other in other_snakes:
-            if other is snake:
+        for other in roster:
+            if other is hero:
                 continue
             if not isinstance(other, AISnake):
                 self.skipped.append(type(other).__name__)
@@ -96,8 +114,6 @@ class OpponentV8Hook:
         self.inner.reset()
 
     def apply(self, snake, other_snakes, q_values, action_mask, base_action) -> int:
-        if not self.installed:
-            self._install(snake, other_snakes)
         return self.inner.apply(snake, other_snakes, q_values, action_mask, base_action)
 
     def descriptor(self) -> Dict[str, Any]:
@@ -126,8 +142,10 @@ def with_opponent_v8(install: Callable[[Any], Any] | None) -> Callable[[Any], An
     """Hero installer for the ``oppv8`` configuration (``None`` -> pass-through hero)."""
 
     def installer(hero: Any) -> Any:
+        roster = find_roster(hero)
         inner = install(hero) if install is not None else PassThroughVeto()
         hook = OpponentV8Hook(inner)
+        hook.install_on(hero, roster)
         hero.safety_veto = hook
         return hook
 

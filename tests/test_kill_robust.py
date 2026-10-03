@@ -190,13 +190,18 @@ def test_passthrough_and_opponent_hook():
     class Scripted:
         pass
 
+    class GS:
+        snakes = [hero, opp, Scripted()]
+
+    gs = GS()  # noqa: F841 - found by find_roster in this frame
     hook = opp_robust.with_opponent_v8(None)(hero)
     assert hero.safety_veto is hook
-    assert hook.apply(hero, [hero, opp, Scripted()], [0.0] * 6, [True] * 6, 5) == 5
     assert opp.safety_veto is not None and opp.safety_veto.lam == 8.0
-    assert hero.safety_veto is hook  # the hero is never wrapped twice
+    assert hook.apply(hero, [], [0.0] * 6, [True] * 6, 5) == 5
     diag = hook.diagnostics_record()["opponent_v8"]
     assert diag["installed"] == 1 and diag["skipped_types"] == ["Scripted"]
+    with pytest.raises(RuntimeError):
+        opp_robust.find_roster(object())
 
 
 def test_specs_and_registry():
