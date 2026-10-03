@@ -1,0 +1,5008 @@
+{
+ "schema": "runpod-fanout-job/v1",
+ "job_id": "kr-robust-d",
+ "tier": "tier1",
+ "purpose": "Tier-1 opponent-robustness probe of v8 vs v7 vs champion (non-authoritative)",
+ "repo_commit": "a3a49c5a7d1e6cda0d5cbae2c65ddc2230b4b8a1",
+ "max_wall_minutes": 120.0,
+ "checkpoints": [
+  "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+  "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+  "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+  "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+ ],
+ "episodes": [
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 990810106,
+   "world_index": 0,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 990810106,
+   "world_index": 0,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 990810106,
+   "world_index": 0,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 2277317099,
+   "world_index": 1,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 2277317099,
+   "world_index": 1,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 2277317099,
+   "world_index": 1,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 330857532,
+   "world_index": 2,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 330857532,
+   "world_index": 2,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 330857532,
+   "world_index": 2,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 2764406967,
+   "world_index": 3,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 2764406967,
+   "world_index": 3,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 2764406967,
+   "world_index": 3,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 3198351132,
+   "world_index": 4,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 3198351132,
+   "world_index": 4,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 3198351132,
+   "world_index": 4,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 3498608421,
+   "world_index": 5,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 3498608421,
+   "world_index": 5,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 3498608421,
+   "world_index": 5,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 258289130,
+   "world_index": 6,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 258289130,
+   "world_index": 6,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 258289130,
+   "world_index": 6,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 2915278907,
+   "world_index": 7,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 2915278907,
+   "world_index": 7,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 2915278907,
+   "world_index": 7,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 1972541166,
+   "world_index": 8,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 1972541166,
+   "world_index": 8,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 1972541166,
+   "world_index": 8,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 799558111,
+   "world_index": 9,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 799558111,
+   "world_index": 9,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 799558111,
+   "world_index": 9,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 3773285457,
+   "world_index": 10,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 3773285457,
+   "world_index": 10,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 3773285457,
+   "world_index": 10,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 3081547379,
+   "world_index": 11,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 3081547379,
+   "world_index": 11,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 3081547379,
+   "world_index": 11,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 2224084076,
+   "world_index": 12,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 2224084076,
+   "world_index": 12,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 2224084076,
+   "world_index": 12,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 1162325808,
+   "world_index": 13,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 1162325808,
+   "world_index": 13,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 1162325808,
+   "world_index": 13,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 3918141106,
+   "world_index": 14,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 3918141106,
+   "world_index": 14,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 3918141106,
+   "world_index": 14,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 3648949140,
+   "world_index": 15,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 3648949140,
+   "world_index": 15,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 3648949140,
+   "world_index": 15,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 65742931,
+   "world_index": 16,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 65742931,
+   "world_index": 16,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 65742931,
+   "world_index": 16,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 3472253607,
+   "world_index": 17,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 3472253607,
+   "world_index": 17,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 3472253607,
+   "world_index": 17,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 314690970,
+   "world_index": 18,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 314690970,
+   "world_index": 18,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 314690970,
+   "world_index": 18,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 946187098,
+   "world_index": 19,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 946187098,
+   "world_index": 19,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 946187098,
+   "world_index": 19,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 990810106,
+   "world_index": 0,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 990810106,
+   "world_index": 0,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 990810106,
+   "world_index": 0,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 2277317099,
+   "world_index": 1,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 2277317099,
+   "world_index": 1,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 2277317099,
+   "world_index": 1,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 330857532,
+   "world_index": 2,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 330857532,
+   "world_index": 2,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 330857532,
+   "world_index": 2,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 2764406967,
+   "world_index": 3,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 2764406967,
+   "world_index": 3,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 2764406967,
+   "world_index": 3,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 3198351132,
+   "world_index": 4,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 3198351132,
+   "world_index": 4,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 3198351132,
+   "world_index": 4,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 3498608421,
+   "world_index": 5,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 3498608421,
+   "world_index": 5,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 3498608421,
+   "world_index": 5,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 258289130,
+   "world_index": 6,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 258289130,
+   "world_index": 6,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 258289130,
+   "world_index": 6,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 2915278907,
+   "world_index": 7,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 2915278907,
+   "world_index": 7,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 2915278907,
+   "world_index": 7,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 1972541166,
+   "world_index": 8,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 1972541166,
+   "world_index": 8,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 1972541166,
+   "world_index": 8,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 799558111,
+   "world_index": 9,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 799558111,
+   "world_index": 9,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 799558111,
+   "world_index": 9,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 3773285457,
+   "world_index": 10,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 3773285457,
+   "world_index": 10,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 3773285457,
+   "world_index": 10,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 3081547379,
+   "world_index": 11,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 3081547379,
+   "world_index": 11,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 3081547379,
+   "world_index": 11,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 2224084076,
+   "world_index": 12,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 2224084076,
+   "world_index": 12,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 2224084076,
+   "world_index": 12,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 1162325808,
+   "world_index": 13,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 1162325808,
+   "world_index": 13,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 1162325808,
+   "world_index": 13,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 3918141106,
+   "world_index": 14,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 3918141106,
+   "world_index": 14,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 3918141106,
+   "world_index": 14,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 3648949140,
+   "world_index": 15,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 3648949140,
+   "world_index": 15,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 3648949140,
+   "world_index": 15,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 65742931,
+   "world_index": 16,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 65742931,
+   "world_index": 16,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 65742931,
+   "world_index": 16,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 3472253607,
+   "world_index": 17,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 3472253607,
+   "world_index": 17,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 3472253607,
+   "world_index": 17,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 314690970,
+   "world_index": 18,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 314690970,
+   "world_index": 18,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 314690970,
+   "world_index": 18,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 946187098,
+   "world_index": 19,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 946187098,
+   "world_index": 19,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 946187098,
+   "world_index": 19,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 990810106,
+   "world_index": 0,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 990810106,
+   "world_index": 0,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 990810106,
+   "world_index": 0,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 2277317099,
+   "world_index": 1,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 2277317099,
+   "world_index": 1,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 2277317099,
+   "world_index": 1,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 330857532,
+   "world_index": 2,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 330857532,
+   "world_index": 2,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 330857532,
+   "world_index": 2,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 2764406967,
+   "world_index": 3,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 2764406967,
+   "world_index": 3,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 2764406967,
+   "world_index": 3,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 3198351132,
+   "world_index": 4,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 3198351132,
+   "world_index": 4,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 3198351132,
+   "world_index": 4,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 3498608421,
+   "world_index": 5,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 3498608421,
+   "world_index": 5,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 3498608421,
+   "world_index": 5,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 258289130,
+   "world_index": 6,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 258289130,
+   "world_index": 6,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 258289130,
+   "world_index": 6,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 2915278907,
+   "world_index": 7,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 2915278907,
+   "world_index": 7,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 2915278907,
+   "world_index": 7,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 1972541166,
+   "world_index": 8,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 1972541166,
+   "world_index": 8,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 1972541166,
+   "world_index": 8,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 799558111,
+   "world_index": 9,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 799558111,
+   "world_index": 9,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 799558111,
+   "world_index": 9,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 3773285457,
+   "world_index": 10,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 3773285457,
+   "world_index": 10,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 3773285457,
+   "world_index": 10,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 3081547379,
+   "world_index": 11,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 3081547379,
+   "world_index": 11,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 3081547379,
+   "world_index": 11,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 2224084076,
+   "world_index": 12,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 2224084076,
+   "world_index": 12,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 2224084076,
+   "world_index": 12,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 1162325808,
+   "world_index": 13,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 1162325808,
+   "world_index": 13,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 1162325808,
+   "world_index": 13,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 3918141106,
+   "world_index": 14,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 3918141106,
+   "world_index": 14,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 3918141106,
+   "world_index": 14,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 3648949140,
+   "world_index": 15,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 3648949140,
+   "world_index": 15,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 3648949140,
+   "world_index": 15,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 65742931,
+   "world_index": 16,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 65742931,
+   "world_index": 16,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 65742931,
+   "world_index": 16,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 3472253607,
+   "world_index": 17,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 3472253607,
+   "world_index": 17,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 3472253607,
+   "world_index": 17,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 314690970,
+   "world_index": 18,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 314690970,
+   "world_index": 18,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 314690970,
+   "world_index": 18,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 946187098,
+   "world_index": 19,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 946187098,
+   "world_index": 19,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-base-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 946187098,
+   "world_index": 19,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 990810106,
+   "world_index": 0,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 990810106,
+   "world_index": 0,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 990810106,
+   "world_index": 0,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 2277317099,
+   "world_index": 1,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 2277317099,
+   "world_index": 1,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 2277317099,
+   "world_index": 1,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 330857532,
+   "world_index": 2,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 330857532,
+   "world_index": 2,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 330857532,
+   "world_index": 2,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 2764406967,
+   "world_index": 3,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 2764406967,
+   "world_index": 3,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 2764406967,
+   "world_index": 3,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 3198351132,
+   "world_index": 4,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 3198351132,
+   "world_index": 4,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 3198351132,
+   "world_index": 4,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 3498608421,
+   "world_index": 5,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 3498608421,
+   "world_index": 5,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 3498608421,
+   "world_index": 5,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 258289130,
+   "world_index": 6,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 258289130,
+   "world_index": 6,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 258289130,
+   "world_index": 6,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 2915278907,
+   "world_index": 7,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 2915278907,
+   "world_index": 7,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 2915278907,
+   "world_index": 7,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 1972541166,
+   "world_index": 8,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 1972541166,
+   "world_index": 8,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 1972541166,
+   "world_index": 8,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 799558111,
+   "world_index": 9,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 799558111,
+   "world_index": 9,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 799558111,
+   "world_index": 9,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 3773285457,
+   "world_index": 10,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 3773285457,
+   "world_index": 10,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 3773285457,
+   "world_index": 10,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 3081547379,
+   "world_index": 11,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 3081547379,
+   "world_index": 11,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 3081547379,
+   "world_index": 11,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 2224084076,
+   "world_index": 12,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 2224084076,
+   "world_index": 12,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 2224084076,
+   "world_index": 12,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 1162325808,
+   "world_index": 13,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 1162325808,
+   "world_index": 13,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 1162325808,
+   "world_index": 13,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 3918141106,
+   "world_index": 14,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 3918141106,
+   "world_index": 14,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 3918141106,
+   "world_index": 14,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 3648949140,
+   "world_index": 15,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 3648949140,
+   "world_index": 15,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 3648949140,
+   "world_index": 15,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 65742931,
+   "world_index": 16,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 65742931,
+   "world_index": 16,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 65742931,
+   "world_index": 16,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 3472253607,
+   "world_index": 17,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 3472253607,
+   "world_index": 17,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 3472253607,
+   "world_index": 17,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 314690970,
+   "world_index": 18,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 314690970,
+   "world_index": 18,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 314690970,
+   "world_index": 18,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "frozen",
+   "world_seed": 946187098,
+   "world_index": 19,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "frozen",
+   "world_seed": 946187098,
+   "world_index": 19,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "frozen",
+   "world_seed": 946187098,
+   "world_index": 19,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 990810106,
+   "world_index": 0,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 990810106,
+   "world_index": 0,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 990810106,
+   "world_index": 0,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 2277317099,
+   "world_index": 1,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 2277317099,
+   "world_index": 1,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 2277317099,
+   "world_index": 1,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 330857532,
+   "world_index": 2,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 330857532,
+   "world_index": 2,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 330857532,
+   "world_index": 2,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 2764406967,
+   "world_index": 3,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 2764406967,
+   "world_index": 3,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 2764406967,
+   "world_index": 3,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 3198351132,
+   "world_index": 4,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 3198351132,
+   "world_index": 4,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 3198351132,
+   "world_index": 4,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 3498608421,
+   "world_index": 5,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 3498608421,
+   "world_index": 5,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 3498608421,
+   "world_index": 5,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 258289130,
+   "world_index": 6,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 258289130,
+   "world_index": 6,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 258289130,
+   "world_index": 6,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 2915278907,
+   "world_index": 7,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 2915278907,
+   "world_index": 7,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 2915278907,
+   "world_index": 7,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 1972541166,
+   "world_index": 8,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 1972541166,
+   "world_index": 8,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 1972541166,
+   "world_index": 8,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 799558111,
+   "world_index": 9,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 799558111,
+   "world_index": 9,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 799558111,
+   "world_index": 9,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 3773285457,
+   "world_index": 10,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 3773285457,
+   "world_index": 10,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 3773285457,
+   "world_index": 10,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 3081547379,
+   "world_index": 11,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 3081547379,
+   "world_index": 11,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 3081547379,
+   "world_index": 11,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 2224084076,
+   "world_index": 12,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 2224084076,
+   "world_index": 12,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 2224084076,
+   "world_index": 12,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 1162325808,
+   "world_index": 13,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 1162325808,
+   "world_index": 13,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 1162325808,
+   "world_index": 13,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 3918141106,
+   "world_index": 14,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 3918141106,
+   "world_index": 14,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 3918141106,
+   "world_index": 14,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 3648949140,
+   "world_index": 15,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 3648949140,
+   "world_index": 15,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 3648949140,
+   "world_index": 15,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 65742931,
+   "world_index": 16,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 65742931,
+   "world_index": 16,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 65742931,
+   "world_index": 16,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 3472253607,
+   "world_index": 17,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 3472253607,
+   "world_index": 17,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 3472253607,
+   "world_index": 17,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 314690970,
+   "world_index": 18,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 314690970,
+   "world_index": 18,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 314690970,
+   "world_index": 18,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "mixed",
+   "world_seed": 946187098,
+   "world_index": 19,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "mixed",
+   "world_seed": 946187098,
+   "world_index": 19,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "mixed",
+   "world_seed": 946187098,
+   "world_index": 19,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+    "ae30b423bef16f0cf99eae0322b6f19cf1eb1f24d2cf4c8c207a7551ffc045e4",
+    "768306b182b98e9175e6d90de1470b26f6d99a6ccfb19ecdedffae29027ea195"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 990810106,
+   "world_index": 0,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 990810106,
+   "world_index": 0,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 990810106,
+   "world_index": 0,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 2277317099,
+   "world_index": 1,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 2277317099,
+   "world_index": 1,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 2277317099,
+   "world_index": 1,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 330857532,
+   "world_index": 2,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 330857532,
+   "world_index": 2,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 330857532,
+   "world_index": 2,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "CH",
+   "mix": "scripted",
+   "world_seed": 2764406967,
+   "world_index": 3,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V7",
+   "mix": "scripted",
+   "world_seed": 2764406967,
+   "world_index": 3,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  },
+  {
+   "wrapper": "opp-robust-oppv8-v1",
+   "arm": "V8",
+   "mix": "scripted",
+   "world_seed": 2764406967,
+   "world_index": 3,
+   "horizon": 5000,
+   "engine": "live",
+   "roster_member_sha256s": [
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41",
+    "e1202f168b09b1b5ca94dbdcfafb511206595f834b9af8110afaee06de78dd41"
+   ]
+  }
+ ]
+}

@@ -37,6 +37,15 @@ slot 0 and moves first), for every opponent whose head is within :data:`NEAR_CEL
   (mechanics v2 drops 100% of the body as corpse food).
 * **Risk**: v2 free-space fraction of the killing action vs v8's action, and the hero
   line's replay survival over 4 frames.
+* **Taken** = v8's own action kills under the same test (judged over legal actions).
+* **Actual kills** come from ``gs.frame_kills`` read at the next hero decision, so kills in
+  the hero's last observed frame (its fatal frame / the horizon) stay unattributed
+  (``record.kills - actual_kills``).
+
+Known simplifications (all conservative for a kill unless noted): the engine's head-swap
+rule is not modelled; growth is ignored; other snakes' heads are frozen and their tails
+release one cell per frame (optimistic for forced kills); the opponent's worst-case head-on
+uses its length + 1 (it may eat). Replay is open loop (opponents do not react: optimistic).
 """
 
 from __future__ import annotations
@@ -215,7 +224,7 @@ def opponent_survival(
                 or any(c in h_body for c in trav)
             )
             if any(c in h_heads for c in trav):
-                if hero_beats(h_len, nxt.length, rules.headon_ratio):
+                if hero_beats(h_len, nxt.length + 1, rules.headon_ratio):  # it may eat
                     opp_dead = True
                 else:
                     hero_dead = True  # lost or mutual head-on
@@ -250,8 +259,12 @@ def replay_outcome(
     """``(kill frame or None, hero line death frame or ESCAPED)`` against the actual record.
 
     ``opp_path[k-1]`` = the opponent's actual ``(traversed, segments)`` after frame ``k``
-    (``None`` once it is gone); ``world_cells[k-1]`` = every non-hero snake's actual cells
-    after frame ``k`` (the hero line dies on any of them, walls or itself).
+    (``None`` once it is gone; on its fatal frame the post-move cells of the dead snake);
+    ``world_cells[k-1]`` = every OTHER live non-hero snake's actual cells after frame ``k``
+    (the hero line dies on any of them, walls or itself). Against the opponent itself the
+    game's rules apply: the hero dies entering its body ``segments[1:]``; a shared head cell
+    is a head-on resolved by the size rule (the hero dies unless it wins, mutual included).
+    The head-swap rule is not modelled (both choices are conservative for a kill).
     """
     hero_dead_at = ESCAPED
     kill_at: Optional[int] = None
@@ -265,18 +278,23 @@ def replay_outcome(
         obs = opp_path[k - 1] if k - 1 < len(opp_path) else None
         hit = False
         if obs is not None:
-            o_trav, _o_segs = obs
-            if any(c in set(h_segs[1:]) for c in o_trav):
+            o_trav, o_segs = obs[0], obs[1]
+            if any(c in set(o_segs[1:]) for c in h_trav):
+                dead = True
+            if any(c in set(h_trav) for c in o_trav):
+                if hero_beats(h_len, opp_len, rules.headon_ratio):
+                    hit = True
+                else:
+                    dead = True
+            elif any(c in set(h_segs[1:]) for c in o_trav):
                 hit = True
-            elif any(c in set(h_trav) for c in o_trav):
-                hit = hero_beats(h_len, opp_len, rules.headon_ratio)
         if dead:
             hero_dead_at = k
             break
         if hit and kill_at is None:
             kill_at = k
-        if obs is None:
-            break
+        if obs is None or (len(obs) > 2 and obs[2]):
+            break  # gone, or this was its fatal frame
     if kill_at is not None and hero_dead_at <= kill_at:
         kill_at = None
     return kill_at, hero_dead_at
@@ -316,6 +334,7 @@ class KillCensus:
         self.pending: List[Dict[str, Any]] = []
         self.history: List[Dict[int, Tuple[Tuple[Cell, ...], bool]]] = []
         self.rules: Optional[Rules] = None
+        self._final: Optional[Dict[str, Any]] = None
         self.taken: List[Tuple[int, int, str]] = []
         self.kills: List[Dict[str, Any]] = []
         self.prev: Optional[Tuple[View, Dict[int, View]]] = None
@@ -338,13 +357,14 @@ class KillCensus:
         space: Sequence[float],
         chosen: int,
         base: int,
+        dead: Sequence[View] = (),
     ) -> None:
         started = time.perf_counter()
         self.rules = rules
         self.frame += 1
         self.decisions += 1
         snapshot = {v.sid: v for v in opponents}
-        self._advance_pending(snapshot, rules)
+        self._advance_pending(snapshot, rules, {v.sid: v for v in dead})
         near = [
             v for v in opponents if v.cells and manhattan(v.cells[0], hero.cells[0]) <= NEAR_CELLS
         ]
@@ -377,6 +397,7 @@ class KillCensus:
         safe_actions = [a for a in legal_actions if safe[a]]
         corpse = len(opp.cells)
         forced: Dict[int, List[int]] = {}
+        ftaken: Dict[int, bool] = {}
         flags: Dict[str, Any] = {}
         any_flag = False
         for m in HORIZONS:
@@ -384,13 +405,17 @@ class KillCensus:
             free = [a for a in legal_actions if survive[a] > m]
             inevitable = bool(legal_actions) and not free
             forced[m] = kill
+            # Taken = v8's own action kills (judged over legal actions, safe or not).
+            ftaken[m] = bool(
+                legal[chosen] and survive.get(chosen, ESCAPED) <= m and hero_static[chosen] > m
+            )
             if inevitable:
                 self.bump(f"forced_inevitable_m{m}")
             if kill and free:
                 any_flag = True
                 self.bump(f"forced_opportunity_m{m}")
                 self.add_corpse(f"forced_opportunity_m{m}", corpse)
-                if chosen in kill:
+                if ftaken[m]:
                     self.bump(f"forced_taken_m{m}")
                     self.add_corpse(f"forced_taken_m{m}", corpse)
                     self.taken.append((self.frame, opp.sid, f"forced_m{m}"))
@@ -423,29 +448,41 @@ class KillCensus:
                     "kill1": forced[1],
                     "kill2": forced[2],
                     "kill4": forced[4],
+                    "ftaken1": ftaken[1],
+                    "ftaken2": ftaken[2],
+                    "ftaken4": ftaken[4],
                     "space": [round(float(s), 4) for s in space],
                     "forced_flag": any_flag,
                 },
             }
         )
 
-    def _advance_pending(self, snapshot: Mapping[int, View], rules: Rules) -> None:
+    def _advance_pending(
+        self, snapshot: Mapping[int, View], rules: Rules, dead: Mapping[int, View] = {}
+    ) -> None:
+        """Extend each pending replay by one frame (``dead`` = snakes not alive now, whose
+        post-move cells are still in place: a tracked opponent's fatal move is observed)."""
         if not self.pending:
             return
-        world: Set[Cell] = set()
-        for v in snapshot.values():
-            world.update(v.cells)
+        cells = {sid: set(v.cells) for sid, v in snapshot.items()}
         keep = []
         for item in self.pending:
             obs = None
             last = item["last_head"]
-            v = snapshot.get(item["sid"]) if last is not None else None
+            sid = item["sid"]
+            v, is_dead = (snapshot.get(sid), False) if last is not None else (None, False)
+            if v is None and last is not None and sid in dead:
+                v, is_dead = dead[sid], True
             if v is not None and v.cells:
                 trav = actual_traversed(last, v.cells)
                 if trav is not None:
-                    obs = (trav, v.cells)
-            item["last_head"] = obs[1][0] if obs is not None else None
+                    obs = (trav, v.cells, is_dead)
+            item["last_head"] = obs[1][0] if obs is not None and not is_dead else None
             item["path"].append(obs)
+            world: Set[Cell] = set()
+            for other, c in cells.items():
+                if other != sid:
+                    world |= c
             item["world"].append(world)
             if len(item["world"]) >= DEPTH:
                 self._resolve(item, rules)
@@ -456,8 +493,8 @@ class KillCensus:
     def _resolve(self, item: Dict[str, Any], rules: Rules) -> None:
         ev = item["event"]
         path = item["path"]
-        gone = next((k for k, o in enumerate(path, start=1) if o is None), None)
-        ev["gone"] = gone  # frame the opponent disappeared in reality (death/respawn)
+        gone = next((k for k, o in enumerate(path, start=1) if o is None or o[2]), None)
+        ev["gone"] = gone  # frame the opponent died / vanished in reality
         replay: Dict[int, Tuple[Optional[int], int]] = {}
         for a, line in item["lines"].items():
             replay[a] = replay_outcome(line, path, item["world"], rules, item["len"])
@@ -470,13 +507,16 @@ class KillCensus:
                 if replay.get(a, (None, 0))[0] is not None and replay[a][0] <= m
             ]
             ev[f"rkill{m}"] = kill
-            if kill and item["chosen"] not in kill:
+            own = replay.get(item["chosen"], (None, 0))[0]
+            taken = own is not None and own <= m  # v8's own line kills (safe or not)
+            ev[f"rtaken{m}"] = taken
+            if kill and not taken:
                 any_flag = True
                 self.bump(f"replay_opportunity_m{m}")
                 self.add_corpse(f"replay_opportunity_m{m}", item["corpse"])
                 survived = [a for a in kill if replay[a][1] == ESCAPED]
                 self.bump(f"replay_opportunity_hero_line_survives4_m{m}", int(bool(survived)))
-            if kill and item["chosen"] in kill:
+            if taken:
                 any_flag = True
                 self.bump(f"replay_taken_m{m}")
                 self.taken.append((ev["t"], ev["sid"], f"replay_m{m}"))
@@ -528,12 +568,14 @@ class KillCensus:
             self.bump("actual_kills_flagged", int(bool(flags)))
 
     def finalize(self) -> Dict[str, Any]:
+        if self._final is not None:
+            return self._final
         for item in self.pending:  # censored at the hero's death / horizon: partial replay
             self.bump("replay_censored")
             self._resolve(item, self.rules)
         self.pending = []
         self._classify_kills()
-        return {
+        self._final = {
             "schema": SCHEMA,
             "depth": DEPTH,
             "horizons": list(HORIZONS),
@@ -549,6 +591,7 @@ class KillCensus:
             "kills": self.kills,
             "analysis_seconds": self.analysis_seconds,
         }
+        return self._final
 
 
 # --------------------------------------------------------------------------- live adapter
@@ -620,6 +663,11 @@ class KillCensusVeto:
         grid, rules = _grid_rules(snake)
         hero = view_of(snake, grid)
         opps = [view_of(o, grid) for o in others]
+        dead = [
+            view_of(o, grid)
+            for o in other_snakes
+            if o is not snake and not getattr(o, "is_alive", False) and o.segments
+        ]
         if self.game_state is not None:
             kills = getattr(self.game_state, "frame_kills", None) or {}
             self.census.observe_kills(list(kills.get(snake.id, [])))
@@ -628,7 +676,9 @@ class KillCensusVeto:
             safe, space = safe_actions(snake, others, legal)
         else:
             safe, space = [False] * NUM_ACTIONS, [0.0, 0.0, 0.0]
-        self.census.observe(hero, opps, rules, legal, safe, space, int(action), int(base_action))
+        self.census.observe(
+            hero, opps, rules, legal, safe, space, int(action), int(base_action), dead
+        )
         return action
 
     def descriptor(self) -> Dict[str, Any]:

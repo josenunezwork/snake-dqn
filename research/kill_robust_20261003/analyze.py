@@ -144,6 +144,9 @@ def census_episode(e: Mapping[str, Any], horizon: int) -> Dict[str, Any]:
     for name in ("actual_kills", "actual_kills_near", "actual_kills_flagged"):
         out[name] = counts.get(name, 0)
     out["actual_kill_corpse"] = k["corpse"].get("actual_kills", 0)
+    # Kills credited in the hero's last observed frame (its fatal frame or the horizon) are
+    # read from gs.frame_kills only at a next decision, so the census cannot attribute them.
+    out["unattributed_final_frame_kills"] = r["kills"] - out["actual_kills"]
     events = k["events"]
     for m in kc.HORIZONS:
         out[f"forced_pairs_m{m}"] = counts.get(f"forced_opportunity_m{m}", 0)
@@ -151,13 +154,8 @@ def census_episode(e: Mapping[str, Any], horizon: int) -> Dict[str, Any]:
         out[f"replay_pairs_m{m}"] = counts.get(f"replay_opportunity_m{m}", 0)
         for kind, pred in (("forced", forced_pred(m)), ("replay", replay_pred(m))):
             cl = clusters(events, pred)
-            taken = [
-                c
-                for c in cl
-                if any(
-                    ev["chosen"] in ev[f"{'kill' if kind == 'forced' else 'rkill'}{m}"] for ev in c
-                )
-            ]
+            tag = "ftaken" if kind == "forced" else "rtaken"
+            taken = [c for c in cl if any(ev.get(f"{tag}{m}") for ev in c)]
             untaken = [c for c in cl if c not in taken]
             out[f"{kind}_windows_m{m}"] = len(cl)
             out[f"{kind}_windows_taken_m{m}"] = len(taken)
@@ -198,6 +196,13 @@ def summarize_census(entries: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
             )
             parity.append({"mix": e["mix"], "world_seed": e["world_seed"], "identical": same})
     horizon = int(k_entries[0]["fanout"]["horizon"]) if k_entries else 5000
+    capped = [
+        (e["mix"], e["world_seed"])
+        for e in k_entries
+        if e["veto_diagnostics"]["kill_census"]["events_dropped"] > 0
+    ]
+    if capped:
+        print(f"WARNING: events capped (windows undercounted) in {capped}", file=sys.stderr)
     eps = [census_episode(e, horizon) for e in k_entries]
     keys = [k for k in eps[0] if k not in ("mix", "world_seed")] if eps else []
     by_mix: Dict[str, Any] = {}
@@ -209,6 +214,7 @@ def summarize_census(entries: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     return {
         "schema": "kill-opportunity-census-summary/v1",
         "episodes": len(eps),
+        "episodes_with_capped_events": capped,
         "horizon": horizon,
         "parity_K_vs_V8": {
             "compared": len(parity),
@@ -306,9 +312,13 @@ def summarize_robust(entries: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
                     if d:
                         diffs[mix] = d
                 name = f"({a}-{b})" if b else a
+                # Pool over frozen + mixed only: the scripted mix has no checkpoint opponent,
+                # so its DiD is zero by construction (it is the control below).
                 did[f"oppv8-base:{name}:{metric}"] = {
                     "per_mix": {m: mean_ci(d) for m, d in diffs.items()},
-                    "pooled": pooled(diffs),
+                    "pooled_frozen_mixed": pooled(
+                        {m: d for m, d in diffs.items() if m != "scripted"}
+                    ),
                 }
         out["difference_in_differences"] = did
         # Scripted-mix control: v8-wrapping touches only checkpoint opponents.

@@ -41,7 +41,7 @@ def corner_world():
     third = kc.View(
         3, [(0, 0), (0, 1), (0, 2), (0, 3)] + [(1, y) for y in range(3, 9)], (0, -1), 10
     )
-    hero = kc.View(1, [(2, 1), (3, 1), (4, 1), (5, 1), (6, 1)], (-1, 0), 5)
+    hero = kc.View(1, [(x, 1) for x in range(2, 9)], (-1, 0), 7)  # 7 >= 1.15 * (4 + 1)
     return hero, opp, third
 
 
@@ -117,13 +117,57 @@ def test_replay_hit_and_hero_death():
     hero = kc.View(1, [(5, 5), (6, 5), (7, 5), (8, 5)], (-1, 0), 4)
     line = kc.hero_line(hero, 1, RULES)  # heads (4,5),(3,5),(2,5),(1,5)
     # Opponent actually moves up through (5, 5)? hero body at frame 1 is (5,5),(6,5),(7,5).
-    path = [(((5, 6),), ((5, 6), (5, 7))), (((5, 5),), ((5, 5), (5, 6)))]
+    path = [(((5, 6),), ((5, 6), (5, 7)), False), (((5, 5),), ((5, 5), (5, 6)), True)]
     world = [set(), set(), set(), set()]
     kill, dead = kc.replay_outcome(line, path + [None, None], world, RULES, 2)
     assert kill == 2 and dead == kc.ESCAPED
     world_block = [set(), {(3, 5)}, set(), set()]
     kill, dead = kc.replay_outcome(line, path + [None, None], world_block, RULES, 2)
     assert kill is None and dead == 2
+
+
+def test_replay_head_on_uses_size_rule_and_opponent_body_kills_hero():
+    hero = kc.View(1, [(5, 5), (6, 5), (7, 5), (8, 5), (9, 5), (10, 5)], (-1, 0), 6)
+    line = kc.hero_line(hero, 1, RULES)  # head (4, 5) at frame 1
+    world = [set()] * 4
+    head_on = [(((4, 5),), ((4, 5), (4, 6)), True), None, None, None]
+    assert kc.replay_outcome(line, head_on, world, RULES, 2) == (1, kc.ESCAPED)  # 6 >= 1.15*2
+    assert kc.replay_outcome(line, head_on, world, RULES, 6) == (None, 1)  # mutual: hero dies
+    # Hero head enters the opponent's actual body (segments[1:]): the hero dies.
+    body = [(((3, 4),), ((3, 4), (4, 4), (4, 5)), False), None, None, None]
+    assert kc.replay_outcome(line, body, world, RULES, 3) == (None, 1)
+
+
+def test_replay_world_excludes_tracked_opponent_and_sees_fatal_move():
+    census = kc.KillCensus()
+    census.rules = RULES
+    hero = kc.View(1, [(5, 5), (6, 5), (7, 5), (8, 5), (9, 5), (10, 5)], (-1, 0), 6)
+    census.pending.append(
+        {
+            "t": 1, "sid": 2, "len": 2, "corpse": 2, "lines": {1: kc.hero_line(hero, 1, RULES)},
+            "safe": [1], "chosen": 1, "last_head": (4, 7), "path": [], "world": [],
+            "event": {"t": 1, "sid": 2, "forced_flag": False},
+        }
+    )  # fmt: skip
+    # Its real fatal move enters the hero line's body cell (5, 5) at frame 1.
+    dead = {2: kc.View(2, [(5, 5), (5, 6)], (0, -1), 2)}
+    other = kc.View(3, [(15, 15), (15, 16)], (0, -1), 2)
+    census.pending[0]["last_head"] = (5, 6)
+    census._advance_pending({3: other}, RULES, dead)
+    item = census.pending[0]
+    assert item["path"][0][2] is True and item["last_head"] is None
+    assert (5, 5) not in item["world"][0] and (15, 15) in item["world"][0]
+    for _ in range(3):
+        census._advance_pending({3: other}, RULES, {})
+    (ev,) = census.events
+    assert ev["gone"] == 1 and ev["replay"]["1"] == [1, kc.ESCAPED]
+    assert ev["rkill1"] == [1] and ev["rtaken1"] is True
+    assert census.counts["replay_taken_m1"] == 1
+
+
+def test_finalize_is_idempotent():
+    census = kc.KillCensus()
+    assert census.finalize() is census.finalize()
 
 
 def test_actual_traversed():
