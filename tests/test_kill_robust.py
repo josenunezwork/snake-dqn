@@ -1,0 +1,247 @@
+"""Kill-opportunity census + opponent-robustness wrappers (pure; no rollouts, no network)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+
+import pytest
+
+from research.kill_robust_20261003 import kill_census as kc
+from research.kill_robust_20261003 import opp_robust
+from research.runpod_fanout import episode, jobgen, jobspec
+from research.runpod_fanout.wrappers import WRAPPERS
+
+NEW = ("kill-census-v8-v1", "opp-robust-base-v1", "opp-robust-oppv8-v1")
+OLD = (
+    "apex-veto-v8-screen-v1",
+    "apex-veto-v7-screen-v1",
+    "apex-veto-v8-dev-v1",
+    "apex-veto-v7-dev-v1",
+)
+
+
+@pytest.fixture(autouse=True)
+def no_rollouts(monkeypatch):
+    from src.scripts import tournament_eval
+
+    def fatal(*_a, **_k):
+        raise AssertionError("tests must not play rollouts")
+
+    monkeypatch.setattr(tournament_eval, "rollout", fatal)
+    monkeypatch.setattr("socket.socket.connect", fatal)
+
+
+RULES = kc.Rules(lambda c: 0 <= c[0] < 20 and 0 <= c[1] < 20, 10, 10, 1.15)
+
+
+def corner_world():
+    """Opponent heading left on the top wall; a long third snake walls (0, 0)-(0, 3)."""
+    opp = kc.View(2, [(1, 0), (2, 0), (3, 0), (4, 0)], (-1, 0), 4)
+    third = kc.View(
+        3, [(0, 0), (0, 1), (0, 2), (0, 3)] + [(1, y) for y in range(3, 9)], (0, -1), 10
+    )
+    hero = kc.View(1, [(2, 1), (3, 1), (4, 1), (5, 1), (6, 1)], (-1, 0), 5)
+    return hero, opp, third
+
+
+def test_absolute_matches_game_logic():
+    from src.game.game_logic import GameLogic
+
+    for d in kc.CARDINAL:
+        for r in range(3):
+            assert kc.absolute(d, r) == GameLogic.relative_to_absolute_direction(d, r)
+
+
+def test_step_moves_and_boosts():
+    v = kc.View(1, [(5, 5), (6, 5), (7, 5)], (-1, 0), 3)
+    trav, nxt = kc.step(v, 1, RULES)
+    assert trav == ((4, 5),) and nxt.cells == ((4, 5), (5, 5), (6, 5))
+    long = kc.View(1, [(5 + i, 5) for i in range(12)], (-1, 0), 12)
+    trav, nxt = kc.step(long, 4, RULES)
+    assert trav == ((4, 5), (3, 5)) and nxt.cells[0] == (3, 5)
+    trav, nxt = kc.step(v, 4, RULES)  # too short to boost: one cell
+    assert trav == ((4, 5),)
+
+
+def test_forced_cutoff_is_choice_dependent():
+    hero, opp, third = corner_world()
+    occ = kc.occupancy([third])
+    surv = {}
+    for a in range(3):
+        line = kc.hero_line(hero, a, RULES)
+        surv[a] = kc.opponent_survival(opp, line, kc.static_death(line, occ, RULES), occ, RULES)
+    assert surv[1] == 1  # straight: hero head takes (1, 1), wins the head-on; (0, 0) walled
+    assert surv[2] == kc.ESCAPED  # turning up into the wall: hero dies, opponent free
+    assert kc.static_death(kc.hero_line(hero, 1, RULES), occ, RULES) == 2
+
+
+def test_open_field_escapes():
+    hero = kc.View(1, [(10, 10), (11, 10), (12, 10)], (-1, 0), 3)
+    opp = kc.View(2, [(10, 5), (11, 5), (12, 5)], (-1, 0), 3)
+    occ = kc.occupancy([])
+    for a in range(3):
+        line = kc.hero_line(hero, a, RULES)
+        assert kc.opponent_survival(opp, line, kc.ESCAPED, occ, RULES) == kc.ESCAPED
+
+
+def test_hero_death_in_branch_is_escape():
+    # Opponent's only move puts its body where the hero's straight line goes next.
+    hero = kc.View(1, [(5, 3), (5, 4), (5, 5)], (0, -1), 3)
+    opp = kc.View(2, [(6, 2), (7, 2), (8, 2)], (-1, 0), 3)
+    line = kc.hero_line(hero, 1, RULES)  # (5,2),(5,1),...
+    occ = kc.occupancy([])
+    # opponent straight -> (5, 2) == hero head frame 1: lengths equal -> mutual -> escape
+    assert kc.opponent_survival(opp, line, kc.ESCAPED, occ, RULES) == kc.ESCAPED
+
+
+def test_census_counts_and_replay_resolution():
+    hero, opp, third = corner_world()
+    census = kc.KillCensus()
+    legal = [True] * 3 + [False] * 3
+    safe = [True] * 3 + [False] * 3
+    census.observe(hero, [opp, third], RULES, legal, safe, [1.0, 1.0, 1.0], 0, 0)
+    assert census.counts["forced_opportunity_m1"] >= 1
+    first = next(p["event"] for p in census.pending if p["sid"] == 2)
+    assert first["kill1"] == [1] and first["chosen"] == 0  # v8 chose 0, the killer is 1
+    for _ in range(kc.DEPTH):
+        census.observe(hero, [opp, third], RULES, legal, safe, [1.0, 1.0, 1.0], 1, 1)
+    out = census.finalize()
+    json.dumps(out, allow_nan=False)
+    ev2 = [e for e in out["events"] if e["sid"] == 2]
+    assert ev2 and all(e["kill1"] == [1] for e in ev2)
+    assert out["counts"]["forced_taken_m1"] >= 1
+
+
+def test_replay_hit_and_hero_death():
+    hero = kc.View(1, [(5, 5), (6, 5), (7, 5), (8, 5)], (-1, 0), 4)
+    line = kc.hero_line(hero, 1, RULES)  # heads (4,5),(3,5),(2,5),(1,5)
+    # Opponent actually moves up through (5, 5)? hero body at frame 1 is (5,5),(6,5),(7,5).
+    path = [(((5, 6),), ((5, 6), (5, 7))), (((5, 5),), ((5, 5), (5, 6)))]
+    world = [set(), set(), set(), set()]
+    kill, dead = kc.replay_outcome(line, path + [None, None], world, RULES, 2)
+    assert kill == 2 and dead == kc.ESCAPED
+    world_block = [set(), {(3, 5)}, set(), set()]
+    kill, dead = kc.replay_outcome(line, path + [None, None], world_block, RULES, 2)
+    assert kill is None and dead == 2
+
+
+def test_actual_traversed():
+    assert kc.actual_traversed((0, 0), [(1, 0), (0, 0)]) == ((1, 0),)
+    assert kc.actual_traversed((0, 0), [(2, 0), (1, 0), (0, 0)]) == ((1, 0), (2, 0))
+    assert kc.actual_traversed((0, 0), [(9, 9)]) is None
+
+
+class _Inner:
+    def __init__(self, action):
+        self.action = action
+
+    def apply(self, *a):
+        return self.action
+
+    def reset(self):
+        pass
+
+    def descriptor(self):
+        return {"method": "inner"}
+
+    def record(self):
+        return {"method": "inner", "counters": {"decisions": 1}}
+
+    def diagnostics_record(self):
+        return {"inner": True}
+
+
+def test_census_veto_returns_v8_action_unchanged(monkeypatch):
+    veto = kc.KillCensusVeto()
+    veto.inner = _Inner(4)
+    seen = []
+    monkeypatch.setattr(kc, "_grid_rules", lambda s: (None, RULES))
+    monkeypatch.setattr(kc, "view_of", lambda s, g: kc.View(s.id, s.cells, (1, 0), 3))
+    monkeypatch.setattr(veto.census, "observe", lambda *a: seen.append(a))
+
+    class S:
+        is_alive = True
+        segments = [(0, 0)]
+
+        def __init__(self, sid, cells):
+            self.id, self.cells = sid, cells
+
+    hero = S(1, [(0, 0), (1, 0), (2, 0)])
+    far = S(2, [(19, 19), (19, 18)])
+    assert veto.apply(hero, [hero, far], [0.0] * 6, [True] * 6, 2) == 4
+    assert seen and seen[0][6] == 4 and seen[0][7] == 2
+    assert veto.record()["method"] == "inner"
+    assert "kill_census" in veto.diagnostics_record()
+
+
+def test_passthrough_and_opponent_hook():
+    from src.game.ai_snake import AISnake
+
+    pt = opp_robust.PassThroughVeto()
+    assert pt.apply(None, [], [0.0] * 6, [True] * 6, 3) == 3
+    assert pt.record()["method"] == opp_robust.PASSTHROUGH_METHOD
+
+    hero = AISnake.__new__(AISnake)
+    hero.safety_veto = None
+    opp = AISnake.__new__(AISnake)
+    opp.safety_veto = None
+
+    class Scripted:
+        pass
+
+    hook = opp_robust.with_opponent_v8(None)(hero)
+    assert hero.safety_veto is hook
+    assert hook.apply(hero, [hero, opp, Scripted()], [0.0] * 6, [True] * 6, 5) == 5
+    assert opp.safety_veto is not None and opp.safety_veto.lam == 8.0
+    assert hero.safety_veto is hook  # the hero is never wrapped twice
+    diag = hook.diagnostics_record()["opponent_v8"]
+    assert diag["installed"] == 1 and diag["skipped_types"] == ["Scripted"]
+
+
+def test_specs_and_registry():
+    for wid in NEW:
+        w = WRAPPERS[wid]
+        assert w["tier"] == "tier1" and w["simd"] is None
+        spec = episode.build_spec(wid)
+        assert set(spec.arm_vetoes) == set(w["arms"])
+        assert jobspec.forbidden_fragment(wid, jobspec.load_policy()) is None
+    assert episode.build_spec("opp-robust-base-v1").arm_vetoes["CH"] is None
+    assert callable(episode.build_spec("opp-robust-oppv8-v1").arm_vetoes["CH"])
+    for wid in OLD:  # the earlier registrations are unchanged
+        assert wid in WRAPPERS
+    assert WRAPPERS["apex-veto-v8-screen-v1"]["simd"]["B"] == ("v8", 8.0, 4.0)
+
+
+def test_domains_are_fresh_and_disjoint():
+    from research.apex_safety_20260926 import dev_screen as ds
+    from research.death_census_v8_20261003 import census
+
+    c = set(ds.screen_seeds(40, kc.DOMAIN, "worlds"))
+    d = set(ds.screen_seeds(20, opp_robust.DOMAIN, "worlds"))
+    prior = set(ds.screen_seeds(1000, census.DOMAIN, "worlds"))
+    assert len(c) == 40 and len(d) == 20 and not (c & d) and not (c & prior) and not (d & prior)
+
+
+@pytest.mark.parametrize(
+    "wid,arms,worlds", [("kill-census-v8-v1", "K,V8", 2), ("opp-robust-oppv8-v1", "CH,V7,V8", 2)]
+)
+def test_jobgen_builds_valid_jobs(wid, arms, worlds):
+    a = argparse.Namespace(
+        job_id="kr-test",
+        wrapper=wid,
+        arms=arms,
+        mixes="scripted,frozen,mixed",
+        worlds=worlds,
+        world_start=0,
+        domain=None,
+        namespace="worlds",
+        horizon=5000,
+        engine="live",
+        commit="HEAD",
+        max_wall_minutes=60,
+        purpose="Tier-1 probe",
+    )
+    job = jobgen.build_job(a)
+    jobspec.validate_job(job, jobspec.load_policy(), jobspec.load_allowlist())
+    assert len(job["episodes"]) == 3 * worlds * len(arms.split(","))

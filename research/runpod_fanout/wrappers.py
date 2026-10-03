@@ -55,4 +55,27 @@ WRAPPERS: Dict[str, Dict[str, Any]] = {
         "simd": None,
         "tier": "tier1",
     },
+    # Tier-0 kill-opportunity census (live only; diagnostics in veto_diagnostics.kill_census).
+    "kill-census-v8-v1": {
+        "module": "research.kill_robust_20261003.kill_census",
+        "spec": "SPEC",
+        "arms": ("K", "V8"),
+        "simd": None,
+        "tier": "tier1",
+    },
+    # Tier-1 opponent-robustness probe: same worlds, opponents as rostered vs v8-wrapped.
+    "opp-robust-base-v1": {
+        "module": "research.kill_robust_20261003.opp_robust_base",
+        "spec": "SPEC",
+        "arms": ("CH", "V7", "V8"),
+        "simd": None,
+        "tier": "tier1",
+    },
+    "opp-robust-oppv8-v1": {
+        "module": "research.kill_robust_20261003.opp_robust_oppv8",
+        "spec": "SPEC",
+        "arms": ("CH", "V7", "V8"),
+        "simd": None,
+        "tier": "tier1",
+    },
 }
