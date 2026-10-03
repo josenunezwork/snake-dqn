@@ -1,0 +1,499 @@
+"""Tests for the v9 K8S screen and the exploratory soft-k mini-sweep (fan-out packages).
+
+Nothing here plays an episode: every runner is fatal for the whole module.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+
+import pytest
+
+from research.apex_safety_20260926 import dev_screen
+from research.apex_veto_v9_screen_20261003 import fanout_jobs
+from research.apex_veto_v9_screen_20261003 import screen as scr
+from research.apex_veto_v9_softk_sweep_20261003 import sweep as softk
+
+REPO = Path(__file__).resolve().parents[1]
+COMMIT = "c" * 40
+PLATFORM = {"platform_id": "linux-x86_64|py3.12|torch-2.9.1|numpy-1.26.4|isa_cap-none"}
+
+
+@pytest.fixture(autouse=True)
+def no_episodes(monkeypatch):
+    from src.scripts import tournament_eval
+    from src.simd_env import eval_engine
+
+    def fatal(*args, **kwargs):
+        raise AssertionError("a fan-out package test must never play an episode")
+
+    monkeypatch.setattr(tournament_eval, "rollout", fatal)
+    monkeypatch.setattr(dev_screen, "run_episode", fatal)
+    monkeypatch.setattr(eval_engine, "run_simd_eval", fatal)
+
+
+def local_hashes(paths, commit):
+    return {p: dev_screen.sha256_file(REPO / p) for p in paths}
+
+
+def _preflight_ok(monkeypatch, module):
+    ok = {"disjoint": True, "strict_pilot_observed": {}, "recipe_reproduces_pilot": True}
+    monkeypatch.setattr(module, "disjointness", lambda *a: ok)
+    monkeypatch.setattr(dev_screen, "preflight_failures", lambda *a: [])
+    monkeypatch.setattr(dev_screen, "roster_parity_report", lambda *a: {})
+    monkeypatch.setattr(fanout_jobs, "runner_problems", lambda *a: [])
+    monkeypatch.setattr(fanout_jobs, "source_sha256s", local_hashes)
+
+
+# ---------------------------------------------------------------- arms and registry
+
+
+class TestArmsAndRegistry:
+    def test_runners_are_fatal(self):
+        with pytest.raises(AssertionError):
+            dev_screen.run_episode()
+
+    def test_screen_arms(self):
+        from src.evaluation.safety_veto_v8 import SpaceAndHeadVeto
+        from src.evaluation.safety_veto_v9 import OpponentForecastVeto
+
+        assert scr.INSTALLERS["C"] is scr.INSTALLERS["A"]
+        assert scr.INSTALLERS["D"] is scr.INSTALLERS["B"]
+        assert scr.arm_method("A") == "free-space-veto/v8-space-and-head(lambda=8.0)"
+        assert scr.arm_method("D") == (
+            "free-space-veto/v9-opponent-forecast(lambda=8.0,k=8,hazard=soft)"
+        )
+        assert scr.expected_descriptor("C") == SpaceAndHeadVeto(8.0).descriptor()
+        assert scr.expected_descriptor("B") == OpponentForecastVeto(8.0, 8, "soft").descriptor()
+
+    def test_softk_arms(self):
+        assert softk.V9_ARMS == ("K4S", "K12S", "K16S")
+        assert softk.INSTALLERS["R"] is softk.INSTALLERS["K12S"]
+        for arm in softk.V9_ARMS:
+            veto = softk.make_veto(arm)
+            assert (veto.k, veto.hazard, veto.lam, veto.reference_lambda) == (
+                *softk.ARMS[arm],
+                8.0,
+                8.0,
+            )
+        assert "K8S" not in softk.ARMS  # the screen's arm is not re-tested here
+
+    def test_wrappers_registered_live_only(self):
+        from research.runpod_fanout import episode
+        from research.runpod_fanout.wrappers import WRAPPERS
+
+        for wrapper, module, arms in (
+            (scr.WRAPPER, scr, scr.ALL_ARMS),
+            (softk.WRAPPER, softk, softk.ALL_ARMS),
+        ):
+            entry = WRAPPERS[wrapper]
+            assert entry["module"] == module.__name__ and entry["spec"] == "SPEC"
+            assert tuple(entry["arms"]) == tuple(arms) and entry["simd"] is None
+            assert entry["tier"] == "tier1"
+            assert episode.build_spec(wrapper) is module.SPEC
+            assert set(module.SPEC.arm_vetoes) == set(arms)
+        assert WRAPPERS["apex-veto-v9-dev-v1"]["spec"] == "SPEC"
+
+    def test_spec_namespaces_exclude_each_other(self):
+        screen_seeds = set(scr.screen_seeds())
+        softk_seeds = set(softk.sweep_seeds())
+        assert not screen_seeds & softk_seeds
+        assert any(k.startswith("apex-veto-v9-softk-dev-v1/") for k in scr.SPEC.extra_namespaces)
+        assert any(k.startswith("apex-veto-v9-screen-v1/") for k in softk.SPEC.extra_namespaces)
+        assert not any(k.startswith(f"{scr.DOMAIN}/") for k in scr.SPEC.extra_namespaces)
+        for spec, seeds in ((scr.SPEC, screen_seeds), (softk.SPEC, softk_seeds)):
+            for name, banned in spec.extra_namespaces.items():
+                assert not seeds & set(banned), name
+
+
+# ---------------------------------------------------------------- plans
+
+
+class TestPlans:
+    def test_screen_plan(self):
+        seeds = scr.screen_seeds()
+        keys = scr.plan_keys(seeds)
+        assert len(keys) == len({tuple(k) for k in keys}) == 372
+        counts = {arm: sum(1 for k in keys if k[0] == arm) for arm in scr.ALL_ARMS}
+        assert counts == {"A": 180, "B": 180, "C": 6, "D": 6}
+        rows = dev_screen._design_rows(seeds)
+        for mix in dev_screen.MIXES:
+            first = [r["world_seed"] for r in rows if r["mix"] == mix][:2]
+            for control in ("C", "D"):
+                assert sorted(k[2] for k in keys if k[0] == control and k[1] == mix) == sorted(
+                    first
+                )
+        assert keys[:2] == [["A", "frozen", seeds[0]], ["B", "frozen", seeds[0]]]
+
+    def test_softk_plan(self):
+        seeds = softk.sweep_seeds()
+        keys = softk.plan_keys(seeds)
+        assert len(keys) == len({tuple(k) for k in keys}) == 99
+        replays = [k for k in keys if k[0] == "R"]
+        assert len(replays) == 3 and all(k[2] == seeds[0] for k in replays)
+
+    def test_sweep_binding(self, tmp_path):
+        if not scr.SWEEP_SUMMARY.is_file():
+            pytest.skip("v9 DEV sweep summary not available")
+        assert scr.check_sweep_binding()["ok"]
+        doc = json.loads(scr.SWEEP_SUMMARY.read_text())
+        assert not scr.check_sweep_binding(scr.SWEEP_SUMMARY, "0" * 64)["ok"]
+        doc["selection"]["selected_arm"] = "K4H"
+        fake = tmp_path / "s.json"
+        fake.write_text(json.dumps(doc))
+        assert not scr.check_sweep_binding(fake, dev_screen.sha256_file(fake))["ok"]
+        assert not scr.check_sweep_binding(tmp_path / "missing.json")["ok"]
+
+    def test_real_disjointness_when_the_artifacts_exist(self):
+        from research.death_census_v8_20261003 import census
+
+        if not census.V8_SERVING_INTENT.is_file():
+            pytest.skip("v8 serving artifacts not available")
+        for module, seeds in ((scr, scr.screen_seeds()), (softk, softk.sweep_seeds())):
+            report = module.disjointness(seeds, None)
+            assert report["v8_census_check"]["disjoint"], module.__name__
+            assert report["disjoint"] or not report["dev_screen"]["disjoint"]
+
+
+# ---------------------------------------------------------------- export
+
+
+class TestExport:
+    def test_export_refuses_without_a_runner_ready_commit(self, tmp_path):
+        if not scr.SWEEP_SUMMARY.is_file():
+            pytest.skip("v9 DEV sweep summary not available")
+        # 6d13fec predates the runner: refused before anything is written.
+        assert scr.main(["export-jobs", "--out-dir", str(tmp_path / "j"), "--commit", "6d13fec"])
+        assert not (tmp_path / "j").exists()
+        problems = fanout_jobs.runner_problems("6d13fec", scr.WRAPPER, scr.PACKAGE_FILES)
+        assert any("runpod_fanout" in p for p in problems)
+        assert scr.main(["export-jobs", "--out-dir", str(tmp_path / "k"), "--commit", "nope"]) == 2
+
+    @pytest.mark.parametrize("module", [scr, softk])
+    def test_export_writes_a_runner_valid_job(self, tmp_path, monkeypatch, module):
+        _preflight_ok(monkeypatch, module)
+        if module is scr:
+            monkeypatch.setattr(scr, "check_sweep_binding", lambda: {"ok": True})
+        out = tmp_path / "jobs"
+        assert module.main(["export-jobs", "--out-dir", str(out), "--commit", "HEAD"]) == 0
+        doc = json.loads((out / "episodes.json").read_text())
+        job = json.loads((out / "runpod_job.json").read_text())
+        fanout_jobs.validate_with_runner(job)
+        assert len(job["episodes"]) == len(doc["episodes"]) == (372 if module is scr else 99)
+        assert job["tier"] == "tier1" and job["job_id"] == module.JOB_ID
+        assert all(ep["engine"] == "live" and ep["horizon"] == 5000 for ep in job["episodes"])
+        assert all(ep["wrapper"] == module.WRAPPER for ep in job["episodes"])
+        assert module.merge_refusal(doc) is None
+        assert module.main(["export-jobs", "--out-dir", str(out), "--commit", "HEAD"]) == 2
+
+
+# ---------------------------------------------------------------- intake
+
+
+def _stamped(doc, spec, wrapper, **record):
+    entry = {
+        "arm": spec["arm"],
+        "mix": spec["mix"],
+        "world_seed": spec["world_seed"],
+        "roster_member_sha256s": spec["roster_member_sha256s"],
+        "screen": wrapper,
+        "wall_seconds": 40.0,
+        "record": {
+            "mass_integral": 100.0,
+            "survival_fraction": 1.0,
+            "probes": {"death_cause": None},
+            "world_identity": {"w": spec["world_seed"], "mix": spec["mix"]},
+            **record,
+        },
+        "veto_diagnostics": {"decisions": 1000, "rescue_switches": 1, "no_spacious": 2},
+        "platform": dict(PLATFORM),
+        "fanout": {
+            "repo_commit": doc["repo_commit"],
+            "wrapper": wrapper,
+            "engine": "live",
+            "spec_sha256": fanout_jobs.runner_spec_sha256(wrapper, spec),
+        },
+    }
+    return entry
+
+
+class TestIntake:
+    def _doc(self):
+        seeds = scr.screen_seeds()
+        specs = [
+            {
+                "arm": arm,
+                "mix": row["mix"],
+                "world_seed": int(row["world_seed"]),
+                "world_index": 0,
+                "horizon": 5000,
+                "engine": "live",
+                "roster_member_sha256s": [s["member_sha256"] for s in row["slots"]],
+            }
+            for arm, row in scr.plan(seeds)[:4]
+        ]
+        return {"repo_commit": COMMIT, "engine": "live", "episodes": specs}
+
+    def test_clean_records_pass(self):
+        doc = self._doc()
+        records = [_stamped(doc, s, scr.WRAPPER) for s in doc["episodes"]]
+        entries, problems, report = fanout_jobs.intake(records, doc, scr.WRAPPER)
+        assert problems == [] and report["platform_ids"] == {PLATFORM["platform_id"]: 4}
+        assert all("fanout" not in e and "platform" not in e for e in entries)
+
+    @pytest.mark.parametrize(
+        "mutate, expected",
+        [
+            (lambda e: e.pop("fanout"), "no fanout stamp"),
+            (lambda e: e["fanout"].update(repo_commit="e" * 40), "ran at"),
+            (lambda e: e["fanout"].update(wrapper="apex-veto-v8-screen-v1"), "wrapper"),
+            (lambda e: e["fanout"].update(spec_sha256="0" * 64), "spec_sha256"),
+            (lambda e: e["fanout"].update(engine="simd"), "engine"),
+            (lambda e: e["platform"].update(platform_id="darwin-arm64"), "more than one platform"),
+            (lambda e: e.update(world_seed=1), "not in the plan"),
+        ],
+    )
+    def test_any_provenance_defect_is_a_problem(self, mutate, expected):
+        doc = self._doc()
+        records = [_stamped(doc, s, scr.WRAPPER) for s in doc["episodes"]]
+        mutate(records[0])
+        _, problems, _ = fanout_jobs.intake(records, doc, scr.WRAPPER)
+        assert any(expected in p for p in problems), problems
+
+    def test_duplicates_are_problems(self):
+        doc = self._doc()
+        records = [_stamped(doc, s, scr.WRAPPER) for s in doc["episodes"]]
+        _, problems, _ = fanout_jobs.intake(records + [records[0]], doc, scr.WRAPPER)
+        assert any("duplicate" in p for p in problems)
+
+
+# ---------------------------------------------------------------- the screen decision
+
+
+def _screen_entries(deltas_by_mix, seeds_per_mix=6, control_drift=False):
+    """A/B entries with given per-world deltas plus the C/D controls (first 2 worlds)."""
+    entries = []
+    seeds = list(range(1, seeds_per_mix + 1))
+    for mix in dev_screen.MIXES:
+        for i, seed in enumerate(seeds):
+            delta = deltas_by_mix[mix][i % len(deltas_by_mix[mix])]
+            for arm, mass in (("A", 100.0), ("B", 100.0 + delta)):
+                entries.append(
+                    {
+                        "arm": arm,
+                        "mix": mix,
+                        "world_seed": seed,
+                        "roster_member_sha256s": ["x"],
+                        "record": {
+                            "mass_integral": mass,
+                            "survival_fraction": 1.0,
+                            "probes": {"death_cause": "self" if mass < 100 else None},
+                            "world_identity": {"seed": seed, "mix": mix},
+                        },
+                        "veto_diagnostics": {"decisions": 1000, "rescue_switches": 2},
+                    }
+                )
+    for control, arm in (("C", "A"), ("D", "B")):
+        for mix in dev_screen.MIXES:
+            for seed in seeds[:2]:
+                twin = next(
+                    e for e in entries if (e["arm"], e["mix"], e["world_seed"]) == (arm, mix, seed)
+                )
+                copy_ = copy.deepcopy(dict(twin, arm=control))
+                if control_drift and control == "D":
+                    copy_["record"]["mass_integral"] += 1
+                entries.append(copy_)
+    keys = [[e["arm"], e["mix"], e["world_seed"]] for e in entries]
+    return entries, seeds, keys
+
+
+class TestScreenDecision:
+    @pytest.fixture(autouse=True)
+    def lenient_entries(self, monkeypatch):
+        monkeypatch.setattr(scr, "check_entry", lambda entry: {"failures": [], "warnings": []})
+
+    def _summary(self, entries, seeds, keys, **kw):
+        return scr.summarize(entries, seeds, planned_keys=keys, source={"commit": COMMIT}, **kw)
+
+    def test_advance(self):
+        deltas = {m: [10, 12, 8, 11, 9, 10] for m in dev_screen.MIXES}
+        summary = self._summary(*_screen_entries(deltas))
+        assert summary["decision"] == "ADVANCE" and summary["complete"]
+        assert summary["control"]["passes"] and summary["pooled"]["lower_90"] > 0
+        assert summary["totals"]["rescue_switch_rate_B"] == pytest.approx(0.002)
+
+    def test_a_mix_loss_blocks(self):
+        deltas = {"frozen": [30, 32, 28], "mixed": [30, 31, 29], "scripted": [-5, -6, -4]}
+        summary = self._summary(*_screen_entries(deltas))
+        assert summary["decision"] == "NOT_ADVANCED"
+        assert summary["rule_outcome"]["loss_mixes"] == ["scripted"]
+        assert summary["totals"]["enclosure_type_deaths"] == {"A": 0, "B": 6}
+
+    def test_noise_does_not_advance(self):
+        deltas = {m: [40, -38, 2, -1, 30, -30] for m in dev_screen.MIXES}
+        assert self._summary(*_screen_entries(deltas))["decision"] == "NOT_ADVANCED"
+
+    def test_order_of_invalid_statuses(self):
+        deltas = {m: [10, 12, 8] for m in dev_screen.MIXES}
+        entries, seeds, keys = _screen_entries(deltas)
+        bad = self._summary(entries, seeds, keys, intake_problems=["x: ran at e"])
+        assert bad["decision"] == "INVALID_SELF_CHECK_FAILED"
+        short = self._summary(entries[1:], seeds, keys)
+        assert short["decision"] in ("INCOMPLETE", "INVALID_SELF_CHECK_FAILED")
+        assert short["missing_episodes"]
+        drift = self._summary(*_screen_entries(deltas, control_drift=True))
+        assert drift["decision"] == "INVALID_NONDETERMINISTIC"
+        unpaired, s2, k2 = _screen_entries(deltas)
+        unpaired[1]["roster_member_sha256s"] = ["y"]
+        assert self._summary(unpaired, s2, k2)["decision"] == "INVALID_SELF_CHECK_FAILED"
+
+    def test_uses_the_v8_screen_rule(self):
+        from research.apex_veto_v8_screen_20261002 import screen as v8screen
+
+        deltas = {m: [10, 12, 8, -3, 9, 10] for m in dev_screen.MIXES}
+        summary = self._summary(*_screen_entries(deltas))
+        by_mix = {m: summary["per_mix"][m]["mass_integral"]["deltas_B_minus_A"] for m in deltas}
+        assert summary["pooled"]["lower_90"] == pytest.approx(
+            v8screen.pooled_bound(by_mix)["lower_90"]
+        )
+
+
+class TestScreenCheckEntry:
+    def test_real_probes(self, setup_config):
+        from research.apex_veto_v9_dev_sweep_20261003 import sweep as v9sweep
+        from tests.test_safety_veto_v5 import random_states
+
+        a, b = v9sweep.make_veto("A"), v9sweep.make_veto("K8S")
+        for me, roster, q, mask, base in random_states(7, 15):
+            a.apply(me, roster, q, mask, base)
+            b.apply(me, roster, q, mask, base)
+
+        def entry(arm, veto):
+            return {
+                "schema_version": scr.SCHEMA,
+                "authority": scr.AUTHORITY,
+                "screen": scr.SCREEN_ID,
+                "arm": arm,
+                "mix": "scripted",
+                "world_seed": 5,
+                "hero_sha256": dev_screen.CHAMPION[1],
+                "safety_veto": True,
+                "safety_veto_method": veto.record()["method"],
+                "veto_diagnostics": veto.diagnostics_record(),
+                "roster_member_sha256s": [],
+                "record": {
+                    "seed": 5,
+                    "mass_integral": 1.0,
+                    "probes": {"safety_veto": veto.record()},
+                },
+            }
+
+        def gating(arm, veto):
+            # Only the H5000/profile/world checks fail on these synthetic records.
+            return [
+                f
+                for f in scr.check_entry(entry(arm, veto))["failures"]
+                if "H5000" not in f
+                and "profile" not in f
+                and "world_identity" not in f
+                and "decision_frames" not in f
+            ]
+
+        assert gating("A", a) == [] and gating("C", a) == []
+        assert gating("B", b) == [] and gating("D", b) == []
+        assert gating("B", a) and gating("A", b)
+        hard = v9sweep.make_veto("K8H")
+        hard.apply(*random_states(8, 1)[0])
+        assert gating("B", hard)
+
+
+# ---------------------------------------------------------------- merge-records end to end
+
+
+class TestMergeRecords:
+    @pytest.mark.parametrize("module", [scr, softk])
+    def test_end_to_end_and_refusals(self, tmp_path, monkeypatch, module):
+        _preflight_ok(monkeypatch, module)
+        if module is scr:
+            monkeypatch.setattr(scr, "check_sweep_binding", lambda: {"ok": True})
+        monkeypatch.setattr(module, "check_entry", lambda entry: {"failures": [], "warnings": []})
+        jobs = tmp_path / "jobs"
+        assert module.main(["export-jobs", "--out-dir", str(jobs), "--commit", "HEAD"]) == 0
+        doc = json.loads((jobs / "episodes.json").read_text())
+        root = tmp_path / "run" / "records" / f"{module.WRAPPER}__h5000__live"
+        root.mkdir(parents=True)
+        for spec in doc["episodes"]:
+            entry = _stamped(doc, spec, module.WRAPPER)
+            name = f"{spec['arm']}-{spec['mix']}-{spec['world_seed']}.json"
+            (root / name).write_text(json.dumps(entry))
+        (root / ".tmp.json").write_text("{partial")
+        argv = ["merge-records", "--records-root", str(tmp_path / "run")]
+        argv += ["--episodes", str(jobs / "episodes.json"), "--out", str(tmp_path / "m1")]
+        assert module.main(argv) == 0
+        summary = json.loads((tmp_path / "m1" / "summary.json").read_text())
+        assert summary["complete"]
+        if module is scr:
+            assert summary["decision"] == "NOT_ADVANCED"  # all deltas 0
+            assert summary["control"]["passes"]
+        else:
+            assert summary["status"] == "EXPLORATORY_NO_SELECTION"
+            assert summary["can_change_screen_arm"] is False
+        # One record from another commit: decided INVALID (written, exit 3).
+        first = sorted(root.glob("A-*.json"))[0]
+        good = first.read_text()
+        bad = json.loads(good)
+        bad["fanout"]["repo_commit"] = "e" * 40
+        first.write_text(json.dumps(bad))
+        assert module.main([*argv[:-1], str(tmp_path / "m2")]) == 3
+        summary = json.loads((tmp_path / "m2" / "summary.json").read_text())
+        key = "decision" if module is scr else "status"
+        assert summary[key] == "INVALID_SELF_CHECK_FAILED"
+        # An unstamped record: refused outright, nothing written.
+        unstamped = json.loads(good)
+        del unstamped["fanout"]
+        first.write_text(json.dumps(unstamped))
+        assert module.main([*argv[:-1], str(tmp_path / "m3")]) == 2
+        assert not (tmp_path / "m3").exists()
+        # A changed merging package is refused.
+        first.write_text(good)
+        monkeypatch.setattr(
+            fanout_jobs, "source_sha256s", lambda paths, commit: {p: "0" * 64 for p in paths}
+        )
+        assert module.main([*argv[:-1], str(tmp_path / "m4")]) == 2
+
+
+class TestSoftkReport:
+    def test_replay_mismatch_and_table(self, monkeypatch):
+        monkeypatch.setattr(softk, "check_entry", lambda entry: {"failures": []})
+        seeds = [1, 2]
+        entries = []
+        for mix in dev_screen.MIXES:
+            for seed in seeds:
+                for arm, mass in (("A", 100.0), ("K4S", 90.0), ("K12S", 110.0), ("K16S", 100.0)):
+                    entries.append(
+                        {
+                            "arm": arm,
+                            "mix": mix,
+                            "world_seed": seed,
+                            "record": {"mass_integral": mass, "probes": {"death_cause": None}},
+                            "veto_diagnostics": {"decisions": 10, "rescue_switches": 1},
+                        }
+                    )
+            entries.append(
+                {
+                    "arm": "R",
+                    "mix": mix,
+                    "world_seed": 1,
+                    "record": {"mass_integral": 110.0, "probes": {"death_cause": None}},
+                }
+            )
+        keys = [[e["arm"], e["mix"], e["world_seed"]] for e in entries]
+        summary = softk.summarize(entries, seeds, planned_keys=keys, source={})
+        assert summary["status"] == "EXPLORATORY_NO_SELECTION"
+        assert summary["arms"]["K12S"]["pooled_mean_delta"] == 10.0
+        assert summary["arms"]["K4S"]["pooled_mean_delta"] == -10.0
+        entries[-1]["record"]["mass_integral"] = 1.0
+        summary = softk.summarize(entries, seeds, planned_keys=keys, source={})
+        assert summary["status"] == "INVALID_NONDETERMINISTIC"

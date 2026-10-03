@@ -55,4 +55,27 @@ WRAPPERS: Dict[str, Dict[str, Any]] = {
         "simd": None,
         "tier": "tier1",
     },
+    # v9 (opponent-aware forecasting): live engine only. The v1 SIMD tuple
+    # (variant, lambda, reference_lambda) cannot carry v9's k and hazard.
+    "apex-veto-v9-dev-v1": {
+        "module": "research.apex_veto_v9_dev_sweep_20261003.sweep",
+        "spec": "SPEC",
+        "arms": ("A", "K4H", "K8H", "K16H", "K8S", "R"),
+        "simd": None,
+        "tier": "tier1",
+    },
+    "apex-veto-v9-screen-v1": {
+        "module": "research.apex_veto_v9_screen_20261003.screen",
+        "spec": "SPEC",
+        "arms": ("A", "B", "C", "D"),
+        "simd": None,
+        "tier": "tier1",
+    },
+    "apex-veto-v9-softk-dev-v1": {
+        "module": "research.apex_veto_v9_softk_sweep_20261003.sweep",
+        "spec": "SPEC",
+        "arms": ("A", "K4S", "K12S", "K16S", "R"),
+        "simd": None,
+        "tier": "tier1",
+    },
 }
