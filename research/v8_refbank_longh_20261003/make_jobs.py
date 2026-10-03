@@ -54,7 +54,7 @@ def refbank_job(commit: str) -> Dict[str, Any]:
             worlds=REFBANK_WORLDS,
             horizon="5000",
             commit=commit,
-            max_wall_minutes=110,
+            max_wall_minutes=240,
             purpose="Tier-1 diagnostic: v8 reference bank (v8 vs v7 paired, H5000, 3 mixes, "
             "150 worlds/mix) for variance/skew planning; non-authoritative",
         )
@@ -74,7 +74,7 @@ def longh_job(commit: str) -> Dict[str, Any]:
                 world_start=start,
                 horizon=str(horizon),
                 commit=commit,
-                max_wall_minutes=90,
+                max_wall_minutes=150,
                 purpose="Tier-1 diagnostic: v8 long horizon (H10000/H20000, 3 mixes) growth "
                 "plateau and late failure modes; non-authoritative",
             )
