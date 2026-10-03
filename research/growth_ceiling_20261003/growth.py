@@ -30,8 +30,11 @@ every arm changes only the Q row and mask the veto receives, never the veto itse
 
 ``d(a)``: breadth-first path length (cells) from the head through direction ``a``'s
 landing cell to the nearest pellet, every live snake's body a static wall (own tail cell
-released), walls out of bounds, a 4096-node budget (unknown -> "far"). A boost uses its
-direction's ``d`` (path, not frames).
+released), walls out of bounds, a 4096-node budget. A boost uses its direction's ``d``
+(path, not frames). For ranking, an unknown direction (blocked, unreachable, over budget)
+counts as one more than the farthest known one, so v8's min-max Q normalization keeps the
+known directions' differences. Known biases (small): other snakes' tails are walls even
+though they move, and the own tail is released even on a growth frame.
 
 **Oracle (upper bound on early/any-phase intake, ignoring competition).** Every
 :data:`ORACLE_EVERY` hero decisions the hero's world is frozen and a greedy
@@ -54,10 +57,19 @@ the executed move was food-optimal, and the oracle samples.
 Design: a job file (the RunPod fan-out ``runpod-fanout-job/v1`` shape, wrapper
 :data:`WRAPPER`, engine ``simd``) lists one episode per (arm, mix, world). Each episode is
 one ``run_simd_eval`` call with one world, so a local slot and a pod produce the same
-record. Worlds: :data:`WORLDS_PER_MIX` per mix on the fresh namespace :data:`DOMAIN`
-(``worlds``), strict balanced rosters, shared by all mixes and arms (paired), checked
-fail-closed against every earlier bank (the v8 census's check plus its own domain and
-every ``*DOMAIN*`` literal under ``research/``).
+record. The job runs locally as is (``run``). The fan-out runner (branch ``runpod-runner``)
+does not run it yet: :data:`WRAPPER` must be registered in its ``wrappers.WRAPPERS`` and
+its pod agent must dispatch this wrapper to ``growth.py episode`` (same CLI and record key
+as ``runpod_fanout.episode``) or to :func:`play_episode`.
+
+Attribution limits (rare, accepted): a pellet an opponent ate on the hero's boost
+midpoint while the hero ate another pellet that frame counts as the hero's, and an
+eaten cell refilled by a same-frame corpse drop does not count as vanished.
+
+Worlds: :data:`WORLDS_PER_MIX` per mix on the fresh namespace :data:`DOMAIN` (``worlds``),
+strict balanced rosters, shared by all mixes and arms (paired), checked fail-closed
+against every earlier bank (the v8 census's check plus its own domain and every
+``*DOMAIN*`` literal under ``research/``).
 
 Usage::
 
@@ -278,7 +290,18 @@ def normalized_q(q: Sequence[float], legal: Sequence[bool]) -> np.ndarray:
 
 
 def _distances6(dists: Sequence[Optional[int]]) -> np.ndarray:
+    """Recorded distances per action (unknown -> :data:`FAR`)."""
     d = [FAR if v is None else min(int(v), FAR) for v in dists]
+    return np.asarray(d + d, np.float64)
+
+
+def _transform_distances6(dists: Sequence[Optional[int]]) -> np.ndarray:
+    """Distances the arms rank by: an unknown direction (blocked, unreachable, over the
+    budget) is one more than the farthest known one, so it ranks last without a huge
+    value that would flatten v7/v8's min-max normalized Q of the known directions."""
+    finite = [int(v) for v in dists if v is not None]
+    unknown = (max(finite) + 1) if finite else 0
+    d = [unknown if v is None else int(v) for v in dists]
     return np.asarray(d + d, np.float64)
 
 
@@ -302,7 +325,7 @@ def transform_row(
         q[NUM_DIRECTIONS:] = INVALID_Q
     if arm == "N":
         return q, mask
-    d = _distances6(dists)
+    d = _transform_distances6(dists)
     out = np.full(6, INVALID_Q, np.float64)
     if arm == "G":
         for a in np.flatnonzero(mask):
@@ -389,6 +412,7 @@ _FRAME_FIELDS = {
     "min_d": np.int32,  # best legal direction's path distance (FAR when none)
     "final_d": np.int32,
     "food_optimal": bool,
+    "partial_unknown": bool,  # some legal direction had no known path while another had one
     "changed": bool,  # v8 changed the base it was given
     "transformed": bool,  # the arm's base differs from the network's argmax
     "final_boost": bool,
@@ -451,7 +475,7 @@ class GrowthRecorder:
             a["ate"][env, t] = bool(post["food_ate"][env])
             for key in ("min_d", "final_d"):
                 a[key][env, t] = decision[key]
-            for key in ("food_optimal", "changed", "transformed", "final_boost"):
+            for key in ("food_optimal", "partial_unknown", "changed", "transformed", "final_boost"):
                 a[key][env, t] = decision[key]
             cells = pre["food_cells"][env]
             if not cells:
@@ -587,7 +611,8 @@ def growth_policy_class(arm: str, recorder: GrowthRecorder) -> type:
                     "final": final,
                     "min_d": min_d,
                     "final_d": int(d[final]),
-                    "food_optimal": bool(d[final] <= min_d),
+                    "food_optimal": bool(min_d < FAR and d[final] <= min_d),
+                    "partial_unknown": bool(min_d < FAR and any(d[r] >= FAR for r in legal_dirs)),
                     "changed": final != int(new_actions[i]),
                     "transformed": int(new_actions[i]) != int(actions_np[i]),
                     "final_boost": final >= NUM_DIRECTIONS,
@@ -643,7 +668,7 @@ def length_bucket(length: int) -> str:
 BUCKETS = tuple(length_bucket(e) for e in LENGTH_EDGES)
 
 
-def boost_bouts(boosted: np.ndarray, ate: np.ndarray, delta: np.ndarray) -> List[Dict]:
+def boost_bouts(boosted: np.ndarray, ate: np.ndarray, burn: np.ndarray) -> List[Dict]:
     """Maximal runs of boosted acting frames, with food during/after and their burn."""
     bouts = []
     n = len(boosted)
@@ -658,14 +683,14 @@ def boost_bouts(boosted: np.ndarray, ate: np.ndarray, delta: np.ndarray) -> List
         end = t  # exclusive
         during = int(ate[start:end].sum())
         after = int(ate[end : min(n, end + WASTE_AFTER)].sum())
-        burn = int(-np.minimum(delta[start:end], 0).sum())
+        bout_burn = int(burn[start:end].sum())
         bouts.append(
             {
                 "start": start,
                 "frames": end - start,
                 "food_during": during,
                 "food_after": after,
-                "burn": burn,
+                "burn": bout_burn,
                 "wasted": during + after == 0,
             }
         )
@@ -685,8 +710,12 @@ def episode_metrics(
     died_at = np.flatnonzero(a["alive_pre"].astype(bool) & ~alive_post)
     died = bool(died_at.size)
     n_acted = int(acted.sum())
-    # Mass change of acting frames the hero survived (a pellet +1, a boost burn -1).
-    delta = np.where(acted & alive_post, mass_post - mass_pre, 0)
+    # Mass change of acting frames the hero survived: a pellet +1, a boost burn -1 (both
+    # can happen on one frame, so the burn is ate - delta, never -min(delta, 0)).
+    survived = acted & alive_post
+    delta = np.where(survived, mass_post - mass_pre, 0)
+    raw_burn = np.where(survived, ate - delta, 0)
+    burn = np.clip(raw_burn, 0, None)
     eaten = int(ate.sum())
     out: Dict[str, Any] = {
         "horizon": int(horizon),
@@ -706,7 +735,8 @@ def episode_metrics(
         ],
         "food_eaten": eaten,
         "food_per_1000_acting": 1000.0 * eaten / n_acted if n_acted else None,
-        "mass_burned": int(-np.minimum(delta, 0).sum()),
+        "mass_burned": int(burn.sum()),
+        "burn_anomalies": int(((raw_burn < 0) | (raw_burn > 1)).sum()),  # expect 0
         "boost_frames": int((a["boosted"].astype(bool) & acted).sum()),
         "kills": None,  # filled from the record
     }
@@ -729,7 +759,7 @@ def episode_metrics(
         for lo, hi in PHASES
         if lo < horizon
     }
-    bouts = boost_bouts(a["boosted"].astype(bool) & acted, ate, delta)
+    bouts = boost_bouts(a["boosted"].astype(bool) & acted, ate, burn)
     wasted = [b for b in bouts if b["wasted"]]
     out["boost"] = {
         "bouts": len(bouts),
@@ -745,9 +775,10 @@ def episode_metrics(
         f"none_within_{r}": int((acted & ((nearest < 0) | (nearest > r))).sum())
         for r in NEAR_FOOD_RADII
     }
-    out["food_near"]["nearest_mean"] = (
-        float(nearest[acted & (nearest >= 0)].mean()) if (acted & (nearest >= 0)).any() else None
-    )
+    seen = acted & (nearest >= 0)
+    out["food_near"]["nearest_sum"] = int(nearest[seen].sum())
+    out["food_near"]["nearest_frames"] = int(seen.sum())
+    out["food_near"]["nearest_mean"] = float(nearest[seen].mean()) if seen.any() else None
     out["food_near"]["unreachable_or_far"] = int((acted & (a["min_d"] >= FAR)).sum())
     out["competition"] = {
         "near_hero": int(a["near_hero"].sum()),
@@ -758,8 +789,13 @@ def episode_metrics(
         "target_other": int(a["target_other"].sum()),
     }
     final_d = a["final_d"].astype(np.int64)
+    known = acted & (final_d < FAR)
     out["decisions"] = {
+        "food_reachable": int((acted & (a["min_d"] < FAR)).sum()),
         "food_optimal": int((a["food_optimal"].astype(bool) & acted).sum()),
+        "partial_unknown": int((a["partial_unknown"].astype(bool) & acted).sum()),
+        "final_d_sum": int(final_d[known].sum()),
+        "final_d_frames": int(known.sum()),
         "veto_changed": int((a["changed"].astype(bool) & acted).sum()),
         "transformed": int((a["transformed"].astype(bool) & acted).sum()),
         "boost": int((a["final_boost"].astype(bool) & acted).sum()),
@@ -778,6 +814,9 @@ def episode_metrics(
                 "static_rate": row["static"]["rate"],
                 "free_rate": row["free"]["rate"],
                 "static_eaten": int(row["static"]["eaten"]),
+                "static_cells": int(row["static"]["cells"]),
+                "free_eaten": int(row["free"]["eaten"]),
+                "free_cells": int(row["free"]["cells"]),
             }
         )
     out["oracle"] = samples
@@ -1081,11 +1120,15 @@ def validate_job(job: Any) -> List[str]:
     errors = []
     if job["schema"] != JOB_SCHEMA or job["tier"] != "tier1":
         errors.append("schema/tier")
-    if not re.match(r"^[a-z0-9][a-z0-9-]{2,23}$", str(job["job_id"])):
+    job_id = str(job["job_id"])
+    if not re.match(r"^[a-z0-9][a-z0-9-]{2,23}$", job_id) or "--" in job_id or job_id[-1] == "-":
         errors.append("job_id")
+    mw = job["max_wall_minutes"]
+    if isinstance(mw, bool) or not isinstance(mw, (int, float)) or not 5 <= mw <= 24 * 60:
+        errors.append("max_wall_minutes must be in [5, 1440]")
     if not re.match(r"^[0-9a-f]{40}$", str(job["repo_commit"])):
         errors.append("repo_commit must be a full commit id")
-    for label in ("job_id", "purpose"):
+    for label in ("job_id", "purpose", "tier"):
         low = str(job[label]).lower()
         hit = [f for f in FORBIDDEN_FRAGMENTS if f in low]
         if hit:
@@ -1099,6 +1142,10 @@ def validate_job(job: Any) -> List[str]:
             errors.append(f"episodes[{i}] wrapper/engine/arm")
         if ep["mix"] not in MIXES or len(ep["roster_member_sha256s"]) != ROSTER_WIDTH:
             errors.append(f"episodes[{i}] mix/roster")
+        elif not all(re.match(r"^[0-9a-f]{64}$", str(x)) for x in ep["roster_member_sha256s"]):
+            errors.append(f"episodes[{i}] roster entries must be sha256s")
+        if any(f in str(ep["wrapper"]).lower() for f in FORBIDDEN_FRAGMENTS):
+            errors.append(f"episodes[{i}] wrapper contains a forbidden fragment")
         key = episode_key(ep)
         if key in keys:
             errors.append(f"duplicate episode {key}")
@@ -1207,16 +1254,27 @@ def summarize_cell(entries: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
             for s in m["oracle"]
             if s["bucket"] == b and s["free_rate"] is not None
         ]
+        samples = [s for m in ms for s in m["oracle"] if s["bucket"] == b]
+        static_rate = _ratio(
+            sum(s["static_eaten"] for s in samples), sum(s["static_cells"] for s in samples)
+        )
+        free_rate = _ratio(
+            sum(s["free_eaten"] for s in samples), sum(s["free_cells"] for s in samples)
+        )
         intake = _ratio(food, frames)
         by_len[b] = {
             "frames": frames,
             "intake_per_frame": intake,
             "net_growth_per_frame": _ratio(growth, frames),
-            "oracle_static_rate": _mean(static),
-            "oracle_free_rate": _mean(free),
-            "oracle_samples": len(static),
+            # Primary: pooled pellets / pooled path cells; the mean of per-sample rates
+            # (Jensen: >= the pooled ratio) is kept as a secondary number.
+            "oracle_static_rate": static_rate,
+            "oracle_free_rate": free_rate,
+            "oracle_static_rate_mean_of_samples": _mean(static),
+            "oracle_free_rate_mean_of_samples": _mean(free),
+            "oracle_samples": len(samples),
             "intake_over_oracle_static": (
-                intake / _mean(static) if intake is not None and static else None
+                intake / static_rate if intake is not None and static_rate else None
             ),
         }
     out["by_length"] = by_len
@@ -1249,7 +1307,10 @@ def summarize_cell(entries: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
             k: _ratio(sum(m["food_near"][k] for m in ms), acting)
             for k in ("none_within_5", "none_within_10", "unreachable_or_far")
         },
-        "nearest_mean": _mean([m["food_near"]["nearest_mean"] for m in ms]),
+        "nearest_mean": _ratio(
+            sum(m["food_near"]["nearest_sum"] for m in ms),
+            sum(m["food_near"]["nearest_frames"] for m in ms),
+        ),
     }
     out["competition_per_1000_acting"] = {
         k: per_k(k, "competition")
@@ -1263,10 +1324,23 @@ def summarize_cell(entries: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
         )
     }
     out["decisions"] = {
-        "food_optimal_fraction": _ratio(sum(m["decisions"]["food_optimal"] for m in ms), acting),
+        "food_optimal_fraction": _ratio(
+            sum(m["decisions"]["food_optimal"] for m in ms),
+            sum(m["decisions"]["food_reachable"] for m in ms),
+        ),
+        "food_reachable_fraction": _ratio(
+            sum(m["decisions"]["food_reachable"] for m in ms), acting
+        ),
+        "partial_unknown_fraction": _ratio(
+            sum(m["decisions"]["partial_unknown"] for m in ms), acting
+        ),
+        "burn_anomalies": sum(m["burn_anomalies"] for m in ms),
         "veto_changed_fraction": _ratio(sum(m["decisions"]["veto_changed"] for m in ms), acting),
         "transformed_fraction": _ratio(sum(m["decisions"]["transformed"] for m in ms), acting),
-        "final_d_mean": _mean([m["decisions"]["final_d_mean"] for m in ms]),
+        "final_d_mean": _ratio(
+            sum(m["decisions"]["final_d_sum"] for m in ms),
+            sum(m["decisions"]["final_d_frames"] for m in ms),
+        ),
     }
     return out
 
@@ -1304,7 +1378,7 @@ def summarize(entries: Sequence[Mapping[str, Any]], boost_cost_frames: Optional[
             for metric, fn in PAIRED_METRICS.items():
                 cell = {}
                 for scope in list(mixes) + ["pooled"]:
-                    diffs = []
+                    by_seed: Dict[int, List[float]] = {}
                     for (a, mix, seed), m in sorted(by_key.items()):
                         if a != arm or (scope != "pooled" and mix != scope):
                             continue
@@ -1313,8 +1387,10 @@ def summarize(entries: Sequence[Mapping[str, Any]], boost_cost_frames: Optional[
                             continue
                         x, y = fn(m), fn(h)
                         if x is not None and y is not None:
-                            diffs.append(x - y)
-                    cell[scope] = paired_delta(diffs)
+                            by_seed.setdefault(seed, []).append(x - y)
+                    # One unit per world seed: the pooled scope averages a seed's mixes
+                    # first (the mixes share world seeds, so their pairs are correlated).
+                    cell[scope] = paired_delta([float(np.mean(v)) for v in by_seed.values()])
                 paired[arm][metric] = cell
     out["paired_vs_H"] = paired
     head = {}
@@ -1352,9 +1428,16 @@ def _git(*args: str) -> str:
     ).stdout.strip()
 
 
-def dirty_paths() -> List[str]:
-    out = _git("status", "--porcelain", "--untracked-files=no")
-    return [line[3:] for line in out.splitlines() if line.strip()]
+def dirty_paths(allowed: Sequence[Path] = ()) -> List[str]:
+    """Modified, staged or untracked paths (``allowed`` repo files excepted)."""
+    out = _git("status", "--porcelain", "--untracked-files=all")
+    keep = set()
+    for path in allowed:
+        try:
+            keep.add(str(Path(path).resolve().relative_to(REPO)))
+        except ValueError:
+            pass
+    return [line[3:] for line in out.splitlines() if line.strip() and line[3:] not in keep]
 
 
 def head_matches_job_commit(commit: str, job_path: Path) -> Optional[str]:
@@ -1478,7 +1561,7 @@ def run_refusal(a: argparse.Namespace, job: Mapping[str, Any]) -> Optional[str]:
             return "--max-episodes is smoke-only"
         if design["horizons"] != [HORIZON]:
             return "real runs need H5000 episodes"
-        if dirty_paths():
+        if dirty_paths((Path(a.job), intent_path(Path(a.job)))):
             return "working tree is dirty (real shards run from a clean commit)"
         mismatch = head_matches_job_commit(job["repo_commit"], Path(a.job))
         if mismatch:
@@ -1636,6 +1719,10 @@ def episode_main(a: argparse.Namespace) -> int:
     """One episode, the RunPod fan-out CLI shape (``runpod_fanout.episode``)."""
     from research.apex_safety_20260926 import dev_screen as ds
 
+    wrong = {k: os.environ.get(k) for k, v in REQUIRED_ENV.items() if os.environ.get(k) != v}
+    if wrong:
+        print(f"refusing: environment must have {REQUIRED_ENV}, got {wrong}", file=sys.stderr)
+        return 2
     ds._configure_torch()
     ep = json.loads(Path(a.spec).read_text(encoding="utf-8"))
     if set(ep) != EPISODE_KEYS:

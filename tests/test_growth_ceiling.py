@@ -147,6 +147,9 @@ def test_transform_g_is_food_greedy_with_straight_left_right_ties():
     assert int(np.argmax(out_q)) == 1  # straight wins a tie
     out_q, _ = g.transform_row("G", q, m, [3, 9, 3], 3)
     assert int(np.argmax(out_q)) == 0  # left beats right
+    # An unknown direction ranks last but does not flatten the known ones (no FAR).
+    out_q, _ = g.transform_row("T", np.asarray([0, 1, 0, 0, 0, 0], np.float32), m, [None, 2, 3], 1)
+    assert out_q[0] > -10 and int(np.argmax(out_q)) == 1 and out_q[0] < out_q[2]
     out_q, _ = g.transform_row("G", q, m, [None, None, None], 3)
     assert int(np.argmax(out_q)) == 1 and (out_q[:3] > INVALID_Q).all()
     m2 = np.asarray([1, 0, 1, 0, 0, 0], bool)
@@ -249,6 +252,15 @@ def test_arm_g_steers_to_food_in_the_open(v2_world):
     assert d["target"] == (50, 43) and not d["final_boost"]
 
 
+def test_no_reachable_food_is_not_counted_food_optimal(v2_world):
+    rec = g.GrowthRecorder(1, 10)
+    policy = growth_policy("T", rec)
+    one_call(policy, open_world(), [0, 1, 0, 0, 0, 0], [True] * 6, [])
+    d = rec.pending[0]
+    assert d["min_d"] == g.FAR and not d["food_optimal"] and not d["partial_unknown"]
+    assert d["base"] == 1  # all distances equal: Q decides
+
+
 def test_v8_still_vetoes_a_greedy_move_into_a_small_pocket(v2_world):
     rec = g.GrowthRecorder(1, 10)
     policy = growth_policy("G", rec)
@@ -344,6 +356,7 @@ def decision(target=None, corpse=frozenset()):
         "min_d": 2,
         "final_d": 2,
         "food_optimal": True,
+        "partial_unknown": False,
         "changed": False,
         "transformed": False,
         "final_boost": False,
@@ -450,6 +463,11 @@ def test_episode_metrics_buckets_phases_bouts_and_mass(monkeypatch):
     assert m["boost"]["burn"] == 2 and m["mass_burned"] == 2
     assert m["mass_at"] == {"10": int(a["mass_post"][9]), "20": int(a["mass_post"][19])}
     assert len(m["mass_every"]) == 2
+    # A boost burn and a pellet on the same frame: mass unchanged, burn still 1.
+    a = synthetic_arrays(20, boost=(3,), ate=(3,))
+    m = g.episode_metrics(a, [], 20)
+    assert int(a["mass_post"][3]) == int(a["mass_pre"][3])
+    assert m["mass_burned"] == 1 and m["boost"]["burn"] == 1 and m["burn_anomalies"] == 0
     a = synthetic_arrays(30, die_at=12, boost=(0,), ate=())
     m = g.episode_metrics(a, [], 30)
     assert m["died"] and m["death_frame_index"] == 12 and m["acting_frames"] == 13
@@ -464,7 +482,7 @@ def test_length_bucket_edges():
     assert g.length_bucket(800) == "800+" and g.BUCKETS[-1] == "800+"
 
 
-def fake_entry(arm, mix, seed, food, mass, died=False, oracle_rate=0.3):
+def fake_entry(arm, mix, seed, food, mass, died=False):
     a = synthetic_arrays(5000, ate=tuple(range(0, 5000, max(1, 5000 // food))), mass0=mass)
     m = g.episode_metrics(
         a,
@@ -472,8 +490,8 @@ def fake_entry(arm, mix, seed, food, mass, died=False, oracle_rate=0.3):
             {
                 "frame": 0,
                 "length": mass,
-                "static": {"rate": oracle_rate, "eaten": 20},
-                "free": {"rate": oracle_rate + 0.1, "eaten": 20},
+                "static": {"rate": 0.3, "eaten": 3, "cells": 10},
+                "free": {"rate": 0.4, "eaten": 4, "cells": 10},
             }
         ],
         5000,
@@ -500,7 +518,8 @@ def test_summary_paired_deltas_headline_and_oracle_ratio():
     assert head["H"]["food_per_1000_acting"] == pytest.approx(100.0)
     assert head["G"]["intake_vs_H"] == pytest.approx(2.0)
     died = s["paired_vs_H"]["G"]["died"]["pooled"]
-    assert died["n"] == 6 and died["mean"] == pytest.approx(2 / 6)
+    # Pooled pairs are clustered by world seed (mixes share seeds): seeds 1, 2, 3.
+    assert died["n"] == 3 and died["mean"] == pytest.approx(1 / 3)
     food = s["paired_vs_H"]["G"]["food_per_1000_acting"]["frozen"]
     assert food["mean"] == pytest.approx(100.0) and food["ci95"] == [100.0, 100.0]
     bucket = s["by_arm"]["H"]["pooled"]["by_length"]["100-200"]
@@ -560,6 +579,10 @@ def test_validate_job_rejects_bad_shapes(job):
     bad = dict(job, episodes=[dict(job["episodes"][0], arm="Q")])
     assert g.validate_job(bad)
     assert g.validate_job({"schema": 1})
+    assert any("max_wall" in e for e in g.validate_job(dict(job, max_wall_minutes=2)))
+    assert "job_id" in g.validate_job(dict(job, job_id="growth--x"))
+    bad_roster = dict(job["episodes"][0], roster_member_sha256s=["x"] * 5)
+    assert g.validate_job(dict(job, episodes=[bad_roster]))
     unpaired = dict(job, episodes=job["episodes"][:-1])
     assert not g.job_design(unpaired)["paired"]
 
@@ -602,7 +625,7 @@ def test_run_refusals(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("MKL_NUM_THREADS", "2")
     monkeypatch.setattr(census, "on_ac_power", lambda: True)
     monkeypatch.setattr(census, "lid_open", lambda: True)
-    monkeypatch.setattr(g, "dirty_paths", lambda: [])
+    monkeypatch.setattr(g, "dirty_paths", lambda *_a: [])
 
     def refused(argv, needle):
         assert g.main(argv) == 2
@@ -618,9 +641,9 @@ def test_run_refusals(tmp_path, monkeypatch, capsys):
     job_path = tmp_path / "job5.json"
     job_path.write_text(json.dumps(g.build_job("a" * 40, worlds_per_mix=1)))
     refused(["run", "--job", str(job_path), "--shard", "1"], "commit")
-    monkeypatch.setattr(g, "dirty_paths", lambda: ["x.py"])
+    monkeypatch.setattr(g, "dirty_paths", lambda *_a: ["x.py"])
     refused(["run", "--job", str(job_path), "--shard", "1"], "dirty")
-    monkeypatch.setattr(g, "dirty_paths", lambda: [])
+    monkeypatch.setattr(g, "dirty_paths", lambda *_a: [])
     monkeypatch.setattr(census, "on_ac_power", lambda: False)
     refused(run_args(tmp_path, "--shard", "1", "--smoke"), "AC Power")
     monkeypatch.setattr(census, "on_ac_power", lambda: True)
@@ -641,6 +664,14 @@ def test_run_refuses_an_existing_shard_without_resume(tmp_path, monkeypatch, cap
     (tmp_path / "root" / "shard-1").mkdir(parents=True)
     assert g.main(run_args(tmp_path, "--shard", "1", "--smoke")) == 2
     assert "--resume" in capsys.readouterr().err
+
+
+def test_episode_refuses_a_wrong_thread_environment(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("OMP_NUM_THREADS", "8")
+    argv = ["episode", "--spec", str(tmp_path / "s.json"), "--out-root", str(tmp_path)]
+    argv += ["--ckpt-dir", str(tmp_path), "--provider", "x", "--job-id", "x", "--commit", "x"]
+    assert g.main(argv) == 2
+    assert "environment" in capsys.readouterr().err
 
 
 def test_summarize_refuses_missing_and_mismatched_episodes(tmp_path, capsys):
@@ -668,8 +699,10 @@ def test_tiny_episodes_h_identity_determinism_and_all_arms(setup_config):
     ds._configure_torch()
     horizon = 200
     job = g.build_job(
-        "a" * 40, worlds_per_mix=1, mixes=("scripted",), horizon=horizon, domain=g.SMOKE_DOMAIN
+        "a" * 40, worlds_per_mix=1, mixes=("frozen",), horizon=horizon, domain=g.SMOKE_DOMAIN
     )
+    # The frozen roster includes the champion checkpoint as an opponent (patched class).
+    assert ds.CHAMPION[1] in job["episodes"][0]["roster_member_sha256s"]
     lookup = ds.agent_lookup({sha: str(ds.DEFAULT_CHECKPOINT_DIR / n) for n, sha in ds.POOL})
     profile = g.load_profile(horizon)
     entries = {}
