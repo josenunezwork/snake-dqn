@@ -3,7 +3,7 @@
  "job_id": "kr-robust-d",
  "tier": "tier1",
  "purpose": "Tier-1 opponent-robustness probe of v8 vs v7 vs champion (non-authoritative)",
- "repo_commit": "a3a49c5a7d1e6cda0d5cbae2c65ddc2230b4b8a1",
+ "repo_commit": "9a41a6bc83200131f47536c0f2eb605383219d7c",
  "max_wall_minutes": 120.0,
  "checkpoints": [
   "0eb5c121711ecb81c491bb319faeed232249f1548711f40c21c2e997fccc1c8d",
