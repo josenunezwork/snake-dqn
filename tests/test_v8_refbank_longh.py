@@ -480,6 +480,36 @@ def test_longh_analysis_on_synthetic_records(tmp_path):
     m = rep["mass_trajectory"]["frozen"]["20000"]
     assert m["n"] == 3 and m["n_alive"] == 1 and m["mean_mass_alive"] == pytest.approx(4010)
     assert rep["final_by_horizon"]["20000"]["frozen"]["n"] == 3
+    bands = rep["hazard_by_mass"]["bands"]
+    assert sum(b["all"]["alive_frames"] for b in bands.values()) == 20000 + 3000 + 12000 + 7000
+    assert sum(b["all"]["deaths"] for b in bands.values()) == 3
+    assert bands["500-1000"]["<5000"]["deaths"] == 1  # dies at 3000, mass 600 at 2950
+    assert bands["1000-1500"][">=5000"]["deaths"] == 1  # dies at 7000, mass 1400
+    assert bands[">=2000"][">=5000"]["deaths"] == 1  # dies at 12000, mass 2400
+    deaths = rep["deaths"]
+    assert [d["death_frame"] for d in deaths] == [3000, 7000, 12000]
+    assert [d["cause"] for d in deaths] == ["self", "head_on", "self"]
+    assert deaths[0]["death_mass"] == 600 and deaths[0]["frames_since_last_sample"] == 50
+
+
+def test_intervals_close_at_death_and_horizon():
+    e = {
+        "record": {"evaluation_profile": {"scored_horizon": 120}},
+        "trajectory": {
+            "stride": 50,
+            "frames": [50, 100],
+            "mass": [20, 30],
+            "initial_mass": 10,
+            "death_frame": None,
+        },
+    }
+    assert analyze._intervals(e) == [
+        (0, 50, 10.0, False),
+        (50, 100, 20.0, False),
+        (100, 120, 30.0, False),
+    ]
+    e["trajectory"].update(frames=[50], mass=[20], death_frame=73)
+    assert analyze._intervals(e) == [(0, 50, 10.0, False), (50, 73, 20.0, True)]
 
 
 def test_longh_prefix_mismatch_detected(tmp_path):

@@ -695,7 +695,96 @@ def longh(
                 **{m: [e for e in hrows if e["mix"] == m] for m in MIXES},
             }.items()
         }
+    report["hazard_by_mass"] = hazard_by_mass(eps)
+    report["deaths"] = death_details(eps)
     return report
+
+
+MASS_BANDS = (0, 500, 1000, 1500, 2000)
+TIME_SPLIT = 5000
+
+
+def _band(mass: float) -> str:
+    edges = list(MASS_BANDS)
+    for lo, hi in zip(edges, edges[1:]):
+        if mass < hi:
+            return f"{lo}-{hi}"
+    return f">={edges[-1]}"
+
+
+def _intervals(e: Mapping[str, Any]) -> List[Tuple[int, int, float, bool]]:
+    """(start, end, mass at start, died in interval) per sampled alive interval.
+
+    Intervals run between trajectory samples (``stride`` frames); the first starts at frame
+    0 with ``initial_mass``. A death at frame ``d`` closes its interval at ``d``.
+    """
+    tr = e["trajectory"]
+    h = horizon_of(e)
+    starts = [0, *tr["frames"]]
+    masses = [float(tr["initial_mass"]), *map(float, tr["mass"])]
+    d = tr["death_frame"]
+    out = []
+    for s0, m in zip(starts, masses):
+        end = min(s0 + int(tr["stride"]), h)
+        if d is not None and d <= end:
+            out.append((s0, d, m, True))
+            break
+        if end > s0:
+            out.append((s0, end, m, False))
+    return out
+
+
+def hazard_by_mass(eps: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Deaths per 1000 alive frames by mass band (mass at the interval start), split by time.
+
+    Separates "big body" from "late in the episode": if the hazard depends on mass rather
+    than time, a band's hazard is similar before and after frame :data:`TIME_SPLIT`.
+    """
+    acc: Dict[Tuple[str, str], List[float]] = {}
+    for e in eps:
+        for s0, end, m, died in _intervals(e):
+            when = f"<{TIME_SPLIT}" if s0 < TIME_SPLIT else f">={TIME_SPLIT}"
+            for key in ((_band(m), when), (_band(m), "all")):
+                row = acc.setdefault(key, [0.0, 0.0])
+                row[0] += end - s0
+                row[1] += int(died)
+    out: Dict[str, Any] = {
+        "rule": "mass at the start of each sampled interval; deaths per " "1000 alive frames",
+        "bands": {},
+    }
+    for (band, when), (frames, deaths) in sorted(acc.items()):
+        out["bands"].setdefault(band, {})[when] = {
+            "alive_frames": int(frames),
+            "deaths": int(deaths),
+            "hazard_per_1000": 1000 * deaths / frames if frames else None,
+        }
+    return out
+
+
+def death_details(eps: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """One row per death: frame, mix, cause, mass, boost frames in the last sampled interval."""
+    rows = []
+    for e in eps:
+        tr = e["trajectory"]
+        d = tr["death_frame"]
+        if d is None:
+            continue
+        last_boost = tr["boost"][-1] if tr["boost"] else 0
+        last_frame = tr["frames"][-1] if tr["frames"] else 0
+        rows.append(
+            {
+                "mix": e["mix"],
+                "world_seed": int(e["world_seed"]),
+                "horizon": horizon_of(e),
+                "death_frame": d,
+                "cause": e["record"]["probes"].get("death_cause"),
+                "death_mass": tr["death_mass"],
+                "boost_frames_since_last_sample": int(tr["final"]["boost"]) - int(last_boost),
+                "frames_since_last_sample": d - last_frame,
+                "kills": int(tr["final"]["kills"]),
+            }
+        )
+    return sorted(rows, key=lambda r: r["death_frame"])
 
 
 def record_checks(entries: Iterable[Mapping[str, Any]]) -> Dict[str, Any]:
