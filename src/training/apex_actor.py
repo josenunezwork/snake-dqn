@@ -598,7 +598,8 @@ class ApexActor(mp.Process):
             print(
                 f"[Actor {self.actor_id}] Started (gate world) | epsilon={self.epsilon:.4f} | "
                 f"horizon={gate.horizon} | veto={gate.veto}(lambda={gate.veto_lambda}) | "
-                f"explore_through_veto={gate.explore_through_veto} | "
+                f"explore_through_veto={gate.explore_through_veto}"
+                f"({gate.explore_filter}) | "
                 f"world stream={gate.seed_domain}/{gate.purpose_for(self.actor_id)}"
             )
             return
@@ -1040,6 +1041,10 @@ class ApexActor(mp.Process):
         explore = getattr(hero, "explore_veto_counts", None) or {}
         for key, value in explore.items():
             self.gate_stats["explore"][key] = self.gate_stats["explore"].get(key, 0) + int(value)
+        reasons = getattr(getattr(episode, "explore_filter", None), "reasons", None) or {}
+        totals = self.gate_stats["explore"].setdefault("filter_reasons", {})
+        for key, value in reasons.items():
+            totals[key] = totals.get(key, 0) + int(value)
         veto = episode.veto
         if veto is not None:
             counters = veto.counters.to_dict()

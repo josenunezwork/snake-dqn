@@ -250,6 +250,7 @@ def phase1_decision(cells: Mapping[str, Mapping[str, Any]]) -> Dict[str, Any]:
         "ranking": sorted(order, key=lambda label: -cells[label]["pooled"]["mu"]),
         "destructive_label": destructive,
         "destructive_rule": "C@60000 one-sided 90% upper bound < 0",
+        "scope": spec.KILL_SCOPE,
     }
 
 
@@ -282,6 +283,7 @@ def phase2_decision(
         status = "KILL"
     return {
         "status": status,
+        "scope": spec.KILL_SCOPE,
         "go_h5000": go_h5000,
         "go_l": go_l,
         "go_l_note": "GO-L counts only through the reversed (MI10-primary) strict variant (memo B)",

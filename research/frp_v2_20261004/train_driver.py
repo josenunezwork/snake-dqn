@@ -21,12 +21,22 @@ lifetime; the child runs 5 actors + learner + buffer at 1 thread each (<= 6 thre
 power, lid open and pmset thermal state are checked before start and polled fail-closed
 during the run (``supervise.py``: power failure -> immediate cooperative stop; thermal
 not-ok for > 5 min -> stop); ``caffeinate`` keeps the Mac awake. Outputs are create-only
-under ``<root>/arm-<A>/seed-<k>/`` (a failed run is retried only into ``recovery-1``).
+under ``<root>/arm-<A>/seed-<k>/`` (attempts: ``.``, ``recovery-1``, ``recovery-2``, ...).
+
+Before a run starts (``preflight``): a ratification for this clean checkout
+(``ratify.py``: the exploration filter and the acknowledgements; it also enforces the time
+box), the step-0 checkpoint and namespace report re-verified, and the Stage 0 fidelity
+verdict PASS (F1-F5 and both hazard checks, read in-process and matched to these inputs and
+the ratified filter); the hazard check's wall-time projection must fit the wall cap.
 
 After the child exits the driver verifies: exit code 0, exit cause
 ``learner_update_budget``, every mark saved and hashing to its sidecar, and the u0 weights
-bit-identical to the step-0 checkpoint. ``result.json`` records ``status: ok`` or the
-failure reasons; ``run-all`` stops at the first failure.
+bit-identical to the step-0 checkpoint. ``result.json`` records ``status`` ``ok``,
+``guard_stopped`` (the compute guard stopped it: rerun fresh, not a failure) or ``failed``
+with the reasons, plus each actor's effective exploration. Attempts live in ``<run>/``,
+``<run>/recovery-1``, ...: guard stops rerun automatically; at most one attempt may fail for
+any other reason (``run --recovery``); a second such failure is a KILL. ``run-all`` stops at
+the first failure.
 
 Usage::
 
@@ -38,6 +48,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import os
 import shlex
 import sys
 from pathlib import Path
@@ -63,8 +74,11 @@ def gate_world_spec(
     purpose: Optional[str] = None,
     domain: str = spec.TRAIN_DOMAIN,
     horizon: Optional[int] = None,
+    explore_filter: str = "route",
 ) -> Dict[str, Any]:
-    """The run's gate-world spec (JSON for ``apex_train --gate-world-spec``)."""
+    """The run's gate-world spec (JSON for ``apex_train --gate-world-spec``).
+
+    ``explore_filter`` is the ratified filter (drivers pass it from ``ratify``)."""
     from src.training.gate_world import GateWorldSpec
 
     built = GateWorldSpec(
@@ -79,6 +93,7 @@ def gate_world_spec(
         veto_lambda=spec.VETO_LAMBDA,
         explore_through_veto=True,
         profile_digest=spec.PROFILE_DIGEST,
+        explore_filter=explore_filter,
     )
     return built.to_dict()
 
@@ -227,24 +242,70 @@ def verify_run(
         "learner_updates": summary.get("learner_updates"),
         "replay": replay,
         "gate_world_hazard": (summary.get("gate_world") or {}).get("hazard"),
+        "exploration_merged": (summary.get("gate_world") or {}).get("exploration"),
+        "exploration_by_actor": exploration_by_actor(summary),
     }
 
 
-def preflight(arm: str, seed: int, out: Path) -> Dict[str, Any]:
-    """Inputs every run needs (raises on any problem; no side effects)."""
+def preflight(
+    arm: str,
+    seed: int,
+    out: Path,
+    *,
+    fidelity_root: Path = spec.FIDELITY_ROOT,
+) -> Dict[str, Any]:
+    """Inputs every run needs (raises on any problem; no side effects).
+
+    Fail closed on: no valid ratification for this clean checkout (or the time box has
+    ended), the step-0 checkpoint or namespace report not verifying, a pool checkpoint
+    changing, the Stage 0 fidelity verdict not being PASS (F1-F5 and both hazard checks,
+    read in-process from their result files) or not matching these inputs and the ratified
+    exploration filter, or the hazard check projecting this arm's run past the wall cap.
+    """
+    from research.frp_v2_20261004.fidelity import fidelity_problems, verdict_snapshot
     from research.frp_v2_20261004.namespaces import load_namespace_report
+    from research.frp_v2_20261004.ratify import load_ratification
     from research.frp_v2_20261004.rescale import load_step0
 
     if arm not in spec.ARMS or int(seed) not in spec.SEEDS:
         raise ValueError(f"unknown arm/seed {arm}/{seed}")
     if out.exists():
-        raise FileExistsError(f"{out} already exists (create-only; retry into recovery-1)")
+        raise FileExistsError(f"{out} already exists (create-only)")
+    ratification = load_ratification()
     step0 = load_step0()
     report = load_namespace_report()
     for path, sha in spec.pool_paths():
         if common.sha256_file(path) != sha:
             raise ValueError(f"pool checkpoint {path} does not match its pinned sha256")
-    return {"step0": step0, "exclusions": report["training_exclusions"]}
+    fidelity = verdict_snapshot(fidelity_root)
+    problems = fidelity_problems(fidelity, step0, report, ratification)
+    if fidelity["stage0_fidelity"] != "PASS" or problems:
+        raise RuntimeError(
+            f"refusing: Stage 0 fidelity is {fidelity['stage0_fidelity']} "
+            f"(no training before fidelity PASS){'; ' + '; '.join(problems) if problems else ''}"
+        )
+    projection = (fidelity.get("wall_projection") or {}).get(arm) or {}
+    if projection.get("exceeds_cap"):
+        raise RuntimeError(
+            f"refusing: the hazard check projects arm {arm}'s run at "
+            f"{projection.get('projected_seconds'):.0f} s, past the "
+            f"{spec.TRAIN_WALL_CAP_SECONDS} s wall cap (raise it only with a new intent)"
+        )
+    return {
+        "step0": step0,
+        "exclusions": report["training_exclusions"],
+        "ratification": ratification,
+        "fidelity": fidelity,
+        "wall_projection": projection,
+    }
+
+
+def exploration_by_actor(summary: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """Per-actor effective exploration rows of a run summary's ``gate_world`` block."""
+    rows = []
+    for row in (summary.get("gate_world") or {}).get("per_actor") or []:
+        rows.append({"actor_id": row.get("actor_id"), **(row.get("exploration") or {})})
+    return rows
 
 
 def run_one(
@@ -257,23 +318,27 @@ def run_one(
     marks: Sequence[int] = spec.SAVED_MARKS,
     purpose: Optional[str] = None,
     label: str = "train",
+    attempt_kind: str = "first",
     extra_metadata: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """One supervised training run; returns (and writes) its ``result.json``."""
+    """One supervised training run; returns (and writes) its ``result.json``.
+
+    ``status`` is ``ok``, ``guard_stopped`` (the compute guard asked the child to stop:
+    rerun fresh, not a failure) or ``failed``.
+    """
+    from research.frp_v2_20261004.ratify import ratification_record
     from research.frp_v2_20261004.supervise import child_env, run_supervised
 
     out = Path(out or spec.train_dir(arm, seed))
     inputs = preflight(arm, seed, out)
     step0_path = Path(inputs["step0"]["checkpoint"]["path"])
     resume = Path(resume or step0_path)
-    state = common.guard_state()
-    refusal = common.require_guard_ok(state)
-    if refusal:
-        raise RuntimeError(f"refusing to start: {refusal}")
-    slots = common.acquire_slots(spec.TRAIN_SLOTS, SLOT_TIMEOUT_SECONDS)
-    try:
+    explore_filter = inputs["ratification"]["exploration_filter"]
+    with common.guarded_slots(spec.TRAIN_SLOTS, SLOT_TIMEOUT_SECONDS) as state:
         out.mkdir(parents=True)
-        gate = gate_world_spec(arm, seed, inputs["exclusions"], purpose=purpose)
+        gate = gate_world_spec(
+            arm, seed, inputs["exclusions"], purpose=purpose, explore_filter=explore_filter
+        )
         common.write_new_json(out / "gate_world.json", gate)
         metadata = {
             "study": spec.STUDY_ID,
@@ -283,6 +348,7 @@ def run_one(
             "run_seed": spec.run_seed(seed),
             "resume": {"path": str(resume), "sha256": common.sha256_file(resume)},
             "step0_sha256": inputs["step0"]["checkpoint"]["sha256"],
+            "exploration_filter": explore_filter,
             **dict(extra_metadata or {}),
         }
         common.write_new_json(out / "checkpoint_metadata.json", metadata)
@@ -291,11 +357,17 @@ def run_one(
             "schema": SCHEMA,
             "authority": spec.AUTHORITY,
             "created_utc": common.utc_now(),
+            "driver_pid": os.getpid(),
             "git": common.git_state(),
             "package": common.package_hashes(),
+            "ratification": ratification_record(inputs["ratification"]),
+            "fidelity_verdict": inputs["fidelity"],
+            "wall_projection": inputs["wall_projection"],
             "arm": arm,
             "seed": int(seed),
             "label": label,
+            "attempt": {"dir": str(out), "kind": attempt_kind},
+            "attempt_rule": ATTEMPT_RULE,
             "command": cmd,
             "command_shell": shlex.join(cmd),
             "env_overrides": dict(sorted(child_env({}).items())),
@@ -308,8 +380,6 @@ def run_one(
         }
         common.write_new_json(out / "intent.json", intent)
         outcome = run_supervised(cmd, log_path=out / "train.log", stop_file=out / STOP_FILE)
-    finally:
-        common.release_slots(slots)
     check = verify_run(out, step0_path if label == "train" else resume, marks)
     if label != "train" and "0" in check.get("marks", {}):
         # Extension: u0 must equal the resumed checkpoint's weights (not step-0's).
@@ -319,61 +389,110 @@ def run_one(
         reasons.insert(0, f"apex_train exit code {outcome['returncode']}")
     if outcome["stop_reason"]:
         reasons.insert(0, f"stopped by guard: {outcome['stop_reason']}")
+    status = "ok" if not reasons else ("guard_stopped" if outcome["stop_reason"] else "failed")
     result = {
         "schema": SCHEMA,
         "finished_utc": common.utc_now(),
-        "status": "ok" if not reasons else "failed",
+        "status": status,
         "reasons": reasons,
         "arm": arm,
         "seed": int(seed),
         "label": label,
+        "attempt_kind": attempt_kind,
+        "exploration_filter": explore_filter,
         "supervision": outcome,
         **{k: v for k, v in check.items() if k not in ("ok", "reasons")},
     }
     common.write_new_json(out / "result.json", result)
     print(
-        f"[frp-v2] {label} arm {arm} seed {seed}: {result['status']}"
+        f"[frp-v2] {label} arm {arm} seed {seed} ({out.name}): {result['status']}"
         + (f" ({'; '.join(reasons)})" if reasons else "")
     )
     return result
 
 
+ATTEMPT_RULE = (
+    "guard-stopped attempts (AC, lid, thermal) rerun fresh into recovery-N with the same seeds "
+    "and streams; at most one attempt may fail for any other reason (--recovery); a second "
+    "such failure is a KILL"
+)
+
+
 def run_status(arm: str, seed: int, root: Optional[Path] = None) -> Optional[str]:
-    """``ok`` / ``failed`` / ``incomplete`` (dir without result) / ``None`` (not started)."""
-    out = spec.train_dir(arm, seed, root)
-    recovery = out / "recovery-1"
-    for candidate in (recovery, out):
-        result = candidate / "result.json"
-        if result.is_file():
-            return str(common.read_json(result).get("status"))
-    return "incomplete" if out.exists() else None
+    """The latest attempt's status (``ok`` / ``failed`` / ``guard_stopped`` / ``incomplete``
+    / ``running``), or ``None`` when the run has not started."""
+    return common.attempt_summary(spec.train_dir(arm, seed, root), common.run_attempt_status)[
+        "latest"
+    ]
+
+
+def completed_attempt_dir(base: Path) -> Path:
+    """The attempt under ``base`` whose ``result.json`` says ok."""
+    for candidate in common.attempt_dirs(base):
+        if common.run_attempt_status(candidate) == "ok":
+            return candidate
+    raise FileNotFoundError(f"no completed attempt under {base}")
 
 
 def completed_run_dir(arm: str, seed: int, root: Optional[Path] = None) -> Path:
-    """The run dir whose ``result.json`` says ok (the original, else ``recovery-1``)."""
-    out = spec.train_dir(arm, seed, root)
-    for candidate in (out, out / "recovery-1"):
-        result = candidate / "result.json"
-        if result.is_file() and common.read_json(result).get("status") == "ok":
-            return candidate
-    raise FileNotFoundError(f"no completed training run for arm {arm} seed {seed}")
+    """The training attempt whose ``result.json`` says ok (the original or a recovery-N)."""
+    return completed_attempt_dir(spec.train_dir(arm, seed, root))
+
+
+def extension_dir(arm: str, seed: int, root: Optional[Path] = None) -> Path:
+    return spec.train_dir(arm, seed, root) / spec.EXTENSION_LABEL
+
+
+def start_attempt(base: Path, recovery: bool) -> tuple:
+    """``(dir, kind)`` of the next attempt under ``base`` (``common.next_attempt_dir``)."""
+    return common.next_attempt_dir(base, common.run_attempt_status, recovery)
+
+
+def run_all() -> int:
+    """The 10 runs in RUN_ORDER: skip ok runs, rerun guard-stopped ones, stop on a failure."""
+    for arm, seed in spec.RUN_ORDER:
+        base = spec.train_dir(arm, seed)
+        while True:
+            status = run_status(arm, seed)
+            if status == "ok":
+                print(f"[frp-v2] arm {arm} seed {seed}: ok")
+                break
+            try:
+                out, kind = start_attempt(base, recovery=False)
+            except common.AttemptRefused as exc:
+                return common.die(f"arm {arm} seed {seed}: {exc}", 1)
+            try:
+                result = run_one(arm, seed, out=out, attempt_kind=kind)
+            except Exception as exc:  # refusals before start (guard, ratification, ...)
+                return common.die(f"arm {arm} seed {seed}: not started: {exc}", 1)
+            if result["status"] == "failed":
+                return 1
+            # ok -> next run; guard_stopped -> loop: a fresh attempt once the guard is ok
+    return 0
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("plan", help="print the 10 run commands (no side effects)")
-    one = sub.add_parser("run", help="one run")
+    one = sub.add_parser("run", help="one run (a guard-stopped run is rerun automatically)")
     one.add_argument("--arm", choices=spec.ARMS, required=True)
     one.add_argument("--seed", type=int, choices=spec.SEEDS, required=True)
     one.add_argument(
-        "--recovery", action="store_true", help="retry a failed run into <run>/recovery-1"
+        "--recovery",
+        action="store_true",
+        help="the one mechanical recovery after a non-guard failure (next recovery-N)",
     )
-    sub.add_parser("run-all", help="the 10 runs in RUN_ORDER, skipping ok runs, stop on failure")
-    sub.add_parser("status", help="print every run's status")
+    sub.add_parser("run-all", help="the 10 runs in RUN_ORDER (skip ok, rerun guard stops)")
+    sub.add_parser("status", help="print every run's attempts")
     ext = sub.add_parser("extend", help="the one pre-declared extension (Phase 2 EXTEND_ONCE)")
     ext.add_argument("--arm", choices=spec.ARMS, required=True)
     ext.add_argument("--phase2-summary", type=Path, required=True)
+    ext.add_argument(
+        "--recovery",
+        action="store_true",
+        help="the one mechanical recovery of a seed's extension after a non-guard failure",
+    )
     args = parser.parse_args(argv)
 
     if args.command == "plan":
@@ -383,44 +502,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     if args.command == "status":
         for arm, seed in spec.RUN_ORDER:
-            print(arm, seed, run_status(arm, seed))
+            summary = common.attempt_summary(spec.train_dir(arm, seed), common.run_attempt_status)
+            print(arm, seed, summary["latest"], [r["status"] for r in summary["attempts"]])
         return 0
     if args.command == "run":
-        out = spec.train_dir(args.arm, args.seed)
-        if args.recovery:
-            if run_status(args.arm, args.seed) == "ok":
-                return common.die("refusing: the original run is ok")
-            out = out / "recovery-1"
-        result = run_one(args.arm, args.seed, out=out)
+        try:
+            out, kind = start_attempt(spec.train_dir(args.arm, args.seed), args.recovery)
+        except common.AttemptRefused as exc:
+            return common.die(f"refusing: {exc}")
+        result = run_one(args.arm, args.seed, out=out, attempt_kind=kind)
         return 0 if result["status"] == "ok" else 1
     if args.command == "run-all":
-        for arm, seed in spec.RUN_ORDER:
-            status = run_status(arm, seed)
-            if status == "ok":
-                print(f"[frp-v2] arm {arm} seed {seed}: already ok, skipped")
-                continue
-            if status is not None:
-                return common.die(
-                    f"arm {arm} seed {seed} is {status}: inspect it, then retry once with "
-                    f"'run --arm {arm} --seed {seed} --recovery' (governance: one recovery)",
-                    1,
-                )
-            result = run_one(arm, seed)
-            if result["status"] != "ok":
-                return 1
-        return 0
+        return run_all()
     if args.command == "extend":
-        return extend(args.arm, args.phase2_summary)
+        return extend(args.arm, args.phase2_summary, recovery=args.recovery)
     return 2
 
 
-def extend(arm: str, phase2_summary: Path) -> int:
+def extend(arm: str, phase2_summary: Path, recovery: bool = False) -> int:
     """The single pre-declared extension: 60k more updates from each seed's u60000.
 
-    Allowed only when the Phase 2 summary's decision is ``EXTEND_ONCE`` for ``arm``. The
-    continuation is weights-only (fresh Adam and replay warm-up; the distributed recipe
-    cannot resume its optimizer across a changed beta horizon) on the fresh actor stream
-    ``seed<k>/ext/actor<i>``; its marks are u0 (= u60000) and u60000 (= 120k updates total).
+    Allowed only when the Phase 2 summary's decision is ``EXTEND_ONCE`` for ``arm``. It is
+    a ``spec.EXTENSION_SEMANTICS`` (fresh Adam and replay warm-up, beta restarted; the
+    distributed recipe cannot resume its optimizer across a changed beta horizon) on the
+    fresh actor stream ``seed<k>/ext/actor<i>``; its marks are u0 (= u60000) and u60000
+    (= 120k updates in total). Each seed's extension follows the attempt rule under
+    ``<run>/extension/`` (guard stops rerun; one mechanical recovery with ``--recovery``).
     """
     summary = common.read_json(phase2_summary)
     decision = summary.get("decision") or {}
@@ -428,30 +535,42 @@ def extend(arm: str, phase2_summary: Path) -> int:
         return common.die(f"refusing: Phase 2 decision is {decision.get('status')!r} for {arm}")
     for seed in spec.SEEDS:
         base = completed_run_dir(arm, seed)
-        out = spec.train_dir(arm, seed) / "extension"
-        if out.exists() and (out / "result.json").is_file():
-            if common.read_json(out / "result.json").get("status") == "ok":
-                continue
-            return common.die(f"extension for seed {seed} exists and is not ok", 1)
-        u60 = Path(common.read_json(base / "result.json")["marks"][str(spec.MAX_UPDATES)]["path"])
-        result = run_one(
-            arm,
-            seed,
-            out=out,
-            resume=u60,
-            max_updates=spec.EXTENSION_UPDATES - spec.MAX_UPDATES,
-            marks=(0, spec.EXTENSION_UPDATES - spec.MAX_UPDATES),
-            purpose=spec.train_purpose(seed, extension=True),
-            label="extension",
-            extra_metadata={
-                "extension_of": str(base),
-                "total_updates_at_last_mark": spec.EXTENSION_UPDATES,
-                "phase2_summary_sha256": common.sha256_file(phase2_summary),
-            },
-        )
-        if result["status"] != "ok":
-            return 1
+        while True:
+            if run_status_at(extension_dir(arm, seed)) == "ok":
+                break
+            try:
+                out, kind = start_attempt(extension_dir(arm, seed), recovery)
+            except common.AttemptRefused as exc:
+                return common.die(f"extension seed {seed}: {exc}", 1)
+            u60 = Path(
+                common.read_json(base / "result.json")["marks"][str(spec.MAX_UPDATES)]["path"]
+            )
+            result = run_one(
+                arm,
+                seed,
+                out=out,
+                resume=u60,
+                max_updates=spec.EXTENSION_UPDATES - spec.MAX_UPDATES,
+                marks=(0, spec.EXTENSION_UPDATES - spec.MAX_UPDATES),
+                purpose=spec.train_purpose(seed, extension=True),
+                label="extension",
+                attempt_kind=kind,
+                extra_metadata={
+                    "extension_of": str(base),
+                    "extension_semantics": spec.EXTENSION_SEMANTICS,
+                    "total_updates_at_last_mark": spec.EXTENSION_UPDATES,
+                    "phase2_summary_sha256": common.sha256_file(phase2_summary),
+                },
+            )
+            if result["status"] == "failed":
+                return 1
+            if kind == "recovery":
+                recovery = False  # the one recovery is used at most once per invocation
     return 0
+
+
+def run_status_at(base: Path) -> Optional[str]:
+    return common.attempt_summary(base, common.run_attempt_status)["latest"]
 
 
 if __name__ == "__main__":

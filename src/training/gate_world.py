@@ -15,7 +15,10 @@ episode:
 * every policy is put in the evaluation state (``configure_eval_game_state``), then
   the hero (slot 0) gets the actor's latest policy, its exploration epsilon and,
   opt-in, the v8 safety veto (``install_space_and_head_veto``) with veto-routed
-  exploration (``AISnake.veto_filter_exploration``);
+  exploration (``AISnake.veto_filter_exploration``) under one of two filters
+  (``explore_filter``: ``route`` = every random proposal is v8's base action;
+  ``safety`` = keep it unless v5 or v8's head layer would veto it,
+  :mod:`src.training.explore_filter`);
 * per frame ``update(train_mode=False, learn=False, allow_respawn=True)`` followed
   by the Watch transition's ambient-food trim and the capacity check; opponents
   respawn, the hero has ``auto_respawn = False`` and its death ends the episode;
@@ -44,6 +47,7 @@ GATE_WORLD_SCHEMA = "apex-gate-world/v1"
 PROFILE_NAME = "promotion-v2-watch-rect"
 BASE_PROFILE_HORIZON = 5000
 SUPPORTED_VETOES = (None, "v8")
+EXPLORE_FILTERS = ("route", "safety")  # src.training.explore_filter.EXPLORATION_FILTERS
 
 # Stats counters every gate-world actor reports (summed across actors by the coordinator).
 MASS_BANDS: Tuple[int, ...] = (200, 400, 500, 700, 1000)
@@ -81,7 +85,9 @@ class GateWorldSpec:
     hashed before use. ``seed_purpose`` may contain ``{actor_id}``. ``excluded_seeds_path``
     (a JSON int list, pinned by ``excluded_seeds_sha256``) lists seeds the world stream
     must skip. ``profile_digest`` pins the H5000 profile the configured world must
-    resolve to (so the actor's world is the gate's world).
+    resolve to (so the actor's world is the gate's world). ``explore_filter`` picks how
+    a veto-routed random proposal is filtered (``route`` or ``safety``; see
+    :mod:`src.training.explore_filter`).
     """
 
     horizon: int
@@ -96,6 +102,7 @@ class GateWorldSpec:
     explore_through_veto: bool = True
     profile_digest: Optional[str] = None
     max_seed_skips: int = 10000
+    explore_filter: str = "route"
 
     def __post_init__(self) -> None:
         if isinstance(self.horizon, bool) or not isinstance(self.horizon, int):
@@ -116,6 +123,8 @@ class GateWorldSpec:
             raise ValueError("veto_lambda must be finite and >= 0")
         if self.explore_through_veto and self.veto is None:
             raise ValueError("explore_through_veto needs a veto")
+        if self.explore_filter not in EXPLORE_FILTERS:
+            raise ValueError(f"explore_filter must be one of {EXPLORE_FILTERS}")
         if (self.excluded_seeds_path is None) != (self.excluded_seeds_sha256 is None):
             raise ValueError("excluded_seeds_path and excluded_seeds_sha256 go together")
         if int(self.roster_width) < 1 or int(self.max_seed_skips) < 0:
@@ -221,6 +230,7 @@ class GateEpisode:
     episode_index: int
     roster: List[str]
     profile: Any
+    explore_filter: Any = None
 
 
 def build_gate_episode(
@@ -238,6 +248,7 @@ def build_gate_episode(
     danger_exploration_rate: float = 0.0,
     seed_index: int = 0,
     episode_index: int = 0,
+    explore_filter: str = "route",
 ) -> GateEpisode:
     """Build one episode exactly as ``tournament_eval.rollout`` sets up its world.
 
@@ -279,6 +290,11 @@ def build_gate_episode(
         hero.boost_exploration_rate = float(boost_exploration_rate)
         hero.danger_exploration_rate = float(danger_exploration_rate)
         hero.veto_filter_exploration = bool(explore_through_veto and installed is not None)
+        filter_object = None
+        if hero.veto_filter_exploration:
+            from src.training.explore_filter import install_exploration_filter
+
+            filter_object = install_exploration_filter(hero, explore_filter)
     except BaseException:
         release_gate_episode_world(gs)
         raise
@@ -291,6 +307,7 @@ def build_gate_episode(
         episode_index=int(episode_index),
         roster=[str(p) for p in roster_paths],
         profile=profile,
+        explore_filter=filter_object,
     )
 
 
@@ -320,6 +337,8 @@ def release_gate_episode_world(gs: Any) -> None:
     for snake in list(getattr(gs, "snakes", [])):
         if hasattr(snake, "safety_veto"):
             snake.safety_veto = None
+        if hasattr(snake, "exploration_safety_filter"):
+            snake.exploration_safety_filter = None
         if hasattr(snake, "policy"):
             snake.policy = None
         if hasattr(snake, "ai"):
@@ -388,6 +407,7 @@ class GateWorldRunner:
             danger_exploration_rate=danger_exploration_rate,
             seed_index=index,
             episode_index=episode_index,
+            explore_filter=self.spec.explore_filter,
         )
         self.episodes_built += 1
         return episode
@@ -412,6 +432,9 @@ def empty_gate_stats() -> Dict[str, Any]:
             "changed_by_veto": 0,
             "proposal_was_greedy": 0,
             "final_is_greedy": 0,
+            "final_not_greedy": 0,
+            "kept_by_filter": 0,
+            "filter_reasons": {},
         },
         "veto": {"decisions": 0, "kept_base": 0, "vetoes_applied": 0, "fallback_no_spacious": 0},
     }
@@ -465,5 +488,46 @@ def hazard_summary(stats: Mapping[str, Any]) -> Dict[str, Any]:
         "deaths_mass_ge_500": big_deaths,
         "hazard_per_1k_frames_mass_ge_500": (
             (1000.0 * big_deaths / big_frames) if big_frames else None
+        ),
+    }
+
+
+def exploration_summary(epsilon: Optional[float], stats: Mapping[str, Any]) -> Dict[str, Any]:
+    """Effective exploration of one actor (or a merged row) from its gate stats.
+
+    ``nominal_epsilon`` is the actor's Ape-X epsilon; ``explore_rate`` = random proposals per
+    hero frame; ``proposed_nongreedy_rate`` = proposals that differed from the masked greedy
+    argmax per hero frame (what an unfiltered actor would explore); ``effective_nongreedy_rate``
+    = explore decisions whose executed action differed from the greedy argmax per hero frame
+    (``final_not_greedy / hero_frames``); ``retained_fraction`` = effective / proposed.
+    """
+    explore = stats.get("explore") or {}
+    frames = int(stats.get("hero_frames", 0))
+    decisions = int(explore.get("explore_decisions", 0))
+    routed = int(explore.get("routed", 0))
+    proposed_nongreedy = routed - int(explore.get("proposal_was_greedy", 0))
+    final_not_greedy = int(explore.get("final_not_greedy", 0))
+
+    def per_frame(value: int) -> Optional[float]:
+        return (value / frames) if frames else None
+
+    return {
+        "nominal_epsilon": None if epsilon is None else float(epsilon),
+        "hero_frames": frames,
+        "explore_decisions": decisions,
+        "routed": routed,
+        "changed_by_veto": int(explore.get("changed_by_veto", 0)),
+        "kept_by_filter": int(explore.get("kept_by_filter", 0)),
+        "final_is_greedy": int(explore.get("final_is_greedy", 0)),
+        "final_not_greedy": final_not_greedy,
+        "filter_reasons": dict(explore.get("filter_reasons") or {}),
+        "explore_rate": per_frame(decisions),
+        "proposed_nongreedy_rate": per_frame(proposed_nongreedy),
+        "effective_nongreedy_rate": per_frame(final_not_greedy),
+        "retained_fraction": (
+            (final_not_greedy / proposed_nongreedy) if proposed_nongreedy else None
+        ),
+        "changed_by_veto_fraction": (
+            int(explore.get("changed_by_veto", 0)) / routed if routed else None
         ),
     }

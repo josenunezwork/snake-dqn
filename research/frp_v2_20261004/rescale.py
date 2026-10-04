@@ -5,8 +5,16 @@
 networks are multiplied by :data:`spec.HEAD_SCALE` (0.25). A power of two is exact in
 binary floating point, so the dueling Q is exactly ``Q_champion / 4`` on every input (no
 subnormals at these magnitudes), every greedy argmax is unchanged, and v7/v8's normalized
-``Qn = (q - max) / |max - min|`` is unchanged. Paired with ``rewards.scale: 0.25`` in the
-arm configs, the step-0 network is the champion expressed in the scaled reward units.
+``Qn = (q - max) / max(|max - min|, 1e-6)`` is unchanged except for raw Q ranges below
+``4e-6`` (where the ``1e-6`` floor binds differently after the x0.25; none of the 8,196 probe
+rows comes close, the smallest range is 1.9, and F1 checks step-0 identity directly).
+Paired with ``rewards.scale: 0.25`` in the arm configs, the step-0 network reproduces the
+champion's decisions in the scaled reward units.
+
+The learning dynamics are not A5's (disclosed in ``protocol.md`` and acknowledged in the
+ratification): Adam normalizes gradient size, so the x0.25 heads move about LR per step,
+about 4x faster relative to the Q scale than in A5; fewer TD errors fall in Huber's linear
+regime; Adam's eps attenuates trunk steps more. Both arms share it.
 
 The script verifies before writing (fail closed):
 
@@ -18,7 +26,8 @@ The script verifies before writing (fail closed):
 
 The optimizer state of the source (Adam moments of the unscaled weights) is dropped, so the
 file can only seed a weights-only resume. Output is create-only: ``<out-dir>/`` must not
-exist; it receives the checkpoint, ``<name>.sha256`` and ``manifest.json``.
+exist; it receives the checkpoint, ``<name>.sha256`` and ``manifest.json``. The script holds
+one shared CPU slot after the AC / lid / thermal check.
 
 Usage::
 
@@ -30,9 +39,16 @@ from __future__ import annotations
 
 import os
 
+THREAD_ENV = {
+    "SNAKE_DQN_DEVICE": "cpu",
+    "OMP_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "VECLIB_MAXIMUM_THREADS": "1",
+}
 os.environ.setdefault("SNAKE_DQN_DEVICE", "cpu")
-os.environ.setdefault("OMP_NUM_THREADS", "1")
-os.environ.setdefault("MKL_NUM_THREADS", "1")
+if __name__ == "__main__":  # cap BLAS/OpenMP threads before numpy/torch load
+    os.environ.update(THREAD_ENV)
 
 import argparse  # noqa: E402
 import copy  # noqa: E402
@@ -50,6 +66,7 @@ SCHEMA = f"{spec.SCHEMA_PREFIX}/step0-rescale/v1"
 STATE_KEYS = ("dqn_state_dict", "target_dqn_state_dict")
 PROBE_SEED = 20261004
 PROBE_RANDOM = 4096
+SLOT_TIMEOUT_SECONDS = 600.0
 
 
 def checkpoint_contract(checkpoint: Dict[str, Any]) -> Dict[str, Any]:
@@ -170,16 +187,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--name", default=spec.STEP0_NAME)
     args = parser.parse_args(argv)
 
-    import torch
-
-    torch.set_num_threads(1)
     out_dir = Path(args.out_dir)
     if out_dir.exists():
         return common.die(f"refusing: {out_dir} already exists (create-only)")
     source_sha = common.sha256_file(args.source)
+    if source_sha != spec.PARENT[1]:  # cheap refusal before any slot is taken
+        return common.die(f"source sha256 {source_sha} is not the pinned champion {spec.PARENT[1]}")
+    with common.guarded_slots(1, SLOT_TIMEOUT_SECONDS):
+        return write_step0(args.source, out_dir, args.name)
+
+
+def write_step0(source_path: Path, out_dir: Path, name: str) -> int:
+    """Rescale, verify and write the step-0 checkpoint (the caller holds a slot)."""
+    import torch
+
+    torch.set_num_threads(1)
+    source_sha = common.sha256_file(source_path)
     if source_sha != spec.PARENT[1]:
         return common.die(f"source sha256 {source_sha} is not the pinned champion {spec.PARENT[1]}")
-    source = torch.load(args.source, map_location="cpu", weights_only=False)
+    source = torch.load(source_path, map_location="cpu", weights_only=False)
     problems = contract_problems(source)
     if problems:
         return common.die(f"source contract mismatch: {problems}")
@@ -195,18 +221,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if contract_problems(scaled):
         return common.die("rescaled checkpoint lost its contract keys")
     out_dir.mkdir(parents=True)
-    path = out_dir / args.name
+    path = out_dir / name
     with path.open("xb") as stream:
         torch.save(scaled, stream)
     sha = common.sha256_file(path)
-    with (out_dir / f"{args.name}.sha256").open("x", encoding="utf-8") as stream:
-        stream.write(f"{sha}  {args.name}\n")
+    with (out_dir / f"{name}.sha256").open("x", encoding="utf-8") as stream:
+        stream.write(f"{sha}  {name}\n")
     checks.update(verify_eval_loader(path, source, spec.HEAD_SCALE))
     manifest = {
         "schema": SCHEMA,
         "created_utc": common.utc_now(),
         "git": common.git_state(),
-        "source": {"path": str(Path(args.source).resolve()), "sha256": source_sha},
+        "source": {"path": str(Path(source_path).resolve()), "sha256": source_sha},
         "checkpoint": {"path": str(path), "sha256": sha},
         "factor": spec.HEAD_SCALE,
         "head_keys": list(spec.HEAD_KEYS),

@@ -6,6 +6,8 @@
   (or being unreadable) writes the child's ``--stop-file`` immediately; a thermal not-ok
   state that persists for more than ``thermal_grace_seconds`` does the same. The child stops
   cooperatively (recovery checkpoint, non-zero exit); this module never signals or kills it.
+  The returned ``stop_reason`` marks the attempt as guard-stopped (rerun fresh, not a
+  failure; ``common.next_attempt_dir``).
 * ``caffeinate -dimsu -w <child pid>`` keeps the Mac awake for exactly the child's lifetime.
 """
 
@@ -110,7 +112,9 @@ def run_supervised(
         while child.poll() is None:
             sleep(poll_seconds)
             polls += 1
-            if stop_reason is not None:
+            if stop_reason is not None or child.poll() is not None:
+                # Already asked to stop, or the child exited on its own during the sleep
+                # (then a later guard reading must not be blamed for its outcome).
                 continue
             reason = poller.observe(guard(), clock())
             if reason is not None:

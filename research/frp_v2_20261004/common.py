@@ -1,15 +1,18 @@
-"""Shared helpers: create-only JSON, hashing, git state, power/lid/thermal guard, slots."""
+"""Shared helpers: create-only JSON, hashing, git state, power/lid/thermal guard, slots,
+the time box and the attempt rule (guard reruns vs the one mechanical recovery)."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
+import os
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from research.frp_v2_20261004 import spec
 
@@ -59,6 +62,160 @@ def git_state() -> Dict[str, Any]:
         ).stdout.strip()
 
     return {"commit": run("rev-parse", "HEAD"), "dirty_paths": run("status", "--porcelain")}
+
+
+def code_dirty_paths() -> List[str]:
+    """Tracked changes anywhere plus untracked files under ``src/`` and this package.
+
+    A run imports this checkout's code (``spec.REPO``), so either kind would make the
+    recorded commit an incomplete description of the code that ran. Fails closed (a git
+    error is reported as a dirty path).
+    """
+
+    def porcelain(*args: str) -> List[str]:
+        done = subprocess.run(
+            ["git", "-C", str(spec.REPO), "status", "--porcelain", *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if done.returncode != 0:
+            return [f"git status failed: {done.stderr.strip()}"]
+        return [line for line in done.stdout.splitlines() if line.strip()]
+
+    package = str(spec.HERE.relative_to(spec.REPO))
+    paths = porcelain("--untracked-files=no") + porcelain("--", "src", package)
+    return sorted(set(paths))
+
+
+# ----------------------------------------------------------------- time box
+def time_box_refusal(now: Optional[datetime] = None) -> Optional[str]:
+    """``None`` before the time box ends, else the refusal reason."""
+    now = now or datetime.now(timezone.utc)
+    end = spec.time_box_end()
+    if now >= end:
+        return f"the FRP-v2 Stage 0 time box ended at {end.isoformat()} (missing it is a KILL)"
+    return None
+
+
+# ----------------------------------------------------------------- attempts
+# Status of one attempt directory: "ok", "failed", "guard_stopped", "incomplete" (no
+# result.json and no live driver) or "running" (no result.json, its driver pid is alive).
+ATTEMPT_PREFIX = "recovery-"
+NON_GUARD_FAILURES = ("failed", "incomplete")
+
+
+class AttemptRefused(RuntimeError):
+    """A new attempt is not allowed by the attempt rule."""
+
+
+def attempt_dirs(base: Path) -> List[Path]:
+    """``base`` then ``base/recovery-1``, ``-2``, ... (contiguous, existing ones only)."""
+    base = Path(base)
+    if not base.exists():
+        return []
+    out = [base]
+    index = 1
+    while (base / f"{ATTEMPT_PREFIX}{index}").exists():
+        out.append(base / f"{ATTEMPT_PREFIX}{index}")
+        index += 1
+    return out
+
+
+def pid_alive(pid: Any) -> bool:
+    """Whether a process with ``pid`` exists (signal 0: a check, nothing is sent)."""
+    try:
+        os.kill(int(pid), 0)
+    except (ProcessLookupError, ValueError, TypeError):
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _unfinished(path: Path) -> str:
+    intent = Path(path) / "intent.json"
+    if intent.is_file():
+        try:
+            pid = read_json(intent).get("driver_pid")
+        except (OSError, ValueError):
+            pid = None
+        if pid is not None and int(pid) != os.getpid() and pid_alive(pid):
+            return "running"
+    return "incomplete"
+
+
+def run_attempt_status(path: Path) -> str:
+    """A training/extension attempt: ``result.json``'s ``status`` (ok/failed/guard_stopped)."""
+    result = Path(path) / "result.json"
+    if not result.is_file():
+        return _unfinished(path)
+    status = str(read_json(result).get("status"))
+    return status if status in ("ok", "failed", "guard_stopped") else "failed"
+
+
+def check_attempt_status(path: Path) -> str:
+    """A fidelity-check attempt: ``pass`` -> ok, ``guard_stopped`` -> guard_stopped."""
+    result = Path(path) / "result.json"
+    if not result.is_file():
+        return _unfinished(path)
+    row = read_json(result)
+    if row.get("pass") is True:
+        return "ok"
+    return "guard_stopped" if row.get("guard_stopped") else "failed"
+
+
+def attempt_summary(base: Path, status_of: Callable[[Path], str]) -> Dict[str, Any]:
+    """Every attempt's status, the latest one, and whether the recovery is exhausted."""
+    rows = [{"path": str(p), "status": status_of(p)} for p in attempt_dirs(base)]
+    failures = sum(r["status"] in NON_GUARD_FAILURES for r in rows)
+    latest = rows[-1]["status"] if rows else None
+    return {
+        "attempts": rows,
+        "latest": latest,
+        "non_guard_failures": failures,
+        "killed": latest != "ok" and failures > spec.MAX_NON_GUARD_FAILURES,
+    }
+
+
+def next_attempt_dir(
+    base: Path, status_of: Callable[[Path], str], recovery: bool = False
+) -> Tuple[Path, str]:
+    """``(directory, kind)`` of the next attempt, or :class:`AttemptRefused`.
+
+    * no attempt yet -> ``base`` (``first``);
+    * the latest attempt was stopped by the compute guard (AC, lid, thermal) -> a fresh
+      ``recovery-N`` (``guard_rerun``) without using the recovery;
+    * the latest attempt failed for any other reason (or never finished) -> a fresh
+      ``recovery-N`` (``recovery``) only with ``recovery=True`` and only if no earlier
+      attempt failed that way (one mechanical recovery; a second failure is a KILL);
+    * an ok or still-running latest attempt, or :data:`spec.MAX_ATTEMPTS` attempts -> refused.
+    """
+    summary = attempt_summary(base, status_of)
+    rows = summary["attempts"]
+    if not rows:
+        return Path(base), "first"
+    latest = summary["latest"]
+    if latest == "ok":
+        raise AttemptRefused(f"{rows[-1]['path']} is already ok")
+    if latest == "running":
+        raise AttemptRefused(f"{rows[-1]['path']} is still running (its driver is alive)")
+    if len(rows) >= spec.MAX_ATTEMPTS:
+        raise AttemptRefused(f"{base} already has {len(rows)} attempts (the limit)")
+    target = Path(base) / f"{ATTEMPT_PREFIX}{len(rows)}"
+    if latest == "guard_stopped":
+        return target, "guard_rerun"
+    if summary["killed"]:
+        raise AttemptRefused(
+            f"{base}: {summary['non_guard_failures']} non-guard failures; the one mechanical "
+            "recovery is used up (KILL)"
+        )
+    if not recovery:
+        raise AttemptRefused(
+            f"{rows[-1]['path']} is {latest}: inspect it, then retry once with --recovery "
+            "(governance: one mechanical recovery)"
+        )
+    return target, "recovery"
 
 
 def package_hashes() -> Dict[str, str]:
@@ -135,6 +292,20 @@ def require_guard_ok(state: Mapping[str, Any]) -> Optional[str]:
     if not state["thermal_ok"]:
         return f"thermal guard not ok: {state['thermal_reasons']}"
     return None
+
+
+@contextlib.contextmanager
+def guarded_slots(count: int, timeout: float) -> Iterator[Dict[str, Any]]:
+    """Check AC, lid and thermal (fail closed), then hold ``count`` shared slots."""
+    state = guard_state()
+    refusal = require_guard_ok(state)
+    if refusal:
+        raise RuntimeError(f"refusing to start: {refusal}")
+    slots = acquire_slots(count, timeout)
+    try:
+        yield state
+    finally:
+        release_slots(slots)
 
 
 # ----------------------------------------------------------------- slot locks

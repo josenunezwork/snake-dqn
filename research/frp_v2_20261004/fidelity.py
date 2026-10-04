@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """FRP-v2 Stage 0 fidelity gates F1-F5 and the hazard acceptance check (Tier-1, Mac only).
 
-All must pass (after at most one mechanical recovery) before any training run.
+All must pass before any training run (``train_driver.preflight`` reads the verdict
+in-process). Each check writes attempts ``<root>/<check>/``, ``recovery-1``, ...: a hazard
+check stopped by the compute guard is rerun fresh; at most one attempt may fail for any
+other reason (``--recovery``); a second such failure is a KILL. Every check refuses to start
+without the loop owner's ratification for this clean checkout (``ratify.py``), whose
+exploration filter the F3 / F5 / hazard actors use.
 
 * **F1** step-0 SIMD records: the step-0 checkpoint + v8(8) reproduces champion + v8(8)
   SIMD H5000 records bit-identically (veto diagnostics minus wall-clock fields) on the
@@ -11,21 +16,28 @@ All must pass (after at most one mechanical recovery) before any training run.
   step-0 online weights, stays identical through a second load/save, and the eval loader
   gives the same Q (in-process, no episodes, seconds).
 * **F3** reward parity, per arm, on >= 1000 live hero transitions of the arm's training
-  world (actor 0, epsilon 0.1, v8 + veto-routed exploration): every reward equals
-  0.25 x the June formula recomputed independently from the live ``last_reward_breakdown``
-  (death: ``-12 (1 + 3 min(L/150, cap))`` unfloored; else ``clamp(sum terms, -12, 5)``),
-  the death formula is also probed in situ at L = 50/150/300/600/1200, and every replay row
-  the actor emits equals the n-step return recomputed from the transition log.
+  world (actor 0, epsilon 0.1, v8 + veto-routed exploration) including >= 1 live hero
+  death: every reward equals 0.25 x the June formula recomputed independently from the
+  live ``last_reward_breakdown`` (death: ``-12 (1 + 3 min(L/150, cap))`` unfloored; else
+  ``clamp(sum terms, -12, 5)``), the death formula is also probed in situ at
+  L = 50/150/300/600/1200, and every replay row the actor emits equals the n-step return
+  recomputed from the transition log. Term-level parity of the non-death terms rests on the
+  reward helpers being unchanged from June (the review found them AST-identical to aeb5695);
+  F3 checks the clamping and scaling of the live terms.
 * **F4** epsilon = 0 actor decisions: on 3 fresh frozen-mix worlds, the gate-world actor's
   v8 decisions (frame, base, final action, head, length) over a 500-frame prefix equal the
   eval harness's (``tournament_eval.rollout`` + v8 via ``dev_screen.hero_veto_installer``).
 * **F5** lifecycle: forced hero deaths end the episode with a terminal row and no n-step row
-  spans a death; truncation at the horizon leaves non-terminal bootstrapped rows (1..n-1
-  steps); opponents that die respawn; the hero never respawns.
+  spans a death, both without a veto and with v8 + the ratified exploration filter on (arm
+  M, whose death rewards must equal the June formula with cap 8); truncation at the horizon
+  leaves non-terminal bootstrapped rows (1..n-1 steps); opponents that die respawn; a dead
+  hero never respawns (observed on a forced hero death, so the check is exercised).
 * **hazard** acceptance (per arm world): ``apex_train --learning-off`` with the exact
   training actors (5 x epsilon 0.1 ... 0.01, v8, veto-routed exploration) for 300k
   frames; PASS iff the hero hazard is <= 0.15 deaths per 1k hero frames; the L >= 400 share,
-  the mass >= 500 hazard and the exploration routing counters are reported.
+  the mass >= 500 hazard, each actor's effective exploration (nominal epsilon vs the
+  measured non-greedy rate) and a training wall-time projection from the measured actor
+  frame rate are reported.
 
 Usage (each writes ``<root>/<check>/`` create-only; exit 0 iff it passed)::
 
@@ -42,12 +54,20 @@ from __future__ import annotations
 
 import os
 
+THREAD_ENV = {
+    "SNAKE_DQN_DEVICE": "cpu",
+    "OMP_NUM_THREADS": "2",
+    "MKL_NUM_THREADS": "2",
+    "OPENBLAS_NUM_THREADS": "2",
+    "VECLIB_MAXIMUM_THREADS": "2",
+}
 os.environ.setdefault("SNAKE_DQN_DEVICE", "cpu")
-os.environ.setdefault("OMP_NUM_THREADS", "2")
-os.environ.setdefault("MKL_NUM_THREADS", "2")
+if __name__ == "__main__":  # a run: cap BLAS/OpenMP threads before numpy/torch load
+    os.environ.update(THREAD_ENV)
 
 import argparse  # noqa: E402
 import contextlib  # noqa: E402
+import json  # noqa: E402
 import queue  # noqa: E402
 import sys  # noqa: E402
 import threading  # noqa: E402
@@ -63,8 +83,11 @@ from research.frp_v2_20261004 import common, spec  # noqa: E402
 
 SCHEMA = f"{spec.SCHEMA_PREFIX}/fidelity/v1"
 CHECKS = ("f1", "f2", "f3-C", "f3-M", "f4", "f5", "hazard-C", "hazard-M")
-F3_MAX_TRANSITIONS = 30000
+# Checks whose actors explore through v8 with the ratified filter (must match it).
+FILTER_CHECKS = ("f3-C", "f3-M", "f5", "hazard-C", "hazard-M")
+F3_MAX_TRANSITIONS = 60000
 F3_TARGET_DEATHS = 2
+F3_MIN_DEATHS = 1
 F3_PROBE_LENGTHS = (50, 150, 300, 600, 1200)
 F5_DEATH_EPISODES = 3
 F5_TRUNCATION_HORIZON = 300
@@ -192,10 +215,21 @@ def compare_rows(expected: Sequence[Mapping[str, Any]], sent: Sequence[Mapping[s
 
 # ----------------------------------------------------------------- shared setup
 def _inputs() -> Dict[str, Any]:
+    """Ratification (time box, clean checkout), step-0 and namespaces, all re-verified."""
     from research.frp_v2_20261004.namespaces import load_namespace_report
+    from research.frp_v2_20261004.ratify import load_ratification
     from research.frp_v2_20261004.rescale import load_step0
 
-    return {"step0": load_step0(), "namespaces": load_namespace_report()}
+    ratification = load_ratification()
+    return {
+        "ratification": ratification,
+        "step0": load_step0(),
+        "namespaces": load_namespace_report(),
+    }
+
+
+def _filter(inputs: Mapping[str, Any]) -> str:
+    return str(inputs["ratification"]["exploration_filter"])
 
 
 def _gate(arm: str, inputs: Mapping[str, Any], purpose: str, **overrides: Any) -> Dict[str, Any]:
@@ -208,6 +242,7 @@ def _gate(arm: str, inputs: Mapping[str, Any], purpose: str, **overrides: Any) -
         purpose=purpose,
         domain=spec.FIDELITY_DOMAIN,
         horizon=overrides.pop("horizon", None),
+        explore_filter=_filter(inputs),
     )
     gate.update(overrides)
     return gate
@@ -257,6 +292,8 @@ def make_actor(
 
 
 def _start(out: Path, check: str, inputs: Mapping[str, Any], **extra: Any) -> None:
+    from research.frp_v2_20261004.ratify import ratification_record
+
     out.mkdir(parents=True)
     common.write_new_json(
         out / "intent.json",
@@ -265,8 +302,11 @@ def _start(out: Path, check: str, inputs: Mapping[str, Any], **extra: Any) -> No
             "check": check,
             "authority": spec.AUTHORITY,
             "created_utc": common.utc_now(),
+            "driver_pid": os.getpid(),
             "git": common.git_state(),
             "package": common.package_hashes(),
+            "ratification": ratification_record(inputs["ratification"]),
+            "exploration_filter": _filter(inputs),
             "step0": inputs["step0"]["checkpoint"],
             "training_exclusions": inputs["namespaces"]["training_exclusions"],
             **extra,
@@ -291,15 +331,8 @@ def _finish(out: Path, check: str, passed: bool, **details: Any) -> int:
 
 @contextlib.contextmanager
 def _one_slot() -> Iterator[None]:
-    state = common.guard_state()
-    refusal = common.require_guard_ok(state)
-    if refusal:
-        raise RuntimeError(f"refusing to start: {refusal}")
-    slots = common.acquire_slots(1, SLOT_TIMEOUT_SECONDS)
-    try:
+    with common.guarded_slots(1, SLOT_TIMEOUT_SECONDS):
         yield
-    finally:
-        common.release_slots(slots)
 
 
 # ----------------------------------------------------------------- F1
@@ -507,9 +540,12 @@ def run_f3(out: Path, arm: str) -> int:
                 client.rows[before:],
             )
         probe = _death_probe(actor, cap)
+    from src.training.gate_world import exploration_summary
+
     passed = (
         config_ok
         and len(transitions) >= spec.F3_MIN_TRANSITIONS
+        and deaths >= F3_MIN_DEATHS
         and not problems
         and not row_problems
         and not probe["problems"]
@@ -521,15 +557,23 @@ def run_f3(out: Path, arm: str) -> int:
         config_knobs_ok=config_ok,
         transitions=len(transitions),
         deaths_observed=deaths,
+        deaths_required=F3_MIN_DEATHS,
         episodes=episodes,
         reward_mismatches=problems[:50],
         reward_mismatch_count=len(problems),
         replay_row_mismatches=row_problems[:50],
         death_probe=probe,
         gate_stats=actor.gate_stats,
+        exploration=exploration_summary(actor.epsilon, actor.gate_stats),
         seconds=time.monotonic() - started,
-        rule="every live hero reward == 0.25 x the June formula (unfloored, cap per arm); "
-        "every replay row == the recomputed n-step return",
+        term_parity_basis=(
+            "non-death terms: F3 recomputes the clamp and the x0.25 scale from the live "
+            "breakdown; the terms themselves rest on the reward helpers being unchanged "
+            "from June (independently found AST-identical to aeb5695)"
+        ),
+        rule="every live hero reward == 0.25 x the June formula (unfloored, cap per arm), "
+        f">= {F3_MIN_DEATHS} live hero death(s); every replay row == the recomputed n-step "
+        "return",
     )
 
 
@@ -681,6 +725,54 @@ def run_f4(out: Path) -> int:
 
 
 # ----------------------------------------------------------------- F5
+def _forced_death_episodes(
+    actor: Any, client: RecordingClient, episodes: int, cap: Optional[float] = None
+) -> List[Dict[str, Any]]:
+    """Play ``episodes`` forced-death episodes; per episode the lifecycle facts (and, with
+    ``cap``, the June reward parity of every transition)."""
+    rows = []
+    for _ in range(episodes):
+        log: List[Dict[str, Any]] = []
+        before = len(client.rows)
+        _, steps, pending = actor._run_gate_world_episode(on_transition=log.append)
+        actor._send_experience_batch(pending)
+        sent = client.rows[before:]
+        expected = expected_rows(log, spec.CONTRACT["n_step"], spec.CONTRACT["gamma"])
+        row = {
+            "steps": steps,
+            "transitions": len(log),
+            "ended_by_death": bool(log) and bool(log[-1]["done"]),
+            "deaths_in_log": sum(int(r["done"]) for r in log),
+            "terminal_rows": sum(int(r["done"]) for r in sent),
+            "max_terminal_window": max(
+                (r["bootstrap_steps"] for r in sent if r["done"]), default=0
+            ),
+            "row_problems": compare_rows(expected, sent),
+        }
+        if cap is not None:
+            death = next((r for r in log if r["done"]), None)
+            row["death_length"] = None if death is None else death["post_mass"]
+            row["death_reward"] = None if death is None else death["reward"]
+            row["death_reward_expected"] = (
+                None if death is None else death_reward_expected(death["post_mass"], cap)
+            )
+            row["reward_problems"] = [issue for r in log for issue in reward_problems(r, cap)][:20]
+        rows.append(row)
+    return rows
+
+
+def _lifecycle_ok(rows: Sequence[Mapping[str, Any]]) -> bool:
+    return bool(rows) and all(
+        r["ended_by_death"]
+        and r["deaths_in_log"] == 1
+        and r["steps"] == r["transitions"]
+        and not r["row_problems"]
+        and 1 <= r["terminal_rows"] <= spec.CONTRACT["n_step"]
+        and not r.get("reward_problems")
+        for r in rows
+    )
+
+
 def run_f5(out: Path) -> int:
     from src.training.gate_world import release_gate_episode_world, step_gate_episode
 
@@ -695,76 +787,12 @@ def run_f5(out: Path) -> int:
         actor, client = make_actor(
             "C", gate, step0_path, base_epsilon=1.0, danger_exploration_rate=1.0
         )
-        death_rows = []
-        for _ in range(F5_DEATH_EPISODES):
-            log: List[Dict[str, Any]] = []
-            before = len(client.rows)
-            _, steps, pending = actor._run_gate_world_episode(on_transition=log.append)
-            actor._send_experience_batch(pending)
-            sent = client.rows[before:]
-            expected = expected_rows(log, spec.CONTRACT["n_step"], spec.CONTRACT["gamma"])
-            death_rows.append(
-                {
-                    "steps": steps,
-                    "transitions": len(log),
-                    "ended_by_death": bool(log) and bool(log[-1]["done"]),
-                    "deaths_in_log": sum(int(r["done"]) for r in log),
-                    "terminal_rows": sum(int(r["done"]) for r in sent),
-                    "max_terminal_window": max(
-                        (r["bootstrap_steps"] for r in sent if r["done"]), default=0
-                    ),
-                    "row_problems": compare_rows(expected, sent),
-                }
-            )
-        checks["death_terminal"] = {
-            "episodes": death_rows,
-            "pass": all(
-                r["ended_by_death"]
-                and r["deaths_in_log"] == 1
-                and r["steps"] == r["transitions"]
-                and not r["row_problems"]
-                and 1 <= r["terminal_rows"] <= spec.CONTRACT["n_step"]
-                for r in death_rows
-            ),
-        }
-        # (b) truncation: v8 + epsilon 0 at a 300-frame horizon (retry if the hero dies).
-        gate_t = _gate("C", inputs, "f5", horizon=F5_TRUNCATION_HORIZON)
-        actor_t, client_t = make_actor("C", gate_t, step0_path, base_epsilon=0.0)
-        trunc: Dict[str, Any] = {"attempts": 0}
-        for _ in range(5):
-            log = []
-            before = len(client_t.rows)
-            _, steps, pending = actor_t._run_gate_world_episode(on_transition=log.append)
-            actor_t._send_experience_batch(pending)
-            trunc["attempts"] += 1
-            if log and not log[-1]["done"]:
-                sent = client_t.rows[before:]
-                expected = expected_rows(log, spec.CONTRACT["n_step"], spec.CONTRACT["gamma"])
-                tail = sent[-spec.CONTRACT["n_step"] :]
-                trunc.update(
-                    {
-                        "steps": steps,
-                        "rows": len(sent),
-                        "terminal_rows": sum(int(r["done"]) for r in sent),
-                        "tail_bootstrap_steps": [r["bootstrap_steps"] for r in tail],
-                        "tail_next_state_nonzero": [r["next_state_nonzero"] for r in tail],
-                        "row_problems": compare_rows(expected, sent),
-                        "truncations": actor_t.gate_stats["truncations"],
-                    }
-                )
-                break
-        trunc["pass"] = bool(
-            trunc.get("steps") == F5_TRUNCATION_HORIZON
-            and trunc.get("rows") == F5_TRUNCATION_HORIZON
-            and trunc.get("terminal_rows") == 0
-            and trunc.get("tail_bootstrap_steps") == [3, 2, 1]
-            and all(trunc.get("tail_next_state_nonzero", [False]))
-            and not trunc.get("row_problems")
-        )
-        checks["truncation_nonterminal"] = trunc
-        # (c) opponents respawn, (d) the hero never does: step a world directly.
-        runner = actor_t._gate_runner
-        episode = runner.new_episode(epsilon=0.0)
+        death_rows = _forced_death_episodes(actor, client, F5_DEATH_EPISODES)
+        checks["death_terminal"] = {"episodes": death_rows, "pass": _lifecycle_ok(death_rows)}
+        # (c) opponents respawn, (d) a dead hero never respawns: step a world directly with
+        # the forced-death hero (epsilon 1, danger exploration 1, no veto) so it dies early.
+        runner = actor._gate_runner
+        episode = runner.new_episode(epsilon=1.0, danger_exploration_rate=1.0)
         gs, hero = episode.game_state, episode.hero
         opponent_deaths = 0
         respawned_within = []
@@ -798,34 +826,117 @@ def run_f5(out: Path) -> int:
         checks["hero_never_respawns"] = {
             "auto_respawn": bool(getattr(hero, "auto_respawn", True)),
             "hero_dead_frames": hero_dead_frames,
+            "exercised": hero_dead_frames > 0,
             "hero_respawned": hero_respawned,
-            "pass": getattr(hero, "auto_respawn", True) is False and not hero_respawned,
+            "pass": getattr(hero, "auto_respawn", True) is False
+            and hero_dead_frames > 0
+            and not hero_respawned,
+        }
+        # (b) truncation: v8 + epsilon 0 at a 300-frame horizon (retry if the hero dies).
+        gate_t = _gate("C", inputs, "f5", horizon=F5_TRUNCATION_HORIZON)
+        actor_t, client_t = make_actor("C", gate_t, step0_path, base_epsilon=0.0)
+        trunc: Dict[str, Any] = {"attempts": 0}
+        for _ in range(5):
+            log: List[Dict[str, Any]] = []
+            before = len(client_t.rows)
+            _, steps, pending = actor_t._run_gate_world_episode(on_transition=log.append)
+            actor_t._send_experience_batch(pending)
+            trunc["attempts"] += 1
+            if log and not log[-1]["done"]:
+                sent = client_t.rows[before:]
+                expected = expected_rows(log, spec.CONTRACT["n_step"], spec.CONTRACT["gamma"])
+                tail = sent[-spec.CONTRACT["n_step"] :]
+                trunc.update(
+                    {
+                        "steps": steps,
+                        "rows": len(sent),
+                        "terminal_rows": sum(int(r["done"]) for r in sent),
+                        "tail_bootstrap_steps": [r["bootstrap_steps"] for r in tail],
+                        "tail_next_state_nonzero": [r["next_state_nonzero"] for r in tail],
+                        "row_problems": compare_rows(expected, sent),
+                        "truncations": actor_t.gate_stats["truncations"],
+                    }
+                )
+                break
+        trunc["pass"] = bool(
+            trunc.get("steps") == F5_TRUNCATION_HORIZON
+            and trunc.get("rows") == F5_TRUNCATION_HORIZON
+            and trunc.get("terminal_rows") == 0
+            and trunc.get("tail_bootstrap_steps") == [3, 2, 1]
+            and all(trunc.get("tail_next_state_nonzero", [False]))
+            and not trunc.get("row_problems")
+        )
+        checks["truncation_nonterminal"] = trunc
+        # (a') forced deaths with the training actors' path on: arm M world, v8 (lambda 8),
+        # veto-routed exploration with the ratified filter; epsilon 1 and danger exploration
+        # 1 (masked proposals bypass the veto) -> quick deaths whose reward is the June
+        # formula with cap 8 x 0.25.
+        gate_v = _gate("M", inputs, "f5-v8", horizon=spec.H10000)
+        actor_v, client_v = make_actor(
+            "M", gate_v, step0_path, base_epsilon=1.0, danger_exploration_rate=1.0
+        )
+        v8_rows = _forced_death_episodes(
+            actor_v, client_v, F5_DEATH_EPISODES, cap=spec.ARM_DEATH_LENGTH_CAP["M"]
+        )
+        checks["death_terminal_v8_routed"] = {
+            "arm": "M",
+            "exploration_filter": _filter(inputs),
+            "episodes": v8_rows,
+            "veto_decisions": actor_v.gate_stats["veto"],
+            "explore": actor_v.gate_stats["explore"],
+            "pass": _lifecycle_ok(v8_rows)
+            and all(r["death_reward"] == r["death_reward_expected"] for r in v8_rows),
         }
     passed = all(row["pass"] for row in checks.values())
     return _finish(out, "f5", passed, checks=checks)
 
 
 # ----------------------------------------------------------------- hazard acceptance
-def run_hazard(out: Path, arm: str, frames: int = spec.HAZARD_FRAMES) -> int:
+def wall_projection(arm: str, summary: Mapping[str, Any]) -> Dict[str, Any]:
+    """Projected training wall time for ``arm`` from the hazard run's actor frame rate.
+
+    A run needs ``spec.train_transitions_needed()`` pushed (hero) transitions at the replay
+    ratio cap; the hazard check measures the same 5 actors on the arm's world with learning
+    off (``hero_frames / elapsed_seconds``, startup included, so slightly conservative).
+    Assumes the learner does not slow the actors (7 single-thread processes in 3 slots).
+    """
+    hazard = (summary.get("gate_world") or {}).get("hazard") or {}
+    frames = hazard.get("hero_frames") or 0
+    elapsed = summary.get("elapsed_seconds") or 0.0
+    needed = spec.train_transitions_needed()
+    if not frames or not elapsed:
+        return {"arm": arm, "available": False}
+    fps = float(frames) / float(elapsed)
+    projected = needed / fps
+    return {
+        "arm": arm,
+        "available": True,
+        "hero_frames": int(frames),
+        "elapsed_seconds": float(elapsed),
+        "transitions_per_second": fps,
+        "transitions_needed": needed,
+        "projected_seconds": projected,
+        "cap_seconds": spec.TRAIN_WALL_CAP_SECONDS,
+        "concern_seconds": spec.TRAIN_WALL_CONCERN_SECONDS,
+        "concern": projected > spec.TRAIN_WALL_CONCERN_SECONDS,
+        "exceeds_cap": projected > spec.TRAIN_WALL_CAP_SECONDS,
+    }
+
+
+def run_hazard(out: Path, arm: str, frames: int = spec.HAZARD_FRAMES, inputs=None) -> int:
     from research.frp_v2_20261004.supervise import run_supervised
-    from research.frp_v2_20261004.train_driver import STOP_FILE, apex_train_command
+    from research.frp_v2_20261004.train_driver import STOP_FILE, apex_train_command, gate_world_spec
 
-    inputs = _inputs()
+    inputs = inputs or _inputs()
     step0_path = Path(inputs["step0"]["checkpoint"]["path"])
-    state = common.guard_state()
-    refusal = common.require_guard_ok(state)
-    if refusal:
-        raise RuntimeError(f"refusing to start: {refusal}")
-    slots = common.acquire_slots(spec.TRAIN_SLOTS, SLOT_TIMEOUT_SECONDS)
-    try:
-        from research.frp_v2_20261004.train_driver import gate_world_spec
-
+    with common.guarded_slots(spec.TRAIN_SLOTS, SLOT_TIMEOUT_SECONDS):
         gate = gate_world_spec(
             arm,
             0,
             inputs["namespaces"]["training_exclusions"],
             purpose=spec.hazard_purpose(arm),
             domain=spec.HAZARD_DOMAIN,
+            explore_filter=_filter(inputs),
         )
         _start(out, f"hazard-{arm}", inputs, gate_world=gate, frames=int(frames))
         common.write_new_json(out / "gate_world.json", gate)
@@ -834,8 +945,6 @@ def run_hazard(out: Path, arm: str, frames: int = spec.HAZARD_FRAMES) -> int:
         )
         cmd = apex_train_command(arm, 0, out, step0_path, learning_off_frames=frames)
         outcome = run_supervised(cmd, log_path=out / "train.log", stop_file=out / STOP_FILE)
-    finally:
-        common.release_slots(slots)
     summary_path = out / "run_summary.json"
     summary = common.read_json(summary_path) if summary_path.is_file() else {}
     gate_world = summary.get("gate_world") or {}
@@ -846,39 +955,151 @@ def run_hazard(out: Path, arm: str, frames: int = spec.HAZARD_FRAMES) -> int:
         and summary.get("completed")
         and summary.get("exit_cause") == "environment_transition_budget"
     )
-    passed = bool(completed and rate is not None and rate <= spec.HAZARD_MAX_PER_1K)
+    guard_stopped = bool(outcome["stop_reason"])
+    passed = bool(
+        completed and not guard_stopped and rate is not None and rate <= spec.HAZARD_MAX_PER_1K
+    )
     return _finish(
         out,
         f"hazard-{arm}",
         passed,
         completed=bool(completed),
+        guard_stopped=guard_stopped,
         supervision=outcome,
         hazard=hazard,
+        exploration_filter=_filter(inputs),
+        exploration=gate_world.get("exploration"),
+        exploration_by_actor=[
+            {"actor_id": r.get("actor_id"), **(r.get("exploration") or {})}
+            for r in gate_world.get("per_actor") or []
+        ],
         explore=(gate_world.get("merged") or {}).get("explore"),
         veto=(gate_world.get("merged") or {}).get("veto"),
         per_actor=[
             {"actor_id": r.get("actor_id"), "epsilon": r.get("epsilon"), "hazard": r.get("hazard")}
             for r in gate_world.get("per_actor") or []
         ],
+        wall_projection=wall_projection(arm, summary),
         rule=f"pooled hero deaths per 1k hero frames <= {spec.HAZARD_MAX_PER_1K} with learning "
-        "off (L >= 400 share reported)",
+        "off (L >= 400 share reported); a guard-stopped run is rerun, not judged",
     )
 
 
 # ----------------------------------------------------------------- verdict
-def verdict(root: Path = spec.FIDELITY_ROOT) -> int:
-    rows = {}
+def verdict_snapshot(root: Path = spec.FIDELITY_ROOT) -> Dict[str, Any]:
+    """Every check's attempts and latest result (read-only), and the Stage 0 verdict.
+
+    ``stage0_fidelity`` is ``PASS`` iff every check's latest attempt passed, ``KILL`` if a
+    check failed twice for non-guard reasons (the one mechanical recovery used up), else
+    ``NOT_PASSED``. Each row carries what its intent recorded (commit, step-0 and exclusion
+    hashes, the ratification and exploration filter) so a consumer can match its inputs.
+    """
+    checks: Dict[str, Any] = {}
+    projection: Dict[str, Any] = {}
     for check in CHECKS:
-        found = None
-        for candidate in (root / check / "recovery-1", root / check):
-            path = candidate / "result.json"
-            if path.is_file():
-                found = common.read_json(path)
-                break
-        rows[check] = None if found is None else bool(found.get("pass"))
-    passed = all(rows.values())
-    print({"checks": rows, "stage0_fidelity": "PASS" if passed else "NOT_PASSED"})
-    return 0 if passed else 1
+        summary = common.attempt_summary(Path(root) / check, common.check_attempt_status)
+        row: Dict[str, Any] = {
+            "status": summary["latest"],
+            "killed": summary["killed"],
+            "attempts": summary["attempts"],
+        }
+        if summary["attempts"]:
+            latest = Path(summary["attempts"][-1]["path"])
+            result_path, intent_path = latest / "result.json", latest / "intent.json"
+            if result_path.is_file():
+                result = common.read_json(result_path)
+                row["result"] = {
+                    "path": str(result_path),
+                    "sha256": common.sha256_file(result_path),
+                }
+                if check.startswith("hazard-"):
+                    row["wall_projection"] = result.get("wall_projection")
+                    row["exploration_by_actor"] = result.get("exploration_by_actor")
+                    projection[check.split("-", 1)[1]] = result.get("wall_projection")
+            if intent_path.is_file():
+                intent = common.read_json(intent_path)
+                row["intent"] = {
+                    "commit": (intent.get("git") or {}).get("commit"),
+                    "step0_sha256": (intent.get("step0") or {}).get("sha256"),
+                    "training_exclusions_sha256": (intent.get("training_exclusions") or {}).get(
+                        "sha256"
+                    ),
+                    "ratification": intent.get("ratification"),
+                    "exploration_filter": intent.get("exploration_filter"),
+                }
+        checks[check] = row
+    if any(row["killed"] for row in checks.values()):
+        status = "KILL"
+    elif all(row["status"] == "ok" for row in checks.values()):
+        status = "PASS"
+    else:
+        status = "NOT_PASSED"
+    return {
+        "root": str(root),
+        "read_utc": common.utc_now(),
+        "checks": checks,
+        "wall_projection": projection,
+        "stage0_fidelity": status,
+    }
+
+
+def fidelity_problems(
+    snapshot: Mapping[str, Any],
+    step0: Mapping[str, Any],
+    namespace_report: Mapping[str, Any],
+    ratification: Mapping[str, Any],
+) -> List[str]:
+    """Mismatches between the passed checks' recorded inputs and a run's inputs."""
+    problems = []
+    step0_sha = step0["checkpoint"]["sha256"]
+    exclusions_sha = namespace_report["training_exclusions"]["sha256"]
+    for check, row in snapshot["checks"].items():
+        intent = row.get("intent")
+        if row.get("status") != "ok":
+            continue
+        if intent is None:
+            problems.append(f"{check}: no intent")
+            continue
+        if intent.get("step0_sha256") != step0_sha:
+            problems.append(f"{check}: ran on another step-0 checkpoint")
+        if intent.get("training_exclusions_sha256") != exclusions_sha:
+            problems.append(f"{check}: ran with another training exclusion file")
+        if check in FILTER_CHECKS and intent.get("exploration_filter") != ratification.get(
+            "exploration_filter"
+        ):
+            problems.append(
+                f"{check}: exploration filter {intent.get('exploration_filter')!r} is not the "
+                f"ratified {ratification.get('exploration_filter')!r}"
+            )
+    return problems
+
+
+def verdict(root: Path = spec.FIDELITY_ROOT) -> int:
+    snapshot = verdict_snapshot(root)
+    view = {
+        "checks": {
+            k: {"status": v["status"], "killed": v["killed"]} for k, v in snapshot["checks"].items()
+        },
+        "wall_projection": {
+            arm: (
+                None
+                if not p
+                else {
+                    k: p.get(k)
+                    for k in (
+                        "projected_seconds",
+                        "transitions_per_second",
+                        "concern",
+                        "exceeds_cap",
+                    )
+                }
+            )
+            for arm, p in snapshot["wall_projection"].items()
+        },
+        "stage0_fidelity": snapshot["stage0_fidelity"],
+    }
+    print(json.dumps(view, indent=1))
+    return 0 if snapshot["stage0_fidelity"] == "PASS" else 1
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -886,7 +1107,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("check", choices=("f1", "f2", "f3", "f4", "f5", "hazard", "verdict"))
     parser.add_argument("--arm", choices=spec.ARMS)
     parser.add_argument("--root", type=Path, default=spec.FIDELITY_ROOT)
-    parser.add_argument("--recovery", action="store_true", help="write into <check>/recovery-1")
+    parser.add_argument(
+        "--recovery",
+        action="store_true",
+        help="the one mechanical recovery after a non-guard failure (next recovery-N)",
+    )
     parser.add_argument("--hazard-frames", type=int, default=spec.HAZARD_FRAMES)
     args = parser.parse_args(argv)
     if args.check == "verdict":
@@ -894,11 +1119,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.check in ("f3", "hazard") and args.arm is None:
         parser.error(f"{args.check} needs --arm")
     name = f"{args.check}-{args.arm}" if args.check in ("f3", "hazard") else args.check
-    out = args.root / name
-    if args.recovery:
-        out = out / "recovery-1"
-    if out.exists():
-        return common.die(f"refusing: {out} already exists (create-only)")
+    try:
+        out, kind = common.next_attempt_dir(
+            args.root / name, common.check_attempt_status, args.recovery
+        )
+    except common.AttemptRefused as exc:
+        return common.die(f"refusing: {exc}")
     if args.check == "f1":
         return run_f1(out)
     if args.check == "f2":

@@ -305,8 +305,10 @@ def test_gate_stats_reach_the_coordinator(monkeypatch):
 # ----------------------------------------------------------------- opt-in integration
 @pytest.mark.integration
 @pytest.mark.skipif(os.environ.get("FRP_TINY_ROLLOUT") != "1", reason="set FRP_TINY_ROLLOUT=1")
-def test_tiny_real_gate_world_episode(tmp_path):
-    """60 real frames: rows == recomputed n-step returns, rewards == the June formula."""
+@pytest.mark.parametrize("explore_filter", ["route", "safety"])
+def test_tiny_real_gate_world_episode(tmp_path, explore_filter):
+    """60 real frames: rows == recomputed n-step returns, rewards == the June formula,
+    under either exploration filter (the safety filter counts its reasons)."""
     from research.frp_v2_20261004 import spec
     from research.frp_v2_20261004.fidelity import compare_rows, make_actor, reward_problems
     from research.frp_v2_20261004.rescale import rescale_checkpoint
@@ -322,6 +324,7 @@ def test_tiny_real_gate_world_episode(tmp_path):
         seed_domain=spec.SMOKE_DOMAIN,
         seed_purpose="pytest/actor{actor_id}",
         profile_digest=spec.PROFILE_DIGEST,
+        explore_filter=explore_filter,
     ).to_dict()
     actor, client = make_actor("M", gate, step0, base_epsilon=0.1)
     log: List[Dict[str, Any]] = []
@@ -330,3 +333,10 @@ def test_tiny_real_gate_world_episode(tmp_path):
     assert steps == len(log) == 60 or log[-1]["done"]
     assert compare_rows(expected_rows(log, 3, 0.99), client.rows) == []
     assert [reward_problems(row, 8.0) for row in log if reward_problems(row, 8.0)] == []
+    explore = actor.gate_stats["explore"]
+    assert explore["routed"] == explore["final_is_greedy"] + explore["final_not_greedy"]
+    if explore_filter == "safety":
+        assert sum(explore["filter_reasons"].values()) == explore["routed"]
+        assert explore["kept_by_filter"] == explore["filter_reasons"].get("kept", 0)
+    else:
+        assert explore["kept_by_filter"] == 0 and explore["filter_reasons"] == {}

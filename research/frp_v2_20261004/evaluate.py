@@ -20,7 +20,9 @@ The incumbent is champion_a5 + v8(8); a candidate is a seed's checkpoint + v8(8)
   with lower bound > 0 and the H5000 prefix lower bound > -15. EXTEND_ONCE: delta in
   [+10, +15) and the Phase 1 learning-curve slope lower bound > 0. Otherwise KILL.
 * **ext**: the one extension re-test (cell ``<arm>@120000``, fresh
-  ``apex-frp-v2-extension-v1`` worlds, Phase 2 rules without a further extension).
+  ``apex-frp-v2-extension-v1`` worlds, Phase 2 rules without a further extension). The
+  label is kept for the plan's continuity; the cell is a ``spec.EXTENSION_SEMANTICS`` and
+  every ext intent and summary says so (``cell_semantics``).
 
 The H5000 prefix of an H10000 episode is computed by a ``frame_observer`` that feeds an
 ``EvaluationMetricsAccumulator(5000)`` exactly as ``run_simd_eval`` feeds its own; the
@@ -28,7 +30,10 @@ controls replay the first world of each mix of seed 0 directly at H5000 for both
 and every metric must be identical (else INVALID_PREFIX).
 
 Each shard holds one shared CPU slot (pool 3) at 2 threads; AC power, lid and pmset thermal
-state gate every unit (bounded backoff, then stop). Outputs are create-only.
+state gate every unit (bounded backoff, then stop). Outputs are create-only. A real shard
+needs the loop owner's ratification for this clean checkout (``ratify.py``); its deadline is
+capped at the Stage 0 time box, and a deadline that leaves less than one unit's budget is
+refused before anything is written.
 
 Usage (3 shards, then merge)::
 
@@ -44,9 +49,16 @@ from __future__ import annotations
 
 import os
 
+THREAD_ENV = {
+    "SNAKE_DQN_DEVICE": "cpu",
+    "OMP_NUM_THREADS": "2",
+    "MKL_NUM_THREADS": "2",
+    "OPENBLAS_NUM_THREADS": "2",
+    "VECLIB_MAXIMUM_THREADS": "2",
+}
 os.environ.setdefault("SNAKE_DQN_DEVICE", "cpu")
-os.environ.setdefault("OMP_NUM_THREADS", "2")
-os.environ.setdefault("MKL_NUM_THREADS", "2")
+if __name__ == "__main__":  # a shard: cap BLAS/OpenMP threads before numpy/torch load
+    os.environ.update(THREAD_ENV)
 
 import argparse  # noqa: E402
 import dataclasses  # noqa: E402
@@ -236,7 +248,11 @@ def resolve_heroes(
     train_root: Optional[Path] = None,
 ) -> Dict[Tuple[str, int], Tuple[str, str]]:
     """``(hero label, seed) -> (checkpoint path, sha256)``, verified (fail closed)."""
-    from research.frp_v2_20261004.train_driver import completed_run_dir
+    from research.frp_v2_20261004.train_driver import (
+        completed_attempt_dir,
+        completed_run_dir,
+        extension_dir,
+    )
 
     out: Dict[Tuple[str, int], Tuple[str, str]] = {}
     champion = spec.CHECKPOINT_DIR / spec.PARENT[0]
@@ -251,7 +267,7 @@ def resolve_heroes(
                 continue
             arm, mark = label.split("@")
             if phase == "ext":
-                run = spec.train_dir(arm, seed, train_root) / "extension"
+                run = completed_attempt_dir(extension_dir(arm, seed, train_root))
                 key = str(spec.EXTENSION_UPDATES - spec.MAX_UPDATES)
             else:
                 run = completed_run_dir(arm, seed, train_root)
@@ -512,19 +528,62 @@ def admit(log: Callable[[Dict[str, Any]], None], sleep: Callable[[float], None] 
     return f"guard: still not ok after {GUARD_MAX_BACKOFFS} backoffs: {state}"
 
 
+def first_unit_budget(units: Sequence[Unit]) -> float:
+    """The smallest per-unit time budget of ``units`` (seconds; 0 when there are none)."""
+    budgets = [
+        MIN_UNIT_BUDGET_SECONDS.get(u.horizon, 240.0) * len(u.worlds) / BATCH_WORLDS for u in units
+    ]
+    return min(budgets) if budgets else 0.0
+
+
+def effective_deadline(
+    requested: Optional[datetime], smoke: bool, now: Optional[datetime] = None
+) -> Tuple[Optional[datetime], Optional[str]]:
+    """``(deadline, refusal)``: a real shard's deadline capped at the time box end."""
+    if smoke:
+        return requested, None
+    if requested is None:
+        return None, "a real run needs --deadline-utc"
+    refusal = common.time_box_refusal(now)
+    if refusal:
+        return None, refusal
+    return min(requested, spec.time_box_end()), None
+
+
 def run_shard(args: argparse.Namespace) -> int:
     from research.apex_safety_20260926 import dev_screen as ds
     from src.core.config_loader import load_and_initialize_config
     from src.scripts.tournament_eval import evaluation_profile_for_name
 
     smoke = args.smoke_frames is not None
-    if not smoke and args.deadline_utc is None:
-        return common.die("a real run needs --deadline-utc")
-    deadline = args.deadline_utc
+    deadline, refusal = effective_deadline(args.deadline_utc, smoke)
+    if refusal:
+        return common.die(f"refusing: {refusal}")
     phase_inputs = check_phase_inputs(args)
+    if not smoke:
+        from research.frp_v2_20261004.ratify import (
+            RatificationError,
+            load_ratification,
+            ratification_record,
+        )
+
+        try:
+            phase_inputs["ratification"] = ratification_record(load_ratification())
+        except RatificationError as exc:
+            return common.die(f"refusing: {exc}")
+    if args.phase == "ext":
+        phase_inputs["cell_semantics"] = spec.EXTENSION_SEMANTICS
     units = build_units(args.phase, args.cell, args.smoke_frames)
     digest = plan_digest(units)
     mine = shard_units(units, args.shards)[args.shard]
+    if deadline is not None and mine:
+        left = (deadline - datetime.now(timezone.utc)).total_seconds()
+        if left < first_unit_budget(mine):
+            return common.die(
+                f"refusing: the deadline {deadline.isoformat()} leaves {left:.0f} s, less than "
+                f"one unit's budget ({first_unit_budget(mine):.0f} s); pass a fresh "
+                "--deadline-utc (nothing was written)"
+            )
     settings = phase_settings(args.phase, args.smoke_frames)
     cells = phase_cells(args.phase, args.cell)
     if not smoke:
@@ -829,6 +888,30 @@ def analyze(
     return out
 
 
+def training_exploration(train_root: Optional[Path] = None) -> Dict[str, Any]:
+    """Descriptive: each completed training run's exploration filter and per-actor effective
+    non-greedy rates (from its ``result.json``), so the screen summary carries the measured
+    exploration its decision is scoped to (``spec.KILL_SCOPE``)."""
+    from research.frp_v2_20261004.train_driver import completed_run_dir
+
+    runs: Dict[str, Any] = {}
+    for arm, seed in spec.RUN_ORDER:
+        try:
+            result = common.read_json(completed_run_dir(arm, seed, train_root) / "result.json")
+        except (OSError, ValueError) as exc:
+            runs[f"{arm}{seed}"] = {"available": False, "reason": repr(exc)}
+            continue
+        actors = result.get("exploration_by_actor") or []
+        runs[f"{arm}{seed}"] = {
+            "available": True,
+            "exploration_filter": result.get("exploration_filter"),
+            "nominal_epsilon": [r.get("nominal_epsilon") for r in actors],
+            "effective_nongreedy_rate": [r.get("effective_nongreedy_rate") for r in actors],
+            "retained_fraction": (result.get("exploration_merged") or {}).get("retained_fraction"),
+        }
+    return {"role": "descriptive (decision scope)", "runs": runs}
+
+
 def merge(args: argparse.Namespace) -> int:
     smoke = args.smoke_frames is not None
     units = build_units(args.phase, args.cell, args.smoke_frames)
@@ -872,6 +955,7 @@ def merge(args: argparse.Namespace) -> int:
         "promotion_authorized": False,
         "phase": args.phase,
         "cell": args.cell,
+        "cell_semantics": spec.EXTENSION_SEMANTICS if args.phase == "ext" else None,
         "smoke": smoke,
         "created_utc": common.utc_now(),
         "plan_digest": digest,
@@ -888,6 +972,8 @@ def merge(args: argparse.Namespace) -> int:
     }
     if settings["control_horizon"] is not None:
         summary["prefix_identity"] = prefix_identity(entries)
+    if args.phase == "1" and not smoke:
+        summary["training_exploration"] = training_exploration(args.train_root)
     if complete:
         try:
             summary["analysis"] = analyze(

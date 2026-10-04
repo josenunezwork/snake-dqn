@@ -288,8 +288,8 @@ def stop_file_requested(path: Optional[str]) -> bool:
 
 
 def summarize_gate_world_actor_stats(actor_stats: Sequence[dict]) -> Dict[str, Any]:
-    """Merged gate-world counters, hazard summary and per-actor rows (gate actors only)."""
-    from src.training.gate_world import hazard_summary, merge_gate_stats
+    """Merged gate-world counters, hazard and exploration summaries, per-actor rows."""
+    from src.training.gate_world import exploration_summary, hazard_summary, merge_gate_stats
 
     rows = [
         (stats.get("actor_id"), stats.get("epsilon"), stats["gate_world"])
@@ -301,8 +301,15 @@ def summarize_gate_world_actor_stats(actor_stats: Sequence[dict]) -> Dict[str, A
         "actors": len(rows),
         "merged": merged,
         "hazard": hazard_summary(merged),
+        "exploration": exploration_summary(None, merged),
         "per_actor": [
-            {"actor_id": actor_id, "epsilon": epsilon, "hazard": hazard_summary(row), **row}
+            {
+                "actor_id": actor_id,
+                "epsilon": epsilon,
+                "hazard": hazard_summary(row),
+                "exploration": exploration_summary(epsilon, row),
+                **row,
+            }
             for actor_id, epsilon, row in sorted(rows, key=lambda r: (r[0] is None, r[0]))
         ],
     }
@@ -1695,6 +1702,7 @@ def train_apex(
             f"  Gate world:      horizon={gate_world_spec['horizon']} "
             f"veto={gate_world_spec['veto']}(lambda={gate_world_spec['veto_lambda']}) "
             f"explore_through_veto={gate_world_spec['explore_through_veto']}"
+            f"({gate_world_spec['explore_filter']})"
         )
     if max_replay_ratio is not None:
         print(f"  Max replay ratio: {max_replay_ratio}")

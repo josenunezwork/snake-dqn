@@ -236,6 +236,12 @@ class AISnake(Snake):
         # the installed safety veto as its base action, so exploration cannot
         # bypass the veto (FRP-v2 training actors). Off, exploration is unchanged.
         self.veto_filter_exploration = False
+        # Opt-in (default None) companion of veto_filter_exploration: a callable
+        # ``(snake, other_snakes, masked_q, action_mask, proposal) -> bool``. When
+        # it returns True the random proposal is kept as is; otherwise the veto
+        # decides with the proposal as its base action (FRP-v2 "safety" filter).
+        # None routes every proposal through the veto (FRP-v2 "route" filter).
+        self.exploration_safety_filter = None
         # Counters for routed exploration (only updated while the flag is on).
         self.explore_veto_counts = {
             "explore_decisions": 0,
@@ -243,6 +249,8 @@ class AISnake(Snake):
             "changed_by_veto": 0,
             "proposal_was_greedy": 0,
             "final_is_greedy": 0,
+            "final_not_greedy": 0,
+            "kept_by_filter": 0,
         }
 
     # =========================================================================
@@ -565,7 +573,13 @@ class AISnake(Snake):
         Opt-in (``veto_filter_exploration``). The veto sees the same masked Q row and
         hard mask a greedy decision would; a proposal outside that mask (only possible
         with danger exploration) is returned unchanged, since the veto never takes a
-        masked base action.
+        masked base action. With an ``exploration_safety_filter`` installed, a proposal
+        the filter accepts is kept without calling the veto (``kept_by_filter``).
+
+        Counters (``explore_veto_counts``): ``routed`` proposals reached the filter or
+        the veto; ``changed_by_veto`` of them ended on another action; ``final_is_greedy``
+        / ``final_not_greedy`` compare the executed action with this decision's masked
+        greedy argmax (``final_not_greedy / frames`` is the effective exploration rate).
         """
         counts = self.explore_veto_counts
         counts["explore_decisions"] += 1
@@ -582,11 +596,19 @@ class AISnake(Snake):
             torch.full_like(q_values, INVALID_Q_VALUE),
         )
         greedy = int(masked_q.argmax().item())
-        action = int(self.safety_veto.apply(self, other_snakes, masked_q, action_mask, proposal))
+        keep = self.exploration_safety_filter
+        if keep is not None and keep(self, other_snakes, masked_q, action_mask, int(proposal)):
+            action = int(proposal)
+            counts["kept_by_filter"] += 1
+        else:
+            action = int(
+                self.safety_veto.apply(self, other_snakes, masked_q, action_mask, proposal)
+            )
         counts["routed"] += 1
         counts["changed_by_veto"] += int(action != int(proposal))
         counts["proposal_was_greedy"] += int(int(proposal) == greedy)
         counts["final_is_greedy"] += int(action == greedy)
+        counts["final_not_greedy"] += int(action != greedy)
         return action
 
     def compute_reward_and_train(

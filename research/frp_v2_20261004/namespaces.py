@@ -10,11 +10,21 @@ earlier bank. The check reuses the existing preflights and adds what they do not
 * the v8 strict package's ``excluded_seeds`` (earlier domains, challenger namespaces, strict
   pilot observed seeds, 0..999, saved v7/v8 seeds) and its banks / observed seeds;
 * the first 1000 seeds (``worlds`` and the web purposes) of every ``*DOMAIN*`` /
-  ``*_ID`` string literal under ``research/`` at run time (the growth-ceiling pattern), plus
-  :data:`NEWER_DOMAINS` (domains of studies not merged on this branch);
+  ``*_ID`` string literal under ``research/`` in this checkout **and on every local branch**
+  (``git grep`` over ``refs/heads``, LH-1's rule, so an unmerged study is covered whatever the
+  run order), plus :data:`NEWER_DOMAINS` (domains of studies not merged on this branch,
+  including LH-1's calibration domains);
 * every integer saved under a seed key in every JSON file of every artifact root (the
-  rp-bank-long scan, extended to all roots), except this study's own root;
+  rp-bank-long scan, extended to all roots), except this study's own root; files over 8 MiB
+  and files that do not parse (e.g. truncated) are scanned by a regex instead of skipped;
 * the banks against each other.
+
+Before anything is written the study's seven domains must be registered in the campaign
+ledger (``spec.CAMPAIGN_PATH``, entry ``training_bet_frp_v2``; memo step 1), so disjointness
+rests on registration rather than on run order; ``--print-campaign-fragment`` prints the
+entry to add; ``--register-campaign`` is the loop owner's opt-in helper that adds it (only
+that key, formatting kept, atomic, refused if the ledger changes meanwhile). The build itself
+only reads the ledger and holds one shared CPU slot after the AC / lid / thermal check.
 
 Training-world streams (``gate_world.WorldSeedStream``) skip every seed in the written
 training exclusion file (prior banks plus every FRP evaluation bank), so a training world
@@ -68,13 +78,22 @@ NEWER_DOMAINS: Dict[str, Sequence[str]] = {
     "apex-growth-ceiling-smoke-v1": _W,
     "apex-v8-reference-bank-20261003": _W,
     "apex-v8-long-horizon-20261003": _W,
+    # LH-1 (lh1-screen branch, research/longh_screen/jobs.py): shared calibration banks.
+    "apex-lh1-calibration-v1": _W,
+    "apex-lh1-calibration-smoke-v1": _W,
 }
+CAMPAIGN_ENTRY = "training_bet_frp_v2"
+SLOT_TIMEOUT_SECONDS = 600.0
 # A JSON key names seeds when it contains "seed" (the census lane's observed-seed rule; a
 # superset of the rp-bank-long scan keys). Over-exclusion is the safe direction here.
 SCAN_KEY_FRAGMENT = "seed"
 SCAN_MAX_BYTES = 8 << 20
 _LITERAL = re.compile(
     r"^\s*[A-Z0-9_]*(?:DOMAIN|_ID)[A-Z0-9_]*\s*=\s*\"([a-z0-9][a-z0-9./-]*-v\d+)\"", re.M
+)
+# Branch scan (LH-1's rule, widened to _ID names): any lower-case domain-like literal.
+_BRANCH_LITERAL = re.compile(
+    r"^\s*[A-Z0-9_]*(?:DOMAIN|_ID)[A-Z0-9_]*\s*=\s*\"([a-z0-9][a-z0-9./_-]*)\"", re.M
 )
 
 
@@ -126,7 +145,7 @@ def stream_prefixes(prefix: int = spec.STREAM_PREFIX) -> Dict[str, List[int]]:
             for a in range(spec.NUM_ACTORS)
         )
     purposes.extend((spec.FIDELITY_DOMAIN, f"f3-{arm}") for arm in spec.ARMS)
-    purposes.append((spec.FIDELITY_DOMAIN, "f5"))
+    purposes.extend([(spec.FIDELITY_DOMAIN, "f5"), (spec.FIDELITY_DOMAIN, "f5-v8")])
     for domain, purpose in purposes:
         out[f"{domain}/{purpose}[0:{prefix}]"] = [
             uint32_seed(domain, purpose, i) for i in range(int(prefix))
@@ -143,6 +162,105 @@ def repo_domain_literals(root: Path = REPO / "research") -> List[str]:
             continue
         found.update(_LITERAL.findall(path.read_text(encoding="utf-8", errors="replace")))
     return sorted(found - set(spec.FRP_DOMAINS))
+
+
+def branch_domain_literals(repo: Path = REPO) -> List[str]:
+    """``*DOMAIN*`` / ``*_ID`` literals under ``research/`` on every local branch (fail closed)."""
+    import subprocess
+
+    refs = subprocess.run(
+        ["git", "-C", str(repo), "for-each-ref", "--format=%(refname)", "refs/heads"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+    found: set = set()
+    for ref in refs:
+        done = subprocess.run(
+            ["git", "-C", str(repo), "grep", "-h", "-E", "DOMAIN|_ID", ref, "--", "research"],
+            capture_output=True,
+            text=True,
+        )
+        if done.returncode not in (0, 1):  # 1 = no match
+            raise RuntimeError(f"git grep failed on {ref}: {done.stderr.strip()}")
+        found.update(_BRANCH_LITERAL.findall(done.stdout))
+    if not found:
+        raise RuntimeError("no domain literal found on any branch (git grep broken?)")
+    return sorted(found - set(spec.FRP_DOMAINS))
+
+
+def campaign_fragment() -> Dict[str, Any]:
+    """What the campaign ledger's ``training_bet_frp_v2`` entry must carry (memo step 1)."""
+    return {
+        "namespaces": {
+            "recipe": "uint32 big-endian prefix of sha256('<domain>|<purpose>|<index>')",
+            "domains": list(spec.FRP_DOMAINS),
+            "excludes": "every earlier bank (namespaces.py), incl. LH-1's calibration domains",
+        }
+    }
+
+
+def campaign_registration(path: Path = spec.CAMPAIGN_PATH) -> Dict[str, Any]:
+    """The ledger entry's registration of every FRP domain (read-only; raises if missing)."""
+    ledger = common.read_json(path)
+    entry = ledger.get(CAMPAIGN_ENTRY)
+    if not isinstance(entry, Mapping):
+        raise ValueError(f"{path} has no {CAMPAIGN_ENTRY!r} entry (memo step 1)")
+    text = json.dumps(entry)
+    missing = [d for d in spec.FRP_DOMAINS if d not in text]
+    if missing:
+        raise ValueError(
+            f"{path} entry {CAMPAIGN_ENTRY!r} does not register {missing}; the loop owner adds "
+            f"{json.dumps(campaign_fragment())} to it (memo step 1) before this preflight"
+        )
+    return {
+        "path": str(path),
+        "sha256": common.sha256_file(path),
+        "entry": CAMPAIGN_ENTRY,
+        "status": entry.get("status"),
+        "domains_registered": list(spec.FRP_DOMAINS),
+    }
+
+
+def register_campaign(path: Path = spec.CAMPAIGN_PATH) -> Dict[str, Any]:
+    """The loop owner's opt-in step (memo step 1): add :func:`campaign_fragment` to the
+    ledger entry ``training_bet_frp_v2``.
+
+    Adds only the ``namespaces`` key (refuses if the entry already has a different one),
+    keeps the ledger's formatting (2-space indent, key order, trailing newline), refuses if
+    the file changed while it was being edited, and replaces it atomically. A ledger that
+    already registers every domain is left untouched.
+    """
+    import hashlib
+    import os
+    import tempfile
+
+    path = Path(path)
+    raw = path.read_bytes()
+    before = hashlib.sha256(raw).hexdigest()
+    ledger = json.loads(raw.decode("utf-8"))
+    entry = ledger.get(CAMPAIGN_ENTRY)
+    if not isinstance(entry, dict):
+        raise ValueError(f"{path} has no {CAMPAIGN_ENTRY!r} entry to register into")
+    fragment = campaign_fragment()
+    if "namespaces" in entry:
+        if entry["namespaces"] != fragment["namespaces"]:
+            raise ValueError(f"{CAMPAIGN_ENTRY}.namespaces exists and differs; edit it by hand")
+        return {"changed": False, **campaign_registration(path)}
+    entry["namespaces"] = fragment["namespaces"]
+    text = json.dumps(ledger, indent=2) + ("\n" if raw.endswith(b"\n") else "")
+    descriptor, temporary = tempfile.mkstemp(prefix=".campaign-", dir=str(path.parent))
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        if hashlib.sha256(path.read_bytes()).hexdigest() != before:
+            raise RuntimeError(f"{path} changed during the edit; nothing was written")
+        os.replace(temporary, path)
+    except BaseException:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+        raise
+    return {"changed": True, "sha256_before": before, **campaign_registration(path)}
 
 
 def domain_prefixes(table: Mapping[str, Sequence[str]]) -> Dict[str, List[int]]:
@@ -171,6 +289,7 @@ def _collect(value: Any, out: set, under: bool = False) -> None:
 _KEY = rb'"[^"\\]*seed[^"\\]*"'
 _SCALAR = re.compile(_KEY + rb"\s*:\s*(\d+)")
 _LIST = re.compile(_KEY + rb"\s*:\s*\[([0-9,\s]*)\]")
+_OPEN_LIST = re.compile(_KEY + rb"\s*:\s*\[([0-9,\s]*)\Z")  # a list cut off at EOF
 _CHUNK = 64 << 20
 _OVERLAP = 1 << 16
 
@@ -179,7 +298,9 @@ def scan_large_json(path: Path) -> set:
     """Seeds of an oversized JSON file by a streaming regex (no full parse).
 
     Matches ``"<key containing seed>": <int>`` and ``"<key containing seed>": [<ints>]``
-    (flat int lists); chunks overlap by 64 KiB so a match is never split.
+    (flat int lists, also one cut off at the end of a truncated file, whose last number may
+    be partial: over-exclusion is the safe direction); chunks overlap by 64 KiB so a match
+    is never split.
     Nested lists under a seed key are not reached (the parsed scan has the same rule only
     for small files), so this is a superset-leaning best effort, reported as such.
     """
@@ -196,6 +317,8 @@ def scan_large_json(path: Path) -> set:
             for match in _LIST.finditer(data):
                 found.update(int(v) for v in re.findall(rb"\d+", match.group(1)))
             tail = data[-_OVERLAP:]
+    for match in _OPEN_LIST.finditer(tail):  # truncated file: keep what the list has
+        found.update(int(v) for v in re.findall(rb"\d+", match.group(1)))
     return found
 
 
@@ -204,7 +327,9 @@ def scan_artifacts(
 ) -> Dict[str, Any]:
     """Saved seeds of every JSON file under every artifact root but ``skip``.
 
-    Files <= 8 MiB are parsed; larger ones are scanned with :func:`scan_large_json`.
+    Files <= 8 MiB are parsed; larger ones, and files that do not parse (truncated or
+    otherwise invalid JSON), are scanned with :func:`scan_large_json` (listed under
+    ``regex_fallback``); only a file that cannot be read at all is skipped (and reported).
     """
     skip_resolved = [Path(p).resolve() for p in skip]
     out: Dict[str, Any] = {}
@@ -214,6 +339,7 @@ def scan_artifacts(
         seeds: set = set()
         files = 0
         large = 0
+        fallback: List[str] = []
         skipped: List[str] = []
         for path in sorted(base.rglob("*.json")):
             resolved = path.resolve()
@@ -225,15 +351,22 @@ def scan_artifacts(
                     large += 1
                     files += 1
                     continue
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError, UnicodeDecodeError):
+                raw = path.read_bytes()
+            except OSError:
                 skipped.append(f"unreadable: {path}")
                 continue
             files += 1
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                seeds |= scan_large_json(path)
+                fallback.append(str(path))
+                continue
             _collect(data, seeds)
         out[base.name] = {
             "files": files,
             "large_files_regex_scanned": large,
+            "regex_fallback": fallback,
             "seeds": sorted(seeds),
             "skipped": skipped,
         }
@@ -253,7 +386,7 @@ def prior_exclusions(scan_root: Path = spec.ARTIFACTS) -> Dict[str, Any]:
         )
     sets.update(v8serve.v8_strict_observed_seeds())
     sets.update(census.extra_exclusions("__frp_v2__"))
-    literals = repo_domain_literals()
+    literals = sorted(set(repo_domain_literals()) | set(branch_domain_literals()))
     table: Dict[str, Sequence[str]] = {name: WEB_PURPOSES for name in literals}
     for name, purposes in NEWER_DOMAINS.items():
         table[name] = tuple(dict.fromkeys([*table.get(name, ()), *purposes]))
@@ -269,6 +402,7 @@ def prior_exclusions(scan_root: Path = spec.ARTIFACTS) -> Dict[str, Any]:
             name: {
                 "files": row["files"],
                 "large_files_regex_scanned": row["large_files_regex_scanned"],
+                "regex_fallback": row.get("regex_fallback", []),
                 "seeds": len(row["seeds"]),
                 "skipped": row["skipped"],
             }
@@ -333,13 +467,19 @@ def stream_report(streams: Mapping[str, Sequence[int]], training_exclusions: set
     }
 
 
-def build(out_dir: Path, scan_root: Path = spec.ARTIFACTS) -> int:
+def build(
+    out_dir: Path, scan_root: Path = spec.ARTIFACTS, campaign: Path = spec.CAMPAIGN_PATH
+) -> int:
     """Write the namespace report and the training exclusion file (create-only)."""
     from research.death_census_v8_20261003 import census
 
     out_dir = Path(out_dir)
     if out_dir.exists():
         return common.die(f"refusing: {out_dir} already exists (create-only)")
+    try:
+        registration = campaign_registration(campaign)
+    except (OSError, ValueError) as exc:
+        return common.die(f"refusing: {exc}")
     started = time.monotonic()
     prior = prior_exclusions(scan_root)
     banks = eval_banks()
@@ -366,6 +506,7 @@ def build(out_dir: Path, scan_root: Path = spec.ARTIFACTS) -> int:
         "domains": list(spec.FRP_DOMAINS),
         "banks": {name: list(values) for name, values in banks.items()},
         "disjointness": report,
+        "campaign_registration": registration,
         "repo_domain_literals": prior["repo_domain_literals"],
         "newer_domains": {k: list(v) for k, v in NEWER_DOMAINS.items()},
         "artifact_scan": prior["scan"],
@@ -410,8 +551,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--out-dir", type=Path, default=spec.NAMESPACE_DIR)
     parser.add_argument("--scan-root", type=Path, default=spec.ARTIFACTS)
+    parser.add_argument("--campaign", type=Path, default=spec.CAMPAIGN_PATH)
+    parser.add_argument(
+        "--print-campaign-fragment",
+        action="store_true",
+        help="print what the ledger entry must carry and exit (no side effects)",
+    )
+    parser.add_argument(
+        "--register-campaign",
+        action="store_true",
+        help="loop owner only (memo step 1): add the fragment to the ledger entry and exit",
+    )
     args = parser.parse_args(argv)
-    return build(args.out_dir, args.scan_root)
+    if args.print_campaign_fragment:
+        print(json.dumps({CAMPAIGN_ENTRY: campaign_fragment()}, indent=1))
+        return 0
+    if args.register_campaign:
+        try:
+            print(json.dumps(register_campaign(args.campaign)))
+        except (OSError, ValueError, RuntimeError) as exc:
+            return common.die(f"refusing: {exc}")
+        return 0
+    with common.guarded_slots(1, SLOT_TIMEOUT_SECONDS):
+        return build(args.out_dir, args.scan_root, args.campaign)
 
 
 if __name__ == "__main__":

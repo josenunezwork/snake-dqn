@@ -30,6 +30,9 @@ FIDELITY_ROOT = ARTIFACT_ROOT / "fidelity"
 TRAIN_ROOT = ARTIFACT_ROOT / "train"
 PHASE1_ROOT = ARTIFACT_ROOT / "phase1"
 PHASE2_ROOT = ARTIFACT_ROOT / "phase2"
+EXTENSION_LABEL = "extension"  # <train run dir>/extension (its own attempts inside)
+RATIFICATION_DIR = ARTIFACT_ROOT / "ratifications"  # <commit>.json, create-only
+CAMPAIGN_PATH = ARTIFACTS / "ongoing-research-20260913" / "campaign.json"
 SLOT_LOCK_ROOT = ARTIFACTS / "pqn-followup-20260909"
 SLOT_POOL = 3
 TRAIN_SLOTS = 3  # 5 actors + learner + buffer process at 1 thread each (<= 6 threads)
@@ -68,8 +71,14 @@ MAX_UPDATES = 60000
 EXTENSION_UPDATES = 120000
 RUN_ORDER = tuple((arm, seed) for seed in SEEDS for arm in ARMS)  # C0, M0, C1, M1, ...
 TRAIN_WALL_CAP_SECONDS = 2 * 3600  # per run (expected ~33 min); hitting it is a failure
+TRAIN_WALL_CONCERN_SECONDS = 90 * 60  # hazard-check projection above this is flagged
+TRAIN_BATCH_SIZE = 256  # configs/arm_*.yaml apex.batch_size
+TRAIN_MIN_BUFFER = 10000  # configs/arm_*.yaml apex.min_buffer_size
 VETO = "v8"
 VETO_LAMBDA = 8.0
+# How a veto-routed epsilon-random proposal is filtered (src/training/explore_filter.py).
+# Not pinned here: the loop owner ratifies one (ratify.py) before any fidelity check.
+EXPLORATION_FILTERS = ("route", "safety")
 BOOST_EXPLORATION = 0.0
 DANGER_EXPLORATION = 0.0
 ROSTER_WIDTH = 5
@@ -116,6 +125,24 @@ F5_EPISODES = 6
 # Bound on stream indices checked/reserved per training stream (episodes per actor).
 STREAM_PREFIX = 2000
 
+# ----------------------------------------------------------------- governance
+# Time box: Stage 0 must conclude by the end of 2026-10-08 (America/Los_Angeles, PDT);
+# no fidelity check, training run or screen shard starts after it, and shard deadlines are
+# capped at it.
+TIME_BOX_END_UTC = "2026-10-09T07:00:00+00:00"
+# Acknowledgements a ratification must carry (ratify.py; texts in protocol.md).
+RATIFICATION_ACKS = (
+    "effective_exploration",  # the ratified filter's effective rate is measured, KILL scope
+    "optimizer_scale",  # heads x0.25 under Adam: ~4x head step vs Q scale, Huber/eps shifts
+    "guard_stop_rule",  # guard stops rerun without using the one recovery
+    "extension_weights_only",  # EXTEND_ONCE = u60000 + 60k weights-only restart
+)
+# Run/check attempts: <dir>, then <dir>/recovery-1, -2, ... A guard-stopped attempt (AC,
+# lid or thermal stop) may be rerun fresh; at most one attempt may fail for any other reason
+# (the one mechanical recovery), a second such failure is a KILL.
+MAX_NON_GUARD_FAILURES = 1
+MAX_ATTEMPTS = 6  # bound on attempts per run/check (guard reruns included)
+
 # ----------------------------------------------------------------- hazard acceptance
 HAZARD_FRAMES = 300_000  # aggregate actor frames per arm world (learning off)
 HAZARD_MAX_PER_1K = 0.15
@@ -139,8 +166,24 @@ GO_L_DELTA = 30.0
 GO_L_PREFIX_LB = -15.0
 SURVIVAL_FLOOR = -0.02  # every mix's survival point estimate must be >= this
 EXTENSION_BAND = (10.0, 15.0)  # [lo, hi): one extension to 120k if the curve still rises
+EXTENSION_SEMANTICS = (
+    "u60000 + 60k weights-only restart: each seed's u60000 weights resumed with fresh Adam, a "
+    "fresh 10k replay warm-up and the PER beta schedule restarted; not the 60k learning curve "
+    "continued to 120k updates"
+)
 CELL_ORDER: Tuple[Tuple[str, int], ...] = tuple((arm, mark) for arm in ARMS for mark in MARKS)
 DESTRUCTIVE_CELL = ("C", 60000)
+
+
+def time_box_end():
+    from datetime import datetime
+
+    return datetime.fromisoformat(TIME_BOX_END_UTC)
+
+
+def train_transitions_needed(updates: int = MAX_UPDATES) -> int:
+    """Pushed transitions a run needs at the replay-ratio cap (plus the warm-up)."""
+    return int(-(-int(updates) * TRAIN_BATCH_SIZE // int(MAX_REPLAY_RATIO))) + TRAIN_MIN_BUFFER
 
 
 def run_seed(seed: int) -> int:
@@ -182,4 +225,18 @@ def summary_rules() -> Dict[str, object]:
         "extension_band": list(EXTENSION_BAND),
         "destructive_cell": cell_label(*DESTRUCTIVE_CELL),
         "cells": [cell_label(a, m) for a, m in CELL_ORDER],
+        "extension_semantics": EXTENSION_SEMANTICS,
+        "kill_scope": KILL_SCOPE,
     }
+
+
+# What a KILL (and the "destructive" label) is evidence about. The memo's post-KILL rules
+# (no reward, epsilon, dose or slot variants; next lever = representation) are unchanged.
+KILL_SCOPE = (
+    "evidence about vector61 continuation of champion_a5 (<= 60-120k updates) as run here: "
+    "value/advantage heads x0.25 with rewards x0.25 under Adam at LR 1e-4 (about 4x the head "
+    "step relative to the Q scale, fewer TD errors in Huber's linear regime, stronger Adam-eps "
+    "attenuation of trunk steps; both arms alike) and epsilon-exploration filtered through v8 "
+    "with the ratified filter, at the effective non-greedy rate measured by the hazard check "
+    "and every run summary"
+)

@@ -173,6 +173,7 @@ def test_artifact_scan_parsed_regex_and_skip(tmp_path, monkeypatch):
     )
     big = {"rows": [{"action_seed": 11, "x": 1}, {"seeds": [12, 13]}], "pad": "z" * 200}
     (root / "study-a" / "big.json").write_text(json.dumps(big))
+    (root / "study-a" / "truncated.json").write_text('{"action_seed": 21, "spawn_seed": [22, 2')
     (root / "frp-own").mkdir()
     (root / "frp-own" / "y.json").write_text(json.dumps({"seed": 1234}))
     monkeypatch.setattr(namespaces, "SCAN_MAX_BYTES", 100)
@@ -180,13 +181,15 @@ def test_artifact_scan_parsed_regex_and_skip(tmp_path, monkeypatch):
     monkeypatch.setattr(namespaces, "_OVERLAP", 64)
     out = namespaces.scan_artifacts(root, skip=(root / "frp-own",))
     assert set(out) == {"study-a"}
-    assert out["study-a"]["seeds"] == [5, 7, 8, 9, 11, 12, 13]
+    assert out["study-a"]["seeds"] == [2, 5, 7, 8, 9, 11, 12, 13, 21, 22]
     assert out["study-a"]["large_files_regex_scanned"] == 1
+    assert out["study-a"]["regex_fallback"] == [str(root / "study-a" / "truncated.json")]
+    assert out["study-a"]["skipped"] == []
 
 
 def test_stream_prefix_table():
     streams = namespaces.stream_prefixes(prefix=3)
-    assert len(streams) == 5 * 2 * 5 + 2 * 5 + 3
+    assert len(streams) == 5 * 2 * 5 + 2 * 5 + 4
     assert all(len(v) == 3 for v in streams.values())
     report = namespaces.stream_report(streams, {next(iter(streams.values()))[0]})
     assert sum(r["skipped"] for r in report.values()) >= 1
@@ -624,12 +627,15 @@ def test_run_status_and_completed_dir(tmp_path):
     run = spec.train_dir("C", 0, tmp_path)
     run.mkdir(parents=True)
     assert train_driver.run_status("C", 0, tmp_path) == "incomplete"
-    (run / "result.json").write_text(json.dumps({"status": "failed"}))
-    assert train_driver.run_status("C", 0, tmp_path) == "failed"
+    (run / "result.json").write_text(json.dumps({"status": "guard_stopped"}))
+    assert train_driver.run_status("C", 0, tmp_path) == "guard_stopped"
     (run / "recovery-1").mkdir()
-    (run / "recovery-1" / "result.json").write_text(json.dumps({"status": "ok"}))
+    (run / "recovery-1" / "result.json").write_text(json.dumps({"status": "failed"}))
+    assert train_driver.run_status("C", 0, tmp_path) == "failed"
+    (run / "recovery-2").mkdir()
+    (run / "recovery-2" / "result.json").write_text(json.dumps({"status": "ok"}))
     assert train_driver.run_status("C", 0, tmp_path) == "ok"
-    assert train_driver.completed_run_dir("C", 0, tmp_path) == run / "recovery-1"
+    assert train_driver.completed_run_dir("C", 0, tmp_path) == run / "recovery-2"
     with pytest.raises(FileNotFoundError):
         train_driver.completed_run_dir("M", 0, tmp_path)
 
@@ -763,16 +769,31 @@ def test_expected_rows_death_and_truncation():
     assert fidelity.compare_rows(rows, rows[:2])
 
 
-def test_verdict_reads_results(tmp_path):
+def test_verdict_reads_the_latest_attempts(tmp_path):
     for check in fidelity.CHECKS:
         (tmp_path / check).mkdir()
         (tmp_path / check / "result.json").write_text(json.dumps({"pass": True}))
     assert fidelity.verdict(tmp_path) == 0
     (tmp_path / "f4" / "result.json").write_text(json.dumps({"pass": False}))
     assert fidelity.verdict(tmp_path) == 1
+    assert fidelity.verdict_snapshot(tmp_path)["stage0_fidelity"] == "NOT_PASSED"
     (tmp_path / "f4" / "recovery-1").mkdir()
     (tmp_path / "f4" / "recovery-1" / "result.json").write_text(json.dumps({"pass": True}))
     assert fidelity.verdict(tmp_path) == 0
+    # A guard-stopped hazard attempt is neither a pass nor a failure; a rerun decides.
+    hazard = tmp_path / "hazard-M"
+    (hazard / "result.json").write_text(json.dumps({"pass": False, "guard_stopped": True}))
+    snapshot = fidelity.verdict_snapshot(tmp_path)
+    assert snapshot["checks"]["hazard-M"]["status"] == "guard_stopped"
+    assert snapshot["stage0_fidelity"] == "NOT_PASSED"
+    (hazard / "recovery-1").mkdir()
+    (hazard / "recovery-1" / "result.json").write_text(json.dumps({"pass": True}))
+    assert fidelity.verdict_snapshot(tmp_path)["stage0_fidelity"] == "PASS"
+    # Two non-guard failures of one check: the recovery is used up -> KILL.
+    (tmp_path / "f2" / "result.json").write_text(json.dumps({"pass": False}))
+    (tmp_path / "f2" / "recovery-1").mkdir()
+    (tmp_path / "f2" / "recovery-1" / "result.json").write_text(json.dumps({"pass": False}))
+    assert fidelity.verdict_snapshot(tmp_path)["stage0_fidelity"] == "KILL"
 
 
 def test_strip_timing():
