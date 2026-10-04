@@ -19,6 +19,15 @@ unfinished world is never used anyway, so the base simply leaves it out:
   then see disjoint units: each dropped world re-runs in full on one worker and its partial
   old records are never mixed in nor compared.
 
+The same holds for a NEW-runner run dir that stopped early (exit 3/4): ``publish_unit``
+links a unit's records one key at a time, so a kill between two links leaves a partial unit
+there too. Resume any stopped run through a base of it (``units_dropped`` is then usually 0
+and the base is a plain copy), never through the raw directory; a run that published no
+unit gives an empty base (a ``records/`` directory without records).
+
+Studies read the bases and the new runs together through :mod:`research.runpod_fanout.intake`
+(per-world selection + EXACT coverage of the original job), never the raw source dirs.
+
 ``--remainder-job`` also writes the REMAINDER job: the source job with only the episodes of
 the units not in the base (episode objects copied verbatim, so every ``spec_sha256`` is
 unchanged), the same repo commit and checkpoints actually used, a new job id and wall cap.
@@ -179,6 +188,7 @@ def write_base(scanned: Mapping[str, Any], out: Path) -> Dict[str, Any]:
     out = Path(out)
     out.mkdir(parents=True)  # create-only: refuses an existing directory
     (out / "job.json").write_bytes(scanned["job_bytes"])
+    (out / "records").mkdir()  # even when no unit was complete (an empty base is valid)
     for keys in scanned["complete"].values():
         for key in keys:
             dest = out / "records" / key

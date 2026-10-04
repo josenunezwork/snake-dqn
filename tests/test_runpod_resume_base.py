@@ -18,7 +18,14 @@ from pathlib import Path
 
 import pytest
 
-from research.runpod_fanout import jobspec, platform_rule, resume_base, runner, serverless
+from research.runpod_fanout import (
+    intake,
+    jobspec,
+    platform_rule,
+    resume_base,
+    runner,
+    serverless,
+)
 from research.runpod_fanout.rp_client import RpClient
 from tests import test_runpod_fanout as tfo
 from tests import test_runpod_serverless as tsl
@@ -282,3 +289,61 @@ def test_cli_refuses_a_live_source_dry_run_writes_nothing_and_outputs_are_create
         resume_base.main(args + ["--job-id", "x-y-z"])  # incomplete remainder options
     assert os.listdir(old / "records")  # source untouched
     assert Path(old / "job.json").read_text() == json.dumps(j, indent=1, sort_keys=True)
+
+
+def test_new_runner_dir_with_a_partial_unit_resumes_through_a_base_and_intake_is_exact(world):
+    """The hand-back's exit-3/4 path: a remainder run that stopped between the keys of one
+    unit (publish_unit links them one at a time) leaves a PARTIAL unit in a NEW-format dir;
+    a base built from that dir drops it, the resume re-runs it whole, and the study intake
+    over (old base, run-1 base, run-2) is exactly the original job on per-world platforms."""
+    j, old = old_world_split(world)
+    scanned = resume_base.scan(old)
+    base_old = world["tmp"] / "base-old"
+    resume_base.write_base(scanned, base_old)
+    j_ext = sls_job(world, tsl.eps6() + [tfo.ep(a, seed=14, index=3) for a in "AB"])
+    rem = resume_base.remainder_job(
+        j, scanned["remaining_keys"], "unit-job-r1", 20, old.name
+    )  # world 13 only
+    # run 1 of the remainder stops early (exit 4: no worker started in time) ...
+    r1 = sls_runner(world, rem, tsl.FakeSls(never_start=True), "sls-run1")
+    assert r1.run() == 4 and (r1.run_dir / "receipt.json").is_file()
+    # ... after publishing ONE key of world 13 (killed between two links); the record is a
+    # real new-format record (from a twin job), restamped, whose near-tie went the other way
+    twin = sls_runner(
+        world, dict(rem, job_id="unit-job-r0"), tsl.FakeSls(models=[tsl.OTHER]), "sls-twin"
+    )
+    assert twin.run() == 0
+    a13 = K + "A-scripted-13.json"
+    stale = json.loads((twin.run_dir / "records" / a13).read_text())
+    stale["fanout"]["job_id"] = "unit-job-r1"
+    stale["record"]["mass_integral"] += 1.0
+    crashed = r1.run_dir
+    (crashed / "records" / K).mkdir(parents=True)
+    (crashed / "records" / a13).write_text(json.dumps(stale, sort_keys=True, indent=2))
+    # a RAW resume from that dir makes the stale key a duplicate reference: abort (rc 3)
+    raw = sls_runner(
+        world, rem, tsl.FakeSls(models=[tsl.MODEL]), "sls-run2-raw", resume_from=[crashed]
+    )
+    assert raw.run() == 3 and "DIVERGENT duplicate" in raw.stop_reason
+    s1 = resume_base.scan(crashed)
+    assert s1["summary"]["units_dropped"] == 1 and s1["summary"]["keys_remaining"] == 2
+    base1 = world["tmp"] / "base-run1"
+    resume_base.write_base(s1, base1)
+    assert runner.load_records(base1) == {}
+    r2 = sls_runner(world, rem, tsl.FakeSls(models=[tsl.MODEL]), "sls-run2", resume_from=[base1])
+    assert r2.resume_info["units_already_complete"] == 0
+    assert r2.run() == 0
+    dirs = [base_old, base1, r2.run_dir]
+    jpath = world["tmp"] / "orig-job.json"
+    jpath.write_bytes((old / "job.json").read_bytes())
+    entries = intake.load(dirs)
+    cov = intake.job_coverage(json.loads(jpath.read_text()), entries)
+    assert cov["exact"] and cov["record_job_ids"] == ["unit-job", "unit-job-r1"]
+    assert intake.main([str(jpath), *map(str, dirs)]) == 0
+    assert intake.main([str(jpath), str(base_old)]) == 1  # the base alone: incomplete
+    # the raw crashed dir next to the re-run: its stale A copy is refused, never mixed in
+    with pytest.raises(intake.IntakeError, match="differs"):
+        intake.load([base_old, crashed, r2.run_dir])
+    # a job with one more world: coverage reports the missing unit
+    cov = intake.job_coverage(j_ext, entries)
+    assert not cov["exact"] and cov["missing_units"] == 1 and cov["missing"] == 2
