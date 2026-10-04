@@ -45,9 +45,13 @@ the selection (and 15 of its 24 K8S pairs were exact ties); they are not evidenc
 | C | same as A | determinism control: A repeated on the first 2 worlds per mix |
 | D | same as B | replay control: B repeated on the first 2 worlds per mix |
 
-C and D are separate fan-out episodes (separate processes, normally separate pods) on the
-same platform: `merge-records` refuses to decide unless every record carries one
-`platform.platform_id` (the runner also aborts a run whose pods differ in platform).
+C and D are separate fan-out episodes (separate processes) on the same platform as the A/B
+pair they repeat. **Amended (Amendment 1, below):** the runner now dispatches all arms of one
+world (A, B and, on control worlds, C and D) as one unit to ONE worker, and `merge-records`
+refuses to decide unless every world's records share one platform signature
+(`research/runpod_fanout/platform_rule.check_per_world`). *Originally:* every record of the
+screen had to carry one `platform.platform_id` (the old runner aborted a run whose pods
+differed in platform).
 
 ## Worlds
 
@@ -91,8 +95,10 @@ Decision, in order:
 
 1. `INVALID_SELF_CHECK_FAILED` if any record fails a gating self-check (below), a record's
    fan-out stamp does not match the exported plan (commit, wrapper, `spec_sha256`, engine),
-   records come from more than one platform, a record is duplicated, or the arms of one
-   (mix, seed) differ in roster or `world_identity`.
+   the records of one world (all arms of one (mix, seed), C/D included) come from more than
+   one platform or a record has no platform stamp (Amendment 1; *originally:* "records come
+   from more than one platform"), a record is duplicated, or the arms of one (mix, seed)
+   differ in roster or `world_identity`.
 2. `INCOMPLETE` if any planned episode is missing.
 3. `INVALID_NONDETERMINISTIC` if any C record differs from its A record or any D record from
    its B record (canonical JSON).
@@ -138,12 +144,12 @@ Reported only: the v9 counter identities and presence of A/C's v8 counters.
 
 ## Compute and operations (RunPod fan-out)
 
-- Platform: the runner's policy (`research/runpod_fanout/fanout_policy.json`: cpu3c, secure
-  cloud, 2 threads per episode, pinned torch/numpy). Every record of this screen must come
-  from one platform (above). The runner aborts a run whose pods report different platform
-  ids (for example different CPU models); the result is then `INCOMPLETE` and the recovery
-  path below applies. It launches only pod sizes whose worst case fits the remaining
-  budget, so large pods may never start under this budget (more, smaller pods instead).
+- Platform: the runner's policy (`research/runpod_fanout/fanout_policy.json`: 2 threads per
+  episode, pinned torch/numpy; pods cpu3c secure cloud, serverless cpu5c then cpu3c with the
+  policy's numerics env). Every WORLD's records must come from one platform (Amendment 1;
+  *originally:* every record of this screen). It launches only sizes whose worst case fits
+  the remaining budget, so large pods may never start under this budget (more, smaller pods
+  instead).
 - Export: `export-jobs` refuses unless the tree is clean (`git status --porcelain
   --untracked-files=all` empty) and `--commit` resolves to `HEAD`, so the plan, the
   disjointness check, the binding and the job validator ran on exactly the bytes the pods
@@ -159,8 +165,10 @@ Reported only: the v9 counter identities and presence of A/C's v8 counters.
   cost before launch. `max_wall_minutes = 240`. A stop or a budget end gives `INCOMPLETE`.
   Recovery (one mechanical-defect recovery, as Tier 1 allows): run the same job file again
   (a new run directory; nothing in the plan changes) and decide on that run's records, or
-  combine runs with `runner.py merge` (which refuses mixed platforms and verifies any
-  episode present in both runs byte-for-byte) and decide on the merged tree.
+  combine runs with `runner.py merge` (per world: each world from one run on one platform,
+  any episode present in both runs verified byte-for-byte; *originally:* "refuses mixed
+  platforms") and decide on the merged tree. Amendment 1 below gives the completion
+  procedure for the first, wall-capped pod run.
 - Dispatch only from the commit recorded in `runpod_job.json` (`repo_commit`), from this
   branch's worktree: `wrappers.py` is a pinned runner file and must be byte-equal between
   the runner and the job commit.
@@ -178,6 +186,72 @@ $PY research/runpod_fanout/runner.py plan $J/runpod_job.json --budget 3
 $PY research/runpod_fanout/runner.py run $J/runpod_job.json --budget 3 --confirm
 $PY research/apex_veto_v9_screen_20261003/screen.py merge-records \
   --records-root <run dir>/records --episodes $J/episodes.json --out $J/merged
+```
+
+## Amendment 1 (2026-10-04 UTC): platform consistency per world, not per run
+
+Declared before any record of this screen was merged or any outcome (mass, survival,
+delta) of it was read: the amending session read only record keys and their platform
+stamps. Machine-checked by `amendment_per_world_platform_2026-10-04.json` beside this file
+(`fanout_jobs.package_refusal`): it names the job commit it applies to (`9902568f`, the
+exported `runpod_job.json`), pins the sha256 of every amended file and of the runner's
+`platform_rule.py`, and a merge with any other difference from the job commit is refused.
+
+- **What changes:** only the platform-consistency rule. *Was:* every record of the screen
+  from one `platform.platform_id`. *Now:* every WORLD's records (all arms of one (mix,
+  world_seed): A and B, and C and D on the 6 control worlds) share one platform signature
+  (`platform_rule.platform_signature`: platform id incl. CPU model, ISA flags, `MKL_CBWR`,
+  torch threads, numerics env); a record without a platform stamp is a problem. Different
+  worlds may come from different platforms.
+- **What does not change:** the plan (372 episodes, the same seeds, rosters, arms and
+  order; the job file and its `repo_commit` are byte-for-byte the exported ones), the
+  primary metric, estimator, decision rule and its order and thresholds, the self-checks,
+  the controls' comparison (C vs A, D vs B, canonical JSON), the size, the non-claims.
+- **Why:** the first run (pods, one pinned CPU model per run, `max_wall_minutes = 240`)
+  cannot finish within its wall cap (about 210 of 372 episodes at amendment time) because
+  the pinned model was rarely in stock (8 of its first 13 pods were deleted on a CPU-model
+  mismatch; it ran on one to four 2-vCPU pods at a time). The fan-out runner now
+  dispatches every arm and control of one world as ONE unit to ONE worker, so every paired
+  delta `d = mass_integral(B) - mass_integral(A)` and every control comparison is still
+  computed within one CPU model and numerics. Worlds are this screen's sampling unit and
+  the estimator already treats them as independent; a platform that differs between worlds
+  can only add between-world variation (and RunPod x86 vs Mac gave 28/28 bit-identical
+  episodes, `docs/research/runpod_x86_consistency_2026-10-03.md`). A per-run rule would
+  instead force discarding the completed records or a single-model re-run of everything.
+- **Completion procedure:** the first run's worlds that are complete on one platform are
+  kept as they are. A world it left partial (some arms recorded, others not; at
+  amendment time the 6 control worlds had A and B but not C and D, plus the world in
+  flight) is re-run IN FULL on one worker, and its partial records are not used: the
+  completion run resumes from a copy holding only the complete worlds
+  (`completion.py complete-units`), and `runner.py merge` combines the two runs under the
+  per-world rule. The decision is computed once, on the merged tree. The completion run
+  dispatches the SAME job file (`--resume-from`, so `repo_commit` stays `9902568f`) from
+  this branch's worktree; its budget is the runner's worst-case reservation over the job's
+  240-min wall cap (expected spend is far lower), sized with `runner.py plan` on the
+  plan-only remainder.
+
+```bash
+cd /Users/josenunez/.codex/worktrees/veto-v9/snake-dqn   # this branch: pinned wrappers.py
+PY=/Users/josenunez/Projects/ml/snake-dqn/venv/bin/python
+J=/Users/josenunez/Projects/ml/snake-dqn-artifacts/apex-veto-v9-screen-20261003/jobs-v1
+C=/Users/josenunez/Projects/ml/snake-dqn-artifacts/apex-veto-v9-screen-20261003/completion-v1
+OLD=/Users/josenunez/Projects/ml/snake-dqn-artifacts/runpod-fanout/v9screen-k8s-v1/runpod-20261004T003349Z
+# after the first run has stopped (its receipt.json exists):
+$PY research/apex_veto_v9_screen_20261003/completion.py status --job $J/runpod_job.json --run $OLD
+$PY research/apex_veto_v9_screen_20261003/completion.py complete-units \
+  --job $J/runpod_job.json --run $OLD --out $C/old-complete-units
+$PY research/apex_veto_v9_screen_20261003/completion.py plan-job \
+  --job $J/runpod_job.json --resume-from $C/old-complete-units --out $C/plan-only-remainder.json
+$PY research/runpod_fanout/runner.py plan $C/plan-only-remainder.json --budget $B \
+  --workers $W --vcpu-per-worker $V                     # sizing only (read-only)
+$PY research/runpod_fanout/serverless.py seed \
+  --commit 9902568f4f62e4cc561e1f3ab5853dc9a33f82b2 --budget 0.2 --confirm   # once
+$PY research/runpod_fanout/runner.py run $J/runpod_job.json --resume-from $C/old-complete-units \
+  --budget $B --workers $W --vcpu-per-worker $V --confirm
+$PY research/runpod_fanout/runner.py merge $C/old-complete-units <new sls run dir> \
+  --out $C/merged-runs
+$PY research/apex_veto_v9_screen_20261003/screen.py merge-records \
+  --records-root $C/merged-runs/records --episodes $J/episodes.json --out $J/merged
 ```
 
 ## Non-claims

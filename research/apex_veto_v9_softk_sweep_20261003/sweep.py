@@ -11,6 +11,9 @@ pre-registered arm (K8S, ``research/apex_veto_v9_screen_20261003``). Arms (paire
   K16S   champion + v9 ``lambda=8, k=16, hazard=soft`` (reference v8(8)).
   R      K12S repeated on the first world of each mix (replay control, same platform).
 
+Amendment 1 (2026-10-04, shared with the v9 screen): the platform rule is per WORLD (all
+arms of one mix/world_seed on one platform), not per run; nothing else changes.
+
 Played by the RunPod fan-out runner (wrapper ``apex-veto-v9-softk-dev-v1`` -> :data:`SPEC`,
 live engine). Commands: ``plan``, ``export-jobs``, ``merge-records`` (as the v9 screen's).
 """
@@ -499,11 +502,8 @@ def merge_refusal(doc: Mapping[str, Any]) -> str | None:
         return "episodes file does not hold this sweep's worlds/engine"
     if doc.get("episodes") != episode_specs(doc["seeds"], doc["repo_commit"]):
         return "episodes file differs from the pre-declared plan (recomputed specs)"
-    current = fanout_jobs.source_sha256s(PACKAGE_FILES, doc["repo_commit"])
-    local = {path: dev_screen.sha256_file(REPO / path) for path in PACKAGE_FILES}
-    if current != doc.get("package_sha256s") or local != current:
-        return "the merging package differs from the one the job ran"
-    return None
+    # The job commit's package bytes, or exactly Amendment 1's re-pinned files.
+    return fanout_jobs.package_refusal(PACKAGE_FILES, doc)
 
 
 def merge_records_main(args: argparse.Namespace) -> int:
@@ -534,6 +534,7 @@ def merge_records_main(args: argparse.Namespace) -> int:
             "commit": doc["repo_commit"],
             "provenance": provenance,
             "merge_source": fanout_jobs.tree_state(),
+            "amendment": fanout_jobs.applied_amendment(PACKAGE_FILES, doc),
         },
     )
     out.mkdir(parents=True)

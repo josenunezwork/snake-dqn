@@ -9,6 +9,12 @@ Pre-registration: ``protocol.md`` beside this file. Arms (paired on every world)
   C  A repeated on the first 2 worlds per mix (determinism control, same platform).
   D  B repeated on the first 2 worlds per mix (replay control, same platform).
 
+Amendment 1 (2026-10-04, ``amendment_per_world_platform_2026-10-04.json``, protocol.md):
+platform consistency is required per WORLD, not per run. All arms and controls of one
+(mix, world_seed) must share one platform (the runner dispatches them as one unit to one
+worker); different worlds may come from different platforms (an old pod run plus a
+serverless completion). Plan, episodes, seeds, arms, metric and decision rule are unchanged.
+
 Episodes are played by the RunPod fan-out runner (``research/runpod_fanout``, wrapper
 ``apex-veto-v9-screen-v1`` -> this module's :data:`SPEC`, live engine), whose pod side calls
 ``dev_screen.run_episode`` exactly as a local screen would. Commands:
@@ -16,8 +22,8 @@ Episodes are played by the RunPod fan-out runner (``research/runpod_fanout``, wr
   plan          print the pre-registered plan (no side effects)
   export-jobs   preflight (binding, disjointness, roster parity) then write ``episodes.json``
                 and ``runpod_job.json`` at a commit the runner can run
-  merge-records intake the runner's records (provenance + one platform) and write
-                ``summary.json`` with the pre-registered decision
+  merge-records intake the runner's records (provenance + one platform per world) and
+                write ``summary.json`` with the pre-registered decision
 """
 
 from __future__ import annotations
@@ -92,7 +98,8 @@ DECISION_RULE = (
     "A = released v8 lambda 8). Per mix: mean, sd, one-sided 90% bounds mean -/+ t(0.90, n-1) "
     "sd/sqrt(n); a mix LOSS iff its upper bound < 0. Pooled: equal-weight mean of the 3 mix "
     "means, SE^2 = (1/9) sum s_m^2/n_m, Welch-Satterthwaite df, lower bound mean - t(0.90, df) "
-    "SE. In order: INVALID_SELF_CHECK_FAILED (incl. provenance, one platform, pairing), "
+    "SE. In order: INVALID_SELF_CHECK_FAILED (incl. provenance, one platform per world "
+    "[Amendment 1; was: per run], pairing), "
     "INCOMPLETE, INVALID_NONDETERMINISTIC (C vs A, D vs B); ADVANCE iff pooled mean > 0 AND "
     "pooled lower bound > 0 AND no mix LOSS; else NOT_ADVANCED. (The v8 screen's rule.)"
 )
@@ -603,13 +610,8 @@ def merge_refusal(doc: Mapping[str, Any]) -> str | None:
         return "episodes file does not hold this screen's worlds/engine"
     if doc.get("episodes") != episode_specs(doc["seeds"], doc["repo_commit"]):
         return "episodes file differs from the pre-registered plan (recomputed specs)"
-    current = fanout_jobs.source_sha256s(PACKAGE_FILES, doc["repo_commit"])
-    if current != doc.get("package_sha256s"):
-        return "package files at the job commit differ from the exported ones"
-    local = {path: dev_screen.sha256_file(REPO / path) for path in PACKAGE_FILES}
-    if local != current:
-        return "the merging package differs from the one the job ran (merge from that commit)"
-    return None
+    # The job commit's package bytes, or exactly Amendment 1's re-pinned files.
+    return fanout_jobs.package_refusal(PACKAGE_FILES, doc)
 
 
 def merge_records_main(args: argparse.Namespace) -> int:
@@ -640,8 +642,10 @@ def merge_records_main(args: argparse.Namespace) -> int:
             "commit": doc["repo_commit"],
             "provenance": provenance,
             "merge_source": fanout_jobs.tree_state(),
+            "amendment": fanout_jobs.applied_amendment(PACKAGE_FILES, doc),
         },
     )
+    summary["decision_rule_exported"] = doc.get("decision_rule")
     summary["episodes_file_sha256"] = dev_screen.sha256_file(Path(args.episodes))
     summary["records_root"] = str(Path(args.records_root).resolve())
     summary["merged_utc"] = datetime.now(timezone.utc).isoformat()

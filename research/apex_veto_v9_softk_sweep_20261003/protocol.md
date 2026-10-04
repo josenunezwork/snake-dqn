@@ -36,8 +36,9 @@ Per v9 soft arm: the paired delta `mass_integral(arm) - mass_integral(A)` per wo
 per mix mean, SD, one-sided 90% upper bound, wins / losses / ties; pooled mean and SD;
 decision-change and rescue-switch rates per decision; death causes per arm and mix.
 Status, in order: `INVALID_SELF_CHECK_FAILED` (record self-checks as the screen's, fan-out
-provenance, one platform, duplicates), `INCOMPLETE`, `INVALID_NONDETERMINISTIC` (R vs K12S),
-else **`EXPLORATORY_NO_SELECTION`**. No arm is selected and no significance test is run.
+provenance, one platform per world — Amendment 1 below; *originally:* one platform —
+duplicates), `INCOMPLETE`, `INVALID_NONDETERMINISTIC` (R vs K12S), else
+**`EXPLORATORY_NO_SELECTION`**. No arm is selected and no significance test is run.
 
 ## Operations
 
@@ -56,6 +57,16 @@ $PY research/runpod_fanout/runner.py run $J/runpod_job.json --budget 1 --confirm
 $PY research/apex_veto_v9_softk_sweep_20261003/sweep.py merge-records \
   --records-root <run dir>/records --episodes $J/episodes.json --out $J/merged
 ```
+
+## Amendment 1 (2026-10-04 UTC, shared with the v9 screen)
+
+The v9 screen's Amendment 1 (`research/apex_veto_v9_screen_20261003/protocol.md`,
+`amendment_per_world_platform_2026-10-04.json`) also applies here: the platform rule is per
+WORLD (all arms of one (mix, world_seed), R included, on one platform signature), not per run.
+Nothing else changes. This sweep's only run (`v9softk-dev-v1`, 99/99 episodes, one pod CPU
+model) was merged BEFORE the amendment from a tree holding the job commit's exact package
+bytes (merge HEAD `68a6ead`, clean), so its summary does not depend on the amendment; the
+per-world rule gives the same result on it (one platform for all 99 records).
 
 ## Non-claims
 

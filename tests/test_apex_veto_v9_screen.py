@@ -272,7 +272,11 @@ class TestIntake:
             (lambda e: e["fanout"].update(wrapper="apex-veto-v8-screen-v1"), "wrapper"),
             (lambda e: e["fanout"].update(spec_sha256="0" * 64), "spec_sha256"),
             (lambda e: e["fanout"].update(engine="simd"), "engine"),
-            (lambda e: e["platform"].update(platform_id="darwin-arm64"), "more than one platform"),
+            # Amendment 1: one platform per WORLD (records[0..1] are A/B of one world).
+            (lambda e: e["platform"].update(platform_id="darwin-arm64"), "spans 2 platforms"),
+            (lambda e: e["platform"].update(mkl_cbwr="COMPATIBLE"), "spans 2 platforms"),
+            (lambda e: e.pop("platform"), "no platform stamp"),
+            (lambda e: e["fanout"].update(episode_key="x__h5000__live/A-frozen-1.json"), "key"),
             (lambda e: e.update(world_seed=1), "not in the plan"),
         ],
     )
@@ -282,6 +286,23 @@ class TestIntake:
         mutate(records[0])
         _, problems, _ = fanout_jobs.intake(records, doc, scr.WRAPPER)
         assert any(expected in p for p in problems), problems
+
+    def test_worlds_may_differ_in_platform(self):
+        """Amendment 1: two worlds on two platforms pass; a world split across them fails."""
+        doc = self._doc()
+        records = [_stamped(doc, s, scr.WRAPPER) for s in doc["episodes"]]
+        assert len({(r["mix"], r["world_seed"]) for r in records}) == 2
+        for r, spec in zip(records, doc["episodes"]):
+            r["fanout"]["episode_key"] = fanout_jobs.runner_key(scr.WRAPPER, spec)
+        for r in records[2:]:  # the second world (A and B) on another CPU model
+            r["platform"]["platform_id"] += "|cpu-other"
+        _, problems, report = fanout_jobs.intake(records, doc, scr.WRAPPER)
+        assert problems == [], problems
+        assert len(report["platform_ids"]) == 2
+        assert report["worlds"] == 2 and report["platform_signatures"] == 2
+        records[1]["platform"]["platform_id"] += "|cpu-other"  # B of world 1 moves
+        _, problems, _ = fanout_jobs.intake(records, doc, scr.WRAPPER)
+        assert len(problems) == 1 and "spans 2 platforms" in problems[0], problems
 
     def test_malformed_record_is_a_problem_not_a_crash(self):
         doc = self._doc()
@@ -526,3 +547,191 @@ class TestSoftkReport:
         entries[-1]["record"]["mass_integral"] = 1.0
         summary = softk.summarize(entries, seeds, planned_keys=keys, source={})
         assert summary["status"] == "INVALID_NONDETERMINISTIC"
+
+
+# ---------------------------------------------------------------- Amendment 1 (per-world rule)
+
+ARTIFACTS = Path("/Users/josenunez/Projects/ml/snake-dqn-artifacts")
+REAL_EPISODES = {
+    "screen": ARTIFACTS / "apex-veto-v9-screen-20261003/jobs-v1/episodes.json",
+    "softk": ARTIFACTS / "apex-veto-v9-softk-sweep-20261003/jobs-v1/episodes.json",
+}
+V9_JOB_COMMIT = "9902568f4f62e4cc561e1f3ab5853dc9a33f82b2"
+
+
+class TestAmendment:
+    def test_the_amendment_pins_this_tree(self):
+        """Any later edit to an amended file must re-pin it (or merges are refused)."""
+        doc = fanout_jobs.load_amendment()
+        assert doc["job_commits"] == [V9_JOB_COMMIT]
+        pins = doc["files_sha256"]
+        for path in (
+            "research/apex_veto_v9_screen_20261003/fanout_jobs.py",
+            "research/apex_veto_v9_screen_20261003/screen.py",
+            "research/apex_veto_v9_screen_20261003/protocol.md",
+            "research/apex_veto_v9_softk_sweep_20261003/sweep.py",
+            "research/runpod_fanout/platform_rule.py",
+        ):
+            assert pins[path] == dev_screen.sha256_file(REPO / path), path
+        # The decision's statistics and validators are NOT amended: still pinned to the commit.
+        for module in (scr, softk):
+            for path in module.PACKAGE_FILES:
+                if path.startswith(("src/", "research/apex_veto_v8", "research/apex_veto_v7")):
+                    assert path not in pins
+        assert (
+            "Amendment 1"
+            in (REPO / "research/apex_veto_v9_screen_20261003/protocol.md").read_text()
+        )
+
+    def _setup(self, tmp_path, monkeypatch, amended, pins=None, commits=("a" * 40,)):
+        """A job commit whose package equals this tree except ``amended`` files."""
+        files = scr.PACKAGE_FILES
+        at_commit = {
+            p: ("0" * 64 if p in amended else dev_screen.sha256_file(REPO / p)) for p in files
+        }
+        monkeypatch.setattr(fanout_jobs, "source_sha256s", lambda paths, c: dict(at_commit))
+        path = tmp_path / "amendment.json"
+        pins = pins if pins is not None else {p: dev_screen.sha256_file(REPO / p) for p in amended}
+        path.write_text(
+            json.dumps(
+                {
+                    "schema": fanout_jobs.AMENDMENT_SCHEMA,
+                    "id": "test-amendment",
+                    "job_commits": list(commits),
+                    "files_sha256": pins,
+                }
+            )
+        )
+        doc = {"repo_commit": "a" * 40, "package_sha256s": dict(at_commit)}
+        return files, doc, path
+
+    def test_declared_changes_are_accepted_and_recorded(self, tmp_path, monkeypatch):
+        amended = ["research/apex_veto_v9_screen_20261003/screen.py"]
+        files, doc, path = self._setup(tmp_path, monkeypatch, amended)
+        assert fanout_jobs.package_refusal(files, doc, path) is None
+        applied = fanout_jobs.applied_amendment(files, doc, path)
+        assert applied["id"] == "test-amendment"
+        assert applied["package_files_amended"] == amended
+
+    def test_anything_else_is_refused(self, tmp_path, monkeypatch):
+        screen_py = "research/apex_veto_v9_screen_20261003/screen.py"
+        stats = "research/apex_veto_v8_screen_20261002/screen.py"
+        # Another job commit.
+        files, doc, path = self._setup(tmp_path, monkeypatch, [screen_py], commits=("b" * 40,))
+        assert "merge from that commit" in fanout_jobs.package_refusal(files, doc, path)
+        # A changed file the amendment does not cover (the decision statistics).
+        files, doc, path = self._setup(
+            tmp_path, monkeypatch, [screen_py, stats], pins={screen_py: "x"}
+        )
+        assert "not covered" in fanout_jobs.package_refusal(files, doc, path)
+        # Covered, but the merging tree's bytes are not the pinned ones.
+        files, doc, path = self._setup(
+            tmp_path, monkeypatch, [screen_py], pins={screen_py: "f" * 64}
+        )
+        assert "pins" in fanout_jobs.package_refusal(files, doc, path)
+        # No amendment file at all.
+        files, doc, _ = self._setup(tmp_path, monkeypatch, [screen_py])
+        refusal = fanout_jobs.package_refusal(files, doc, tmp_path / "absent.json")
+        assert "merge from that commit" in refusal
+        # The exported package_sha256s no longer match the job commit.
+        files, doc, path = self._setup(tmp_path, monkeypatch, [screen_py])
+        doc["package_sha256s"] = {}
+        assert "exported" in fanout_jobs.package_refusal(files, doc, path)
+
+    @pytest.mark.parametrize("which", ["screen", "softk"])
+    def test_the_real_exported_jobs_merge_under_the_amendment(self, which):
+        path = REAL_EPISODES[which]
+        if not path.is_file():
+            pytest.skip("exported v9 jobs not available")
+        module = scr if which == "screen" else softk
+        doc = json.loads(path.read_text())
+        assert doc["repo_commit"] == V9_JOB_COMMIT
+        assert module.merge_refusal(doc) is None
+        applied = fanout_jobs.applied_amendment(module.PACKAGE_FILES, doc)
+        assert applied["id"] == fanout_jobs.load_amendment()["id"]
+
+
+# ---------------------------------------------------------------- completion (resume) helper
+
+
+class TestCompletion:
+    @pytest.fixture
+    def job(self, tmp_path, monkeypatch):
+        _preflight_ok(monkeypatch, scr)
+        monkeypatch.setattr(scr, "check_sweep_binding", lambda: {"ok": True})
+        out = tmp_path / "jobs"
+        assert scr.main(["export-jobs", "--out-dir", str(out), "--commit", "HEAD"]) == 0
+        return json.loads((out / "runpod_job.json").read_text())
+
+    def _old_run(self, tmp_path, job, platform="cpu-EPYC-9654"):
+        """An old-runner run dir: world 0 complete (A, B, C, D on one platform), world 1 of
+        another mix half done (A only); old platform stamps (no isa flags / numerics env)."""
+        from research.runpod_fanout import jobspec
+
+        run = tmp_path / "old-run"
+        (run / "records").mkdir(parents=True)
+        (run / "job.json").write_text(json.dumps(job, indent=2))
+        eps = job["episodes"]
+        world0 = (eps[0]["mix"], eps[0]["world_seed"])
+        world1 = (eps[2]["mix"], eps[2]["world_seed"])
+        assert world0 != world1
+        keep = [e for e in eps if (e["mix"], e["world_seed"]) == world0]
+        keep += [e for e in eps if (e["mix"], e["world_seed"]) == world1 and e["arm"] == "A"]
+        for ep in keep:
+            key = jobspec.episode_key(ep)
+            entry = {
+                "arm": ep["arm"],
+                "mix": ep["mix"],
+                "world_seed": ep["world_seed"],
+                "record": {"mass_integral": 1.0},
+                "platform": {"platform_id": f"linux-x86_64|{platform}", "torch_threads": 2},
+                "fanout": {"episode_key": key},
+            }
+            dest = run / "records" / key
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(json.dumps(entry))
+        return run, keep, world0, world1
+
+    def test_status_complete_units_and_plan_job(self, tmp_path, job):
+        from research.apex_veto_v9_screen_20261003 import completion
+
+        run, keep, world0, world1 = self._old_run(tmp_path, job)
+        n0 = sum(1 for e in keep if (e["mix"], e["world_seed"]) == world0)
+        assert n0 == 4  # world 0 of each mix is a control world (A, B, C, D)
+        st = completion.status(job, [run])
+        census = st["runs"][0]
+        assert len(census["complete_units"]) == 1 and len(census["partial_units"]) == 1
+        # The runner's own resume (old run dir as is): the partial world is re-run in full,
+        # with its old record kept as a duplicate reference (the abort risk noted).
+        resume = st["resume_from_these_runs"]
+        assert resume["keys_to_run"] == len(job["episodes"]) - n0
+        assert len(resume["partial_units_rerun_in_full"]) == 1
+        # complete-units copy: only world 0; the partial world's record is dropped.
+        out = tmp_path / "old-complete"
+        manifest = completion.complete_units(job, run, out)
+        assert manifest["records_kept"] == n0 and manifest["records_dropped"] == 1
+        assert sorted(p.name for p in out.iterdir()) == ["job.json", "manifest.json", "records"]
+        probe = completion.resume_probe(job, [out])
+        assert probe.resume_info["keys_to_run"] == len(job["episodes"]) - n0
+        assert not any(k in probe.seen for k in probe.order)  # no stale duplicate references
+        with pytest.raises(FileExistsError):
+            completion.complete_units(job, run, out)
+        # plan-job: exactly the episodes the resume dispatches, runner-valid, PLAN ONLY.
+        remainder = completion.plan_job(job, [out])
+        assert len(remainder["episodes"]) == len(job["episodes"]) - n0
+        assert remainder["purpose"].startswith("PLAN ONLY")
+        assert {k: v for k, v in remainder.items() if k not in ("purpose", "episodes")} == {
+            k: v for k, v in job.items() if k not in ("purpose", "episodes")
+        }
+
+    def test_refuses_another_job(self, tmp_path, job):
+        from research.apex_veto_v9_screen_20261003 import completion
+
+        run, *_ = self._old_run(tmp_path, job)
+        other = dict(job, max_wall_minutes=60.0)
+        with pytest.raises(ValueError, match="different job"):
+            completion.complete_units(other, run, tmp_path / "x")
+        assert not (tmp_path / "x").exists()
+        args = ["complete-units", "--job", str(tmp_path / "jobs" / "runpod_job.json")]
+        assert completion.main([*args, "--run", str(run), "--out", str(tmp_path / "y")]) == 0
+        assert completion.main([*args, "--run", str(run), "--out", str(tmp_path / "y")]) == 2

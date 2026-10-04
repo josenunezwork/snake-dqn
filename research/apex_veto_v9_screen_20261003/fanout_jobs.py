@@ -3,8 +3,13 @@
 A package registers a wrapper id in ``research/runpod_fanout/wrappers.py`` and exports an
 episode list plus a ``runpod-fanout-job/v1`` job at one commit; the runner plays it; the
 package then reads the runner's records back with :func:`intake`, which refuses (rather than
-silently merges) anything whose fan-out stamp does not match the exported plan, and anything
-that ran on more than one platform. Stdlib + git only (plus the runner's own validator).
+silently merges) anything whose fan-out stamp does not match the exported plan, and any
+WORLD whose records ran on more than one platform (``platform_rule.check_per_world``: all arms
+and controls of one ``(wrapper, mix, world_seed)`` on one platform; different worlds may run on
+different platforms). Amendment 1 (2026-10-04, :data:`AMENDMENT_PATH`) replaced the original
+one-platform-per-run rule; :func:`package_refusal` lets a merge use the amended package files
+for the job commits the amendment names, and nothing else. Stdlib + git only (plus the
+runner's own validator and platform rule, both stdlib).
 """
 
 from __future__ import annotations
@@ -13,9 +18,14 @@ import hashlib
 import json
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from research.runpod_fanout import jobspec, platform_rule
 
 REPO = Path(__file__).resolve().parents[2]
+HERE = Path(__file__).resolve().parent
+AMENDMENT_PATH = HERE / "amendment_per_world_platform_2026-10-04.json"
+AMENDMENT_SCHEMA = "apex-veto-v9-merge-amendment/v1"
 RUNNER_KEYS = ("arm", "mix", "world_seed", "world_index", "horizon", "engine")
 RUNNER_FILES = (
     "research/runpod_fanout/episode.py",
@@ -124,9 +134,90 @@ def build_job(
 
 def validate_with_runner(job: Mapping[str, Any]) -> None:
     """The runner's own job validator (raises ``jobspec.JobError``)."""
-    from research.runpod_fanout import jobspec
-
     jobspec.validate_job(job, jobspec.load_policy(), jobspec.load_allowlist())
+
+
+def runner_key(wrapper: str, spec: Mapping[str, Any]) -> str:
+    """The runner's key / record path ``<wrapper>__h<H>__<engine>/<arm>-<mix>-<seed>.json``."""
+    return jobspec.episode_key(runner_episode(wrapper, spec))
+
+
+# ---------------------------------------------------------------- merge pinning + amendment
+
+
+def _repo_relative(path: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(REPO))
+    except ValueError:
+        return str(path)
+
+
+def sha256_path(path: Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def load_amendment(path: Path = AMENDMENT_PATH) -> Optional[Dict[str, Any]]:
+    """The declared merge amendment (``None`` if the file is absent)."""
+    if not Path(path).is_file():
+        return None
+    doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    if doc.get("schema") != AMENDMENT_SCHEMA:
+        raise ValueError(f"{path} is not a {AMENDMENT_SCHEMA} document")
+    return doc
+
+
+def package_refusal(
+    package_files: Sequence[str],
+    doc: Mapping[str, Any],
+    amendment_path: Path = AMENDMENT_PATH,
+) -> str | None:
+    """Why this tree must not merge ``doc``'s records (``None``: it may).
+
+    The package files at the job commit must equal the exported ``package_sha256s``, and the
+    merging tree must hold those bytes too, EXCEPT where a declared amendment that names this
+    job commit re-pins a file: then that file must have exactly the amendment's pinned bytes
+    (and so must every other file the amendment pins, e.g. the runner's platform rule). Any
+    other difference is refused, so the amendment cannot carry an undeclared change.
+    """
+    current = source_sha256s(package_files, doc["repo_commit"])
+    if current != doc.get("package_sha256s"):
+        return "package files at the job commit differ from the exported ones"
+    local = {path: sha256_path(REPO / path) for path in package_files}
+    if local == current:
+        return None
+    amendment = load_amendment(amendment_path)
+    if amendment is None or doc["repo_commit"] not in amendment.get("job_commits", []):
+        return "the merging package differs from the one the job ran (merge from that commit)"
+    pins = amendment.get("files_sha256") or {}
+    for path in package_files:
+        if local[path] != current[path] and path not in pins:
+            return f"{path} differs from the job commit and is not covered by the amendment"
+    for path, sha in sorted(pins.items()):
+        if not (REPO / path).is_file() or sha256_path(REPO / path) != sha:
+            return f"{path} differs from the bytes amendment {amendment.get('id')} pins"
+    return None
+
+
+def applied_amendment(
+    package_files: Sequence[str],
+    doc: Mapping[str, Any],
+    amendment_path: Path = AMENDMENT_PATH,
+) -> Dict[str, Any] | None:
+    """What a merge records about the amendment (``None``: the job commit's own bytes merged).
+    Call only after :func:`package_refusal` returned ``None``."""
+    current = source_sha256s(package_files, doc["repo_commit"])
+    local = {path: sha256_path(REPO / path) for path in package_files}
+    if local == current:
+        return None
+    amendment = load_amendment(amendment_path) or {}
+    return {
+        "id": amendment.get("id"),
+        "file": _repo_relative(Path(amendment_path)),
+        "sha256": sha256_path(amendment_path),
+        "job_commit": doc["repo_commit"],
+        "package_files_amended": sorted(p for p in package_files if local[p] != current[p]),
+        "change": amendment.get("change"),
+    }
 
 
 def load_records(root: Path, screen_id: str) -> List[Dict[str, Any]]:
@@ -152,12 +243,16 @@ def intake(
     """``(stripped entries, problems, provenance report)`` for fan-out records vs a plan.
 
     Problems: a record without a ``fanout`` stamp, not in the plan, from another commit or
-    wrapper, whose ``spec_sha256`` differs from the exported episode's, from another engine,
-    duplicated, or records from more than one ``platform.platform_id``.
+    wrapper, whose ``spec_sha256`` (or ``episode_key``) differs from the exported episode's,
+    from another engine, duplicated, without a platform stamp, or a WORLD (all arms and
+    controls of one wrapper/mix/world_seed) whose records span more than one platform
+    signature (``platform_rule.check_per_world``; Amendment 1 — different worlds may come from
+    different platforms, e.g. an old pod run plus a serverless completion).
     """
     specs = {(e["arm"], e["mix"], int(e["world_seed"])): e for e in doc["episodes"]}
     problems: List[str] = []
     platforms: Dict[str, int] = {}
+    by_runner_key: Dict[str, Mapping[str, Any]] = {}
     seen = set()
     for entry in entries:
         try:
@@ -173,6 +268,8 @@ def intake(
         platforms[pid] = platforms.get(pid, 0) + 1
         if key in seen:
             problems.append(f"{name}: duplicate record")
+        elif key in specs:
+            by_runner_key[runner_key(wrapper, specs[key])] = entry
         seen.add(key)
         if stamp is None:
             problems.append(f"{name}: no fanout stamp")
@@ -186,12 +283,20 @@ def intake(
             problems.append(f"{name}: spec_sha256 differs from the exported episode")
         elif stamp.get("engine") != doc["engine"]:
             problems.append(f"{name}: engine {stamp.get('engine')!r}, plan {doc['engine']!r}")
-    if len(platforms) > 1:
-        problems.append(f"records come from more than one platform: {sorted(platforms)}")
+        elif "episode_key" in stamp and stamp["episode_key"] != runner_key(wrapper, specs[key]):
+            problems.append(f"{name}: fanout episode_key {stamp['episode_key']!r}")
+    problems.extend(platform_rule.check_per_world(by_runner_key))
     stripped = [
         {k: v for k, v in e.items() if k not in FANOUT_STAMPS}
         for e in entries
         if isinstance(e.get("world_seed"), int)
     ]
-    report = {"platform_ids": platforms, "records": len(entries)}
+    signatures = platform_rule.unit_signatures(by_runner_key)
+    report = {
+        "platform_ids": platforms,
+        "records": len(entries),
+        "platform_rule": "per world (Amendment 1): one platform signature per wrapper/mix/seed",
+        "worlds": len(signatures),
+        "platform_signatures": len({s for sigs in signatures.values() for s in sigs}),
+    }
     return stripped, problems, report
