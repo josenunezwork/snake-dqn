@@ -463,3 +463,61 @@ def test_longh_prefix_mismatch_detected(tmp_path):
     )
     rep = analyze.longh([run], tmp_path)
     assert rep["prefix_consistency"]["mismatches"]
+
+
+def test_load_entries_takes_each_world_whole_from_one_dir_across_platforms(tmp_path):
+    """Old run (platform "old") with world 1 complete and world 2 PARTIAL (arm A only, same
+    content as the re-run), plus a new run (platform "new") with worlds 2 and 3 complete:
+    world 2 comes whole from the new run whatever the directory order."""
+    w = analyze.REFBANK_WRAPPER
+    old, new = tmp_path / "old", tmp_path / "new"
+    for arm in "AB":
+        _write(old, w, 5000, arm, "frozen", 1, 0, _rec(5000, 10.0, 1.0), pid="old")
+        for seed in (2, 3):
+            _write(new, w, 5000, arm, "frozen", seed, seed, _rec(5000, 20.0, 1.0), pid="new")
+    _write(old, w, 5000, "A", "frozen", 2, 2, _rec(5000, 20.0, 1.0), pid="old")
+    for order in ([old, new], [new, old]):
+        got = analyze.load_entries(order, w)
+        pids = {k: e["platform"]["platform_id"] for k, e in got.items()}
+        assert pids == {
+            f"{w}__h5000__simd/A-frozen-1.json": "old",
+            f"{w}__h5000__simd/B-frozen-1.json": "old",
+            f"{w}__h5000__simd/A-frozen-2.json": "new",
+            f"{w}__h5000__simd/B-frozen-2.json": "new",
+            f"{w}__h5000__simd/A-frozen-3.json": "new",
+            f"{w}__h5000__simd/B-frozen-3.json": "new",
+        }
+        assert analyze.per_world_summary(got)["units_by_platform_id"] == {"new": 2, "old": 1}
+
+
+def test_load_entries_refuses_a_world_split_across_platforms(tmp_path):
+    w = analyze.REFBANK_WRAPPER
+    _write(tmp_path / "x", w, 5000, "A", "mixed", 4, 0, _rec(5000, 1.0, 1.0), pid="x")
+    _write(tmp_path / "y", w, 5000, "B", "mixed", 4, 0, _rec(5000, 1.0, 1.0), pid="y")
+    with pytest.raises(SystemExit, match="per-world"):
+        analyze.load_entries([tmp_path / "x", tmp_path / "y"], w)
+    # the long-horizon prefix pair (H10000 + H20000 of one world) is one unit too
+    lw = analyze.LONGH_WRAPPER
+    _write(tmp_path / "p", lw, 20000, "B", "frozen", 7, 0, _rec(20000, 1, 1), pid="old")
+    _write(tmp_path / "q", lw, 10000, "B", "frozen", 7, 0, _rec(10000, 1, 1), pid="new")
+    with pytest.raises(SystemExit, match="per-world"):
+        analyze.load_entries([tmp_path / "p", tmp_path / "q"], lw)
+
+
+def test_refbank_report_over_mixed_platform_dirs(tmp_path):
+    rng = np.random.default_rng(1)
+    w = analyze.REFBANK_WRAPPER
+    for i in range(24):
+        run, pid = (tmp_path / "old", "old") if i < 5 else (tmp_path / "sls", f"sls{i % 2}")
+        for mix in analyze.MIXES:
+            a = 400 + rng.normal(0, 50)
+            b = a + 5 + rng.normal(0, 10)
+            _write(run, w, 5000, "A", mix, 50 + i, i, _rec(5000, a, 1), pid=pid)
+            _write(run, w, 5000, "B", mix, 50 + i, i, _rec(5000, b, 1), pid=pid)
+    out = tmp_path / "out"
+    out.mkdir()
+    rep = analyze.refbank([tmp_path / "old", tmp_path / "sls"], out, reps=200)
+    assert rep["records"] == 144 and rep["platform_ids"] == ["old", "sls0", "sls1"]
+    assert rep["per_world"]["units"] == 72
+    assert rep["per_world"]["units_by_platform_id"] == {"old": 15, "sls0": 27, "sls1": 30}
+    assert rep["paired_v8_minus_v7"]["frozen"]["mass_integral_delta"]["n"] == 24

@@ -33,7 +33,7 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from research.runpod_fanout import jobspec  # noqa: E402
+from research.runpod_fanout import jobspec, platform_rule  # noqa: E402
 
 MIXES = ("frozen", "scripted", "mixed")
 REFBANK_WRAPPER = "apex-veto-v8-refbank-v1"
@@ -51,25 +51,69 @@ _N = NormalDist()
 
 
 def load_entries(run_dirs: Sequence[Path], wrapper: str) -> Dict[str, Dict[str, Any]]:
-    """key -> entry for one wrapper; refuses a non-deterministic duplicate."""
-    out: Dict[str, Dict[str, Any]] = {}
+    """key -> entry for one wrapper over several run dirs, under the PER-WORLD rule.
+
+    Directories may mix runs, runner eras and backends (old pod runs, resume bases,
+    serverless runs, merged trees). A key present in several directories must be
+    deterministic-equal; each world unit (wrapper, mix, world_seed: every arm and horizon of
+    one world) is taken whole from ONE directory (the one with most of its records, ties to
+    the later one, as ``runner.py merge``); a unit whose records would span platform
+    signatures is refused. Different worlds may come from different platforms.
+    """
+    runs: List[Tuple[str, Dict[str, Dict[str, Any]]]] = []
+    first: Dict[str, Dict[str, Any]] = {}
     for d in run_dirs:
         root = Path(d) / "records"
         if not root.is_dir():
             raise SystemExit(f"{d}: no records/ directory")
+        recs: Dict[str, Dict[str, Any]] = {}
         for p in sorted(root.glob(f"{wrapper}__h*__simd/*.json")):
             if p.name.startswith("."):
                 continue
             entry = json.loads(p.read_text(encoding="utf-8"))
             key = str(p.relative_to(root))
-            if key in out and jobspec.deterministic_bytes(out[key]) != jobspec.deterministic_bytes(
-                entry
-            ):
+            if key in first and jobspec.deterministic_bytes(
+                first[key]
+            ) != jobspec.deterministic_bytes(entry):
                 raise SystemExit(f"duplicate {key} differs between run directories")
-            out.setdefault(key, entry)
-    if not out:
+            first.setdefault(key, entry)
+            recs[key] = entry
+        runs.append((f"{len(runs)}:{d}", recs))
+    if not first:
         raise SystemExit(f"no {wrapper} records found")
-    return out
+    source = platform_rule.choose_unit_sources(runs)
+    out: Dict[str, Dict[str, Any]] = {}
+    for label, recs in runs:
+        for key, entry in recs.items():
+            if source[platform_rule.unit_of_key(key)] == label:
+                out[key] = entry
+    for _label, recs in runs:  # keys of a unit only another dir has (checked just below)
+        for key, entry in recs.items():
+            out.setdefault(key, entry)
+    problems = platform_rule.check_per_world(out)
+    if problems:
+        raise SystemExit(
+            "per-world platform rule: "
+            + "; ".join(problems[:5])
+            + " (pass resume bases / complete runs, or a runner.py merge tree)"
+        )
+    return dict(sorted(out.items()))
+
+
+def per_world_summary(entries: Mapping[str, Mapping[str, Any]]) -> Dict[str, Any]:
+    """World units per platform id (each unit is on exactly one, see load_entries)."""
+    units: Dict[str, str] = {}
+    for key, e in entries.items():
+        units[platform_rule.unit_of_key(key)] = (e.get("platform") or {}).get("platform_id")
+    by: Dict[str, int] = {}
+    for pid in units.values():
+        by[str(pid)] = by.get(str(pid), 0) + 1
+    return {
+        "rule": "one platform signature per world unit (wrapper, mix, world_seed); "
+        "different worlds may run on different CPU models",
+        "units": len(units),
+        "units_by_platform_id": dict(sorted(by.items())),
+    }
 
 
 def horizon_of(entry: Mapping[str, Any]) -> int:
@@ -268,6 +312,7 @@ def refbank(run_dirs: Sequence[Path], out_dir: Path, reps: int) -> Dict[str, Any
         "wrapper": REFBANK_WRAPPER,
         "records": len(entries),
         "platform_ids": platforms(entries.values()),
+        "per_world": per_world_summary(entries),
         "note": "RunPod x86 records: fine for planning; strict gates still run on one "
         "declared platform.",
         "arms": {V8_ARM: "v8 lambda 8 (released)", V7_ARM: "v7 lambda 4"},
@@ -426,6 +471,7 @@ def longh(run_dirs: Sequence[Path], out_dir: Path) -> Dict[str, Any]:  # noqa: A
         "records": len(entries),
         "horizons": {str(h): len(v) for h, v in sorted(by_h.items())},
         "platform_ids": platforms(entries.values()),
+        "per_world": per_world_summary(entries),
         "note": "RunPod x86 records (Tier-1 diagnostic). Beyond frame 5000 the observation "
         "progress input is clipped at 1 (observation_progress_horizon stays 5000).",
     }
