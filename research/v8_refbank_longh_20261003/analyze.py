@@ -308,6 +308,12 @@ def refbank(run_dirs: Sequence[Path], out_dir: Path, reps: int) -> Dict[str, Any
     table: Dict[Tuple[str, str], Dict[int, Mapping[str, Any]]] = {}
     for e in entries.values():
         table.setdefault((e["arm"], e["mix"]), {})[int(e["world_seed"])] = e
+    empty = [f"{arm}/{mix}" for arm in (V8_ARM, V7_ARM) for mix in MIXES if (arm, mix) not in table]
+    if empty:
+        raise SystemExit(
+            f"reference bank needs records for every arm x mix; none for {empty} "
+            "(pass every run dir: resume bases and the remainder runs)"
+        )
     report: Dict[str, Any] = {
         "wrapper": REFBANK_WRAPPER,
         "records": len(entries),

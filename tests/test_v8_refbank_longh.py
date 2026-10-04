@@ -521,3 +521,11 @@ def test_refbank_report_over_mixed_platform_dirs(tmp_path):
     assert rep["per_world"]["units"] == 72
     assert rep["per_world"]["units_by_platform_id"] == {"old": 15, "sls0": 27, "sls1": 30}
     assert rep["paired_v8_minus_v7"]["frozen"]["mass_integral_delta"]["n"] == 24
+
+
+def test_refbank_refuses_an_arm_mix_without_records(tmp_path):
+    run = tmp_path / "run"
+    for arm in "AB":
+        _write(run, analyze.REFBANK_WRAPPER, 5000, arm, "frozen", 1, 0, _rec(5000, 1.0, 1.0))
+    with pytest.raises(SystemExit, match="every arm x mix"):
+        analyze.refbank([run], tmp_path, reps=10)
