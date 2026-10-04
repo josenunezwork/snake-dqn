@@ -571,8 +571,21 @@ class TestAmendment:
             "research/apex_veto_v9_screen_20261003/protocol.md",
             "research/apex_veto_v9_softk_sweep_20261003/sweep.py",
             "research/runpod_fanout/platform_rule.py",
+            "research/runpod_fanout/jobspec.py",
         ):
             assert pins[path] == dev_screen.sha256_file(REPO / path), path
+        # jobspec.py (episode_key -> the per-world grouping) is pinned at the job commit's bytes.
+        try:
+            at_job = fanout_jobs.source_sha256s(
+                ["research/runpod_fanout/jobspec.py"], V9_JOB_COMMIT
+            )
+        except ValueError:
+            at_job = None  # job commit not in this clone
+        if at_job is not None:
+            assert (
+                pins["research/runpod_fanout/jobspec.py"]
+                == at_job["research/runpod_fanout/jobspec.py"]
+            )
         # The decision's statistics and validators are NOT amended: still pinned to the commit.
         for module in (scr, softk):
             for path in module.PACKAGE_FILES:
@@ -735,3 +748,174 @@ class TestCompletion:
         args = ["complete-units", "--job", str(tmp_path / "jobs" / "runpod_job.json")]
         assert completion.main([*args, "--run", str(run), "--out", str(tmp_path / "y")]) == 0
         assert completion.main([*args, "--run", str(run), "--out", str(tmp_path / "y")]) == 2
+
+
+SLS_PLATFORM = {
+    "platform_id": "linux-x86_64|cpu-EPYC-7352",
+    "torch_threads": 2,
+    "isa_flags": ["avx2", "fma"],
+    "mkl_cbwr": "COMPATIBLE",
+    "numerics_env": {"ATEN_CPU_CAPABILITY": "avx2", "MKL_CBWR": "COMPATIBLE"},
+}
+
+
+class TestCompletionGate:
+    """``completion.gate``: no decision on a partial or mixed tree (Amendment 1)."""
+
+    job = TestCompletion.job
+
+    @staticmethod
+    def _entry(ep, key, platform):
+        return {
+            "arm": ep["arm"],
+            "mix": ep["mix"],
+            "world_seed": ep["world_seed"],
+            "record": {"mass_integral": 1.0},
+            "platform": dict(platform),
+            "fanout": {"episode_key": key},
+        }
+
+    def _run(self, tmp_path, name, job, units, platform=SLS_PLATFORM, **receipt):
+        """A NEW-runner run dir holding exactly ``units`` (complete) and a receipt."""
+        from research.runpod_fanout import jobspec, platform_rule
+
+        run = tmp_path / name
+        (run / "records").mkdir(parents=True)
+        (run / "job.json").write_text(json.dumps(job, indent=1, sort_keys=True))
+        n = 0
+        for ep in job["episodes"]:
+            key = jobspec.episode_key(ep)
+            if platform_rule.unit_of_key(key) not in units:
+                continue
+            dest = run / "records" / key
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(json.dumps(self._entry(ep, key, platform), sort_keys=True, indent=2))
+            n += 1
+        doc = {
+            "schema": "runpod-fanout-receipt/v1",
+            "backend": "serverless",
+            "job_id": job["job_id"],
+            "exit_code": 0,
+            "episodes": n,
+            "completed": n,
+            "failed": {},
+            "units_failed": 0,
+            "per_world_problems": [],
+            "stop_reason": None,
+            "final_endpoints_runner_owned": [],
+        }
+        doc.update(receipt)
+        (run / "receipt.json").write_text(json.dumps(doc))
+        return run
+
+    def _setup(self, tmp_path, job):
+        """Old run (world 0 complete, world 1 partial) -> complete-units copy, and the
+        units a completion run must play (everything but world 0)."""
+        from research.apex_veto_v9_screen_20261003 import completion
+        from research.runpod_fanout import platform_rule
+
+        old, *_ = TestCompletion()._old_run(tmp_path, job)
+        base = tmp_path / "old-complete"
+        completion.complete_units(job, old, base)
+        units = platform_rule.group_units(completion.job_keys(job))
+        done = {platform_rule.unit_of_key(k) for k in completion._record_bytes(base)}
+        rest = sorted(set(units) - done)
+        return completion, old, base, rest
+
+    def test_complete_sources_and_merged_tree_pass(self, tmp_path, job):
+        from research.runpod_fanout import runner as rmod
+
+        completion, old, base, rest = self._setup(tmp_path, job)
+        run = self._run(tmp_path, "sls-1", job, set(rest))
+        res = completion.gate(job, [base, run])
+        assert res["ok"], res["problems"]
+        assert res["resume_keys_to_run"] == 0
+        assert res["worlds_covered"] == res["worlds_expected"]
+        merged = tmp_path / "merged"
+        out = rmod.merge_runs([base, run], merged)
+        assert out["records"] == len(job["episodes"])
+        res = completion.gate(job, [base, run], merged)
+        assert res["ok"], res["problems"]
+        assert res["merged"]["records"] == res["records_expected"] == len(job["episodes"])
+        assert res["merged"]["platform_signatures"] == 2
+        assert "mass_integral" not in json.dumps(res)  # never reports an outcome
+        args = ["gate", "--job", str(tmp_path / "jobs" / "runpod_job.json")]
+        args += ["--from", str(base), "--from", str(run)]
+        assert completion.main([*args, "--merged", str(merged)]) == 0
+        assert completion.main([*args, "--merged", str(tmp_path / "absent")]) == 1
+        assert completion.main([*args[:3], "--from", str(tmp_path / "nothing")]) == 1
+
+    def test_partial_completion_run_fails_then_a_second_run_passes(self, tmp_path, job):
+        completion, old, base, rest = self._setup(tmp_path, job)
+        half = set(rest[: len(rest) // 2])
+        run1 = self._run(
+            tmp_path, "sls-1", job, half, exit_code=4, stop_reason="max wall time reached"
+        )
+        # The receipt's own counts say the run was partial (episodes = the remainder).
+        receipt = json.loads((run1 / "receipt.json").read_text())
+        receipt["episodes"] = receipt["completed"] + 7
+        (run1 / "receipt.json").write_text(json.dumps(receipt))
+        res = completion.gate(job, [base, run1])
+        assert not res["ok"]
+        assert any("exit_code 4" in p for p in res["problems"])
+        assert any("complete in no source" in p for p in res["problems"])
+        assert res["resume_keys_to_run"] > 0
+        # Resume again (base + run1) into run2 with the rest: gate passes on all three.
+        run2 = self._run(tmp_path, "sls-2", job, set(rest) - half)
+        res = completion.gate(job, [base, run1, run2])
+        assert res["ok"], res["problems"]
+        # A failed unit in the last run fails the gate even if records cover every world.
+        run3 = self._run(tmp_path, "sls-3", job, set(rest) - half, failed={"k": {"why": "x"}})
+        assert not completion.gate(job, [base, run1, run3])["ok"]
+
+    def test_partial_or_split_worlds_and_foreign_bytes_fail(self, tmp_path, job):
+        from research.runpod_fanout import runner as rmod
+
+        completion, old, base, rest = self._setup(tmp_path, job)
+        run = self._run(tmp_path, "sls-1", job, set(rest))
+        # The raw old run (partial world 1) as a source: refused, not silently used.
+        res = completion.gate(job, [old, run])
+        assert not res["ok"] and any("is partial" in p for p in res["problems"])
+        # A world missing one arm in the completion run.
+        victim = sorted((run / "records").rglob("*.json"))[0]
+        data = victim.read_bytes()
+        victim.unlink()
+        res = completion.gate(job, [base, run])
+        assert not res["ok"] and any("is partial" in p for p in res["problems"])
+        victim.write_bytes(data)
+        # A world split across platforms inside one source.
+        entry = json.loads(data)
+        entry["platform"]["platform_id"] = "linux-x86_64|cpu-EPYC-9654"
+        victim.write_text(json.dumps(entry))
+        res = completion.gate(job, [base, run])
+        assert not res["ok"] and any("spans platforms" in p for p in res["problems"])
+        victim.write_bytes(data)
+        # The complete-units copy edited after it was made.
+        first = sorted((base / "records").rglob("*.json"))[0]
+        saved = first.read_bytes()
+        first.write_bytes(saved + b" ")
+        res = completion.gate(job, [base, run])
+        assert not res["ok"] and any("manifest" in p for p in res["problems"])
+        first.write_bytes(saved)
+        # Merged tree: one record not byte-equal to its source, one record missing.
+        merged = tmp_path / "merged"
+        rmod.merge_runs([base, run], merged)
+        assert completion.gate(job, [base, run], merged)["ok"]
+        target = merged / "records" / victim.relative_to(run / "records")
+        target.write_bytes(data + b"\n")
+        res = completion.gate(job, [base, run], merged)
+        assert not res["ok"] and any("byte-for-byte" in p for p in res["problems"])
+        target.unlink()
+        res = completion.gate(job, [base, run], merged)
+        assert not res["ok"] and any("lacks 1 of" in p for p in res["problems"])
+
+    def test_refuses_another_job(self, tmp_path, job):
+        completion, old, base, rest = self._setup(tmp_path, job)
+        other = dict(job, max_wall_minutes=60.0)
+        run = self._run(tmp_path, "sls-1", other, set(rest))
+        res = completion.gate(job, [base, run])
+        assert not res["ok"]
+        assert any("different job file" in p for p in res["problems"])
+        assert any("resume refuses" in p for p in res["problems"])
+        with pytest.raises(ValueError):
+            completion.gate(job, [])

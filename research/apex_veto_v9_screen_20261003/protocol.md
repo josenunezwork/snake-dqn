@@ -184,6 +184,9 @@ J=/Users/josenunez/Projects/ml/snake-dqn-artifacts/apex-veto-v9-screen-20261003/
 $PY research/apex_veto_v9_screen_20261003/screen.py export-jobs --out-dir $J --commit HEAD
 $PY research/runpod_fanout/runner.py plan $J/runpod_job.json --budget 3
 $PY research/runpod_fanout/runner.py run $J/runpod_job.json --budget 3 --confirm
+# merge-records: superseded by Amendment 1 (run it as in the Amendment 1 block: from this
+# branch at the amendment's pinned bytes, after completion.py gate passes; NOT at the job
+# commit, whose per-run rule would write INVALID_SELF_CHECK_FAILED into the write-once out)
 $PY research/apex_veto_v9_screen_20261003/screen.py merge-records \
   --records-root <run dir>/records --episodes $J/episodes.json --out $J/merged
 ```
@@ -218,6 +221,19 @@ exported `runpod_job.json`), pins the sha256 of every amended file and of the ru
   can only add between-world variation (and RunPod x86 vs Mac gave 28/28 bit-identical
   episodes, `docs/research/runpod_x86_consistency_2026-10-03.md`). A per-run rule would
   instead force discarding the completed records or a single-model re-run of everything.
+- **Control coverage (disclosed; added in the post-review revision below):** the C and D
+  controls sit on world indices 0 and 1 of each mix, which the first run left partial, so all
+  of them are re-run, with their A and B, on the serverless completion platform
+  (`MKL_CBWR=COMPATIBLE`, `ATEN_CPU_CAPABILITY=avx2`). The 108 worlds kept from the first run
+  (indices 2-37 of every mix; AMD EPYC 9654 pods, no `MKL_CBWR`, no ATen cap, no numerics
+  env) therefore have NO same-platform determinism or replay control in this screen;
+  originally every control ran on the one platform that played every world. Evidence for
+  that pod configuration, from outside this screen and never gating: the soft-k mini-sweep
+  (same job commit `9902568f`, same pod runner and stamps, but on another CPU model, AMD EPYC
+  9655) replayed K12S identically (canonical JSON) on 3 of 3 worlds; and
+  `runner.py compare $OLD $N` reports whether the first run's 12 A/B records of the 6 control
+  worlds equal their completion re-runs (cross-platform; informational). A difference there
+  does not invalidate the screen under the per-world rule; it is reported with the result.
 - **Completion procedure:** the first run's worlds that are complete on one platform are
   kept as they are. A world it left partial (some arms recorded, others not; at
   amendment time the 6 control worlds had A and B but not C and D, plus the world in
@@ -227,42 +243,89 @@ exported `runpod_job.json`), pins the sha256 of every amended file and of the ru
   per-world rule. The decision is computed once, on the merged tree. The completion run
   dispatches the SAME job file (`--resume-from`, so `repo_commit` stays `9902568f`) from
   this branch's worktree.
+- **Gate before the decision (post-review revision):** `screen.py merge-records` runs only
+  after `completion.py gate` exits 0 on the merged tree. The gate reads record keys, bytes
+  and platform stamps only (never an outcome) and fails unless: every one of the 180 worlds
+  is complete on one platform signature in one source (the complete-units copy or a
+  completion run), no source holds a partial or split world, the complete-units copy still
+  matches its manifest, the LAST completion run's receipt shows exit 0, every episode
+  completed, no failed episode or unit and no per-world problem, the runner's own resume from
+  those sources would dispatch nothing, and the merged tree is exactly the job's 372 records,
+  each world byte-for-byte one source's complete world. It runs twice: on the sources before
+  `runner.py merge` (so a partial run never uses up `$C/merged-runs`) and with `--merged`
+  before `merge-records` (so a partial tree never reaches the write-once `$J/merged`).
+  **If a completion run is partial** (exit 4: a unit failed twice, the wall cap, or a stop),
+  nothing is merged: the next completion run resumes from the complete-units copy AND every
+  earlier completion run (the runner publishes only complete worlds, so they hold no partial
+  world) into a NEW run dir, and the gate, merge and compare then list every source.
 - **First run at its stop (04:36 UTC, wall cap, exit 4):** 228 of 372 records, all on one
   CPU model (AMD EPYC 9654); 108 worlds complete (216 records, kept), 6 partial (the 6
   control worlds: A and B recorded, C and D not; their 12 records are not used), 66 not
   started. Remainder: 156 episodes in 72 worlds (66 two-arm, 6 four-arm).
-- **Completion budget (operational; the decision is untouched):** the runner's `--budget`
-  caps the worst-case reservation over the unchanged job's 240-min wall cap (255-min
-  horizon at the reserved serverless rate x 1.25 margin), not the spend. `runner.py plan`
-  on the 156-episode remainder: 4 workers x 4 vCPU -> wall about 36 min, expected about
-  $0.40, worst case $3.64, so the completion run uses `--budget 3.7` (the "$3 for this job"
-  above is read as spend: about $0.45 estimated for the first run plus about $0.40). Within
-  a $3 reservation instead: 3 workers x 4 vCPU, about 47 min, worst case $2.73.
+- **Completion budget (operational; the decision is untouched):** the completion run keeps
+  the pre-registered runner hard cap, `--budget 3` (the runner refuses any size whose
+  worst-case reservation exceeds it). `runner.py plan` on the 156-episode remainder
+  (serverless, reserved at $0.042 per vCPU-hour x 1.25 margin to a 255-min horizon, because
+  the unchanged job keeps `max_wall_minutes = 240`): 3 workers x 4 vCPU -> wall about 47 min,
+  expected about $0.40, worst-case reservation $2.73. The first run's receipt estimates
+  $0.45, so the job's expected total is about $0.86. A further completion run, if needed, is
+  another runner invocation under the same cap (the recovery path above).
+- **Operations (not part of the decision):** seed the job commit once from this worktree
+  (`serverless.py seed` without `--confirm` first: it is a read-only dry run and must show a
+  non-empty `stock`), and start the run only after `runner.py plan` reports
+  `seeding.ready = true` and `commit_problems = []` (a run started earlier is refused and
+  uses up its run-dir name; pick a new one). The per-episode estimate (103 s at H5000) is
+  pod-calibrated and serverless CPUs can be slower, so the wall may exceed 47 min and a slow
+  4-arm control unit may reach its execution timeout (1124 s at 2 slots per worker); a unit
+  that fails twice is not published, the run ends exit 4, the gate fails and the partial-run
+  path above applies. Watch the `collected` events in `$N/events.jsonl`. Stay on AC power
+  (the local runner and its caffeinate must stay up). Run `runner.py compare` last; its exit
+  1 (some record differs) is informational and must not stop a script before the decision.
+- **Post-review revision (2026-10-04 ~05:10 UTC, still before any outcome of this screen was
+  read):** added the gate, the control-coverage disclosure and the operations note, moved the
+  completion budget back to the pre-registered `--budget 3`, and pinned
+  `research/runpod_fanout/jobspec.py` (the episode-key grouping the per-world check uses;
+  byte-equal to the job commit's) in the amendment file.
 
 ```bash
-cd /Users/josenunez/.codex/worktrees/veto-v9/snake-dqn   # this branch: pinned wrappers.py
+cd /Users/josenunez/.codex/worktrees/veto-v9/snake-dqn   # this branch, clean, amendment bytes
 PY=/Users/josenunez/Projects/ml/snake-dqn/venv/bin/python
 J=/Users/josenunez/Projects/ml/snake-dqn-artifacts/apex-veto-v9-screen-20261003/jobs-v1
 C=/Users/josenunez/Projects/ml/snake-dqn-artifacts/apex-veto-v9-screen-20261003/completion-v1
 OLD=/Users/josenunez/Projects/ml/snake-dqn-artifacts/runpod-fanout/v9screen-k8s-v1/runpod-20261004T003349Z
-# after the first run has stopped (its receipt.json exists):
+N=/Users/josenunez/Projects/ml/snake-dqn-artifacts/runpod-fanout/v9screen-k8s-v1/sls-completion-1
+# 1. after the first run stopped (its receipt.json exists); done 2026-10-04, write-once
 $PY research/apex_veto_v9_screen_20261003/completion.py status --job $J/runpod_job.json --run $OLD
 $PY research/apex_veto_v9_screen_20261003/completion.py complete-units \
   --job $J/runpod_job.json --run $OLD --out $C/old-complete-units
 $PY research/apex_veto_v9_screen_20261003/completion.py plan-job \
   --job $J/runpod_job.json --resume-from $C/old-complete-units --out $C/plan-only-remainder.json
-$PY research/runpod_fanout/runner.py plan $C/plan-only-remainder.json --budget 3.7 \
-  --workers 4 --vcpu-per-worker 4                       # sizing only (read-only)
+# 2. seed the job commit once (dry run first: "stock" must be non-empty), then re-plan
+$PY research/runpod_fanout/serverless.py seed --commit 9902568f4f62e4cc561e1f3ab5853dc9a33f82b2
 $PY research/runpod_fanout/serverless.py seed \
-  --commit 9902568f4f62e4cc561e1f3ab5853dc9a33f82b2 --budget 0.2 --confirm   # once
-N=/Users/josenunez/Projects/ml/snake-dqn-artifacts/runpod-fanout/v9screen-k8s-v1/sls-completion-1
+  --commit 9902568f4f62e4cc561e1f3ab5853dc9a33f82b2 --budget 0.2 --confirm
+$PY research/runpod_fanout/runner.py plan $C/plan-only-remainder.json --budget 3 \
+  --workers 3 --vcpu-per-worker 4   # read-only: needs seeding.ready=true, commit_problems=[]
+# 3. the completion run (AC power)
 $PY research/runpod_fanout/runner.py run $J/runpod_job.json --resume-from $C/old-complete-units \
-  --budget 3.7 --workers 4 --vcpu-per-worker 4 --run-dir $N --confirm
+  --budget 3 --workers 3 --vcpu-per-worker 4 --run-dir $N --confirm
+# 4. gate the sources (exit 1: partial -> the partial-run path; do not merge)
+$PY research/apex_veto_v9_screen_20261003/completion.py gate --job $J/runpod_job.json \
+  --from $C/old-complete-units --from $N
 $PY research/runpod_fanout/runner.py merge $C/old-complete-units $N --out $C/merged-runs
-$PY research/runpod_fanout/runner.py compare $OLD $N   # reported only: old vs new A/B of the
-#   6 re-run control worlds (cross-platform equality; exit 1 if any differ; never gates)
-$PY research/apex_veto_v9_screen_20261003/screen.py merge-records \
-  --records-root $C/merged-runs/records --episodes $J/episodes.json --out $J/merged
+# 5. gate the merged tree; decide only if it passes (once; $J/merged is write-once)
+$PY research/apex_veto_v9_screen_20261003/completion.py gate --job $J/runpod_job.json \
+  --from $C/old-complete-units --from $N --merged $C/merged-runs \
+  && $PY research/apex_veto_v9_screen_20261003/screen.py merge-records \
+    --records-root $C/merged-runs/records --episodes $J/episodes.json --out $J/merged
+# 6. reported only, last: first-run vs completion A/B of the 6 re-run control worlds
+$PY research/runpod_fanout/runner.py compare $OLD $N   # exit 1 = some differ; never gates
+# Partial-run path (step 4 exit 1): resume from every source into a NEW run dir, then
+# steps 4-6 with every source listed (gate --from ... --from $N --from $N2; merge ... $N $N2;
+# compare $OLD $N2 as well):
+N2=/Users/josenunez/Projects/ml/snake-dqn-artifacts/runpod-fanout/v9screen-k8s-v1/sls-completion-2
+$PY research/runpod_fanout/runner.py run $J/runpod_job.json --resume-from $C/old-complete-units \
+  --resume-from $N --budget 3 --workers 3 --vcpu-per-worker 4 --run-dir $N2 --confirm
 ```
 
 ## Non-claims
