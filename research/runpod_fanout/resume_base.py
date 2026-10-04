@@ -21,9 +21,12 @@ unfinished world is never used anyway, so the base simply leaves it out:
 
 The same holds for a NEW-runner run dir that stopped early (exit 3/4): ``publish_unit``
 links a unit's records one key at a time, so a kill between two links leaves a partial unit
-there too. Resume any stopped run through a base of it (``units_dropped`` is then usually 0
-and the base is a plain copy), never through the raw directory; a run that published no
-unit gives an empty base (a ``records/`` directory without records).
+there too. Continue any stopped run through a base of it (``units_dropped`` is then usually
+0 and the base is a plain copy), never through the raw directory; a run that published no
+unit gives an empty base (a ``records/`` directory without records). Either run its CHAINED
+remainder (``--remainder-job`` of that run dir: a new job id, any wall cap and size; no
+``--resume-from``, so the ledger's "already completed" rule and duplicate references never
+apply), or ``runner.py run SAME_JOB --resume-from BASE``.
 
 Studies read the bases and the new runs together through :mod:`research.runpod_fanout.intake`
 (per-world selection + EXACT coverage of the original job), never the raw source dirs.

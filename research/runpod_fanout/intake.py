@@ -225,6 +225,9 @@ def canary(
         "partial_units_now": len(cov["partial_units"]),
         "job_episodes": cov["job_episodes"],
         "records_by_cpu_model": dict(sorted(cpus.items())),
+        "workers_seen": len(
+            {(e.get("platform") or {}).get("worker_id") for e in entries.values()} - {None}
+        ),
         "problems": problems[:30],
         "problem_count": len(problems),
         "ok": not problems,

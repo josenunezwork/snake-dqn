@@ -344,6 +344,16 @@ def test_new_runner_dir_with_a_partial_unit_resumes_through_a_base_and_intake_is
     # the raw crashed dir next to the re-run: its stale A copy is refused, never mixed in
     with pytest.raises(intake.IntakeError, match="differs"):
         intake.load([base_old, crashed, r2.run_dir])
+    # the alternative continuation: a CHAINED remainder of run 1 (another job id, any wall
+    # cap / size; no --resume-from, so no duplicate references and no ledger "already
+    # completed" refusal) is a verbatim subset of the original job too
+    rem2 = resume_base.remainder_job(rem, s1["remaining_keys"], "unit-job-r2", 45, crashed.name)
+    assert rem2["episodes"] == rem["episodes"] and rem2["max_wall_minutes"] == 45
+    r3 = sls_runner(world, rem2, tsl.FakeSls(models=[tsl.MODEL]), "sls-r2-run1")
+    assert r3.run() == 0
+    chain = [base_old, base1, r3.run_dir]
+    cov = intake.job_coverage(json.loads(jpath.read_text()), intake.load(chain))
+    assert cov["exact"] and cov["record_job_ids"] == ["unit-job", "unit-job-r2"]
     # a job with one more world: coverage reports the missing unit
     cov = intake.job_coverage(j_ext, entries)
     assert not cov["exact"] and cov["missing_units"] == 1 and cov["missing"] == 2

@@ -141,6 +141,7 @@ def test_canary_stamps_and_min_units(tmp_path, capsys):
     put(run, job, job["episodes"][4])  # mixed|21: arm A published, B not yet (live run)
     rep, _ = intake.canary(job, [run], jobspec.load_policy(), min_units=2)
     assert rep["ok"] and rep["units_complete"] == 2 and rep["partial_units_now"] == 1
+    assert rep["workers_seen"] == 1
     assert intake.main([str(jpath), str(run), "--canary", "--min-units", "3"]) == 1
     assert "complete units < --min-units 3" in json.loads(capsys.readouterr().out)["problems"][0]
     bad = put(
