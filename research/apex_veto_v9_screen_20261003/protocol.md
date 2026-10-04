@@ -226,9 +226,18 @@ exported `runpod_job.json`), pins the sha256 of every amended file and of the ru
   (`completion.py complete-units`), and `runner.py merge` combines the two runs under the
   per-world rule. The decision is computed once, on the merged tree. The completion run
   dispatches the SAME job file (`--resume-from`, so `repo_commit` stays `9902568f`) from
-  this branch's worktree; its budget is the runner's worst-case reservation over the job's
-  240-min wall cap (expected spend is far lower), sized with `runner.py plan` on the
-  plan-only remainder.
+  this branch's worktree.
+- **First run at its stop (04:36 UTC, wall cap, exit 4):** 228 of 372 records, all on one
+  CPU model (AMD EPYC 9654); 108 worlds complete (216 records, kept), 6 partial (the 6
+  control worlds: A and B recorded, C and D not; their 12 records are not used), 66 not
+  started. Remainder: 156 episodes in 72 worlds (66 two-arm, 6 four-arm).
+- **Completion budget (operational; the decision is untouched):** the runner's `--budget`
+  caps the worst-case reservation over the unchanged job's 240-min wall cap (255-min
+  horizon at the reserved serverless rate x 1.25 margin), not the spend. `runner.py plan`
+  on the 156-episode remainder: 4 workers x 4 vCPU -> wall about 36 min, expected about
+  $0.40, worst case $3.64, so the completion run uses `--budget 3.7` (the "$3 for this job"
+  above is read as spend: about $0.45 estimated for the first run plus about $0.40). Within
+  a $3 reservation instead: 3 workers x 4 vCPU, about 47 min, worst case $2.73.
 
 ```bash
 cd /Users/josenunez/.codex/worktrees/veto-v9/snake-dqn   # this branch: pinned wrappers.py
@@ -242,14 +251,16 @@ $PY research/apex_veto_v9_screen_20261003/completion.py complete-units \
   --job $J/runpod_job.json --run $OLD --out $C/old-complete-units
 $PY research/apex_veto_v9_screen_20261003/completion.py plan-job \
   --job $J/runpod_job.json --resume-from $C/old-complete-units --out $C/plan-only-remainder.json
-$PY research/runpod_fanout/runner.py plan $C/plan-only-remainder.json --budget $B \
-  --workers $W --vcpu-per-worker $V                     # sizing only (read-only)
+$PY research/runpod_fanout/runner.py plan $C/plan-only-remainder.json --budget 3.7 \
+  --workers 4 --vcpu-per-worker 4                       # sizing only (read-only)
 $PY research/runpod_fanout/serverless.py seed \
   --commit 9902568f4f62e4cc561e1f3ab5853dc9a33f82b2 --budget 0.2 --confirm   # once
+N=/Users/josenunez/Projects/ml/snake-dqn-artifacts/runpod-fanout/v9screen-k8s-v1/sls-completion-1
 $PY research/runpod_fanout/runner.py run $J/runpod_job.json --resume-from $C/old-complete-units \
-  --budget $B --workers $W --vcpu-per-worker $V --confirm
-$PY research/runpod_fanout/runner.py merge $C/old-complete-units <new sls run dir> \
-  --out $C/merged-runs
+  --budget 3.7 --workers 4 --vcpu-per-worker 4 --run-dir $N --confirm
+$PY research/runpod_fanout/runner.py merge $C/old-complete-units $N --out $C/merged-runs
+$PY research/runpod_fanout/runner.py compare $OLD $N   # reported only: old vs new A/B of the
+#   6 re-run control worlds (cross-platform equality; exit 1 if any differ; never gates)
 $PY research/apex_veto_v9_screen_20261003/screen.py merge-records \
   --records-root $C/merged-runs/records --episodes $J/episodes.json --out $J/merged
 ```

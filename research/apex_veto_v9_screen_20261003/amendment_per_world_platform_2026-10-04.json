@@ -17,7 +17,7 @@
  "files_sha256": {
   "research/apex_veto_v9_screen_20261003/fanout_jobs.py": "76d7a12f21c2ed58ad49c33a96ed394ac49e042af2ed060ff6306d75571d91ee",
   "research/apex_veto_v9_screen_20261003/screen.py": "027be27aa35ad010bcd0129115223e793323a3942ed533700054f0d4a16595a1",
-  "research/apex_veto_v9_screen_20261003/protocol.md": "a5ae2012e60f3c2981ff9166e2c8453544c866b5173b293d81ea798159ca1a54",
+  "research/apex_veto_v9_screen_20261003/protocol.md": "841ee933996ec57df52d829fee87e0a019ad711431107dbe3125f7e43d0e31e5",
   "research/apex_veto_v9_softk_sweep_20261003/sweep.py": "e140fe78d4dee91c06ab70ebb2ed611dfb393b8f8d95cc6579e08588c79c8044",
   "research/apex_veto_v9_softk_sweep_20261003/protocol.md": "7939214a6319e30b86bd977e5c60060c486135a714b5b75b033e8c8fd6c2c085",
   "research/runpod_fanout/platform_rule.py": "3e74598a1523eb00e0fb7fef9dd6c9c45bb400b54a2f0d673bb7e5c849e3ad11"
