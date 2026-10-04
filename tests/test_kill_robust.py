@@ -429,10 +429,92 @@ def test_analyze_takes_each_world_whole_from_one_run(tmp_path):
 def test_analyze_refuses_divergent_duplicates(tmp_path):
     from research.kill_robust_20261003 import analyze
 
-    old = write_run(tmp_path / "old", world_recs(2, OLD_POD, mass=5.0)[:1])
     new = write_run(tmp_path / "new", world_recs(2, NEW_SLS, mass=6.0))
+    # same platform: nondeterminism, refused
+    same = write_run(tmp_path / "same", world_recs(2, NEW_SLS, mass=5.0)[:1])
     with pytest.raises(SystemExit, match="differs between run dirs"):
-        analyze.load_runs([old, new], [D_WRAP], all_arms=True)
+        analyze.load_runs([same, new], [D_WRAP], all_arms=True)
+    # two COMPLETE copies of one world on different platforms: ambiguous, refused
+    full = write_run(tmp_path / "full", world_recs(2, OLD_POD, mass=5.0))
+    with pytest.raises(SystemExit, match="differs between run dirs"):
+        analyze.load_runs([full, new], [D_WRAP], all_arms=True)
+
+
+def test_analyze_supersedes_a_divergent_partial_world_from_another_platform(tmp_path):
+    """An old run's PARTIAL world whose record differs from the whole-world re-run on
+    another platform is never used and is reported, in either run order."""
+    from research.kill_robust_20261003 import analyze
+
+    old = write_run(tmp_path / "old", world_recs(1, OLD_POD) + world_recs(2, OLD_POD, mass=5.0)[:1])
+    new = write_run(tmp_path / "new", world_recs(2, NEW_SLS, mass=6.0))
+    key = f"{D_WRAP}__h5000__live/CH-frozen-2.json"
+    for order in ([old, new], [new, old]):
+        entries, prov = analyze.load_runs(order, [D_WRAP], all_arms=True, require_complete=True)
+        by = {(e["world_seed"], e["arm"]): e for e in entries}
+        assert len(entries) == 6 and by[(2, "CH")]["record"]["mass_integral"] == 6.0
+        assert by[(2, "CH")]["platform"] == NEW_SLS
+        assert prov["superseded_divergent"] == [{"key": key, "runs": [[str(r) for r in order]]}]
+
+
+def test_analyze_refuses_local_records_and_other_commits(tmp_path):
+    from research.kill_robust_20261003 import analyze
+
+    local = dict(NEW_SLS, backend="local", provider="local:mac")
+    run = write_run(tmp_path / "mac", world_recs(1, local))
+    with pytest.raises(SystemExit, match="local-backend"):
+        analyze.load_runs([run], [D_WRAP], all_arms=True)
+    entries, prov = analyze.load_runs([run], [D_WRAP], all_arms=True, allow_local=True)
+    assert len(entries) == 3 and prov["local_records_allowed"] is True
+    job = {
+        "job_id": "kr-robust-d",
+        "repo_commit": "b" * 40,
+        "episodes": [d_ep(a, "frozen", 1) for a in ("CH", "V7", "V8")],
+    }
+    sls = write_run(tmp_path / "sls", world_recs(1, NEW_SLS))
+    with pytest.raises(SystemExit, match="pins"):
+        analyze.load_runs([sls], [D_WRAP], job)
+    assert len(analyze.load_runs([sls], [D_WRAP], dict(job, repo_commit="a" * 40))[0]) == 3
+
+
+def test_robust_summary_counts_cross_platform_config_pairs(tmp_path):
+    """base and oppv8 of one world are different runner units: the summary says how many
+    DiD worlds and scripted-control pairs compare across platforms."""
+    from research.kill_robust_20261003 import analyze
+
+    o8 = "opp-robust-oppv8-v1"
+
+    def recs(wrapper, mix, seed, platform, mass=10.0):
+        return [
+            d_rec(a, mix, seed, mass + i, platform, wrapper=wrapper)
+            for i, a in enumerate(("CH", "V7", "V8"))
+        ]
+
+    entries = (
+        recs(D_WRAP, "frozen", 1, OLD_POD)
+        + recs(o8, "frozen", 1, NEW_SLS, mass=11.0)
+        + recs(D_WRAP, "frozen", 2, NEW_SLS)
+        + recs(o8, "frozen", 2, NEW_SLS)
+        + recs(D_WRAP, "scripted", 3, OLD_POD)
+        + recs(o8, "scripted", 3, NEW_SLS)
+        + recs(D_WRAP, "scripted", 4, NEW_SLS)
+        + recs(o8, "scripted", 4, NEW_SLS, mass=12.0)
+    )
+    out = analyze.summarize_robust(entries)
+    pairs = out["cross_config_platform_pairs"]["per_mix"]
+    assert pairs["frozen"]["worlds"] == 2 and pairs["frozen"]["same_platform"] == 1
+    assert pairs["frozen"]["cross_platform"] == 1 and pairs["frozen"]["cross_platform_seeds"] == [1]
+    old_lbl = "AMD EPYC 9355 32-Core Processor [no-numerics-env]"
+    new_lbl = "Intel Xeon Gold 6338 [ATEN_CPU_CAPABILITY=avx2,MKL_CBWR=COMPATIBLE]"
+    assert pairs["frozen"]["base_to_oppv8_platforms"] == {
+        f"{old_lbl} -> {new_lbl}": 1,
+        f"{new_lbl} -> {new_lbl}": 1,
+    }
+    assert "cross-platform" in out["cross_config_platform_pairs"]["note"]
+    ctl = out["scripted_control_identical"]
+    assert (ctl["compared"], ctl["identical"]) == (6, 3)
+    assert ctl["cross_platform"] == {"compared": 3, "identical": 3}
+    assert ctl["same_platform"] == {"compared": 3, "identical": 0}
+    assert {(m["world_seed"], m["cross_platform"]) for m in ctl["mismatches"]} == {(4, False)}
 
 
 def test_analyze_never_mixes_platforms_within_a_world(tmp_path):
@@ -458,6 +540,7 @@ def test_analyze_job_reports_missing_worlds_and_checks_specs(tmp_path):
     old, new = old_and_new(tmp_path)
     job = {
         "job_id": "kr-robust-d",
+        "repo_commit": "a" * 40,
         "episodes": [d_ep(a, "frozen", s) for s in (1, 2, 3, 5) for a in ("CH", "V7", "V8")],
     }
     entries, prov = analyze.load_runs([old, new], [D_WRAP], job)
@@ -494,6 +577,7 @@ def test_analyze_robust_cli_over_several_runs(tmp_path):
         json.dumps(
             {
                 "job_id": "kr-robust-d",
+                "repo_commit": "a" * 40,
                 "episodes": [d_ep(a, "frozen", s) for s in (1, 2, 3) for a in ("CH", "V7", "V8")],
             }
         )

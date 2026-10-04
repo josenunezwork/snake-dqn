@@ -9,7 +9,10 @@ or ``runner.py merge`` output trees) and writes one JSON summary (create-only)::
         [--job JOB.json] [--require-complete]
 
 Several run dirs of one study (e.g. an old pod run plus its serverless ``--resume-from``
-continuation) are combined under the runner's PER-WORLD rule (see :func:`load_runs`).
+continuation) are combined under the runner's PER-WORLD rule (see :func:`load_runs`);
+local-backend (Mac) records are refused unless ``--allow-local``. D's base-vs-oppv8
+comparisons pair two different runner units, so the summary also counts how many of those
+pairs ran on different platforms (``cross_config_platform_pairs``, scripted control split).
 
 Descriptive only (Tier-0 / Tier-1): no decision rule, no gate.
 """
@@ -38,8 +41,10 @@ MIXES = ("scripted", "frozen", "mixed")
 CONF = 0.90
 PER_WORLD_RULE = (
     "per-world: each (wrapper, mix, world_seed) unit is taken whole from ONE run on ONE "
-    "platform (the run with most of its records, ties to the later run dir); duplicate keys "
-    "must agree deterministically; units missing an arm are excluded"
+    "platform (a complete copy first, then the run with most of its records, ties to the "
+    "later run dir); duplicate keys must agree deterministically, except that a run's PARTIAL "
+    "copy of a unit differing from a copy on another platform is reported "
+    "(superseded_divergent) and never used; units missing an arm are excluded"
 )
 
 
@@ -84,41 +89,54 @@ def expected_units(
     return out
 
 
+def is_local(entry: Mapping[str, Any]) -> bool:
+    """A record from ``runner.py run --backend local`` (this Mac): evidence, not study data."""
+    p = entry.get("platform") if isinstance(entry.get("platform"), Mapping) else {}
+    return p.get("backend") == "local" or str(p.get("provider") or "").startswith("local:")
+
+
 def load_runs(
     run_dirs: Sequence[Path],
     wrappers: Sequence[str],
     job: Optional[Mapping[str, Any]] = None,
     require_complete: bool = False,
     all_arms: bool = False,
+    allow_local: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Records of complete world units from one or more runs, plus their provenance.
 
-    * a key present in several runs must agree deterministically (else refuse);
+    * records of the local backend (``platform.backend == "local"`` / provider ``local:*``)
+      are refused unless ``allow_local``;
     * each unit (all arms of one wrapper/mix/world_seed) comes from ONE run, chosen like
-      ``runner.py merge`` (most records of the unit, ties to the later run dir); its missing
-      keys may come from another run only on the same platform signature (so an old
-      partial world never mixes with a re-run on another worker);
+      ``runner.py merge`` (``platform_rule.reconcile_runs``: a complete copy first, then
+      most records, ties to the later run dir); its missing keys may come from another run
+      only on the same platform signature (so an old partial world never mixes with a
+      re-run on another worker);
+    * a key present in several runs must agree deterministically (else refuse), except a
+      run's PARTIAL copy of a unit that differs from a copy on another platform: that copy
+      is never used and the difference is reported (``superseded_divergent``);
     * every used record needs a platform stamp and each unit one platform
       (``platform_rule.check_per_world``), else refuse;
     * units still missing an arm are EXCLUDED (paired gaps and per-arm means then use the
       same worlds) and reported; with ``job``, records must be that job's episodes (key,
-      job id, spec hash) and units with no record are reported as missing;
+      job id, spec hash, repo commit) and units with no record are reported as missing;
       ``require_complete`` refuses instead of excluding. Without a job, a unit must have
       every arm its wrapper registers (``all_arms``, the robustness design) or else every
       key any run has for it.
     """
     runs = [(str(d), read_run(Path(d), wrappers)) for d in run_dirs]
-    first: Dict[str, Dict[str, Any]] = {}
-    for _label, recs in runs:
+    eps = {jobspec.episode_key(ep): ep for ep in job["episodes"]} if job is not None else {}
+    keys: set = set()
+    for label, recs in runs:
         for key, e in recs.items():
-            if key in first and jobspec.deterministic_bytes(
-                first[key]
-            ) != jobspec.deterministic_bytes(e):
-                raise SystemExit(f"{key} differs between run dirs")
-            first.setdefault(key, e)
-    if job is not None:
-        eps = {jobspec.episode_key(ep): ep for ep in job["episodes"]}
-        for key, e in first.items():
+            keys.add(key)
+            if is_local(e) and not allow_local:
+                raise SystemExit(
+                    f"{label}: {key} is a local-backend record (Mac evidence, not study data); "
+                    "pass --allow-local only for a deliberate local analysis"
+                )
+            if job is None:
+                continue
             stamp = e.get("fanout") or {}
             if key not in eps:
                 raise SystemExit(f"{key} is not an episode of job {job['job_id']}")
@@ -126,8 +144,16 @@ def load_runs(
                 eps[key]
             ):
                 raise SystemExit(f"{key} was not produced from job {job['job_id']}'s spec")
-    expected = expected_units(first, wrappers, job, all_arms)
-    source = platform_rule.choose_unit_sources(runs)
+            if stamp.get("repo_commit") != job.get("repo_commit"):
+                raise SystemExit(
+                    f"{label}: {key} ran commit {stamp.get('repo_commit')}, "
+                    f"job {job['job_id']} pins {job.get('repo_commit')}"
+                )
+    expected = expected_units(keys, wrappers, job, all_arms)
+    rec = platform_rule.reconcile_runs(runs, jobspec.deterministic_bytes, expected)
+    if rec["conflicts"]:
+        raise SystemExit(f"{rec['conflicts'][0]} differs between run dirs")
+    source = rec["source"]
     chosen: Dict[str, Tuple[str, Dict[str, Any]]] = {}
     for label, recs in runs:
         for key, e in recs.items():
@@ -196,6 +222,8 @@ def load_runs(
         "job": None if job is None else job["job_id"],
         "missing_units": missing if job is not None else None,
         "units_expected": len(expected) if job is not None else None,
+        "superseded_divergent": rec["superseded_divergent"],
+        "local_records_allowed": bool(allow_local),
     }
     return [e for _key, (_lb, e) in sorted(used.items())], provenance
 
@@ -384,13 +412,69 @@ def summarize_census(entries: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
 
 CONFIGS = {"opp-robust-base-v1": "base", "opp-robust-oppv8-v1": "oppv8"}
 METRICS = ("mass_integral", "survival_fraction", "kills", "deaths", "max_mass")
+CROSS_CONFIG_NOTE = (
+    "base and oppv8 of one world are DIFFERENT runner units (wrapper is part of the unit), so "
+    "the per-world rule pins each config's arms to one platform but never pins the two "
+    "configs of a world together. cross_platform pairs compare across CPU model and/or "
+    "numerics env (e.g. the old EPYC 9355 pod run without MKL_CBWR vs a serverless resume "
+    "with MKL_CBWR=COMPATIBLE/ATEN avx2): the difference in differences of those worlds "
+    "relies on cross-platform bit-equality, and the scripted control then also tests "
+    "cross-platform determinism - a scripted mismatch cannot tell a v8-hook leak from a "
+    "platform divergence. Within-config gaps (V8-V7, V8-CH, V7-CH) are same-platform."
+)
+
+
+def platform_label(entry: Mapping[str, Any]) -> str:
+    """CPU model + numerics env of a record (what a cross-platform pair differs in)."""
+    p = entry.get("platform") if isinstance(entry.get("platform"), Mapping) else {}
+    cpu = p.get("cpu_model") or str(p.get("platform_id") or "?").rsplit("|cpu-", 1)[-1]
+    env = p.get("numerics_env") or {}
+    tag = ",".join(f"{k}={v}" for k, v in sorted(env.items())) or "no-numerics-env"
+    return f"{cpu} [{tag}]"
+
+
+def cross_config_pairs(
+    unit_entry: Mapping[Tuple[str, str, int], Mapping[str, Any]],
+) -> Dict[str, Any]:
+    """Per mix: worlds that have both configs, split by whether base and oppv8 ran on the
+    same platform signature, with the (base -> oppv8) platform labels of the pairs."""
+    out: Dict[str, Any] = {}
+    for mix in MIXES:
+        seeds = sorted(
+            s
+            for (cfg, m, s) in unit_entry
+            if cfg == "base" and m == mix and ("oppv8", mix, s) in unit_entry
+        )
+        if not seeds:
+            continue
+        same = 0
+        labels: Counter = Counter()
+        for s in seeds:
+            b, o = unit_entry[("base", mix, s)], unit_entry[("oppv8", mix, s)]
+            same += int(platform_rule.platform_signature(b) == platform_rule.platform_signature(o))
+            labels[f"{platform_label(b)} -> {platform_label(o)}"] += 1
+        out[mix] = {
+            "worlds": len(seeds),
+            "same_platform": same,
+            "cross_platform": len(seeds) - same,
+            "base_to_oppv8_platforms": dict(sorted(labels.items())),
+            "cross_platform_seeds": [
+                s
+                for s in seeds
+                if platform_rule.platform_signature(unit_entry[("base", mix, s)])
+                != platform_rule.platform_signature(unit_entry[("oppv8", mix, s)])
+            ],
+        }
+    return out
 
 
 def summarize_robust(entries: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     table: Dict[tuple, Dict[str, Any]] = {}
+    unit_entry: Dict[Tuple[str, str, int], Mapping[str, Any]] = {}  # one platform per unit
     for e in entries:
         cfg = CONFIGS[e["fanout"]["wrapper"]]
         table[(cfg, e["mix"], e["world_seed"], e["arm"])] = e
+        unit_entry.setdefault((cfg, e["mix"], e["world_seed"]), e)
     cfgs = sorted({k[0] for k in table})
     arms = ("CH", "V7", "V8")
     out: Dict[str, Any] = {"schema": "opponent-robustness-summary/v1", "configs": {}}
@@ -474,15 +558,39 @@ def summarize_robust(entries: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
                     ),
                 }
         out["difference_in_differences"] = did
+        out["cross_config_platform_pairs"] = {
+            "per_mix": cross_config_pairs(unit_entry),
+            "note": CROSS_CONFIG_NOTE,
+        }
         # Scripted-mix control: v8-wrapping touches only checkpoint opponents.
-        same = total = 0
-        for (cfg, mix, seed, arm), e in table.items():
+        fields = ("mass_integral", "kills", "deaths", "survival_fraction", "max_mass")
+        ctl = {
+            "compared": 0,
+            "identical": 0,
+            "same_platform": {"compared": 0, "identical": 0},
+            "cross_platform": {"compared": 0, "identical": 0},
+            "mismatches": [],
+        }
+        for (cfg, mix, seed, arm), e in sorted(table.items()):
             if cfg == "oppv8" and mix == "scripted" and ("base", mix, seed, arm) in table:
-                total += 1
-                ref = table[("base", mix, seed, arm)]["record"]
-                fields = ("mass_integral", "kills", "deaths", "survival_fraction", "max_mass")
-                same += int(all(e["record"][f] == ref[f] for f in fields))
-        out["scripted_control_identical"] = {"compared": total, "identical": same}
+                base = table[("base", mix, seed, arm)]
+                ok = all(e["record"][f] == base["record"][f] for f in fields)
+                cross = platform_rule.platform_signature(e) != platform_rule.platform_signature(
+                    base
+                )
+                bucket = ctl["cross_platform" if cross else "same_platform"]
+                for b in (ctl, bucket):
+                    b["compared"] += 1
+                    b["identical"] += int(ok)
+                if not ok:
+                    ctl["mismatches"].append(
+                        {"world_seed": seed, "arm": arm, "cross_platform": cross}
+                    )
+        ctl["note"] = (
+            "a cross_platform mismatch cannot tell a v8-hook leak from a platform divergence; "
+            "a same_platform mismatch is a hook leak"
+        )
+        out["scripted_control_identical"] = ctl
     opp = defaultdict(lambda: defaultdict(int))
     for (cfg, mix, _s, arm), e in table.items():
         d = (e.get("veto_diagnostics") or {}).get("opponent_v8")
@@ -505,12 +613,22 @@ def main(argv=None) -> int:
         action="store_true",
         help="refuse unless every world unit (of --job, else of the records) is complete",
     )
+    p.add_argument(
+        "--allow-local",
+        action="store_true",
+        help="accept local-backend (Mac) records; never for the study readout",
+    )
     a = p.parse_args(argv)
     job = json.loads(a.job.read_text()) if a.job else None
     wrappers = ["kill-census-v8-v1"] if a.what == "census" else list(CONFIGS)
     # D plays CH/V7/V8 in every world; C plays K everywhere and V8 on a parity subset.
     entries, provenance = load_runs(
-        a.runs, wrappers, job, a.require_complete, all_arms=a.what == "robust"
+        a.runs,
+        wrappers,
+        job,
+        a.require_complete,
+        all_arms=a.what == "robust",
+        allow_local=a.allow_local,
     )
     if a.what == "census":
         summary = summarize_census(entries)
