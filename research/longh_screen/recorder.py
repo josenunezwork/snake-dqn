@@ -174,14 +174,19 @@ class LH1Recorder:
 
 @contextmanager
 def prefix_tee(
-    module: Any, prefix_frames: int, clock: Callable[[], float] = time.perf_counter
+    module: Any,
+    prefix_frames: int,
+    clock: Callable[[], float] = time.perf_counter,
+    on_frame: Optional[Callable[[int], None]] = None,
 ) -> Iterator[List[Any]]:
     """Patch ``module.EvaluationMetricsAccumulator`` with a prefix-teeing subclass.
 
     Yields the list of accumulators built while patched. Each has ``prefix`` (an inner
     accumulator with ``scored_horizon = prefix_frames``, or ``None`` when the outer horizon
     is not longer) and ``prefix_clock`` (``clock()`` right after the inner one's last
-    frame). Restores the original class on exit.
+    frame). ``on_frame(n)``, if given, is called after the outer accumulator's ``n``-th
+    frame (the live engine's safety-monitor seam; it must not touch the game). Restores the
+    original class on exit.
     """
     if prefix_frames < 1:
         raise ValueError("prefix_frames must be >= 1")
@@ -194,6 +199,7 @@ def prefix_tee(
             self.prefix = base(prefix_frames) if prefix_frames < scored_horizon else None
             self.prefix_frames_seen = 0
             self.prefix_clock: Optional[float] = None
+            self.frames_seen = 0
             built.append(self)
 
         def observe(self, pre_alive, post, events, *, acted=None) -> None:  # type: ignore
@@ -203,6 +209,9 @@ def prefix_tee(
                 self.prefix_frames_seen += 1
                 if self.prefix_frames_seen == prefix_frames:
                     self.prefix_clock = clock()
+            self.frames_seen += 1
+            if on_frame is not None:
+                on_frame(self.frames_seen)
 
     module.EvaluationMetricsAccumulator = PrefixTeeAccumulator
     try:

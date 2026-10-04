@@ -130,9 +130,15 @@ def analyze(job: Mapping[str, Any], root: Path, *, allow_missing: bool = False) 
         return out
     prefix = decide.prefix_control_report(job, idx)
     out["prefix_controls"] = prefix
+    out["rules"] = {"rules": job["rules"], "source": job["rules_source"]}
     out["contrasts"] = [
         decide.contrast_report(
-            job, idx, contrast, prefix_verified=prefix["verified"], complete=complete
+            job,
+            idx,
+            contrast,
+            prefix_verified=prefix["verified"],
+            complete=complete,
+            rules=job["rules"],
         )
         for contrast in job["contrasts"]
     ]

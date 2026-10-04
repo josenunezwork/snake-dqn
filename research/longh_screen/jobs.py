@@ -12,6 +12,15 @@ Roles:
   ``prefix_frames`` (5000): each record must equal the H5000 prefix of its ``main`` episode;
 * ``live_parity`` -- calibration only: the incumbent on the first worlds per mix on the
   live engine at ``horizon``; each record must equal its SIMD ``main`` record.
+
+``rules`` is the LH-1 rule set the analysis applies (``decide.REGISTERED_RULES`` for the
+calibration, which derives the adopted set itself; for a real screen, the set an ADOPTABLE
+calibration summary froze, named by ``rules_source``).
+
+Shards: every episode of one paired (world, mix) row -- all arms, all roles -- goes to the
+same shard, rows round-robin over the shards (:func:`shard_of`). With 3 shards and 3 mixes a
+shard is one mix: every arm is spread over all shards, and each shard sees every
+(arm, mix) key's 32 main episodes (the thermal guard's slowdown detector arms at 20).
 """
 
 from __future__ import annotations
@@ -24,6 +33,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from research.longh_screen import arms as arms_mod
+from research.longh_screen import decide
 
 JOB_SCHEMA = "lh1-job/v1"
 ENTRY_SCHEMA = "lh1-episode/v1"
@@ -51,7 +61,8 @@ SCREEN_WORLDS_PER_MIX = 48
 SCREEN_PREFIX_CONTROL_WORLDS = 3  # per mix, per arm
 MAX_CANDIDATES = 3  # candidates declared together may share one incumbent arm
 CALIBRATION_WORLDS_PER_MIX = 32
-CALIBRATION_PREFIX_CONTROL_WORLDS = 8  # per mix, incumbent only: 24 H5000 episodes
+CALIBRATION_PREFIX_CONTROL_WORLDS = 8  # per mix, incumbent: 24 H5000 episodes (gate-1 b)
+CALIBRATION_OTHER_PREFIX_CONTROL_WORLDS = 1  # per mix, V7 and T: 6 more (their C1 prefixes)
 CALIBRATION_LIVE_WORLDS = 4  # per mix, incumbent only: 12 live H10000 episodes
 
 CALIBRATION_DOMAIN = "apex-lh1-calibration-v1"
@@ -103,9 +114,13 @@ JOB_KEYS = {
     "prefix_control_worlds",
     "live_parity_worlds",
     "max_wall_minutes",
+    "rules",
+    "rules_source",
     "checkpoints",
     "episodes",
 }
+RULES_SOURCE_REGISTERED = "registered (memo B, LH-1 as pre-registered)"
+CALIBRATION_SUMMARY_SOURCE = re.compile(r"^calibration-summary:[0-9a-f]{64}$")
 
 
 def screen_domain(screen_id: str, smoke: bool = False) -> str:
@@ -180,6 +195,8 @@ def build_job(
     max_wall_minutes: float = 120.0,
     smoke: bool = False,
     mixes: Sequence[str] = MIXES,
+    rules: Optional[Mapping[str, Any]] = None,
+    rules_source: str = RULES_SOURCE_REGISTERED,
 ) -> Dict[str, Any]:
     """The paired episode plan (live first, then main, then prefix controls)."""
     from research.apex_safety_20260926 import dev_screen as ds
@@ -248,6 +265,11 @@ def build_job(
         "prefix_control_worlds": {k: int(v) for k, v in prefix_control_worlds.items()},
         "live_parity_worlds": {k: int(v) for k, v in live_parity_worlds.items()},
         "max_wall_minutes": float(max_wall_minutes),
+        "rules": {
+            k: (list(v) if k == "c3_bands" else v)
+            for k, v in (rules or decide.REGISTERED_RULES).items()
+        },
+        "rules_source": str(rules_source),
         "checkpoints": sorted(used),
         "episodes": episodes,
     }
@@ -255,12 +277,12 @@ def build_job(
 
 def calibration_job(commit: str, *, smoke: bool = False, **overrides: Any) -> Dict[str, Any]:
     """The shared calibration (memo B): 32 worlds/mix nested H10000, arms v8 (I), v7 (V7)
-    and growth-ceiling T; 24 H5000 prefix controls and 12 live H10000 parity episodes."""
+    and growth-ceiling T; 24 + 6 H5000 prefix controls and 12 live H10000 parity episodes."""
     params: Dict[str, Any] = {
         "domain": CALIBRATION_SMOKE_DOMAIN if smoke else CALIBRATION_DOMAIN,
         "job_id": "lh1-calibration-smoke" if smoke else "lh1-calibration-v1",
         "worlds_per_mix": CALIBRATION_WORLDS_PER_MIX,
-        "prefix_control_worlds": {arms_mod.INCUMBENT_LABEL: CALIBRATION_PREFIX_CONTROL_WORLDS},
+        "prefix_control_worlds": calibration_prefix_control_worlds(),
         "live_parity_worlds": {arms_mod.INCUMBENT_LABEL: CALIBRATION_LIVE_WORLDS},
         "max_wall_minutes": 120.0,
     }
@@ -273,6 +295,14 @@ def calibration_job(commit: str, *, smoke: bool = False, **overrides: Any) -> Di
     return build_job("calibration", commit, arms, CALIBRATION_CONTRASTS, smoke=smoke, **params)
 
 
+def calibration_prefix_control_worlds() -> Dict[str, int]:
+    return {
+        arms_mod.INCUMBENT_LABEL: CALIBRATION_PREFIX_CONTROL_WORLDS,
+        "V7": CALIBRATION_OTHER_PREFIX_CONTROL_WORLDS,
+        "T": CALIBRATION_OTHER_PREFIX_CONTROL_WORLDS,
+    }
+
+
 def screen_job(
     commit: str,
     screen_id: str,
@@ -282,7 +312,8 @@ def screen_job(
     **overrides: Any,
 ) -> Dict[str, Any]:
     """An LH-1 screen: up to 3 candidates declared together vs one incumbent arm, 48 worlds
-    per mix nested H10000, prefix controls on 3 worlds per mix per arm."""
+    per mix nested H10000, prefix controls on 3 worlds per mix per arm. ``rules`` and
+    ``rules_source`` (overrides) carry the rule set an ADOPTABLE calibration froze."""
     if not 1 <= len(candidates) <= MAX_CANDIDATES:
         raise ValueError(f"an LH-1 intent declares 1..{MAX_CANDIDATES} candidates")
     if arms_mod.INCUMBENT_LABEL in candidates:
@@ -330,6 +361,11 @@ def validate_job(job: Any) -> List[str]:
             errors.append("real jobs use all three mixes")
     if not 1 <= int(job["prefix_frames"]) < int(job["horizon"]):
         errors.append("prefix_frames must be below the horizon")
+    errors.extend(decide.validate_rules(job["rules"]))
+    if job["kind"] == "calibration" and job["rules"] != decide.REGISTERED_RULES:
+        errors.append("the calibration runs LH-1 as registered (it derives the adopted rules)")
+    if not job["smoke"]:
+        errors.extend(_real_job_errors(job))
     arms = job["arms"]
     if not isinstance(arms, Mapping) or arms_mod.INCUMBENT_LABEL not in arms:
         return errors + ["arms must include the incumbent"]
@@ -391,6 +427,45 @@ def validate_job(job: Any) -> List[str]:
     return errors
 
 
+def _real_job_errors(job: Mapping[str, Any]) -> List[str]:
+    """Real jobs: seeds re-derived from the domain, fixed domain, control and live counts."""
+    from research.apex_safety_20260926 import dev_screen as ds
+
+    errors: List[str] = []
+    try:
+        seeds = ds.screen_seeds(int(job["worlds_per_mix"]), str(job["domain"]), NAMESPACE)
+    except Exception as exc:  # pragma: no cover - defensive
+        return [f"cannot derive seeds: {exc}"]
+    if list(job["seeds"]) != list(seeds) or job["namespace"] != NAMESPACE:
+        errors.append("seeds differ from screen_seeds(worlds_per_mix, domain, 'worlds')")
+    labels = list(job["arms"]) if isinstance(job["arms"], Mapping) else []
+    if job["kind"] == "calibration":
+        if job["domain"] != CALIBRATION_DOMAIN or job["job_id"] != "lh1-calibration-v1":
+            errors.append(f"the real calibration uses domain {CALIBRATION_DOMAIN}")
+        if dict(job["prefix_control_worlds"]) != calibration_prefix_control_worlds():
+            errors.append("calibration prefix controls differ from the pre-registered design")
+        if dict(job["live_parity_worlds"]) != {arms_mod.INCUMBENT_LABEL: CALIBRATION_LIVE_WORLDS}:
+            errors.append("calibration live parity differs from the pre-registered design")
+        if job["rules_source"] != RULES_SOURCE_REGISTERED:
+            errors.append("the calibration's rules_source must be the registered rules")
+    else:
+        screen_id = str(job["job_id"])[len("lh1-") :]
+        try:
+            want_domain = screen_domain(screen_id)
+        except ValueError as exc:
+            errors.append(str(exc))
+            want_domain = None
+        if want_domain is not None and job["domain"] != want_domain:
+            errors.append(f"a real screen {screen_id!r} uses domain {want_domain}")
+        if dict(job["prefix_control_worlds"]) != {k: SCREEN_PREFIX_CONTROL_WORLDS for k in labels}:
+            errors.append(f"screens run {SCREEN_PREFIX_CONTROL_WORLDS} prefix worlds per arm")
+        if not CALIBRATION_SUMMARY_SOURCE.match(str(job["rules_source"])):
+            errors.append("a real screen's rules come from an ADOPTABLE calibration summary")
+        if not decide.binding_rules(job["rules"]):
+            errors.append("a real screen needs a binding C2 or C3")
+    return errors
+
+
 def job_counts(job: Mapping[str, Any]) -> Dict[str, int]:
     out: Dict[str, int] = {}
     for ep in job["episodes"]:
@@ -412,9 +487,15 @@ def load_job(path: Path) -> Dict[str, Any]:
     return job
 
 
+def shard_of(job: Mapping[str, Any], ep: Mapping[str, Any], shards: int) -> int:
+    """1-based shard of an episode: its paired (world, mix) row, rows round-robin."""
+    row = int(ep["world_index"]) * len(job["mixes"]) + list(job["mixes"]).index(ep["mix"])
+    return row % int(shards) + 1
+
+
 def shard_episodes(job: Mapping[str, Any], shard: int, shards: int) -> List[Dict[str, Any]]:
-    """Episode ``i`` (job order) with ``i % shards == shard - 1``."""
-    return [dict(e) for i, e in enumerate(job["episodes"]) if i % int(shards) == int(shard) - 1]
+    """The shard's episodes in job order (live, main, prefix controls); see :func:`shard_of`."""
+    return [dict(e) for e in job["episodes"] if shard_of(job, e, shards) == int(shard)]
 
 
 def default_root(job: Mapping[str, Any]) -> Optional[Path]:

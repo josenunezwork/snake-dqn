@@ -13,6 +13,8 @@ Usage (from a clean commit of this branch; AC power, lid open)::
   # 1. job + intent (create-only; refuses a dirty tree), then commit both files
   ./venv/bin/python research/longh_screen/lh1.py make-job --kind calibration \\
       --out research/longh_screen/calibration_v1.json
+  #    (a real screen applies the rules an ADOPTABLE calibration summary froze; it refuses
+  #    without one -- --calibration-summary PATH, default the calibration's summary.json)
   ./venv/bin/python research/longh_screen/lh1.py make-job --kind screen --screen-id frp-c60k \\
       --candidate C1=path/to/candidate_spec.json --out research/longh_screen/screens/frp-c60k.json
   # 2. one shard per CPU slot (3 shards, slot pool 3, thermal guard), in tmux + caffeinate
@@ -67,7 +69,22 @@ DECISION_RULE = (
     "(500-1k, 1k-1.5k, >=1.5k) x window (frames <=5000, >5000), Greenland-Robins 95% CI: lower "
     "> 1 BLOCK when C2's pooled point <= 0, else REASON_REQUIRED; not estimable "
     "REASON_REQUIRED. Outcome BLOCK > INCOMPLETE > REASON_REQUIRED > CLEAR; label 'screen "
-    "(non-authoritative)'. Outputs the candidate's paired SDs at H5000 and H10000."
+    "(non-authoritative)'. Outputs the candidate's paired SDs at H5000 and H10000. Rule set "
+    "(job 'rules'): C2/C3 binding or descriptive and C3's bands, as the calibration's G3/G4 "
+    "froze them; a descriptive rule is reported (verdict DROPPED) and never blocks or flags; "
+    "a descriptive C2's pooled point still gates C3."
+)
+# Files whose content decides the analysis: `analyze` refuses a real job when any differs
+# from the job's commit (the pre-registered rules must be applied by the registered code).
+DECISION_FILES = (
+    "research/longh_screen/analyze.py",
+    "research/longh_screen/arms.py",
+    "research/longh_screen/calibrate.py",
+    "research/longh_screen/decide.py",
+    "research/longh_screen/hazard.py",
+    "research/longh_screen/jobs.py",
+    "research/longh_screen/protocol.md",
+    "src/evaluation/screen_stats.py",
 )
 
 
@@ -103,6 +120,15 @@ def head_matches_job_commit(commit: str, job_path: Path) -> Optional[str]:
     return f"HEAD differs from the job commit in {extra}" if extra else None
 
 
+def decision_code_drift(commit: str) -> Optional[List[str]]:
+    """Decision files that differ (committed or not) from ``commit``; ``None`` if unknown."""
+    try:
+        changed = _git("diff", "--name-only", commit, "--", *DECISION_FILES).splitlines()
+    except subprocess.CalledProcessError:
+        return None
+    return sorted(c for c in changed if c)
+
+
 def write_new_json(path: Path, value: Any) -> None:
     from research.apex_safety_20260926 import dev_screen as ds
 
@@ -111,6 +137,29 @@ def write_new_json(path: Path, value: Any) -> None:
 
 
 # ---------------------------------------------------------------------------- make-job
+
+
+def adopted_rules_from_summary(path: Path) -> Dict[str, Any]:
+    """``{"rules", "rules_source"}`` from an ADOPTABLE calibration summary (else SystemExit)."""
+    from research.longh_screen import decide
+
+    path = Path(path)
+    if not path.is_file():
+        raise SystemExit(
+            f"refusing: no calibration summary at {path}: LH-1 is not adopted until the "
+            "shared calibration says ADOPTABLE"
+        )
+    summary = json.loads(path.read_text(encoding="utf-8"))
+    verdicts = ((summary.get("calibration") or {}).get("verdicts")) or {}
+    if summary.get("kind") != "calibration" or summary.get("missing") or summary.get("problems"):
+        raise SystemExit(f"refusing: {path} is not a complete, valid calibration summary")
+    if verdicts.get("lh1") != "ADOPTABLE":
+        raise SystemExit(f"refusing: the calibration verdict is {verdicts.get('lh1')!r}")
+    rules = verdicts.get("lh1_rules")
+    problems = decide.validate_rules(rules)
+    if problems or not decide.binding_rules(rules):
+        raise SystemExit(f"refusing: the summary's adopted rules are unusable: {problems}")
+    return {"rules": rules, "rules_source": f"calibration-summary:{jobs.file_sha256(path)}"}
 
 
 def candidate_specs(values: Sequence[str]) -> Dict[str, Dict[str, Any]]:
@@ -171,15 +220,17 @@ def intent_document(job: Mapping[str, Any], job_path: Path, report: Mapping[str,
         "dirty_tree": bool(dirty_paths((job_path,))),
         "smoke": job["smoke"],
         "hypothesis": (
-            "LH-1 discriminates: the v8-vs-v7 promotion comes out CLEAR and the growth-ceiling "
-            "front-loading arm T is BLOCKed by C2 or C3; the measured paired H10000 SDs, "
+            "LH-1, as adjusted by G3/G4, discriminates: the v8-vs-v7 promotion comes out CLEAR "
+            "and the growth-ceiling front-loading arm T is BLOCKed by a C2 or C3 that still "
+            "decides; the measured paired H10000 SDs, "
             "prefix identity and live parity decide template v3"
             if calibration
             else "each candidate is not a clear long-horizon or big-body loser vs the released "
             "champion+v8(8) (LH-1 C1-C3)"
         ),
         "decision_informs": (
-            "adopt LH-1 (freeze N=48) or kill/demote it (G1-G4); build template v3 and in which "
+            "adopt LH-1 (freeze N=48 and the rule set G3/G4 adopt) or kill/demote it (G1/G2 "
+            "on that adopted LH-1); build template v3 and in which "
             "mode (K1-K6)"
             if calibration
             else "CLEAR/REASON_REQUIRED: the candidate may enter Tier-2 preparation (record this "
@@ -211,8 +262,12 @@ def intent_document(job: Mapping[str, Any], job_path: Path, report: Mapping[str,
         "estimator": "stratified mean of mix means, 90% Welch-Satterthwaite CI "
         "(screen_stats.stratified_mean_of_means); C3 screen_stats.mh_rate_ratio",
         "decision_rule": DECISION_RULE,
+        "rules": {"rules": job["rules"], "source": job["rules_source"]},
         "calibration_kill_rules": (
-            "gate-1 K1-K6 and gate-2 G1-G4 (protocol.md, 'Shared calibration')"
+            "gate-1 K1-K6 and gate-2 G1-G5 (protocol.md section 6): G3/G4 fix the adopted "
+            "rule set from measurements, then G1 (v8 vs v7 CLEAR on every rule that still "
+            "decides) and G2 (T BLOCKed by a C2 or C3 that still decides) are judged on that "
+            "adopted LH-1; ADOPTABLE only if both hold"
             if calibration
             else None
         ),
@@ -253,7 +308,11 @@ def make_job_main(a: argparse.Namespace) -> int:
         return 2
     if a.kind == "calibration":
         if a.smoke and a.control_worlds is not None:
-            overrides["prefix_control_worlds"] = {arms_mod.INCUMBENT_LABEL: a.control_worlds}
+            other = min(int(a.control_worlds), jobs.CALIBRATION_OTHER_PREFIX_CONTROL_WORLDS)
+            overrides["prefix_control_worlds"] = {
+                arms_mod.INCUMBENT_LABEL: a.control_worlds,
+                **({"V7": other, "T": other} if other > 0 else {}),
+            }
         if a.smoke and a.live_worlds is not None:
             overrides["live_parity_worlds"] = {arms_mod.INCUMBENT_LABEL: a.live_worlds}
         job = jobs.calibration_job(commit, smoke=a.smoke, **overrides)
@@ -265,6 +324,11 @@ def make_job_main(a: argparse.Namespace) -> int:
         if a.smoke and a.control_worlds is not None:
             labels = [arms_mod.INCUMBENT_LABEL, *candidates]
             overrides["prefix_control_worlds"] = {k: a.control_worlds for k in labels}
+        if not a.smoke or a.calibration_summary is not None:
+            summary_path = a.calibration_summary or (jobs.CALIBRATION_ROOT / "summary.json")
+            overrides.update(adopted_rules_from_summary(summary_path))
+        else:
+            overrides["rules_source"] = f"{jobs.RULES_SOURCE_REGISTERED} [smoke]"
         job = jobs.screen_job(commit, a.screen_id, candidates, smoke=a.smoke, **overrides)
     errors = jobs.validate_job(job)
     if errors:
@@ -500,7 +564,12 @@ def run_shard(
             paused_before = monitor.paused_seconds
             if ep["engine"] == "live":
                 entry = episode_mod.play_live(
-                    ep, arm, lookup, profiles[horizon], prefix_frames=int(job["prefix_frames"])
+                    ep,
+                    arm,
+                    lookup,
+                    profiles[horizon],
+                    prefix_frames=int(job["prefix_frames"]),
+                    monitor=monitor,
                 )
             else:
                 entry = episode_mod.play_simd(
@@ -574,6 +643,15 @@ def analyze_main(a: argparse.Namespace) -> int:
     if root is None:
         print("refusing: smoke jobs need --root", file=sys.stderr)
         return 2
+    drift = decision_code_drift(job["repo_commit"])
+    if drift is None or (drift and not job["smoke"]):
+        print(
+            "refusing: the decision code differs from the job's commit "
+            f"{job['repo_commit']}: {drift if drift is not None else 'commit not found'} "
+            "(analyze from the job's commit)",
+            file=sys.stderr,
+        )
+        return 2
     summary = analyze_mod.analyze(job, root, allow_missing=a.allow_missing)
     summary.update(
         {
@@ -581,6 +659,7 @@ def analyze_main(a: argparse.Namespace) -> int:
             "job_sha256": jobs.file_sha256(Path(a.job)),
             "intent_sha256": analyze_mod.intent_sha256(Path(a.job)),
             "analysis_commit": _git("rev-parse", "HEAD"),
+            "decision_code_drift": drift,
             "finished_utc": datetime.now(timezone.utc).isoformat(),
         }
     )
@@ -639,6 +718,14 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     mk.add_argument("--mixes", default=None)
     mk.add_argument("--control-worlds", type=int, default=None)
     mk.add_argument("--live-worlds", type=int, default=None)
+    mk.add_argument(
+        "--calibration-summary",
+        type=Path,
+        default=None,
+        help="screens: the ADOPTABLE calibration summary whose frozen rules the screen applies "
+        "(real screens default to the calibration's summary.json; smoke screens use the "
+        "registered rules unless given)",
+    )
     run = sub.add_parser("run", help="one local shard (one CPU slot)")
     run.add_argument("--job", type=Path, required=True)
     run.add_argument("--root", type=Path, default=None)

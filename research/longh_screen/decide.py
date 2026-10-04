@@ -16,12 +16,22 @@ effect is ``candidate - reference``; worlds are paired; strata of C1/C2 are the 
   strata = world x mass band (500-1k, 1k-1.5k, >= 1.5k) x window (frames <= 5000, > 5000),
   Greenland-Robins 95% CI. Lower bound > 1: BLOCK only when C2's pooled point estimate is
   <= 0, otherwise REASON_REQUIRED (C3 is conditional on C2). Not estimable (no events in one
-  arm's usable strata): REASON_REQUIRED. A world-cluster bootstrap is reported as a
+  arm's usable strata): REASON_REQUIRED, in both directions -- a candidate without usable
+  events (ratio 0, favourable) still needs a written reason, and a reference without usable
+  events (ratio inf) can never BLOCK however many events the candidate has (a documented
+  asymmetry, rare at N = 48; protocol section 7). A world-cluster bootstrap is reported as a
   cross-check and never decides.
 
 Outcome: BLOCK if any rule blocks; else INCOMPLETE if C1 needs the separate check or the
 plan is incomplete; else REASON_REQUIRED if any rule flags; else CLEAR. The label is always
 "screen (non-authoritative)".
+
+**Rule set.** C2 and C3 are ``binding`` or ``descriptive`` and C3 has its mass bands
+(:data:`REGISTERED_RULES`: both binding, mass >= 500). The shared calibration's G3/G4 may
+make C2 or C3 descriptive or move C3 to mass >= 300 (``protocol.md`` section 6); a screen
+then applies the rule set the calibration froze (its job's ``rules``). A descriptive rule is
+still computed and reported, with verdict ``DROPPED`` and the verdict it would have given;
+a descriptive C2's pooled point estimate still gates C3 (C3 BLOCKs only when it is <= 0).
 """
 
 from __future__ import annotations
@@ -40,6 +50,17 @@ BLOCK = "BLOCK"
 INCOMPLETE = "INCOMPLETE"
 SEPARATE_CHECK_REQUIRED = "SEPARATE_CHECK_REQUIRED"
 NOT_ESTIMABLE = "NOT_ESTIMABLE"
+DROPPED = "DROPPED"  # a rule the calibration made descriptive-only (G3 / G4)
+BINDING, DESCRIPTIVE = "binding", "descriptive"
+RULE_MODES = (BINDING, DESCRIPTIVE)
+RULE_KEYS = ("c2", "c3", "c3_bands")
+# LH-1 as registered (memo B): C2 and C3 both binding, C3 at mass >= 500.
+REGISTERED_RULES: Dict[str, Any] = {
+    "c2": BINDING,
+    "c3": BINDING,
+    "c3_bands": list(hazard.C3_BANDS),
+}
+ALLOWED_C3_BANDS = (list(hazard.C3_BANDS), list(hazard.C3_FALLBACK_BANDS))
 C12_CONFIDENCE = 0.90
 C3_CONFIDENCE = 0.95
 BOOTSTRAP_RESAMPLES = 2000
@@ -68,6 +89,27 @@ SIMD_ONLY_RECORD_KEYS = (
 TRAJECTORY_SERIES = ("mass", "segments", "food", "boost", "kills", "mass_lost", "mass_sum")
 
 Index = Dict[Tuple[str, str, str, int], Mapping[str, Any]]
+
+
+# ---------------------------------------------------------------- rule sets
+
+
+def validate_rules(rules: Any) -> List[str]:
+    """Problems with an LH-1 rule set (empty = valid)."""
+    if not isinstance(rules, Mapping) or set(rules) != set(RULE_KEYS):
+        return [f"rules keys must be exactly {list(RULE_KEYS)}"]
+    out = []
+    for key in ("c2", "c3"):
+        if rules[key] not in RULE_MODES:
+            out.append(f"rules[{key!r}] must be one of {RULE_MODES}")
+    if list(rules["c3_bands"]) not in ALLOWED_C3_BANDS:
+        out.append(f"rules['c3_bands'] must be one of {ALLOWED_C3_BANDS}")
+    return out
+
+
+def binding_rules(rules: Mapping[str, Any]) -> List[str]:
+    """The long-horizon rules (C2, C3) that still decide under ``rules``."""
+    return [key for key in ("c2", "c3") if rules[key] == BINDING]
 
 
 # ---------------------------------------------------------------- comparison helpers
@@ -244,6 +286,10 @@ def live_parity_report(job: Mapping[str, Any], idx: Index) -> Dict[str, Any]:
         live, simd = idx[key], idx[main_key]
         parts = live_parity(live, simd)
         prefix = live.get("prefix") or {}
+        # Active (pause-corrected) wall times: a safety pause is not engine cost (K4).
+        at_prefix = prefix.get("wall_seconds_at_prefix")
+        if isinstance(at_prefix, (int, float)):
+            at_prefix = float(at_prefix) - float(prefix.get("paused_seconds_at_prefix") or 0.0)
         rows.append(
             {
                 "arm": ep["arm"],
@@ -253,8 +299,9 @@ def live_parity_report(job: Mapping[str, Any], idx: Index) -> Dict[str, Any]:
                 "record_identical": not parts["record"] and not parts["veto_diagnostics"],
                 "prefix_identical": not parts["prefix"],
                 "diffs": {name: [list(d) for d in diffs[:20]] for name, diffs in parts.items()},
-                "live_wall_seconds": float(live["wall_seconds"]),
-                "live_wall_seconds_at_prefix": prefix.get("wall_seconds_at_prefix"),
+                "live_wall_seconds": float(live["wall_seconds"])
+                - float(live.get("paused_seconds") or 0.0),
+                "live_wall_seconds_at_prefix": at_prefix,
                 "simd_wall_seconds": float(simd["wall_seconds"]),
             }
         )
@@ -455,9 +502,13 @@ def lh1_decision(
     *,
     prefix_verified: bool,
     complete: bool,
-    c3_bands: Sequence[str] = hazard.C3_BANDS,
+    rules: Mapping[str, Any] = REGISTERED_RULES,
 ) -> Dict[str, Any]:
-    """C1-C3 and the outcome for one candidate/reference contrast (see module docstring)."""
+    """C1-C3 and the outcome for one candidate/reference contrast under ``rules``."""
+    problems = validate_rules(rules)
+    if problems:
+        raise ValueError(f"invalid LH-1 rule set: {problems}")
+    rules = {key: (list(v) if key == "c3_bands" else v) for key, v in rules.items()}
     reasons: List[str] = []
     try:
         c2 = _smm(rows, "d10")
@@ -482,29 +533,40 @@ def lh1_decision(
     else:
         c1 = {"verdict": CLEAR, "statistic": c1_stats}
     # C2
+    c2_reasons: List[str] = []
     if c2["upper_below_zero"]:
         c2_verdict = BLOCK
-        reasons.append("C2: pooled 90% upper bound of the H10000 delta < 0")
+        c2_reasons.append("C2: pooled 90% upper bound of the H10000 delta < 0")
     elif c2["strata_upper_below_zero"]:
         c2_verdict = REASON_REQUIRED
-        reasons.append(f"C2: mix upper bound < 0 in {c2['strata_upper_below_zero']}")
+        c2_reasons.append(f"C2: mix upper bound < 0 in {c2['strata_upper_below_zero']}")
     else:
         c2_verdict = CLEAR
-    # C3 (conditional on C2's pooled point estimate)
-    c3 = c3_statistic(rows, c3_bands)
+    # C3 (conditional on C2's pooled point estimate, also when C2 is descriptive)
+    c3 = c3_statistic(rows, rules["c3_bands"])
     mh = c3["mh"]
+    c3_reasons: List[str] = []
     if not mh["estimable"]:
         c3_verdict = REASON_REQUIRED
-        reasons.append(f"C3: not estimable ({mh['reason']})")
+        c3_reasons.append(f"C3: not estimable ({mh['reason']})")
     elif mh["lower_above_one"]:
         if c2["mean_of_means"] <= 0.0:
             c3_verdict = BLOCK
-            reasons.append("C3: big-body death-rate ratio lower bound > 1 and C2 point <= 0")
+            c3_reasons.append("C3: big-body death-rate ratio lower bound > 1 and C2 point <= 0")
         else:
             c3_verdict = REASON_REQUIRED
-            reasons.append("C3: big-body death-rate ratio lower bound > 1 (C2 point > 0)")
+            c3_reasons.append("C3: big-body death-rate ratio lower bound > 1 (C2 point > 0)")
     else:
         c3_verdict = CLEAR
+    c2_rule = {"verdict": c2_verdict, "statistic": c2, "mode": rules["c2"]}
+    c3_rule = {"verdict": c3_verdict, **c3, "mode": rules["c3"]}
+    for rule, rule_reasons in ((c2_rule, c2_reasons), (c3_rule, c3_reasons)):
+        if rule["mode"] == DESCRIPTIVE:
+            rule["verdict_if_binding"] = rule["verdict"]
+            rule["verdict"] = DROPPED
+        else:
+            reasons.extend(rule_reasons)
+    c2_verdict, c3_verdict = c2_rule["verdict"], c3_rule["verdict"]
     verdicts = [c1["verdict"], c2_verdict, c3_verdict]
     if BLOCK in verdicts:
         outcome = BLOCK
@@ -531,9 +593,10 @@ def lh1_decision(
         "label": "screen (non-authoritative)",
         "outcome": outcome,
         "reasons": reasons,
+        "rules": rules,
         "c1": c1,
-        "c2": {"verdict": c2_verdict, "statistic": c2},
-        "c3": {"verdict": c3_verdict, **c3},
+        "c2": c2_rule,
+        "c3": c3_rule,
         "late_window_delta": late,
         "tie_fraction_h5000_pooled": tie5,
         "flags": flags,
@@ -548,11 +611,11 @@ def contrast_report(
     *,
     prefix_verified: bool,
     complete: bool,
-    c3_bands: Sequence[str] = hazard.C3_BANDS,
+    rules: Mapping[str, Any] = REGISTERED_RULES,
 ) -> Dict[str, Any]:
     rows, missing = contrast_rows(job, idx, contrast["candidate"], contrast["reference"])
     decision = lh1_decision(
-        rows, prefix_verified=prefix_verified, complete=complete and not missing, c3_bands=c3_bands
+        rows, prefix_verified=prefix_verified, complete=complete and not missing, rules=rules
     )
     return {
         **dict(contrast),

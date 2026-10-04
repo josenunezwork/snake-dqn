@@ -46,6 +46,11 @@ Pre-registration and code: [research/longh_screen/protocol.md](../../research/lo
      when C2's pooled point estimate is <= 0; otherwise REASON_REQUIRED.
    - A BLOCK stops or sends the candidate back to redesign. REASON_REQUIRED needs a written
      reason in the strict intent before the candidate proceeds.
+   - **The rule set is the one the calibration adopted** (section "Shared calibration"):
+     G3 may make C2 descriptive (reported, never blocking or flagging; its pooled point still
+     gates C3) and G4 may move C3 to mass >= 300 or make it descriptive. The adopted set is
+     frozen here at ratification; every screen's job carries it, sourced from the
+     calibration summary by sha256.
 3. **LH-1 stands in for the cheap H5000 check.** When every prefix control matched, C1 on the
    H5000 prefixes of LH-1's 48 worlds per mix satisfies the "cheap H5000 check against Apex"
    rule (it uses the same estimator, trigger and >= 16 worlds per mix). When a prefix control
@@ -67,13 +72,19 @@ Pre-registration and code: [research/longh_screen/protocol.md](../../research/lo
 
 ## Error rates
 
-- A truly equivalent candidate is blocked at most 7.5% of the time (union bound over C2 and
-  C3; lower in practice since they correlate). Identical play cannot be blocked.
+- **Size.** A truly equivalent candidate is blocked by the new long-horizon conjuncts C2/C3
+  at most 7.5% of the time (union bound; lower in practice, since C3 blocks only when C2's
+  point estimate is <= 0). With C1, LH-1 as a whole blocks at most 12.5% by the union bound
+  (lower in practice, as D5 and D10 are correlated); C1 is the existing H5000 check (5%),
+  which LH-1 replaces. Identical play cannot be blocked.
 - LH-1 runs on fresh worlds before strict and can only lower the strict pass rate; strict's
   familywise alpha of 0.05 is unchanged.
-- Resolution at N = 48 (memo B, to be restated with the calibration's measured SDs): C2 blocks
-  a deficit of about 52 (13% of v8's MI10) with 80% power; C3 blocks a true rate ratio of 1.6
-  with about 80% power.
+- **Resolution at N = 48** (projections, to be restated from the calibration's measured
+  paired SDs and usable deaths): C2 blocks a deficit of about 51 with 80% power at a paired
+  SD10 of about 245 (veto-level), about 80 at 200 / 450 / 450 (policy-level). C3 *detects*
+  (95% lower bound > 1) a true rate ratio of 1.6 with power about 0.71-0.80 at mass >= 500
+  (about 58 usable incumbent deaths) or 0.83-0.90 at mass >= 300 (about 77); it *blocks*
+  only when C2's pooled point estimate is <= 0, and otherwise asks for a written reason.
 
 ## Compute and operation
 
@@ -91,25 +102,35 @@ Pre-registration and code: [research/longh_screen/protocol.md](../../research/lo
 ## Shared calibration (prerequisite for ratification)
 
 Run once, before ratification, as pre-registered in `protocol.md` section 6: 32 worlds per mix
-nested H10000; arms v8 (incumbent), v7 (lambda 4) and growth-ceiling T; 24 H5000
-prefix-identity and 12 live H10000 parity episodes; about 50 min on 3 slots.
+nested H10000; arms v8 (incumbent), v7 (lambda 4) and growth-ceiling T; 30 H5000
+prefix-identity (v8 on 8 worlds per mix, v7 and T on 1) and 12 live H10000 parity
+episodes; 330 episodes, about 55-60 min on 3 slots.
 
-- **LH-1 requirements.** The v8-vs-v7 contrast (the real v8 promotion) comes out CLEAR on
-  C1-C3; T vs v8 is BLOCKed by C2 or C3. Otherwise LH-1 is redesigned or dropped (G1), or
-  demoted to descriptive-only (G2), and this amendment is withdrawn.
-- **LH-1 adjustments.** Measured paired SD10 > 400 in >= 2 mixes drops C2 (G3); fewer than
-  40 informative deaths per arm moves C3 to mass >= 300 or drops it (G4); a prefix mismatch
-  keeps the separate H5000 check (G5).
-- **Frozen values.** N = 48 worlds per mix, frozen at ratification with the measured paired
-  SDs and C2 resolution recorded here. M10 = 40 for template v3 stands unless K6 fires.
+- **LH-1 adjustments first.** These read measurements only. Measured paired SD10 > 400 in
+  >= 2 mixes makes C2 descriptive, with its pooled point still gating C3 (G3). Fewer than 40
+  informative deaths per arm moves C3 to mass >= 300 if both contrasts reach 40 there, and
+  otherwise makes C3 descriptive (G4). A prefix mismatch keeps the separate H5000 check (G5).
+- **LH-1 requirements, on the adjusted LH-1.** The v8-vs-v7 contrast (the real v8
+  promotion) comes out CLEAR on every rule that still decides (G1). T vs v8 is BLOCKed by a
+  C2 or C3 that still decides (G2). If G1 fails, LH-1 is KILLED (redesign or drop). If G2
+  fails, LH-1 is DEMOTED to descriptive-only; that is always the case when G3 and G4 leave
+  neither C2 nor C3 binding. In both cases this amendment is withdrawn.
+- **Projected before any data** (protocol section 6). G3 has about even odds of firing,
+  from T's policy-level SDs. G4 is likely at mass >= 500 and unlikely at >= 300. K6 fires
+  about 75% of the time even if gate-1's model is right. G1 has about a 3-4% false-kill rate.
+- **Frozen values.** N = 48 worlds per mix and the adopted rule set, frozen at ratification
+  with the measured paired SDs, C2 resolution and informative deaths recorded here. M10 = 40
+  for template v3 stands unless K6 fires; then M10 and alpha stay PENDING until gate-1's OC
+  is re-run with the measured inputs (stop if P(PASS | benign, D10 = D5 = MDE) < 0.75).
 - **Template v3 inputs.** K1-K6 decide whether layer 2 is built and in which mode (S: SIMD
   strict at H10000 needs 12/12 live parity and an extension of the SIMD-strict amendment;
   L: live, needs K2 and K4 not to fire). They do not affect LH-1.
 
 Measured values (filled in from `lh1-calibration-20261004/run-v1/summary.json` at
-ratification): paired SD at H5000 / H10000 per mix ______; C2 deficit blocked with 80% power
-at N = 48 ______; informative deaths per arm ______; prefix identity ___/24; live parity
-___/12; live cost ratio ______.
+ratification): adopted rule set (C2 ______, C3 ______ at mass >= ___); paired SD at H5000 /
+H10000 per mix ______; C2 deficit blocked with 80% power at N = 48 ______; informative
+deaths per arm ______; prefix identity ___/30; live parity ___/12; live cost ratio ______;
+OC re-run (if K6 fired) ______.
 
 ## Ratification
 

@@ -35,6 +35,34 @@ FIXTURE = Path(__file__).resolve().parent / "fixtures" / "lh1_growth_ceiling_haz
 COMMIT = "a" * 40
 
 
+def _local_artifacts_available() -> bool:
+    """This Mac's artifact tree, strict pilot and checkpoints (absent in CI)."""
+    from research.apex_safety_20260926 import dev_screen as ds
+
+    return (
+        jobs.ARTIFACTS.is_dir()
+        and Path(ds.DEFAULT_PILOT_OUTPUT).is_dir()
+        and (ds.DEFAULT_CHECKPOINT_DIR / "champion_a5_freespace_20260621.pth").is_file()
+        and backtest.GROWTH_EPISODES.is_dir()
+    )
+
+
+needs_artifacts = pytest.mark.skipif(
+    not _local_artifacts_available(), reason="needs this Mac's artifacts and checkpoints"
+)
+
+
+def _git_ok(*args: str, cwd: Path) -> None:
+    import subprocess
+
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+    )
+
+
 @pytest.fixture(autouse=True)
 def runners_fatal(request, monkeypatch):
     if request.node.name.startswith("test_tiny_"):  # the opt-in episode test
@@ -264,6 +292,12 @@ def test_prefix_tee_feeds_an_exact_prefix_and_restores():
     full = EvaluationMetricsAccumulator(10)
     feed(full, frames)
     assert outer.result() == full.result()
+    # on_frame sees every outer frame (the live engine's safety-monitor seam).
+    seen = []
+    with prefix_tee(module, 4, on_frame=seen.append):
+        hooked = module.EvaluationMetricsAccumulator(10)
+    feed(hooked, frames)
+    assert seen == list(range(1, len(frames) + 1)) and hooked.result() == full.result()
 
 
 def test_policy_registry_subclasses_the_installed_class_and_restores():
@@ -341,9 +375,14 @@ def test_calibration_job_is_the_memo_design(cal_job):
     assert jobs.job_counts(cal_job) == {
         "live_parity/live-h10000": 12,
         "main/simd-h10000": 288,
-        "prefix_control/simd-h5000": 24,
-        "total": 324,
+        "prefix_control/simd-h5000": 30,
+        "total": 330,
     }
+    controls = [e for e in cal_job["episodes"] if e["role"] == "prefix_control"]
+    assert sum(e["arm"] == "I" for e in controls) == 24  # gate-1 b: first 8 worlds per mix
+    assert sum(e["arm"] == "V7" for e in controls) == 3 and sum(e["arm"] == "T" for e in controls)
+    assert cal_job["rules"] == decide.REGISTERED_RULES
+    assert cal_job["rules_source"] == jobs.RULES_SOURCE_REGISTERED
     assert cal_job["domain"] == jobs.CALIBRATION_DOMAIN and cal_job["worlds_per_mix"] == 32
     assert set(cal_job["arms"]) == {"I", "V7", "T"}
     assert cal_job["contrasts"][0] == {
@@ -359,14 +398,45 @@ def test_calibration_job_is_the_memo_design(cal_job):
         "5000": jobs.PROFILE_DIGEST_H5000,
     }
     shards = [jobs.shard_episodes(cal_job, k, 3) for k in (1, 2, 3)]
-    assert sum(len(s) for s in shards) == 324
+    assert sum(len(s) for s in shards) == 330 and [len(s) for s in shards] == [110] * 3
     assert all(sum(e["role"] == "live_parity" for e in s) == 4 for s in shards)
+    for k, shard in enumerate(shards):
+        # A shard is one paired row set (3 shards x 3 mixes: one mix), every arm on it ...
+        assert {e["mix"] for e in shard} == {jobs.MIXES[k]}
+        for arm in ("I", "V7", "T"):
+            mains = [e for e in shard if e["role"] == "main" and e["arm"] == arm]
+            # ... with all 32 main episodes of each (arm, mix) key: the slowdown detector arms.
+            assert len(mains) == 32
+    # Two shards: rows alternate, each arm still split evenly.
+    halves = [jobs.shard_episodes(cal_job, k, 2) for k in (1, 2)]
+    assert sum(len(h) for h in halves) == 330 and abs(len(halves[0]) - len(halves[1])) <= 2
+    for arm in ("I", "V7", "T"):
+        assert [sum(e["role"] == "main" and e["arm"] == arm for e in h) for h in halves] == [48, 48]
+
+
+FROZEN = {
+    "rules": {"c2": "descriptive", "c3": "binding", "c3_bands": list(hz.C3_FALLBACK_BANDS)},
+    "rules_source": "calibration-summary:" + "c" * 64,
+}
 
 
 def test_screen_job_declares_up_to_three_candidates():
     spec = dict(arms_mod.V7_ARM, description="candidate")
-    job = jobs.screen_job(COMMIT, "frp-c60k", {"C1": spec})
+    job = jobs.screen_job(COMMIT, "frp-c60k", {"C1": spec}, **FROZEN)
     assert jobs.validate_job(job) == []
+    assert job["rules"] == FROZEN["rules"]
+    # A real screen needs rules frozen by a calibration summary, with a binding C2 or C3.
+    unfrozen = jobs.screen_job(COMMIT, "frp-c60k", {"C1": spec})
+    assert any("ADOPTABLE calibration" in e for e in jobs.validate_job(unfrozen))
+    demoted = jobs.screen_job(
+        COMMIT,
+        "frp-c60k",
+        {"C1": spec},
+        **dict(FROZEN, rules=dict(FROZEN["rules"], c3="descriptive")),
+    )
+    assert any("binding C2 or C3" in e for e in jobs.validate_job(demoted))
+    smoke = jobs.screen_job(COMMIT, "frp-c60k", {"C1": spec}, smoke=True, worlds_per_mix=2)
+    assert jobs.validate_job(smoke) == [] and smoke["rules"] == decide.REGISTERED_RULES
     assert jobs.job_counts(job) == {
         "main/simd-h10000": 288,
         "prefix_control/simd-h5000": 18,
@@ -398,6 +468,20 @@ def test_validate_job_rejects_tampering(cal_job):
     job = copy.deepcopy(cal_job)
     job["episodes"][0]["engine"] = "simd"
     assert jobs.validate_job(job)
+    # Real jobs: seeds re-derived from the domain, controls and live counts pinned, rules
+    # as registered for the calibration.
+    job = copy.deepcopy(cal_job)
+    job["seeds"][0] += 1
+    assert any("screen_seeds" in e for e in jobs.validate_job(job))
+    job = copy.deepcopy(cal_job)
+    job["prefix_control_worlds"]["T"] = 2
+    assert any("pre-registered design" in e for e in jobs.validate_job(job))
+    job = copy.deepcopy(cal_job)
+    job["rules"] = dict(job["rules"], c2="descriptive")
+    assert any("as registered" in e for e in jobs.validate_job(job))
+    job = copy.deepcopy(cal_job)
+    job["rules"] = dict(job["rules"], c3_bands=["1500+"])
+    assert any("c3_bands" in e for e in jobs.validate_job(job))
     smoke = jobs.calibration_job(
         COMMIT,
         smoke=True,
@@ -420,6 +504,7 @@ def test_load_profile_pins_both_digests(setup_config):
         jobs.load_profile(400)
 
 
+@needs_artifacts
 def test_calibration_worlds_are_fresh_and_disjoint_from_every_earlier_bank():
     from research.longh_screen import preflight
 
@@ -437,12 +522,36 @@ def test_calibration_worlds_are_fresh_and_disjoint_from_every_earlier_bank():
     assert report["scan"]["growth-ceiling-20261003"]["seeds"] == 20
 
 
-def test_preflight_collect_and_branch_literals():
+def test_preflight_collect_and_branch_literals(tmp_path):
     from research.longh_screen import preflight
 
     out = set()
     preflight.collect({"a": {"world_seed": 5, "x": 6}, "seeds": [7, [8]], "n": 9}, out)
     assert out == {5, 7, 8}
+    # Machine-independent: a throwaway repo with a domain literal on each of two branches.
+    repo = tmp_path / "repo"
+    (repo / "research").mkdir(parents=True)
+    _git_ok("init", "-q", "-b", "main", ".", cwd=repo)
+    (repo / "research" / "a.py").write_text('STUDY_DOMAIN = "dom-main-v1"\n')
+    _git_ok("add", ".", cwd=repo)
+    _git_ok("commit", "-q", "-m", "a", cwd=repo)
+    _git_ok("checkout", "-q", "-b", "side", cwd=repo)
+    (repo / "research" / "b.py").write_text('    SMOKE_DOMAIN = "dom-side-v1"\nX = "nope"\n')
+    _git_ok("add", ".", cwd=repo)
+    _git_ok("commit", "-q", "-m", "b", cwd=repo)
+    _git_ok("checkout", "-q", "main", cwd=repo)
+    assert preflight.branch_domain_literals(repo) == ["dom-main-v1", "dom-side-v1"]
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    _git_ok("init", "-q", ".", cwd=empty)
+    with pytest.raises(RuntimeError):
+        preflight.branch_domain_literals(empty)  # no branch, no literal: fail closed
+
+
+@needs_artifacts
+def test_branch_literals_of_this_repo():
+    from research.longh_screen import preflight
+
     literals = preflight.branch_domain_literals()
     assert "apex-growth-ceiling-v1" in literals and "apex-safety-screen-v1" in literals
 
@@ -682,6 +791,23 @@ def test_live_parity_compares_record_diagnostics_and_prefix():
     assert parts["prefix"] and not parts["record"]
 
 
+def test_live_cost_ratio_excludes_safety_pauses():
+    job = {"episodes": [{"role": "live_parity", "arm": "I", "mix": "frozen", "world_seed": 1}]}
+    simd = {"record": {"a": 1}, "prefix": {"record": {"m": 1}}, "wall_seconds": 5.0}
+    live = {
+        "record": {"a": 1},
+        "veto_diagnostics": None,
+        "prefix": {"record": {"m": 1}, "wall_seconds_at_prefix": 40.0},
+        "wall_seconds": 100.0,
+    }
+    idx = {("main", "I", "frozen", 1): simd, ("live_parity", "I", "frozen", 1): live}
+    assert decide.live_parity_report(job, idx)["live_h_over_prefix_cost_ratio"] == 2.5
+    # 20 s paused before frame 5000 and 30 s in total: active 70 / 20.
+    live["prefix"]["paused_seconds_at_prefix"] = 20.0
+    live["paused_seconds"] = 30.0
+    assert decide.live_parity_report(job, idx)["live_h_over_prefix_cost_ratio"] == 3.5
+
+
 # ---------------------------------------------------------------------------
 # Calibration kill rules
 # ---------------------------------------------------------------------------
@@ -757,7 +883,7 @@ def test_k_rules_fire_on_their_triggers():
     assert not calibrate.k_rules(near, PREFIX_OK, PARITY_OK)["K6_model_miss"]["fires"]
 
 
-def test_g_rules_and_verdict_mapping():
+def test_g_rules_on_fixed_reports():
     neg, pos = fake_report(decide.CLEAR), fake_report(decide.BLOCK, c3=decide.BLOCK)
     rules = calibrate.g_rules(neg, pos, PREFIX_OK)
     assert not any(r["fires"] for r in rules.values())
@@ -765,6 +891,9 @@ def test_g_rules_and_verdict_mapping():
         fake_report(decide.REASON_REQUIRED, c2="REASON_REQUIRED"), pos, PREFIX_OK
     )
     assert rules["G1_negative_control_clear"]["fires"]
+    # A descriptive (DROPPED) rule is not judged by G1.
+    rules = calibrate.g_rules(fake_report(decide.CLEAR, c2=decide.DROPPED), pos, PREFIX_OK)
+    assert not rules["G1_negative_control_clear"]["fires"]
     # A prefix mismatch alone does not fail the negative control (G5 handles it).
     neg_sep = fake_report(decide.INCOMPLETE, c1=decide.SEPARATE_CHECK_REQUIRED)
     rules = calibrate.g_rules(neg_sep, pos, dict(PREFIX_OK, verified=False))
@@ -772,6 +901,9 @@ def test_g_rules_and_verdict_mapping():
     rules = calibrate.g_rules(
         neg, fake_report(decide.REASON_REQUIRED, c3="REASON_REQUIRED"), PREFIX_OK
     )
+    assert rules["G2_positive_control_blocked"]["fires"]
+    # A C1 BLOCK of T does not count: G2 needs C2 or C3.
+    rules = calibrate.g_rules(neg, fake_report(decide.BLOCK, c1=decide.BLOCK), PREFIX_OK)
     assert rules["G2_positive_control_blocked"]["fires"]
     rules = calibrate.g_rules(fake_report(decide.CLEAR, sd=450.0), pos, PREFIX_OK)
     assert rules["G3_paired_sd10"]["fires"]
@@ -781,9 +913,215 @@ def test_g_rules_and_verdict_mapping():
         **calibrate.k_rules(neg, PREFIX_OK, PARITY_OK),
         **calibrate.g_rules(neg, pos, PREFIX_OK),
     }
-    frozen = calibrate.freeze(neg, pos, kills)
-    assert frozen["lh1_worlds_per_mix"] == 48
+    verdict = calibrate.lh1_verdict(True, True, kills)
+    assert verdict == calibrate.ADOPTABLE
+    frozen = calibrate.freeze(neg, pos, kills, lh1_verdict=verdict, rules=decide.REGISTERED_RULES)
+    assert frozen["lh1_worlds_per_mix"] == 48 and frozen["lh1_rules"] == decide.REGISTERED_RULES
     assert frozen["measured"]["negative_control"]["c2_deficit_blocked_80pct_at_48"] > 0
+    assert frozen["measured"]["positive_control"]["c3_informative_deaths_per_arm"] == 60
+    killed = calibrate.freeze(neg, pos, kills, lh1_verdict="KILLED", rules=decide.REGISTERED_RULES)
+    assert killed["lh1_worlds_per_mix"] is None and killed["lh1_rules"] is None
+
+
+def _kills(**fires):
+    neg = fake_report(decide.CLEAR, sd=250.0, mean10=50.0)
+    kills = {
+        **calibrate.k_rules(neg, PREFIX_OK, PARITY_OK),
+        **calibrate.g_rules(neg, fake_report(decide.BLOCK, c2=decide.BLOCK), PREFIX_OK),
+    }
+    for name in kills:
+        if name.startswith("K"):
+            kills[name]["fires"] = bool(fires.get(name.split("_")[0], False))
+    return kills
+
+
+@pytest.mark.parametrize(
+    "fires, verdict, modes",
+    [
+        ({}, calibrate.BUILD, ["S", "L"]),
+        ({"K3": True}, calibrate.BUILD, ["L"]),
+        ({"K2": True}, calibrate.BUILD, ["S"]),
+        ({"K4": True}, calibrate.BUILD, ["S"]),
+        ({"K3": True, "K4": True}, calibrate.KILLED, []),  # no mode survives (K2 not firing)
+        ({"K2": True, "K3": True}, calibrate.KILLED, []),
+        ({"K1": True}, calibrate.KILLED, []),
+        ({"K5": True}, calibrate.KILLED, []),
+        ({"K6": True}, calibrate.PENDING_OC_RERUN, ["S", "L"]),
+        ({"K6": True, "K3": True, "K4": True}, calibrate.KILLED, []),
+    ],
+)
+def test_template_v3_needs_a_surviving_mode(fires, verdict, modes):
+    out = calibrate.template_v3_verdict(True, True, _kills(**fires))
+    assert out == {"verdict": verdict, "modes": modes}
+    assert calibrate.template_v3_verdict(True, False, _kills(**fires))["verdict"] == "INCOMPLETE"
+
+
+def test_k6_follow_up_is_pending_not_silent():
+    neg, pos = fake_report(decide.CLEAR), fake_report(decide.BLOCK, c2=decide.BLOCK)
+    kills = _kills(K6=True)
+    frozen = calibrate.freeze(neg, pos, kills, lh1_verdict="ADOPTABLE", rules=REG)
+    assert frozen["m10"] is None and frozen["oc_rerun"]["status"] == "PENDING"
+    assert "0.75" in frozen["oc_rerun"]["stop_rule"]
+    assert kills["K6_model_miss"]["projected_fire_probability_if_model_true"] == 0.75
+    frozen = calibrate.freeze(neg, pos, _kills(), lh1_verdict="ADOPTABLE", rules=REG)
+    assert frozen["m10"] == 40.0 and frozen["oc_rerun"]["status"] == "NOT_REQUIRED"
+
+
+# ---------------------------------------------------------------------------
+# The calibration report end to end on synthetic entries: G3/G4 fix the rule set, then
+# G1/G2 are judged on the adopted LH-1 (protocol section 6)
+# ---------------------------------------------------------------------------
+REG = decide.REGISTERED_RULES
+
+
+def zvec(n, seed):
+    z = np.random.default_rng(seed).standard_normal(n)
+    return (z - z.mean()) / z.std(ddof=1)
+
+
+def every(k, band="500-1000", other=None):
+    """Death plan: world g dies in ``band`` when g % k == 0 (else in ``other`` if given)."""
+    return lambda g: band if g % k == 0 else other
+
+
+def cal_index(
+    *, n=32, neg10=60.0, neg_sd10=200.0, pos10=-120.0, pos_sd10=200.0, neg_mix10=None, deaths=None
+):
+    """Main entries of I, V7, T with exact per-mix paired means/SDs of D10 and death plans."""
+    plans = {"I": every(2), "V7": every(2), "T": every(1)}
+    plans.update(deaths or {})
+    job = toy_job(n, arms=("I", "V7", "T"))
+    job["contrasts"] = [dict(c) for c in jobs.CALIBRATION_CONTRASTS]
+    job["rules"] = dict(REG)
+    entries = []
+    for k, mix in enumerate(job["mixes"]):
+        za, zb, zc, zd = (zvec(n, 10 * k + j) for j in range(4))
+        for i, seed in enumerate(job["seeds"]):
+            i10, i5 = 2000 + 300 * za[i], 1000 + 150 * zb[i]
+            arms = {
+                "I": (i10, i5),
+                "V7": (
+                    i10 - ((neg_mix10 or {}).get(mix, neg10) + neg_sd10 * zc[i]),
+                    i5 - (30 + 60 * zc[i]),
+                ),
+                "T": (i10 + pos10 + pos_sd10 * zd[i], i5 + 10 + 60 * zd[i]),
+            }
+            for arm, (mi10, mi5) in arms.items():
+                band = plans[arm](i + n * k)
+                tab = hz.empty_table()
+                tab["exposure"]["300-500"]["pre"] = 1000
+                tab["exposure"]["500-1000"]["pre"] = 1000
+                if band:
+                    tab["deaths"][band]["pre"] = 1
+                entries.append(entry(arm, mix, seed, mi10, mi5, tab, death=4000 if band else None))
+    return job, decide.index_entries(entries)
+
+
+@pytest.fixture
+def controls_ok(monkeypatch):
+    monkeypatch.setattr(decide, "prefix_control_report", lambda job, idx: dict(PREFIX_OK))
+    monkeypatch.setattr(decide, "live_parity_report", lambda job, idx: dict(PARITY_OK))
+
+
+def report_of(**kw):
+    job, idx = cal_index(**kw)
+    return calibrate.calibration_report(job, idx, True)
+
+
+def test_calibration_as_registered_is_adoptable(controls_ok):
+    rep = report_of()
+    v, k = rep["verdicts"], rep["kill_rules"]
+    assert not k["G3_paired_sd10"]["fires"] and not k["G4_c3_informative_deaths"]["fires"]
+    assert rep["rules_adopted"] == REG and rep["contrasts_as_registered"] is None
+    assert v["lh1"] == "ADOPTABLE" and v["lh1_rules"] == REG and v["lh1_c3"] == "keep (mass >= 500)"
+    assert k["G2_positive_control_blocked"]["blocked_by"] == ["c2", "c3"]
+    assert rep["freeze"]["lh1_worlds_per_mix"] == 48
+
+
+def test_g3_drops_c2_and_t_must_be_blocked_by_c3(controls_ok):
+    rep = report_of(pos_sd10=450.0)
+    v, k = rep["verdicts"], rep["kill_rules"]
+    assert k["G3_paired_sd10"]["fires"] and v["lh1_c2_dropped"]
+    pos = rep["contrasts"]["positive_control"]["decision"]
+    assert pos["c2"]["verdict"] == decide.DROPPED and pos["c2"]["verdict_if_binding"] == "BLOCK"
+    assert pos["c3"]["verdict"] == decide.BLOCK  # C2's pooled point (<= 0) still gates C3
+    assert k["G2_positive_control_blocked"]["blocked_by"] == ["c3"]
+    assert v["lh1"] == "ADOPTABLE" and v["lh1_rules"]["c2"] == decide.DESCRIPTIVE
+    assert rep["contrasts_as_registered"]["positive_control"]["decision"]["c2"]["verdict"] == (
+        decide.BLOCK
+    )
+
+
+def test_g3_with_t_blocked_only_by_c2_demotes(controls_ok):
+    # T dies no more than v8 once big: only C2 could block it, and G3 drops C2.
+    rep = report_of(pos_sd10=450.0, deaths={"T": every(2)})
+    v, k = rep["verdicts"], rep["kill_rules"]
+    assert k["G2_positive_control_blocked"]["fires"] and v["lh1"] == "DEMOTED"
+    assert rep["g1_g2_as_registered"]["G2_fires"] is False  # the blocker the old code missed
+    assert v["lh1_rules"] is None and rep["freeze"]["lh1_worlds_per_mix"] is None
+
+
+def test_g4_switches_c3_to_mass_300_when_both_contrasts_reach_40(controls_ok):
+    def big_or_mid(g):  # I and V7: 24 deaths at mass >= 500, 24 more at 300-500
+        return "500-1000" if g % 4 == 0 else ("300-500" if g % 4 == 1 else None)
+
+    plans = {"I": big_or_mid, "V7": big_or_mid, "T": every(2, other="300-500")}
+    rep = report_of(deaths=plans)
+    v, k = rep["verdicts"], rep["kill_rules"]
+    g4 = k["G4_c3_informative_deaths"]
+    assert g4["fires"] and g4["min_informative_deaths_per_arm"]["positive_control"] == 24
+    assert g4["fallback"]["switch_to_mass_300"]
+    assert v["lh1_c3"] == "switch to mass >= 300"
+    pos = rep["contrasts"]["positive_control"]["decision"]
+    assert pos["c3"]["bands"] == list(hz.C3_FALLBACK_BANDS) and pos["c3"]["verdict"] == "BLOCK"
+    assert v["lh1"] == "ADOPTABLE" and v["lh1_rules"]["c3_bands"] == list(hz.C3_FALLBACK_BANDS)
+
+
+def test_g4_drops_c3_and_t_must_be_blocked_by_c2(controls_ok):
+    rep = report_of(deaths={"I": every(6), "V7": every(6)})
+    v, k = rep["verdicts"], rep["kill_rules"]
+    assert k["G4_c3_informative_deaths"]["fallback"]["drop_c3"] and v["lh1_c3"] == "drop"
+    pos = rep["contrasts"]["positive_control"]["decision"]
+    assert pos["c3"]["verdict"] == decide.DROPPED and pos["c2"]["verdict"] == decide.BLOCK
+    assert v["lh1"] == "ADOPTABLE" and v["lh1_rules"]["c3"] == decide.DESCRIPTIVE
+
+
+def test_g3_and_g4_drop_both_long_horizon_rules_demotes(controls_ok):
+    rep = report_of(pos_sd10=450.0, deaths={"I": every(6), "V7": every(6)})
+    v, k = rep["verdicts"], rep["kill_rules"]
+    assert v["lh1_c2_dropped"] and v["lh1_c3"] == "drop"
+    g2 = k["G2_positive_control_blocked"]
+    assert g2["fires"] and g2["binding_long_horizon_rules"] == [] and "C1" in g2["action"]
+    assert v["lh1"] == "DEMOTED" and not k["G1_negative_control_clear"]["fires"]
+
+
+def test_g1_is_judged_on_the_adopted_rules(controls_ok):
+    # v8 - v7 carries a scripted-mix C2 flag; G3 (from T's SD) drops C2, so it no longer counts.
+    rep = report_of(pos_sd10=450.0, neg_mix10={"scripted": -150.0})
+    assert rep["contrasts_as_registered"]["negative_control"]["decision"]["c2"]["verdict"] == (
+        decide.REASON_REQUIRED
+    )
+    assert rep["g1_g2_as_registered"]["G1_fires"] is True
+    assert not rep["kill_rules"]["G1_negative_control_clear"]["fires"]
+    assert rep["verdicts"]["lh1"] == "ADOPTABLE"
+    # The same flag with C2 binding kills LH-1.
+    rep = report_of(neg_mix10={"scripted": -150.0})
+    assert rep["kill_rules"]["G1_negative_control_clear"]["fires"]
+    assert rep["verdicts"]["lh1"] == "KILLED"
+
+
+def test_g1_block_kills_even_when_t_is_blocked(controls_ok):
+    rep = report_of(neg10=-150.0)
+    assert rep["kill_rules"]["G1_negative_control_clear"]["blocked_by_c2_or_c3"]
+    assert rep["verdicts"]["lh1"] == "KILLED"
+    assert rep["freeze"]["lh1_worlds_per_mix"] is None
+
+
+def test_incomplete_calibration_has_no_verdict(controls_ok):
+    job, idx = cal_index()
+    rep = calibrate.calibration_report(job, idx, False)
+    assert rep["verdicts"]["lh1"] == "INCOMPLETE"
+    assert rep["verdicts"]["template_v3"] == "INCOMPLETE"
 
 
 # ---------------------------------------------------------------------------
@@ -905,7 +1243,7 @@ def test_tiny_episodes_match_plain_runs_growth_t_and_live(setup_config):
             prefix_frames=prefix,
             worlds_per_mix=1,
             mixes=("frozen",),
-            prefix_control_worlds={"I": 1},
+            prefix_control_worlds={"I": 1, "V7": 1, "T": 1},
             live_parity_worlds={"I": 1},
         )
         lookup = ds.agent_lookup({sha: str(ds.DEFAULT_CHECKPOINT_DIR / n) for n, sha in ds.POOL})
@@ -962,10 +1300,41 @@ def test_tiny_episodes_match_plain_runs_growth_t_and_live(setup_config):
         assert growth.deterministic_view(g_entry["record"]) == growth.deterministic_view(
             t_entry["record"]
         )
-        # Live parity at this horizon.
-        live = ep_mod.play_live(
-            by[("live_parity", "I")], arms_mod.INCUMBENT, lookup, prof_h, prefix_frames=prefix
+        # The calibration's V7 and T prefix controls equal their nested prefixes too.
+        t_ctl = ep_mod.play_simd(
+            by[("prefix_control", "T")],
+            arms_mod.T_ARM,
+            lookup,
+            prof_p,
+            prefix_frames=prefix,
+            stride=50,
         )
+        assert decide.prefix_identity(t_entry, t_ctl, prefix) == []
+        v7_main = ep_mod.play_simd(
+            by[("main", "V7")], arms_mod.V7_ARM, lookup, prof_h, prefix_frames=prefix, stride=50
+        )
+        v7_ctl = ep_mod.play_simd(
+            by[("prefix_control", "V7")],
+            arms_mod.V7_ARM,
+            lookup,
+            prof_p,
+            prefix_frames=prefix,
+            stride=50,
+        )
+        assert decide.prefix_identity(v7_main, v7_ctl, prefix) == []
+        # Live parity at this horizon, with the safety monitor polled every 50 frames.
+        polls = []
+        monitor = SimpleNamespace(paused_seconds=0.0, wait_if_unsafe=lambda: polls.append(1))
+        live = ep_mod.play_live(
+            by[("live_parity", "I")],
+            arms_mod.INCUMBENT,
+            lookup,
+            prof_h,
+            prefix_frames=prefix,
+            monitor=monitor,
+        )
+        assert len(polls) == horizon // 50
+        assert live["paused_seconds"] == 0.0 and live["prefix"]["paused_seconds_at_prefix"] == 0.0
         assert not any(decide.live_parity(live, inc).values())
     finally:
         ds.release_cpu_slots(slots)
@@ -977,7 +1346,7 @@ def test_tiny_episodes_match_plain_runs_growth_t_and_live(setup_config):
 def synthetic_entry(job, ep):
     arm = job["arms"][ep["arm"]]
     h, p = int(ep["horizon"]), int(job["prefix_frames"])
-    bump = {"I": 0.0, "V7": -5.0, "T": -40.0}[ep["arm"]] + (int(ep["world_seed"]) % 7)
+    bump = {"I": 0.0, "V7": -5.0, "T": -40.0}.get(ep["arm"], -5.0) + (int(ep["world_seed"]) % 7)
     acc = {
         "mass_integral": 100.0 + bump,
         "max_mass": 600.0,
@@ -1053,7 +1422,8 @@ def test_analyze_end_to_end_on_synthetic_files(tmp_path):
     assert cal["prefix_controls"]["verified"] and cal["live_parity"]["all_identical"]
     assert cal["live_parity"]["live_h_over_prefix_cost_ratio"] == pytest.approx(2.0)
     assert set(cal["contrasts"]) == {"negative_control", "positive_control"}
-    assert cal["verdicts"]["lh1"] in ("ADOPTABLE", "KILLED")
+    assert cal["verdicts"]["lh1"] in ("ADOPTABLE", "KILLED", "DEMOTED")
+    assert cal["rules_registered"] == decide.REGISTERED_RULES
     assert set(out["descriptives"]) == {"I", "V7", "T"}
     assert out["counts"]["episodes"] == len(job["episodes"])
     written = an.write_summary(tmp_path, "summary.json", out)
@@ -1070,3 +1440,89 @@ def test_analyze_end_to_end_on_synthetic_files(tmp_path):
     bad["spec_sha256"] = "0" * 64
     lh1.write_entry(tmp_path / "episodes", key, bad)
     assert an.analyze(job, tmp_path)["outcome"] == "INVALID"
+
+
+def test_analyze_screen_applies_the_jobs_frozen_rules(tmp_path):
+    spec = dict(arms_mod.V7_ARM, description="candidate")
+    job = jobs.screen_job(
+        COMMIT,
+        "frp-c60k",
+        {"C1": spec},
+        smoke=True,
+        horizon=400,
+        prefix_frames=200,
+        worlds_per_mix=3,
+        prefix_control_worlds={"I": 1, "C1": 1},
+        **FROZEN,
+    )
+    assert jobs.validate_job(job) == []
+    for ep in job["episodes"]:
+        lh1.write_entry(tmp_path / "episodes", jobs.episode_key(ep), synthetic_entry(job, ep))
+    out = an.analyze(job, tmp_path)
+    assert out["problems"] == [] and out["rules"]["rules"] == FROZEN["rules"]
+    decision = out["contrasts"][0]["decision"]
+    assert decision["rules"] == FROZEN["rules"] and decision["c2"]["verdict"] == decide.DROPPED
+    assert decision["c3"]["bands"] == list(hz.C3_FALLBACK_BANDS)
+
+
+def test_adopted_rules_come_only_from_an_adoptable_summary(tmp_path):
+    path = tmp_path / "summary.json"
+    with pytest.raises(SystemExit):
+        lh1.adopted_rules_from_summary(path)
+    good = {
+        "kind": "calibration",
+        "missing": [],
+        "problems": [],
+        "calibration": {"verdicts": {"lh1": "ADOPTABLE", "lh1_rules": FROZEN["rules"]}},
+    }
+    path.write_text(json.dumps(good))
+    out = lh1.adopted_rules_from_summary(path)
+    assert out["rules"] == FROZEN["rules"]
+    assert out["rules_source"] == f"calibration-summary:{jobs.file_sha256(path)}"
+    for bad in (
+        {**good, "calibration": {"verdicts": {"lh1": "DEMOTED", "lh1_rules": None}}},
+        {**good, "missing": ["x"]},
+        {
+            **good,
+            "calibration": {
+                "verdicts": {
+                    "lh1": "ADOPTABLE",
+                    "lh1_rules": dict(REG, c2="descriptive", c3="descriptive"),
+                }
+            },
+        },
+    ):
+        path.write_text(json.dumps(bad))
+        with pytest.raises(SystemExit):
+            lh1.adopted_rules_from_summary(path)
+
+
+def test_analyze_refuses_decision_code_drift(tmp_path, monkeypatch, capsys, cal_job):
+    job_path = tmp_path / "job.json"
+    job_path.write_text(json.dumps(cal_job))
+    monkeypatch.setattr(
+        lh1, "decision_code_drift", lambda commit: ["research/longh_screen/decide.py"]
+    )
+    args = lh1.parse_args(["analyze", "--job", str(job_path), "--root", str(tmp_path)])
+    assert lh1.analyze_main(args) == 2
+    assert "decision code differs" in capsys.readouterr().err
+    monkeypatch.setattr(lh1, "decision_code_drift", lambda commit: None)
+    assert lh1.analyze_main(args) == 2
+    assert set(lh1.DECISION_FILES) >= {
+        "research/longh_screen/decide.py",
+        "research/longh_screen/calibrate.py",
+        "src/evaluation/screen_stats.py",
+    }
+
+
+def test_decision_code_drift_reads_git_diff(monkeypatch):
+    calls = []
+
+    def fake_git(*args):
+        calls.append(args)
+        return "research/longh_screen/decide.py\n"
+
+    monkeypatch.setattr(lh1, "_git", fake_git)
+    assert lh1.decision_code_drift("b" * 40) == ["research/longh_screen/decide.py"]
+    assert calls[0][:3] == ("diff", "--name-only", "b" * 40)
+    assert set(calls[0][4:]) == set(lh1.DECISION_FILES)

@@ -189,8 +189,16 @@ def play_live(
     profile: Any,
     *,
     prefix_frames: int,
+    monitor: Any = None,
+    monitor_every: int = 50,
 ) -> Dict[str, Any]:
-    """Play one live-engine episode of a vector61 ``arm`` (the calibration's parity check)."""
+    """Play one live-engine episode of a vector61 ``arm`` (the calibration's parity check).
+
+    ``monitor`` (the shard's AC/lid ``SafetyMonitor``) is polled every ``monitor_every``
+    frames through the prefix tee, as the SIMD recorder does, so a live episode pauses
+    mid-episode too. The pause seconds before the prefix and in total are recorded so the
+    live cost ratio (K4) is computed on active time.
+    """
     from research.apex_safety_20260926 import dev_screen as ds
     from src.evaluation.strict_promotion import _expected_world_identity
     from src.scripts import tournament_eval
@@ -206,10 +214,24 @@ def play_live(
     hero = lookup[arms_mod.checkpoint_sha256(arm)]
     install = arms_mod.live_installer(arm)
     method = arms_mod.arm_method(arm)
+    if monitor_every < 1:
+        raise ValueError("monitor_every must be >= 1")
+    paused0 = float(monitor.paused_seconds) if monitor is not None else 0.0
+    paused_at_prefix: List[float] = []
+
+    def paused() -> float:
+        return float(monitor.paused_seconds) - paused0 if monitor is not None else 0.0
+
+    def on_frame(frame: int) -> None:
+        if frame == prefix_frames:
+            paused_at_prefix.append(paused())
+        if monitor is not None and frame % monitor_every == 0:
+            monitor.wait_if_unsafe()
+
     started = time.perf_counter()
     with ExitStack() as stack:
         installed = stack.enter_context(ds.hero_veto_installer(install))
-        tees = stack.enter_context(prefix_tee(tournament_eval, prefix_frames))
+        tees = stack.enter_context(prefix_tee(tournament_eval, prefix_frames, on_frame=on_frame))
         record = tournament_eval.rollout(
             hero,
             roster,
@@ -222,6 +244,8 @@ def play_live(
         )
         prefix = _prefix_block(tees, horizon, prefix_frames, started)
     wall = time.perf_counter() - started
+    if prefix is not None:
+        prefix["paused_seconds_at_prefix"] = paused_at_prefix[0] if paused_at_prefix else None
     record = normalize(record)
     if int(record["seed"]) != seed:
         raise RuntimeError("record seed differs from the episode")
@@ -243,4 +267,5 @@ def play_live(
         "veto_diagnostics": normalize(diagnostics()) if callable(diagnostics) else None,
         "prefix": prefix,
         "wall_seconds": wall,
+        "paused_seconds": paused(),
     }

@@ -5,6 +5,19 @@ gate-1's K1-K6 (they decide whether template v3 is built, and in which mode) plu
 requirements (the v7 negative control comes out CLEAR, T is BLOCKed) and its kill rules for
 LH-1 itself. Contrasts: ``negative_control`` = released v8 (``I``) vs v7 (``V7``);
 ``positive_control`` = growth-ceiling arm ``T`` vs v8 (``I``). Pure: reads entries only.
+
+Order (pre-registered, protocol section 6):
+
+1. Both contrasts are decided under LH-1 **as registered** (C2 and C3 binding, C3 at mass
+   >= 500). K1-K6 and the measurement rules G3 (paired SD10) and G4 (informative deaths,
+   with the mass >= 300 fallback) read only measurements, never a verdict.
+2. G3/G4 fix the **adopted rule set**: G3 makes C2 descriptive (its pooled point still gates
+   C3); G4 moves C3 to mass >= 300 when both contrasts reach 40 informative deaths per arm
+   there, else makes C3 descriptive.
+3. Both contrasts are decided again under the adopted rule set, and G1 (v8 vs v7 CLEAR on
+   every rule that still decides) and G2 (T BLOCKed by a C2 or C3 that still decides) are
+   judged on that adopted LH-1. LH-1 is ADOPTABLE only if both hold; with C2 and C3 both
+   descriptive, nothing can block T and LH-1 is DEMOTED.
 """
 
 from __future__ import annotations
@@ -26,7 +39,12 @@ G3_MAX_PAIRED_SD10 = 400.0
 G4_MIN_INFORMATIVE_DEATHS = 40
 FROZEN_LH1_WORLDS_PER_MIX = 48
 FROZEN_M10 = 40.0
+OC_MIN_PASS_PROBABILITY = 0.75
 Z95, Z80 = 1.6448536269514722, 0.8416212335729143
+ADOPTABLE, KILLED, DEMOTED = "ADOPTABLE", "KILLED", "DEMOTED"
+BUILD, PENDING_OC_RERUN = "BUILD", "PENDING_OC_RERUN"
+# Pre-data projections (protocol section 7, from saved records): K6 fires on noise alone.
+K6_PROJECTED_FIRE_PROBABILITY_IF_MODEL_TRUE = 0.75
 
 
 def _per_mix(report: Mapping[str, Any]) -> Dict[str, Any]:
@@ -81,7 +99,7 @@ def k_rules(
             else None
         ),
     }
-    # K4 live cost ratio H10000 / H5000 prefix.
+    # K4 live cost ratio H10000 / H5000 prefix (pause-corrected wall times).
     ratio = parity["live_h_over_prefix_cost_ratio"]
     k4 = ratio is None or ratio > K4_MAX_LIVE_RATIO
     out["K4_live_cost"] = {
@@ -131,9 +149,17 @@ def k_rules(
         "mixes_outside_40pct": outside,
         "model_mean_d10": MODEL_D10_MEAN,
         "model_sd_d10": MODEL_D10_SD,
+        "projected_fire_probability_if_model_true": K6_PROJECTED_FIRE_PROBABILITY_IF_MODEL_TRUE,
+        "note": (
+            "at n = 32 the +-40% band on the model means (scripted +-8, mixed +-15) is far "
+            "inside the sampling error (SE about 44 / 38), so K6 fires about 75% of the time "
+            "even when gate-1's model is exactly right: a K6 fire is not evidence of a model "
+            "miss, it only means the OC must be re-run with the measured inputs"
+        ),
         "action": (
             "re-run gate-1's operating characteristics with the measured inputs before "
-            "freezing M10 and alpha; stop if P(PASS | benign, D10 = D5 = MDE) < 0.75"
+            "freezing M10 and alpha; stop template v3 if P(PASS | benign, D10 = D5 = MDE) < "
+            f"{OC_MIN_PASS_PROBABILITY} in the chosen mode"
             if k6
             else None
         ),
@@ -141,52 +167,59 @@ def k_rules(
     return out
 
 
-def g_rules(
-    neg: Mapping[str, Any], pos: Mapping[str, Any], prefix: Mapping[str, Any]
-) -> Dict[str, Any]:
-    """Gate-2's requirements and kill rules for LH-1 itself."""
-    out: Dict[str, Any] = {}
-    neg_dec, pos_dec = neg["decision"], pos["decision"]
-    neg_blocked_c23 = (
-        neg_dec.get("c2", {}).get("verdict") == decide.BLOCK
-        or neg_dec.get("c3", {}).get("verdict") == decide.BLOCK
-    )
-    # CLEAR on every rule that ran; a C1 that needs the separate H5000 check (prefix
-    # mismatch, G5) is judged by that check, not here.
-    rule_verdicts = [
-        neg_dec.get("c1", {}).get("verdict"),
-        neg_dec.get("c2", {}).get("verdict"),
-        neg_dec.get("c3", {}).get("verdict"),
-    ]
-    g1 = any(
-        v not in (decide.CLEAR, decide.SEPARATE_CHECK_REQUIRED) for v in rule_verdicts
-    ) or bool(neg["missing_pairs"])
-    out["G1_negative_control_clear"] = {
-        "fires": g1,
-        "outcome": neg_dec["outcome"],
-        "rule_verdicts": dict(zip(("c1", "c2", "c3"), rule_verdicts)),
-        "blocked_by_c2_or_c3": neg_blocked_c23,
+# ---------------------------------------------------------------- gate-2's rules
+
+
+def g1_rule(neg: Mapping[str, Any]) -> Dict[str, Any]:
+    """G1: the v8-vs-v7 promotion comes out CLEAR on every rule that still decides.
+
+    A descriptive (``DROPPED``) rule is not judged; a C1 that needs the separate H5000 check
+    (prefix mismatch) is judged by that check (G5), not here.
+    """
+    dec = neg["decision"]
+    verdicts = {name: dec.get(name, {}).get("verdict") for name in ("c1", "c2", "c3")}
+    ok = (decide.CLEAR, decide.SEPARATE_CHECK_REQUIRED, decide.DROPPED)
+    fires = any(v not in ok for v in verdicts.values()) or bool(neg["missing_pairs"])
+    return {
+        "fires": fires,
+        "outcome": dec["outcome"],
+        "rule_verdicts": verdicts,
+        "blocked_by_c2_or_c3": decide.BLOCK in (verdicts["c2"], verdicts["c3"]),
         "action": (
             "LH-1 miscalibrated: redesign or drop it (memo B: v7 must come out CLEAR)"
-            if g1
+            if fires
             else None
         ),
     }
-    pos_blocked = (
-        pos_dec.get("c2", {}).get("verdict") == decide.BLOCK
-        or pos_dec.get("c3", {}).get("verdict") == decide.BLOCK
-    )
-    out["G2_positive_control_blocked"] = {
-        "fires": not pos_blocked,
-        "outcome": pos_dec["outcome"],
-        "c2": pos_dec.get("c2", {}).get("verdict"),
-        "c3": pos_dec.get("c3", {}).get("verdict"),
-        "action": (
-            None
-            if pos_blocked
-            else "LH-1 has no power against its main threat: demote it to descriptive-only"
-        ),
+
+
+def g2_rule(pos: Mapping[str, Any]) -> Dict[str, Any]:
+    """G2: growth-ceiling T is BLOCKed by a C2 or C3 that still decides (not by C1)."""
+    dec = pos["decision"]
+    rules = dec.get("rules") or decide.REGISTERED_RULES
+    binding = decide.binding_rules(rules)
+    blocked_by = [name for name in ("c2", "c3") if dec.get(name, {}).get("verdict") == decide.BLOCK]
+    fires = not blocked_by
+    if not binding:
+        action = (
+            "G3/G4 left no binding C2 or C3: LH-1 reduces to C1 (the existing H5000 check); "
+            "demote it to descriptive-only"
+        )
+    else:
+        action = "LH-1 has no power against its main threat: demote it to descriptive-only"
+    return {
+        "fires": fires,
+        "outcome": dec["outcome"],
+        "binding_long_horizon_rules": binding,
+        "blocked_by": blocked_by,
+        "c2": dec.get("c2", {}).get("verdict"),
+        "c3": dec.get("c3", {}).get("verdict"),
+        "action": action if fires else None,
     }
+
+
+def g3_rule(neg: Mapping[str, Any], pos: Mapping[str, Any]) -> Dict[str, Any]:
+    """G3: measured paired SD10 above 400 in >= 2 mixes, in either contrast (a measurement)."""
     over = {}
     for name, report in (("negative_control", neg), ("positive_control", pos)):
         over[name] = [
@@ -194,28 +227,53 @@ def g_rules(
             for mix, row in _per_mix(report).items()
             if row["sd_d10"] is not None and row["sd_d10"] > G3_MAX_PAIRED_SD10
         ]
-    g3 = any(len(mixes) >= 2 for mixes in over.values())
-    out["G3_paired_sd10"] = {
-        "fires": g3,
+    fires = any(len(mixes) >= 2 for mixes in over.values())
+    return {
+        "fires": fires,
         "mixes_above_400": over,
-        "action": "drop C2; keep C3 and the descriptives" if g3 else None,
+        "action": (
+            "C2 becomes descriptive (no BLOCK, no flag); its pooled point still gates C3"
+            if fires
+            else None
+        ),
     }
+
+
+def g4_rule(neg: Mapping[str, Any], pos: Mapping[str, Any]) -> Dict[str, Any]:
+    """G4: fewer than 40 informative deaths per arm at mass >= 500 in either contrast."""
     counts = {
         name: decide.informative_deaths(report["decision"]["c3"])
         for name, report in (("negative_control", neg), ("positive_control", pos))
         if "c3" in report["decision"]
     }
-    g4 = any(v is None or v < G4_MIN_INFORMATIVE_DEATHS for v in counts.values()) or len(counts) < 2
-    out["G4_c3_informative_deaths"] = {
-        "fires": g4,
+    fires = (
+        any(v is None or v < G4_MIN_INFORMATIVE_DEATHS for v in counts.values()) or len(counts) < 2
+    )
+    return {
+        "fires": fires,
         "min_informative_deaths_per_arm": counts,
         "threshold": G4_MIN_INFORMATIVE_DEATHS,
     }
-    out["G5_prefix_control"] = {
+
+
+def g5_rule(prefix: Mapping[str, Any]) -> Dict[str, Any]:
+    return {
         "fires": not prefix["verified"],
         "action": "keep the separate H5000 check (not a kill)" if not prefix["verified"] else None,
     }
-    return out
+
+
+def g_rules(
+    neg: Mapping[str, Any], pos: Mapping[str, Any], prefix: Mapping[str, Any]
+) -> Dict[str, Any]:
+    """G1-G5 on one pair of contrast reports (no fallback, no rule adjustment)."""
+    return {
+        "G1_negative_control_clear": g1_rule(neg),
+        "G2_positive_control_blocked": g2_rule(pos),
+        "G3_paired_sd10": g3_rule(neg, pos),
+        "G4_c3_informative_deaths": g4_rule(neg, pos),
+        "G5_prefix_control": g5_rule(prefix),
+    }
 
 
 def c3_fallback(job: Mapping[str, Any], idx: decide.Index) -> Dict[str, Any]:
@@ -238,7 +296,64 @@ def c3_fallback(job: Mapping[str, Any], idx: decide.Index) -> Dict[str, Any]:
     return {"per_contrast": out, "switch_to_mass_300": ok, "drop_c3": not ok}
 
 
-def freeze(neg: Mapping[str, Any], pos: Mapping[str, Any], kills: Mapping[str, Any]) -> Dict:
+def adopted_rules(g3: Mapping[str, Any], g4: Mapping[str, Any]) -> Dict[str, Any]:
+    """The LH-1 rule set after G3/G4 (pre-registered; protocol section 6)."""
+    rules = {
+        key: (list(v) if key == "c3_bands" else v) for key, v in decide.REGISTERED_RULES.items()
+    }
+    if g3["fires"]:
+        rules["c2"] = decide.DESCRIPTIVE
+    if g4["fires"]:
+        if g4["fallback"]["switch_to_mass_300"]:
+            rules["c3_bands"] = list(hazard.C3_FALLBACK_BANDS)
+        else:
+            rules["c3"] = decide.DESCRIPTIVE
+    return rules
+
+
+def describe_rules(rules: Mapping[str, Any]) -> Dict[str, str]:
+    fallback = list(rules["c3_bands"]) == list(hazard.C3_FALLBACK_BANDS)
+    c3_band = "mass >= 300" if fallback else "mass >= 500"
+    return {
+        "c2": (
+            "binding"
+            if rules["c2"] == decide.BINDING
+            else "descriptive (G3): reported, never blocks or flags; its pooled point still "
+            "gates C3"
+        ),
+        "c3": (
+            f"binding at {c3_band}"
+            if rules["c3"] == decide.BINDING
+            else f"descriptive (G4): reported at {c3_band}, never blocks or flags"
+        ),
+    }
+
+
+# ---------------------------------------------------------------- freeze and report
+
+
+def oc_rerun(kills: Mapping[str, Any]) -> Dict[str, Any]:
+    """K6's binding follow-up, which no code here computes: PENDING when K6 fires."""
+    fires = bool(kills["K6_model_miss"]["fires"])
+    return {
+        "status": "PENDING" if fires else "NOT_REQUIRED",
+        "required_before": "freezing M10 and alpha, and building template v3" if fires else None,
+        "stop_rule": (
+            f"stop template v3 if P(PASS | benign, D10 = D5 = MDE) < {OC_MIN_PASS_PROBABILITY} "
+            "in the chosen mode, with the measured D10 means and SDs as inputs"
+        ),
+        "note": kills["K6_model_miss"]["note"],
+    }
+
+
+def freeze(
+    neg: Mapping[str, Any],
+    pos: Mapping[str, Any],
+    kills: Mapping[str, Any],
+    *,
+    lh1_verdict: str,
+    rules: Mapping[str, Any],
+) -> Dict:
     """Values the amendment freezes after a calibration that does not kill LH-1."""
     rows = {}
     for name, report in (("negative_control", neg), ("positive_control", pos)):
@@ -249,90 +364,136 @@ def freeze(neg: Mapping[str, Any], pos: Mapping[str, Any], kills: Mapping[str, A
             "paired_sd_d5_per_mix": {mix: row["sd_d5"] for mix, row in sds["per_mix"].items()},
             "c2_se_at_48": se48,
             "c2_deficit_blocked_80pct_at_48": None if se48 is None else (Z95 + Z80) * se48,
+            "c3_informative_deaths_per_arm": decide.informative_deaths(report["decision"]["c3"]),
         }
-    lh1_killed = (
-        kills["G1_negative_control_clear"]["fires"] or kills["G2_positive_control_blocked"]["fires"]
-    )
+    adopted = lh1_verdict == ADOPTABLE
+    k6 = bool(kills["K6_model_miss"]["fires"])
     return {
-        "lh1_worlds_per_mix": None if lh1_killed else FROZEN_LH1_WORLDS_PER_MIX,
-        "m10": None if kills["K6_model_miss"]["fires"] else FROZEN_M10,
+        "lh1_worlds_per_mix": FROZEN_LH1_WORLDS_PER_MIX if adopted else None,
+        "lh1_rules": dict(rules) if adopted else None,
+        "lh1_rules_described": describe_rules(rules) if adopted else None,
+        "m10": None if k6 else FROZEN_M10,
         "m10_note": (
-            "re-run the OC with the measured inputs first (K6)"
-            if kills["K6_model_miss"]["fires"]
+            "PENDING: re-run the OC with the measured inputs first (K6)"
+            if k6
             else "gate-1 margin 40 stands (model within 40% in at least 2 mixes)"
         ),
+        "oc_rerun": oc_rerun(kills),
         "measured": rows,
     }
+
+
+def lh1_verdict(ready: bool, complete: bool, kills: Mapping[str, Any]) -> str:
+    if not ready or not complete:
+        return "INCOMPLETE"
+    if kills["G1_negative_control_clear"]["fires"]:
+        return KILLED
+    if kills["G2_positive_control_blocked"]["fires"]:
+        return DEMOTED
+    return ADOPTABLE
+
+
+def template_v3_verdict(ready: bool, complete: bool, kills: Mapping[str, Any]) -> Dict[str, Any]:
+    """Build template v3 only if K1/K5 do not fire and a mode survives (K6: OC re-run first)."""
+    if not ready:
+        return {"verdict": None, "modes": []}
+    modes: List[str] = []
+    if not kills["K3_parity"]["fires"]:
+        modes.append("S")
+    if not (kills["K2_variance"]["fires"] or kills["K4_live_cost"]["fires"]):
+        modes.append("L")
+    killed = kills["K1_prefix_identity"]["fires"] or kills["K5_redundancy"]["fires"] or not modes
+    if not complete:
+        verdict = "INCOMPLETE"
+    elif killed:
+        verdict = KILLED
+    elif kills["K6_model_miss"]["fires"]:
+        verdict = PENDING_OC_RERUN
+    else:
+        verdict = BUILD
+    return {"verdict": verdict, "modes": [] if killed else modes}
 
 
 def calibration_report(job: Mapping[str, Any], idx: decide.Index, complete: bool) -> Dict:
     prefix = decide.prefix_control_report(job, idx)
     parity = decide.live_parity_report(job, idx)
-    reports = {
-        c["name"]: decide.contrast_report(
-            job, idx, c, prefix_verified=prefix["verified"], complete=complete
-        )
-        for c in job["contrasts"]
-    }
-    neg, pos = reports["negative_control"], reports["positive_control"]
-    ready = all("paired_sds" in r["decision"] for r in reports.values())
+    registered_rules = job.get("rules") or decide.REGISTERED_RULES
+
+    def decide_all(rules: Mapping[str, Any]) -> Dict[str, Any]:
+        return {
+            c["name"]: decide.contrast_report(
+                job, idx, c, prefix_verified=prefix["verified"], complete=complete, rules=rules
+            )
+            for c in job["contrasts"]
+        }
+
+    registered = decide_all(registered_rules)
+    reports = registered
+    ready = all("paired_sds" in r["decision"] for r in registered.values())
     kills: Dict[str, Any] = {}
+    rules: Dict[str, Any] = dict(registered_rules)
+    as_registered: Dict[str, Any] = {}
     if ready:
-        kills.update(k_rules(neg, prefix, parity))
-        kills.update(g_rules(neg, pos, prefix))
-        if kills["G4_c3_informative_deaths"]["fires"]:
-            kills["G4_c3_informative_deaths"]["fallback"] = c3_fallback(job, idx)
-    lh1_killed = bool(
-        ready
-        and (
-            kills["G1_negative_control_clear"]["fires"]
-            or kills["G2_positive_control_blocked"]["fires"]
+        neg_r, pos_r = registered["negative_control"], registered["positive_control"]
+        kills.update(k_rules(neg_r, prefix, parity))
+        g3 = g3_rule(neg_r, pos_r)
+        g4 = g4_rule(neg_r, pos_r)
+        if g4["fires"]:
+            g4["fallback"] = c3_fallback(job, idx)
+        rules = adopted_rules(g3, g4)
+        if rules != {k: (list(v) if k == "c3_bands" else v) for k, v in registered_rules.items()}:
+            reports = decide_all(rules)
+        neg, pos = reports["negative_control"], reports["positive_control"]
+        kills.update(
+            {
+                "G1_negative_control_clear": g1_rule(neg),
+                "G2_positive_control_blocked": g2_rule(pos),
+                "G3_paired_sd10": g3,
+                "G4_c3_informative_deaths": g4,
+                "G5_prefix_control": g5_rule(prefix),
+            }
         )
-    )
-    template_v3_killed = bool(
-        ready
-        and (
-            kills["K1_prefix_identity"]["fires"]
-            or kills["K5_redundancy"]["fires"]
-            or (kills["K2_variance"]["fires"] and kills["K3_parity"]["fires"])
-        )
-    )
-    modes: List[str] = []
-    if ready and not template_v3_killed:
-        if not kills["K3_parity"]["fires"]:
-            modes.append("S")
-        if not (kills["K2_variance"]["fires"] or kills["K4_live_cost"]["fires"]):
-            modes.append("L")
+        as_registered = {
+            "G1_fires": g1_rule(neg_r)["fires"],
+            "G2_fires": g2_rule(pos_r)["fires"],
+            "note": "G1/G2 under LH-1 as registered; reported only, the verdict uses the "
+            "adopted rule set",
+        }
+    verdict = lh1_verdict(ready, complete, kills) if ready else "INCOMPLETE"
+    v3 = template_v3_verdict(ready, complete, kills)
+    neg, pos = reports["negative_control"], reports["positive_control"]
     return {
         "complete": complete,
         "ready": ready,
         "prefix_controls": prefix,
         "live_parity": parity,
+        "rules_registered": dict(registered_rules),
+        "rules_adopted": rules if ready else None,
         "contrasts": reports,
+        "contrasts_as_registered": registered if reports is not registered else None,
         "kill_rules": kills,
+        "g1_g2_as_registered": as_registered or None,
         "verdicts": {
-            "lh1": (
-                "INCOMPLETE"
-                if not ready or not complete
-                else ("KILLED" if lh1_killed else "ADOPTABLE")
-            ),
-            "lh1_c2_dropped": bool(ready and kills["G3_paired_sd10"]["fires"]),
+            "lh1": verdict,
+            "lh1_rules": rules if verdict == ADOPTABLE else None,
+            "lh1_rules_described": describe_rules(rules) if ready else None,
+            "lh1_c2_dropped": bool(ready and rules["c2"] == decide.DESCRIPTIVE),
             "lh1_c3": (
                 None
                 if not ready
                 else (
-                    "keep (mass >= 500)"
-                    if not kills["G4_c3_informative_deaths"]["fires"]
+                    "drop"
+                    if rules["c3"] == decide.DESCRIPTIVE
                     else (
                         "switch to mass >= 300"
-                        if kills["G4_c3_informative_deaths"]["fallback"]["switch_to_mass_300"]
-                        else "drop"
+                        if list(rules["c3_bands"]) == list(hazard.C3_FALLBACK_BANDS)
+                        else "keep (mass >= 500)"
                     )
                 )
             ),
             "lh1_c1_from_prefix": bool(prefix["verified"]),
-            "template_v3": None if not ready else ("KILLED" if template_v3_killed else "BUILD"),
-            "template_v3_modes": modes,
+            "template_v3": v3["verdict"],
+            "template_v3_modes": v3["modes"],
         },
-        "freeze": freeze(neg, pos, kills) if ready else None,
+        "freeze": freeze(neg, pos, kills, lh1_verdict=verdict, rules=rules) if ready else None,
     }
