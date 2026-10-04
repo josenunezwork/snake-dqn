@@ -361,8 +361,15 @@ Outcome, evaluated in this order (the first that holds):
   caps): `fatal-frozen-3540219289` (death 4896, streak 73, 25 points, 74 alternatives) and
   `fatal-scripted-304421070` (death 207, streak 3, 7 points, 30 alternatives). F1-F4 passed
   in both; 118,264 simulated frames in 449 s (3.8 ms per frame), peak RSS 0.49 GB.
-- **Smoke 2** (A1 code): the same two deaths plus one placebo run; see the commit message of
-  the A1 commit for its numbers. Smoke numbers are not evidence.
+- **Smoke 2** (A1 code 5ba6898, scratch root, one slot, full protocol, no caps): the same two
+  deaths plus `placebo-frozen-1864666428-s4171`. F1-F4 passed in all three. Both deaths'
+  level-1 branches (frames, actions, stops, deaths, causes, MIs) and recursion chains are
+  identical to smoke 1; the recursion steps now record the true streak start (for example
+  `s2 = 4827` for the `delta_le_32` re-death at 4904, where the old log would have censored
+  it at the 4809 override). The placebo's 24 alternatives all ran to frame 4999 or death (4
+  died, exact deltas), with F3 forked and replayed first. 148,153 simulated frames in 550 s
+  (3.7 ms per frame), peak RSS 0.53 GB; `merge --smoke` gave INCOMPLETE (79 episodes not
+  run), as expected. Smoke numbers are not evidence.
 
 ## 10. Compute estimate
 
