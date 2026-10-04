@@ -288,6 +288,79 @@ def bootstrap_power(
     return hits / reps
 
 
+RESCUE_RATES = (0.02, 0.05, 0.10, 0.20)
+
+
+def rescue_only_planning(deltas: Mapping[str, Sequence[float]]) -> Dict[str, Any]:
+    """N_max for a one-sided "rescue-only" lever (deltas >= 0) vs the two-sided bank deltas.
+
+    A rescue-only lever leaves most worlds unchanged (delta 0) and gains ``X`` on a fraction
+    ``r`` of them. Per world, ``mean = r g`` and ``var = r (s_g^2 + g^2) - r^2 g^2``, so
+    ``N_max = theta^2 [(1 + cv_g^2) / r - 1]`` (z approximation, same OBF plan and theta
+    as :func:`sequential_planning`). ``g`` and ``cv_g`` are taken from the observed v8 - v7
+    GAINS (positive deltas) of each mix. ``positive_part`` is the bank's deltas with every
+    loss set to 0 (v8's gains without its losses): its N_max at its own mean shows how much
+    of the two-sided N_max is caused by the losses ("churn").
+    """
+    from src.evaluation.sequential_gate import sequential_gate_plan
+
+    plan = sequential_gate_plan(243, mde=30.0)
+    thetas = {p: group_sequential_theta(plan, p)[0] for p in POWERS}
+    out: Dict[str, Any] = {
+        "rule": "N_max = theta^2 [(1 + cv_g^2) / r - 1] for rescue rate r and gains with the "
+        "observed v8 - v7 positive deltas' mean g and CV cv_g; theta from the default OBF plan "
+        "(n_max 243, z approximation); positive_part = bank deltas with losses set to 0",
+        "per_mix": {},
+    }
+    for mix, d in deltas.items():
+        x = np.asarray(d, float)
+        gains = x[x > 0]
+        pos = np.maximum(x, 0.0)
+        two_cv = float(x.std(ddof=1) / x.mean()) if x.mean() != 0 else None
+        row: Dict[str, Any] = {
+            "two_sided_bank": {
+                "mean": float(x.mean()),
+                "sd": float(x.std(ddof=1)),
+                "cv": two_cv,
+                **{
+                    f"n_max_at_observed_mean_power_{p:g}": (
+                        int(math.ceil((th * two_cv) ** 2)) if two_cv and two_cv > 0 else None
+                    )
+                    for p, th in thetas.items()
+                },
+            },
+            "positive_part": {
+                "mean": float(pos.mean()),
+                "sd": float(pos.std(ddof=1)),
+                "skew": moments(pos.tolist())["skew"],
+                **{
+                    f"n_max_at_its_mean_power_{p:g}": int(
+                        math.ceil((th * pos.std(ddof=1) / pos.mean()) ** 2)
+                    )
+                    for p, th in thetas.items()
+                    if pos.mean() > 0
+                },
+            },
+        }
+        if gains.size > 1:
+            g, sg = float(gains.mean()), float(gains.std(ddof=1))
+            cv2 = (sg / g) ** 2
+            rates = sorted({*RESCUE_RATES, round(gains.size / x.size, 4)})
+            row["gains"] = {"n": int(gains.size), "mean": g, "sd": sg, "cv": sg / g}
+            row["by_rescue_rate"] = {
+                f"{r:g}": {
+                    "mean_delta": r * g,
+                    **{
+                        f"n_max_power_{p:g}": int(math.ceil(th**2 * ((1 + cv2) / r - 1)))
+                        for p, th in thetas.items()
+                    },
+                }
+                for r in rates
+            }
+        out["per_mix"][mix] = row
+    return out
+
+
 def sequential_planning(
     delta_sd: Mapping[str, float],
     v8_means: Mapping[str, float],
@@ -438,6 +511,10 @@ def refbank(
                 else None
             ),
             "identical_worlds": int(sum(1 for x in d if x == 0)),
+            "tie_fraction": (sum(1 for x in d if x == 0) / len(d)) if d else None,
+            "non_tied": moments([x for x in d if x != 0]),
+            "gains": moments([x for x in d if x > 0]),
+            "losses": moments([x for x in d if x < 0]),
             "arm_correlation_pearson": pearson(ma, mb),
             "variance_reduction_vs_unpaired": (
                 (np.var(ma, ddof=1) + np.var(mb, ddof=1)) / np.var(d, ddof=1)
@@ -496,6 +573,7 @@ def refbank(
     v8_means = {m: report["per_arm"][V8_ARM][m]["mass_integral"]["mean"] for m in MIXES}
     delta_sd = {m: report["paired_v8_minus_v7"][m]["mass_integral_delta"]["sd"] for m in MIXES}
     report["sequential_planning"] = sequential_planning(delta_sd, v8_means, deltas, reps)
+    report["rescue_only_planning"] = rescue_only_planning(deltas)
     # The amendment's pre-registered resampling check on these deltas (skew_probe).
     from research.sequential_gate_validation_20261002 import skew_probe
 

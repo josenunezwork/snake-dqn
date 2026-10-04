@@ -728,3 +728,42 @@ def test_cli_job_out_and_canary(tmp_path, capsys):
         analyze.main(["longh", str(run), "--job", str(bigjob), "--out", str(tmp_path / "o2")])
     with pytest.raises(FileExistsError):
         analyze.main(["longh", str(run), "--job", str(jpath), "--out", str(out)])
+
+
+def test_rescue_only_planning_formula_and_positive_part():
+    d = [0.0] * 70 + [100.0] * 10 + [300.0] * 10 + [-50.0] * 10
+    out = analyze.rescue_only_planning({"frozen": d})["per_mix"]["frozen"]
+    gains = np.array([100.0] * 10 + [300.0] * 10)
+    g, sg = gains.mean(), gains.std(ddof=1)
+    assert out["gains"]["n"] == 20 and out["gains"]["mean"] == pytest.approx(g)
+    from src.evaluation.sequential_gate import sequential_gate_plan
+
+    theta = analyze.group_sequential_theta(sequential_gate_plan(243, mde=30.0), 0.8)[0]
+    row = out["by_rescue_rate"]["0.05"]
+    assert row["mean_delta"] == pytest.approx(0.05 * g)
+    assert row["n_max_power_0.8"] == math.ceil(theta**2 * ((1 + (sg / g) ** 2) / 0.05 - 1))
+    assert "0.2" in out["by_rescue_rate"]  # the observed gain rate 20/100 is included
+    pos = np.maximum(np.array(d), 0)
+    assert out["positive_part"]["mean"] == pytest.approx(pos.mean())
+    # Removing the losses lowers N_max at the respective means.
+    assert (
+        out["positive_part"]["n_max_at_its_mean_power_0.8"]
+        < out["two_sided_bank"]["n_max_at_observed_mean_power_0.8"]
+    )
+
+
+def test_paired_section_reports_ties_and_non_tied(tmp_path):
+    run = tmp_path / "run"
+    for i in range(25):
+        for mix in analyze.MIXES:
+            a = 100.0 + i
+            b = a if i < 15 else a + (20 if i % 2 else -10)
+            _write(run, analyze.REFBANK_WRAPPER, 5000, "A", mix, 500 + i, i, _rec(5000, a, 1.0))
+            _write(run, analyze.REFBANK_WRAPPER, 5000, "B", mix, 500 + i, i, _rec(5000, b, 1.0))
+    out = tmp_path / "out"
+    out.mkdir()
+    rep = analyze.refbank([run], out, reps=200, allow_incomplete=True)
+    p = rep["paired_v8_minus_v7"]["frozen"]
+    assert p["identical_worlds"] == 15 and p["tie_fraction"] == pytest.approx(0.6)
+    assert p["non_tied"]["n"] == 10
+    assert p["gains"]["n"] == 5 and p["losses"]["n"] == 5
