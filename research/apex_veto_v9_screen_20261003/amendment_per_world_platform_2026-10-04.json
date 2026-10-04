@@ -16,7 +16,7 @@
  "protocol": "research/apex_veto_v9_screen_20261003/protocol.md, section Amendment 1",
  "files_sha256": {
   "research/apex_veto_v9_screen_20261003/fanout_jobs.py": "76d7a12f21c2ed58ad49c33a96ed394ac49e042af2ed060ff6306d75571d91ee",
-  "research/apex_veto_v9_screen_20261003/protocol.md": "d5553a00894d604ab14f8a62888d16c73d250b8c8ca82664f0ac83b4591f3978",
+  "research/apex_veto_v9_screen_20261003/protocol.md": "a819c236694310b3d5bbf80417c6e0b42215c845f0e55cc24d83e8e54202172c",
   "research/apex_veto_v9_screen_20261003/screen.py": "027be27aa35ad010bcd0129115223e793323a3942ed533700054f0d4a16595a1",
   "research/apex_veto_v9_softk_sweep_20261003/protocol.md": "7939214a6319e30b86bd977e5c60060c486135a714b5b75b033e8c8fd6c2c085",
   "research/apex_veto_v9_softk_sweep_20261003/sweep.py": "e140fe78d4dee91c06ab70ebb2ed611dfb393b8f8d95cc6579e08588c79c8044",

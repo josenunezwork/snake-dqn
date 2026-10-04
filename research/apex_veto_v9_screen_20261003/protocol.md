@@ -271,10 +271,11 @@ exported `runpod_job.json`), pins the sha256 of every amended file and of the ru
   $0.45, so the job's expected total is about $0.86. A further completion run, if needed, is
   another runner invocation under the same cap (the recovery path above).
 - **Operations (not part of the decision):** seed the job commit once from this worktree
-  (`serverless.py seed` without `--confirm` first: it is a read-only dry run and must show a
-  non-empty `stock`), and start the run only after `runner.py plan` reports
-  `seeding.ready = true` and `commit_problems = []` (a run started earlier is refused and
-  uses up its run-dir name; pick a new one). The per-episode estimate (103 s at H5000) is
+  (`serverless.py seed` without `--confirm` first: a read-only dry run; its `stock` lists the
+  seeder sizes in stock in EU-RO-1, and with none the real seed waits, re-probing every 2 min
+  up to its 45-min wall, with no pod and no spend), and start the run only after
+  `runner.py plan` reports `seeding.ready = true` and `commit_problems = []` (a run started
+  earlier is refused and uses up its run-dir name; pick a new one). The per-episode estimate (103 s at H5000) is
   pod-calibrated and serverless CPUs can be slower, so the wall may exceed 47 min and a slow
   4-arm control unit may reach its execution timeout (1124 s at 2 slots per worker); a unit
   that fails twice is not published, the run ends exit 4, the gate fails and the partial-run
@@ -300,7 +301,7 @@ $PY research/apex_veto_v9_screen_20261003/completion.py complete-units \
   --job $J/runpod_job.json --run $OLD --out $C/old-complete-units
 $PY research/apex_veto_v9_screen_20261003/completion.py plan-job \
   --job $J/runpod_job.json --resume-from $C/old-complete-units --out $C/plan-only-remainder.json
-# 2. seed the job commit once (dry run first: "stock" must be non-empty), then re-plan
+# 2. seed the job commit once (dry run first: read-only; shows "stock"), then re-plan
 $PY research/runpod_fanout/serverless.py seed --commit 9902568f4f62e4cc561e1f3ab5853dc9a33f82b2
 $PY research/runpod_fanout/serverless.py seed \
   --commit 9902568f4f62e4cc561e1f3ab5853dc9a33f82b2 --budget 0.2 --confirm
