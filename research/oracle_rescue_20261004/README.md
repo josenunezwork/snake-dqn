@@ -23,6 +23,18 @@ verbatim in 6a). The protocol also changed in four places that do not touch the 
 placebo branches run to H5000, recursion anchors and stop conditions, F3 runs first, and
 capped episodes can be retried (sections 2-4).
 
+**Amendment A2 (2026-10-04, still before `plan` and before any population run).** Approved by
+the research loop owner after a statistics review found a dead zone between GO-A and STOP
+(nearly every plausible outcome was RERUN, and a rerun could not change that). Thresholds are
+unchanged again. A2 adds a STOP clause that mirrors GO-A's detectability, a binding in-streak
+chaos guard to GO-A, a STOP clause for an in-streak ceiling that is chaos, draw-for-draw
+(matched-k) near/far comparisons, and a bootstrap fix for unequal clusters (section 6; the
+reasons and the bar the rule now implies are in 6b; the A1 rule is kept verbatim in 6c). It
+also adds a descriptive scope `open_entry` (one extra branch point per death at its last open
+moment, sections 3-5) that the decision rule does not read, and three protocol notes:
+`merge` refuses while an episode still needs a retry, recursion errors need a code fix and a
+new plan, and R300 windows are censored at the horizon.
+
 ## 1. Engine and fork method
 
 - Released Watch configuration, exactly as the census: SIMD
@@ -74,6 +86,14 @@ capped episodes can be retried (sections 2-4).
 - **F4 recursion re-run identity.** Before a recursive rescue, the selected path is re-run
   from its fork snapshot to take the new snapshots; that re-run must reproduce the path's
   stored trajectory exactly.
+- **Open-entry anchors (A2) are part of F1.** Each frozen `open_entry` point (section 3) is a
+  census fact (episode, decision frame, the hero's base and final action, mask, length, v2
+  counts, masked Q). `plan` checks every point against the census (read only: the decision
+  series, and the full decision record wherever the point lies in the census death window)
+  and refuses on any mismatch. At run time the base replay records the decision at that frame
+  and F1 fails unless it equals the frozen record; an anchor that does not reproduce is a
+  census-input provenance failure, so the run is INVALID (section 6, outcome 1), never
+  silently branched from.
 - **Fail-closed run state.** A failure writes the create-only `<root>/INVALID.json`. Every
   shard checks it before each episode and each branch point and stops (exit 3); `run`,
   `--resume` and `--retry-incomplete` refuse while it exists or while any written episode
@@ -100,6 +120,24 @@ is made in loop iteration `t = f - 1`; trajectories are indexed by `t`.
 - **Scopes.** `in_streak` = in-streak points; `pre_entry` = pre-entry points;
   `delta_le_32` = pre-entry points with `Delta <= 32` plus the streak start (`Delta = 0`);
   `all` = every point; and one scope per single `Delta` and per in-streak offset (level 1).
+- **Descriptive scope `open_entry` (A2; not read by the decision rule, reported separately).**
+  One extra point per death at its **last open moment**: the last decision at which some
+  masked-legal move still reached open space, i.e. a v7-style tail-aware post-move area at
+  v8's own area cap (`max(1, min(max(32, 2 L), 4096, open cells))`). It was determined for 61
+  of the 69 deaths by a read-only diagnostic over the census death windows (and longer
+  same-seed re-captures of 16 deaths); the other 8 are censored (no open move within the
+  captured decisions). The points are frozen, with their decision records and the
+  diagnostic's areas, in `open_entry_points.json` (sha256 pinned in `probe.py` and recorded
+  in `plan.json`; built by `build_open_entry.py`). Each death is classed once, at freezing:
+  - **decisive** (9): the hero chose a region smaller than 1.5 times its length while
+    another masked-legal move reached open space;
+  - **control** (46): the hero's own move already reached open space;
+  - **other** (6): the hero's move did not reach open space but its region was at least 1.5
+    times its length.
+  An `open_entry` point is never part of `all`, `pre_entry`, `in_streak`, `delta_le_32`, a
+  single-label scope, Gamma, the CPU-capped share or the features, so every quantity of the
+  decision rule is unchanged by it. When its frame coincides with a level-1 point, that
+  point's branches are reused (identical by construction).
 
 ## 4. Branch protocol
 
@@ -134,7 +172,25 @@ is made in loop iteration `t = f - 1`; trajectories are indexed by `t`.
   - **Errors.** An unexpected exception inside one scope's recursion (anything but a
     fidelity, safety or INVALID stop) is recorded, stops that scope with
     `stopped = "error"`, and flags the episode incomplete (section 6). It never crashes the
-    shard.
+    shard. **A recursion error needs a code fix and a new plan (A2 note):** the probe is
+    deterministic, so `--retry-incomplete` would reproduce the error (it skips episodes whose
+    only problem is a recursion error), and a fixed commit cannot run under the old plan
+    (`run` refuses unless HEAD is the plan's commit). Fix the code, commit, write a new plan
+    under a new root and run every shard again; `merge` names such episodes when it refuses.
+- **Open entry (A2, descriptive).** At a death's `open_entry` point `b` the base replay also
+  snapshots the world and records the decision (checked against the frozen record, section
+  2). After the recursion, every masked-legal alternative at `b` (excluding v8's own final
+  action) is branched once from that snapshot, with no recursion, and plays on against the
+  true opponents to H5000 or death like every other alternative; a keep-v8 fork at `b` is
+  checked for F2 identity. Rescued = alive at `W = min(d + 300, 4999)`. Open-entry branches
+  have their own CPU accounting: the 300-second branch cap applies, the episode cap is
+  checked before each branch but never sets the episode's binding incomplete flag, and
+  open-entry caps make the episode eligible for `--retry-incomplete` (`merge` refuses until
+  they are retried; see below).
+- **R300 horizon censoring.** `W = min(d + 300, 4999)`: for a death at `d > 4699` the
+  re-death window is cut at the horizon, so an alternative alive at 4999 counts as rescued
+  and not re-dying even if it would have died before `d + 300` in a longer episode. The
+  same censoring applies to every rescue rate (including `open_entry`).
 - **CPU caps** (safety valves; deterministic results otherwise): 300 process-CPU seconds per
   branch and 7,200 per episode. A capped branch is censored at its last frame (mass-integral
   lower bound; rescued only if it reached `W`); an episode that hits its cap is flagged
@@ -144,7 +200,10 @@ is made in loop iteration `t = f - 1`; trajectories are indexed by `t`.
   `episodes/<key>.attempt-<n>.json`, with CPU caps that may only be raised (recorded in
   `intent-retry-<n>.json`). Results are deterministic, so a retry with a higher cap is the
   result a higher-cap first run would have produced. `merge` uses each episode's latest
-  attempt, and any failed fidelity check in any attempt makes the run INVALID.
+  attempt, and any failed fidelity check in any attempt makes the run INVALID. **A2:**
+  without `--partial`, `merge` refuses while any latest attempt still needs a retry (episode
+  cap, or CPU-capped level-1, recursion or open-entry branches) or more than 1% of level-1
+  branches are CPU-capped, and prints each such episode's capped-branch counts.
 
 ## 5. Outputs (`merged/summary.json`)
 
@@ -162,11 +221,26 @@ is made in loop iteration `t = f - 1`; trajectories are indexed by `t`.
     t upper bound next to the pre-registered percentile bound (the gains are zero-inflated
     and skewed).
 - Per-world gain distribution: quantiles, SD over 180 episodes and per mix; the per-mix gate
-  MDE of section 6 with a world-bootstrap CI of `G[m] / MDE_gate[m]`; and the pre-A1 pooled
-  `MDE_probe` (no gate noise) as a sensitivity.
+  MDE of section 6 with the pre-registered world-bootstrap CI of `Ratio[m] = G[m] /
+  MDE_gate[m]` (binding since A2: STOP clause 5c); and the pre-A1 pooled `MDE_probe` (no gate
+  noise) as a sensitivity.
 - Random-alternative rescue rate, avoid rate, re-death-within-300 rate and **mean signed
   gain** per `Delta` and per in-streak offset (the chaos baseline): mean over episodes of the
-  per-point means. The near/far gradient `Gamma` of section 6 with its cluster bootstrap.
+  per-point means, with the mean number of alternatives per label. The matched-k near/far
+  gradients `Gamma` (GO-B) and `Gamma_in` (GO-A) of section 6 with their cluster bootstraps,
+  the mean number of alternatives per compared label and the mean `k`; the unmatched A1
+  `Gamma` is reported as a non-binding annotation.
+- **`open_entry` (A2, descriptive, never read by the decision rule).** Per class (decisive
+  9, control 46, other 6): the rescue rate (alive at `W = min(d + 300, 4999)`) of the
+  forced **open** alternatives (frozen area at the cap), of all alternatives, and whether
+  any alternative was rescued; the mean signed mass gain (`MI - MI_original`) of the open
+  alternatives and of all alternatives, and the best-by-mass gain (floored); the
+  decisive-minus-control gap of each with a stratified bootstrap 95% CI (deaths resampled
+  within each class, B = 10000, `default_rng(20261007)`). For the 9 decisive deaths, each
+  open alternative's speed mode (normal 0-2, boost 3-5) against the hero's own move, its
+  outcome and gain, and the rescue rate of other-mode versus same-mode open moves (v8's v7
+  re-rank never switches speed mode). Also: how often the probe's live v7 area at `b`
+  agrees with the frozen diagnostic area, shared points, CPU caps.
 - Re-death within 300 frames: hero-level `R300` per scope (section 6), and the pre-A1
   branch-level share of all death-avoiding alternatives that re-die (a chaos diagnostic).
 - Placebo harm (13 runs, exact H5000 deltas): death-in-window and death-before-H5000 rates
@@ -192,12 +266,211 @@ is made in loop iteration `t = f - 1`; trajectories are indexed by `t`.
   (higher = the hero reaches an opening with frames to spare).
 - `decision.json` carries the outcome, every check, the inputs, and non-binding annotations:
   the pre-A1 pooled MDE, the branch-level re-death share, G by intervention depth, the
-  highest-Q-survivor G and chaos inflation for `in_streak` and `delta_le_32`, and the outcome
-  the superseded pre-A1 rule would have given.
+  highest-Q-survivor G and chaos inflation for `in_streak` and `delta_le_32`, and the
+  outcomes the superseded pre-A1 and A1 rules would have given.
 
-## 6. Pre-registered decision rule (amended by A1 before any run; do not edit)
+## 6. Pre-registered decision rule (amended by A1 and A2 before any run; do not edit)
 
 <!-- DECISION-RULE-BEGIN -->
+Amendment A2 (2026-10-04, written before `plan` and before any population run; it amends
+Amendment A1, which section 6c keeps verbatim). Thresholds are unchanged from the
+pre-registration commit 3565b5c and from A1. A2 adds a STOP clause that mirrors GO-A's
+detectability (5c), a binding in-streak chaos guard to GO-A, a STOP clause for an in-streak
+ceiling that is chaos (5d), draw-for-draw near/far comparisons, and divides every cluster
+bootstrap draw by the number of episodes it drew. The descriptive `open_entry` scope
+(section 3) is not read by this rule.
+
+Quantities (fatal population; denominators are all 180 census episodes unless stated):
+
+- `G_in_streak`, `G_delta_le_32`: pooled mean recursive best-by-mass gain in scope
+  `in_streak` / `delta_le_32` (level 1 plus at most 3 recursive rescues after it).
+- `G_in_streak[m]`: the same mean over the 60 episodes of mix `m`.
+- `upper95(X)`: the 97.5th percentile of the cluster bootstrap of `X` (B = 10000, numpy
+  `default_rng(20261004)`, the world seeds resampled with replacement, each seed carrying
+  its episodes of `X`'s population, i.e. its three mix episodes for the pooled G; each draw
+  is the mean over the episodes it drew); `lower95(X)` is the 2.5th percentile of the same
+  bootstrap.
+- `MDE_gate[m] = (c_final + z_0.80) * sqrt(SD_probe[m]^2 + SD_strict[m]^2) / sqrt(249)`, with
+  `c_final` the final efficacy boundary of `sequential_gate_plan(249)` (2.1734),
+  `z_0.80 = 0.841621`, `SD_probe[m]` the sample SD (ddof 1) of the 60 per-episode
+  `in_streak` recursive gains of mix `m` (zeros included), and `SD_strict[m]` the paired SD
+  per world of the v8 strict gate (v7 -> v8, receipt 29b1f7f6): frozen 136.4, mixed 124.1,
+  scripted 165.0.
+- `Ratio[m] = G_in_streak[m] / MDE_gate[m]`. `upper95(Ratio[m])` and `lower95(Ratio[m])` are
+  the 97.5th and 2.5th percentiles of a bootstrap of `Ratio[m]` over the 60 episodes (world
+  seeds) of mix `m`, resampled with replacement (B = 10000, numpy `default_rng(20261006)`,
+  a fresh generator with that seed for each mix), with `SD_probe[m]` and hence `MDE_gate[m]`
+  recomputed in every draw.
+- `R300` (hero level): over the fatal episodes whose `in_streak` level-1 best-by-mass
+  alternative gains mass over the original and is alive after the original fatal frame, the
+  fraction whose selected alternative dies at a loop index in `(d, d + 300]`. Undefined when
+  no episode qualifies. Horizon censoring: for `d > 4699` the window ends at loop index 4999,
+  and a selected alternative alive at 4999 counts as not dying again.
+- `best_k(p)` (matched draws): at point `p` of an episode, the expected largest floored gain
+  `max(0, MI - MI_original)` among `k` of `p`'s alternatives drawn without replacement,
+  computed exactly over all `k`-subsets (no random subsample). `k` is the smallest number of
+  alternatives among the episode's compared points that have any; a compared point without
+  alternatives scores 0.
+- `Gamma` (GO-B near/far gradient): over the fatal episodes that have a `Delta = 128` point,
+  the mean of `mean_L(best_k(L)) - best_k(128)`, where `L` ranges over the episode's points
+  with `Delta in {32, 16, 8, 4, 0}`, and `k` is taken over those points and the
+  `Delta = 128` point.
+- `Gamma_in` (GO-A in-streak near/far gradient): over the same episodes, the mean of
+  `mean_j(best_k(s + 4j)) - best_k(128)` over the episode's in-streak points, with `k` taken
+  over its in-streak points and the `Delta = 128` point.
+- `lower95(Gamma)`, `lower95(Gamma_in)` and `upper95(Gamma_in)` use the cluster bootstrap
+  above over those episodes' world seeds.
+
+Outcome, evaluated in this order (the first that holds):
+
+1. `INVALID` if any fidelity check (F1-F4) fails in any attempt or the census inputs fail
+   provenance checks.
+2. `INCOMPLETE` if a population episode is missing, the final attempt of any population
+   episode (fatal or placebo) is flagged incomplete (its episode CPU cap or a recursion
+   error), or more than 1% of level-1 branches (both populations) were CPU-capped.
+3. `GO-A` if `G_in_streak >= +20` AND `G_in_streak[m] >= 2 * MDE_gate[m]` in at least 2 of
+   the 3 mixes AND `R300 < 0.50` (undefined `R300` fails this clause) AND
+   `lower95(Gamma_in) > 0` (no qualifying episode fails this clause).
+4. `GO-B` if `G_delta_le_32 >= +50` AND `lower95(Gamma) > 0` (no qualifying episode fails
+   this clause).
+5. `STOP` if any of the following holds:
+   - (5a) `upper95(G_in_streak) < +10` AND `upper95(G_delta_le_32) < +25`;
+   - (5b) `R300 >= 0.50`: rescues that mostly die again within 300 frames are delays, not
+     rescues, so this gives STOP even when the gain clauses of GO-A hold;
+   - (5c) `upper95(Ratio[m]) < 2` in at least 2 of the 3 mixes AND GO-B does not hold
+     (implied by the order, stated so the clause reads alone): even at the optimistic end of
+     its CI, a layer capturing half the in-streak ceiling would not be detectable by the
+     strict gate in two of three mixes;
+   - (5d) `upper95(Gamma_in) <= 0`: draw for draw, the in-streak points gain no more than
+     the point 128 frames before the streak, so the in-streak ceiling is best-of-draws
+     chaos, not a rescue that a decision-time layer can aim at (GO-A cannot hold).
+6. Otherwise `RERUN`: rerun the census protocol on a fresh local namespace (~180 worlds),
+   rerun this probe on it, and decide again with this rule. Given 1-5, RERUN is left only
+   for genuinely uncertain evidence: GO-A's mix clause fails while `upper95(Ratio[m]) >= 2`
+   in at least 2 mixes (so some mix has `Ratio[m] < 2 <= upper95(Ratio[m])` and the 2-of-3
+   count is unsettled), or GO-A's mix clause holds while `R300` is undefined, `Gamma_in` is
+   undefined, or `lower95(Gamma_in) <= 0 < upper95(Gamma_in)`.
+<!-- DECISION-RULE-END -->
+
+### 6a. The superseded pre-registration (commit 3565b5c, verbatim, not binding)
+
+```text
+Quantities (fatal population; denominators are all 180 census episodes):
+
+- `G_in_streak`, `G_delta_le_32`: pooled mean recursive best-by-mass gain in scope
+  `in_streak` / `delta_le_32` (level 1 plus at most 3 recursive rescues).
+- `upper95(X)`: the 97.5th percentile of the cluster bootstrap of `X` (B = 10000, numpy
+  `default_rng(20261004)`, the 60 world seeds resampled with replacement, each seed carrying
+  its three mix episodes).
+- `MDE_probe = (c_final + z_0.80) * SD / sqrt(249)` with `c_final` the final efficacy
+  boundary of `sequential_gate_plan(249)` (2.1734), `z_0.80 = 0.841621`, and `SD` the sample
+  SD (ddof 1) of the 180 per-episode `in_streak` recursive gains (zeros included).
+- `R300`: in scope `in_streak` at level 1, over the fatal episodes with at least one
+  alternative branch that avoids the original death, the mean of the per-episode fraction of
+  those avoiding branches that die within 300 frames after the original death frame.
+  Undefined when no episode qualifies.
+
+Outcome, evaluated in this order (the first that holds):
+
+1. `INVALID` if any fidelity check (F1-F4) fails or the census inputs fail provenance checks.
+2. `INCOMPLETE` if a population episode is missing, any fatal episode hit its episode CPU cap,
+   or more than 1% of level-1 branches were CPU-capped.
+3. `GO-A` if `G_in_streak >= +20` AND `G_in_streak >= 2 * MDE_probe` AND `R300 < 0.50`
+   (undefined `R300` fails this clause).
+4. `GO-B` if `G_delta_le_32 >= +50`.
+5. `STOP` if (`upper95(G_in_streak) < +10` AND `upper95(G_delta_le_32) < +25`) OR
+   `R300 >= 0.50`.
+6. Otherwise `RERUN`: rerun the census protocol on a fresh local namespace (~180 worlds),
+   rerun this probe on it, and decide again with this rule.
+```
+
+`decision.json` reports the outcome this superseded rule would give
+(`annotations.original_rule_outcome_not_binding`).
+
+### 6b. Why the amendments (A2, then A1; no population data seen for either)
+
+**A2 (2026-10-04; statistics review of A1, approved by the research loop owner before `plan`).**
+
+- **Dead zone between GO-A and STOP (blocker).** With `k = (c_final + z_0.80) / sqrt(249)`
+  (0.191) and `SD_strict` 136.4 / 124.1 / 165.0, A1's GO-A needs `G_in_streak[m] >= 2 *
+  MDE_gate[m]`, which with realistic per-rescue gains means rescuing roughly 75-90% of a
+  mix's deaths, while A1's STOP (`upper95(G_in_streak) < +10`) already fails at about 10-15%
+  rescued. Almost every plausible outcome was therefore RERUN, and a rerun at the same size
+  has the same resolution, so it could not leave the band. A2's clause 5c mirrors GO-A's
+  detectability: STOP when even the optimistic end (`upper95`) of `Ratio[m]` is below 2 in
+  2 of 3 mixes and GO-B fails. RERUN now needs a mix whose ratio CI reaches 2 while its point
+  estimate does not (or an undefined/uncertain guard), which more data can resolve.
+- **The bar this implies, in plain words.** STOP now says: "even optimistically, a rescue
+  layer that captured half of the oracle's in-streak ceiling would be too small for the
+  strict gate to detect in two of the three mixes". GO-A still says: "at the point estimate,
+  it would be detectable in two of three mixes". For orientation (constant gain `X` per
+  rescued death, 24 / 19 / 26 deaths in the frozen / mixed / scripted mix of 60 episodes,
+  the pre-registered ratio bootstrap): with `X = 250`, a mix counts toward STOP up to a mean
+  gain of about 38-50 per episode (about 40-50% of its deaths rescued) and toward GO-A from
+  about 67-79 (about 70-85% rescued); with `X = 400`, up to about 40-47 (about 30% rescued)
+  and from about 80-93 (about 55-65% rescued). So, per mix, an oracle gain below roughly
+  40-50 mass units per episode points to STOP, one above roughly 70-90 points to GO-A, and
+  RERUN is left for the band in between. A concrete case (a unit test): `G_in_streak[m] = 35`
+  in every mix (9 of 60 episodes gaining 233.3 each) has `upper95(Ratio[m])` 1.79 / 1.90 /
+  1.57, so it is STOP under A2, while A1 would have returned RERUN.
+- **GO-A had no chaos guard.** A1 guarded GO-B only. The in-streak oracle takes the best of
+  up to ~5 alternatives at each of up to ~25 points, so best-of-draws chaos can inflate it
+  just as it can GO-B's. A2 requires `lower95(Gamma_in) > 0` (the in-streak points beat the
+  point 128 frames before the streak, draw for draw) for GO-A, and clause 5d gives STOP when
+  `Gamma_in`'s whole CI is at or below 0, because then GO-A cannot hold and the ceiling is
+  chaos.
+- **Matched-k near/far comparisons.** A1's `Gamma` compared the best of each point's own
+  alternatives, so a point with 5 alternatives had more draws than one with 1; in-streak
+  points (often 1-2 legal alternatives) would be compared with open pre-entry points
+  (often 4-5). A2 compares the expected best of the same number `k` of draws at every
+  compared point of an episode (`best_k`, computed exactly over all `k`-subsets, which is a
+  seeded subsample averaged over every seed), and reports the mean number of alternatives
+  per label and the mean `k`.
+- **Bootstrap with unequal clusters.** A1's cluster bootstrap divided every draw by the
+  original episode count. That is exact for the pooled G (every seed carries three
+  episodes) but biased for `Gamma`, whose population (episodes with a `Delta = 128` point)
+  has one to three episodes per seed. A2 divides each draw by the number of episodes drawn
+  (the pooled G bounds are unchanged).
+- **Cheap notes.** `merge` refuses (without `--partial`) while any latest attempt still
+  needs a retry or more than 1% of level-1 branches are capped, and prints the capped
+  counts; a recursion error needs a code fix and a new plan (section 4); R300 windows are
+  censored at the horizon for `d > 4699` (section 4 and the R300 definition).
+- **`open_entry` (descriptive).** The vision check found 9 deaths where, at the last open
+  moment, the hero chose a region smaller than 1.5 times its length while another move
+  reached open space; the A1 grid (`s - Delta`, `s + 4j`) hits none of those moments (three
+  are more than 128 decisions before the streak starts). The scope answers whether forcing
+  the open move would have survived past `d + 300` (the question a cheap v7 re-rank fix
+  depends on), with the 46 deaths where the hero already chose open space as a chaos
+  control. It is single-level and kept out of every binding quantity.
+
+**A1 (review of the harness and the 2-death smoke).**
+
+- **R300 measured the wrong population.** The design asks whether "<50% of rescued heroes die
+  again within 300 frames". The pre-A1 metric averaged, per episode, the re-death share over
+  *all* death-avoiding alternatives (mostly random perturbations past the point of no
+  return, many delaying death by a frame or two). It is always at least the hero-level rate
+  and sat at 1.0 in both smoke deaths; it would have made GO-A practically unreachable and
+  STOP near-certain whatever the oracle's own rescues did. A1 measures the oracle-selected
+  rescue (hero level). The branch-level share stays as a chaos diagnostic.
+- **The MDE clause was nearly vacuous and pooled.** The strict gate it stands in for is per
+  mix (2 of 3 mixes must cross, one-sided alpha/3 each). An SD taken from the oracle's own
+  non-negative gains scales with the gains, so `G >= 2 * MDE_probe` reduced to
+  `mean/SD >= 0.38`, a breadth condition with no allowance for the paired noise a real
+  layer's strict gate faces (124-165 per world in the v8 strict run). A1 asks for twice the
+  per-mix gate MDE including that noise, in 2 of 3 mixes, so GO-A means "a layer capturing
+  half the ceiling would still be detectable by the strict gate".
+- **GO-B had no chaos guard.** The population is selected on deaths, every alternative is
+  credited to H5000, and best-of-many-draws selection rewards pure sensitivity to initial
+  conditions (in the early smoke death the random-alternative mean gain was about the same
+  at `Delta = 128` as at `Delta <= 32`). A1 requires the near-death points to beat the far
+  point draw for draw (`lower95(Gamma) > 0`), so GO-B cannot fire on chaos alone. When it
+  fails, the outcome falls through to STOP or RERUN.
+- **INCOMPLETE** now covers placebo episodes and recursion errors, and refers to each
+  episode's final attempt (retries, section 4).
+
+### 6c. The superseded A1 rule (commit 6dd4cfe, verbatim, not binding)
+
+```text
 Amendment A1 (2026-10-04, written before `plan` and before any population run). Thresholds
 are unchanged from the pre-registration commit 3565b5c; the R300 and MDE definitions were
 corrected, a chaos guard was added to GO-B, and INCOMPLETE now covers both populations.
@@ -242,67 +515,11 @@ Outcome, evaluated in this order (the first that holds):
    GO-A hold: rescues that mostly die again within 300 frames are delays, not rescues.
 6. Otherwise `RERUN`: rerun the census protocol on a fresh local namespace (~180 worlds),
    rerun this probe on it, and decide again with this rule.
-<!-- DECISION-RULE-END -->
-
-### 6a. The superseded pre-registration (commit 3565b5c, verbatim, not binding)
-
-```text
-Quantities (fatal population; denominators are all 180 census episodes):
-
-- `G_in_streak`, `G_delta_le_32`: pooled mean recursive best-by-mass gain in scope
-  `in_streak` / `delta_le_32` (level 1 plus at most 3 recursive rescues).
-- `upper95(X)`: the 97.5th percentile of the cluster bootstrap of `X` (B = 10000, numpy
-  `default_rng(20261004)`, the 60 world seeds resampled with replacement, each seed carrying
-  its three mix episodes).
-- `MDE_probe = (c_final + z_0.80) * SD / sqrt(249)` with `c_final` the final efficacy
-  boundary of `sequential_gate_plan(249)` (2.1734), `z_0.80 = 0.841621`, and `SD` the sample
-  SD (ddof 1) of the 180 per-episode `in_streak` recursive gains (zeros included).
-- `R300`: in scope `in_streak` at level 1, over the fatal episodes with at least one
-  alternative branch that avoids the original death, the mean of the per-episode fraction of
-  those avoiding branches that die within 300 frames after the original death frame.
-  Undefined when no episode qualifies.
-
-Outcome, evaluated in this order (the first that holds):
-
-1. `INVALID` if any fidelity check (F1-F4) fails or the census inputs fail provenance checks.
-2. `INCOMPLETE` if a population episode is missing, any fatal episode hit its episode CPU cap,
-   or more than 1% of level-1 branches were CPU-capped.
-3. `GO-A` if `G_in_streak >= +20` AND `G_in_streak >= 2 * MDE_probe` AND `R300 < 0.50`
-   (undefined `R300` fails this clause).
-4. `GO-B` if `G_delta_le_32 >= +50`.
-5. `STOP` if (`upper95(G_in_streak) < +10` AND `upper95(G_delta_le_32) < +25`) OR
-   `R300 >= 0.50`.
-6. Otherwise `RERUN`: rerun the census protocol on a fresh local namespace (~180 worlds),
-   rerun this probe on it, and decide again with this rule.
 ```
 
 `decision.json` reports the outcome this superseded rule would give
-(`annotations.original_rule_outcome_not_binding`).
-
-### 6b. Why A1 (review of the harness and the 2-death smoke; no population data seen)
-
-- **R300 measured the wrong population.** The design asks whether "<50% of rescued heroes die
-  again within 300 frames". The pre-A1 metric averaged, per episode, the re-death share over
-  *all* death-avoiding alternatives (mostly random perturbations past the point of no
-  return, many delaying death by a frame or two). It is always at least the hero-level rate
-  and sat at 1.0 in both smoke deaths; it would have made GO-A practically unreachable and
-  STOP near-certain whatever the oracle's own rescues did. A1 measures the oracle-selected
-  rescue (hero level). The branch-level share stays as a chaos diagnostic.
-- **The MDE clause was nearly vacuous and pooled.** The strict gate it stands in for is per
-  mix (2 of 3 mixes must cross, one-sided alpha/3 each). An SD taken from the oracle's own
-  non-negative gains scales with the gains, so `G >= 2 * MDE_probe` reduced to
-  `mean/SD >= 0.38`, a breadth condition with no allowance for the paired noise a real
-  layer's strict gate faces (124-165 per world in the v8 strict run). A1 asks for twice the
-  per-mix gate MDE including that noise, in 2 of 3 mixes, so GO-A means "a layer capturing
-  half the ceiling would still be detectable by the strict gate".
-- **GO-B had no chaos guard.** The population is selected on deaths, every alternative is
-  credited to H5000, and best-of-many-draws selection rewards pure sensitivity to initial
-  conditions (in the early smoke death the random-alternative mean gain was about the same
-  at `Delta = 128` as at `Delta <= 32`). A1 requires the near-death points to beat the far
-  point draw for draw (`lower95(Gamma) > 0`), so GO-B cannot fire on chaos alone. When it
-  fails, the outcome falls through to STOP or RERUN.
-- **INCOMPLETE** now covers placebo episodes and recursion errors, and refers to each
-  episode's final attempt (retries, section 4).
+(`annotations.a1_rule_outcome_not_binding`; A1's unmatched `Gamma` and its fixed-denominator
+bootstrap, everything else as computed for A2).
 
 ## 7. Compute and safety
 
