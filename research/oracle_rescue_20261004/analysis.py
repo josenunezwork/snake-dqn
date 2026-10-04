@@ -1,14 +1,17 @@
 """Pure analysis of the oracle-rescue probe: selection rules, statistics and the decision.
 
 Every function here reads episode result dicts (``probe.run_episode`` output) and never
-plays a frame. The decision rule is the README's pre-registered rule (section 6); the
-constants below are its numbers and a test keeps them in sync with the README text.
+plays a frame. The decision rule is the README's pre-registered rule (section 6, as
+amended by A1 before any population run); the constants below are its numbers and a test
+keeps them in sync with the README text. :func:`decide_original` evaluates the superseded
+pre-A1 rule and is reported for transparency only.
 """
 
 from __future__ import annotations
 
 import hashlib
 import math
+from statistics import NormalDist
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -19,6 +22,7 @@ STREAK_STRIDE = 4
 REDEATH_WINDOW = 300
 MAX_RECURSIVE_RESCUES = 3
 RECURSIVE_SCOPES = ("all", "in_streak", "pre_entry", "delta_le_32")
+DEPTHS = tuple(range(1, MAX_RECURSIVE_RESCUES + 2))  # interventions: 1 .. 1 + 3
 N_GATE = 249
 POWER_Z = 0.841621  # z_0.80
 BOOTSTRAP_B = 10_000
@@ -26,11 +30,19 @@ BOOTSTRAP_SEED = 20261004
 AUC_BOOTSTRAP_B = 2_000
 GO_A_MIN_GAIN = 20.0
 GO_A_MDE_MULTIPLE = 2.0
+GO_A_MIXES_REQUIRED = 2
 GO_B_MIN_GAIN = 50.0
+GO_B_GRADIENT_LOWER = 0.0
 STOP_IN_STREAK_UPPER = 10.0
 STOP_DELTA32_UPPER = 25.0
 REDEATH_LIMIT = 0.50
 MAX_CAPPED_SHARE = 0.01
+# Per-mix paired SDs of the v8 strict gate (v7 -> v8, 187 worlds per mix, receipt
+# 29b1f7f6...; docs/experiments/apex_veto_v8_2026-10-03/README.md section 3): the noise
+# floor a real rescue layer's strict gate would face. Pre-declared in amendment A1.
+SD_STRICT_BY_MIX = {"frozen": 136.4, "mixed": 124.1, "scripted": 165.0}
+NEAR_LABELS = ("delta_32", "delta_16", "delta_8", "delta_4", "delta_0")
+FAR_LABEL = "delta_128"
 OUTCOMES = ("INVALID", "INCOMPLETE", "GO-A", "GO-B", "STOP", "RERUN")
 FEATURE_NAMES = (
     "q",
@@ -42,6 +54,7 @@ FEATURE_NAMES = (
     "v6_not_head_risky",
     "door_slack",
 )
+_NORMAL = NormalDist()
 
 
 # ---------------------------------------------------------------------------
@@ -114,7 +127,11 @@ def level1_scopes() -> List[str]:
 def streak_start_from_reasons(
     frames: Sequence[int], reasons: Sequence[int], no_spacious: int
 ) -> Tuple[int, int, bool]:
-    """``(s, length, censored)`` of the ``no_spacious`` run ending at the last decision."""
+    """``(s, length, censored)`` of the ``no_spacious`` run ending at the last decision.
+
+    Raises ``ValueError`` when the last decision is not ``no_spacious`` (callers that can
+    meet such a death check :func:`last_reason_is` first).
+    """
     if not len(frames) or len(frames) != len(reasons):
         raise ValueError("need a non-empty decision series")
     length = 0
@@ -126,6 +143,10 @@ def streak_start_from_reasons(
         raise ValueError("the last decision is not in no_spacious")
     censored = length == len(reasons)
     return int(frames[len(frames) - length]), length, censored
+
+
+def last_reason_is(reasons: Sequence[int], code: int) -> bool:
+    return bool(len(reasons)) and int(reasons[-1]) == int(code)
 
 
 def nonfatal_runs(
@@ -223,7 +244,8 @@ def hq_survivor(
 
 
 def episode_gains(ep: Mapping[str, Any]) -> Dict[str, Dict[str, float]]:
-    """Per scope: level-1 best, recursive best, hq-first and hq-last gains (>= 0 for best)."""
+    """Per scope: level-1 best, recursive best (and per intervention depth), hq-first and
+    hq-last gains (best is floored at 0; hq is signed, ``hq_*_floored`` floored)."""
     base = float(ep["original_mi"])
     out: Dict[str, Dict[str, float]] = {}
     for scope in level1_scopes():
@@ -233,15 +255,20 @@ def episode_gains(ep: Mapping[str, Any]) -> Dict[str, Dict[str, float]]:
         for which in ("first", "last"):
             hq = hq_survivor(ep["points"], scope, which)
             row[f"hq_{which}"] = float(hq[1]["mi"]) - base if hq else 0.0
+            row[f"hq_{which}_floored"] = max(0.0, row[f"hq_{which}"])
         rec = ep.get("recursion", {}).get(scope)
         row["best_rec"] = float(rec["gain"]) if rec is not None else best
+        by_depth = (rec or {}).get("gain_by_depth") or {}
+        for depth in DEPTHS:
+            value = by_depth.get(str(depth))
+            row[f"best_rec_d{depth}"] = float(value) if value is not None else row["best_rec"]
         out[scope] = row
     return out
 
 
-def episode_redeath(ep: Mapping[str, Any], scope: str) -> Optional[float]:
-    """Fraction of avoiding alternatives in ``scope`` that die within 300 frames (None if
-    no alternative avoids the original death)."""
+def episode_redeath_branch_share(ep: Mapping[str, Any], scope: str) -> Optional[float]:
+    """Diagnostic (chaos): fraction of ALL death-avoiding alternatives in ``scope`` that die
+    within 300 frames (None if no alternative avoids the original death)."""
     avoid = [
         b for p in ep["points"] if in_scope(p, scope) for b in alternatives(p) if b.get("avoid")
     ]
@@ -250,43 +277,135 @@ def episode_redeath(ep: Mapping[str, Any], scope: str) -> Optional[float]:
     return float(np.mean([bool(b["redeath"]) for b in avoid]))
 
 
+def hero_redeath(ep: Mapping[str, Any], scope: str = "in_streak") -> Optional[bool]:
+    """R300 unit (A1): does the oracle-selected rescue die again within 300 frames?
+
+    The hero is the scope's level-1 best-by-mass alternative. It qualifies when it gains
+    mass over the original (the oracle intervenes) and is alive after the original fatal
+    frame; the answer is whether it then dies at a loop index in ``(d, d + 300]``.
+    None when the episode does not qualify.
+    """
+    found = best_branch(ep["points"], scope)
+    if found is None:
+        return None
+    branch = found[1]
+    if float(branch["mi"]) <= float(ep["original_mi"]) or not branch.get("avoid"):
+        return None
+    return bool(branch["redeath"])
+
+
+def label_best_gain(ep: Mapping[str, Any], label: str) -> Optional[float]:
+    """Best-by-mass level-1 gain at the single point with ``label`` (None: no such point)."""
+    points = [p for p in ep["points"] if p["label"] == label]
+    if not points:
+        return None
+    alts = alternatives(points[0])
+    if not alts:
+        return 0.0
+    return max(0.0, max(float(b["mi"]) for b in alts) - float(ep["original_mi"]))
+
+
+def near_far_contrast(ep: Mapping[str, Any]) -> Optional[float]:
+    """GO-B chaos guard unit (A1): mean per-point best gain over the ``Delta <= 32`` labels
+    minus the best gain at ``Delta = 128`` (one point each, so each term is a best-of-the-
+    point's-alternatives draw). None when the episode has no ``Delta = 128`` point."""
+    far = label_best_gain(ep, FAR_LABEL)
+    if far is None:
+        return None
+    near = [label_best_gain(ep, label) for label in NEAR_LABELS]
+    near_vals = [x for x in near if x is not None]
+    if not near_vals:
+        return None
+    return float(np.mean(near_vals)) - far
+
+
 # ---------------------------------------------------------------------------
 # Statistics
 # ---------------------------------------------------------------------------
+def t_quantile(p: float, df: int) -> float:
+    """Student-t quantile (Cornish-Fisher expansion; error < 1e-3 for df >= 10)."""
+    z = _NORMAL.inv_cdf(float(p))
+    nu = float(df)
+    return (
+        z
+        + (z**3 + z) / (4 * nu)
+        + (5 * z**5 + 16 * z**3 + 3 * z) / (96 * nu**2)
+        + (3 * z**7 + 19 * z**5 + 17 * z**3 - 15 * z) / (384 * nu**3)
+    )
+
+
+def _bca_upper(boot: np.ndarray, theta: float, jack: np.ndarray, level: float) -> Optional[float]:
+    if boot.size == 0 or float(boot.max()) == float(boot.min()):
+        return float(theta)
+    prop = (float(np.sum(boot < theta)) + 0.5 * float(np.sum(boot == theta))) / boot.size
+    if not 0.0 < prop < 1.0:
+        return None
+    z0 = _NORMAL.inv_cdf(prop)
+    centered = jack.mean() - jack
+    den = 6.0 * float(np.sum(centered**2)) ** 1.5
+    a = float(np.sum(centered**3)) / den if den > 0 else 0.0
+    z = _NORMAL.inv_cdf(level)
+    adj = _NORMAL.cdf(z0 + (z0 + z) / (1.0 - a * (z0 + z)))
+    return float(np.quantile(boot, adj))
+
+
 def cluster_bootstrap_mean(
     values: Mapping[Tuple[str, int], float],
     keys: Sequence[Tuple[str, int]],
     *,
     b: int = BOOTSTRAP_B,
     seed: int = BOOTSTRAP_SEED,
-) -> Dict[str, float]:
-    """Mean over ``keys`` (missing = 0) and its world-seed cluster bootstrap 95% CI."""
+) -> Dict[str, Any]:
+    """Mean over ``keys`` (missing = 0) and its world-seed cluster bootstrap 95% CI.
+
+    ``lower95``/``upper95`` are the percentile bounds (the pre-registered ones). Reported
+    alongside: the BCa upper bound and the seed-level t upper bound (the per-seed means
+    treated as the sample), both diagnostics for the zero-inflated, skewed gains.
+    """
     seeds = sorted({int(s) for _, s in keys})
     index = {s: i for i, s in enumerate(seeds)}
     sums = np.zeros(len(seeds), dtype=np.float64)
+    sizes = np.zeros(len(seeds), dtype=np.float64)
+    nonzero = 0
     for key in keys:
-        sums[index[int(key[1])]] += float(values.get(key, 0.0))
+        value = float(values.get(key, 0.0))
+        sums[index[int(key[1])]] += value
+        sizes[index[int(key[1])]] += 1
+        nonzero += int(value != 0.0)
     n = len(keys)
     mean = float(sums.sum() / n) if n else 0.0
     if not len(seeds):
-        return {"mean": 0.0, "lower95": 0.0, "upper95": 0.0, "n": 0}
+        return {"mean": 0.0, "lower95": 0.0, "upper95": 0.0, "n": 0, "nonzero": 0}
     rng = np.random.default_rng(seed)
     draws = rng.integers(0, len(seeds), size=(int(b), len(seeds)))
     boot = sums[draws].sum(axis=1) / n
-    return {
+    out: Dict[str, Any] = {
         "mean": mean,
         "lower95": float(np.quantile(boot, 0.025)),
         "upper95": float(np.quantile(boot, 0.975)),
         "n": int(n),
+        "nonzero": int(nonzero),
+        "upper95_bca": None,
+        "upper95_seed_t": None,
     }
+    if len(seeds) >= 2:
+        jack = np.asarray(
+            [(sums.sum() - sums[i]) / (n - sizes[i]) for i in range(len(seeds)) if n > sizes[i]]
+        )
+        if jack.size == len(seeds):
+            out["upper95_bca"] = _bca_upper(boot, mean, jack, 0.975)
+        per_seed = sums / sizes
+        se = float(per_seed.std(ddof=1)) / math.sqrt(len(seeds))
+        out["upper95_seed_t"] = mean + t_quantile(0.975, len(seeds) - 1) * se
+    return out
 
 
 def simple_bootstrap_mean(
     values: Sequence[float], *, b: int = BOOTSTRAP_B, seed: int = BOOTSTRAP_SEED
-) -> Dict[str, float]:
+) -> Dict[str, Any]:
     vals = np.asarray(list(values), dtype=np.float64)
     if not vals.size:
-        return {"mean": None, "lower95": None, "upper95": None, "n": 0}
+        return {"mean": None, "lower95": None, "upper95": None, "n": 0, "nonzero": 0}
     rng = np.random.default_rng(seed)
     boot = vals[rng.integers(0, vals.size, size=(int(b), vals.size))].mean(axis=1)
     return {
@@ -294,6 +413,7 @@ def simple_bootstrap_mean(
         "lower95": float(np.quantile(boot, 0.025)),
         "upper95": float(np.quantile(boot, 0.975)),
         "n": int(vals.size),
+        "nonzero": int((vals != 0).sum()),
     }
 
 
@@ -308,6 +428,39 @@ def mde(sd: float, n: int = N_GATE, boundary: Optional[float] = None) -> float:
     """``(c_final + z_0.80) * sd / sqrt(n)``."""
     c = c_final(n) if boundary is None else float(boundary)
     return (c + POWER_Z) * float(sd) / math.sqrt(int(n))
+
+
+def sd_strict(mix: str) -> float:
+    """The pre-declared strict-gate noise SD of ``mix`` (the largest one for other mixes)."""
+    return float(SD_STRICT_BY_MIX.get(str(mix), max(SD_STRICT_BY_MIX.values())))
+
+
+def mde_gate(sd_probe: float, mix: str, boundary: float, n: int = N_GATE) -> float:
+    """A1's per-mix gate MDE: ``(c_final + z_0.80) * sqrt(SD_probe^2 + SD_strict^2) / sqrt(n)``."""
+    return mde(math.hypot(float(sd_probe), sd_strict(mix)), n=n, boundary=boundary)
+
+
+def gain_mde_ratio_ci(
+    values: Sequence[float], mix: str, boundary: float, *, b: int = BOOTSTRAP_B
+) -> Dict[str, Optional[float]]:
+    """``G_m / MDE_gate_m`` and its world bootstrap 95% CI (MDE recomputed per draw)."""
+    vals = np.asarray(list(values), dtype=np.float64)
+    if vals.size < 2:
+        return {"ratio": None, "lower95": None, "upper95": None}
+    k = (float(boundary) + POWER_Z) / math.sqrt(N_GATE)
+    noise = sd_strict(mix)
+
+    def ratio(sample: np.ndarray) -> np.ndarray:
+        sd = sample.std(axis=-1, ddof=1)
+        return sample.mean(axis=-1) / (k * np.sqrt(sd**2 + noise**2))
+
+    rng = np.random.default_rng(BOOTSTRAP_SEED + 2)
+    boot = ratio(vals[rng.integers(0, vals.size, size=(int(b), vals.size))])
+    return {
+        "ratio": float(ratio(vals)),
+        "lower95": float(np.quantile(boot, 0.025)),
+        "upper95": float(np.quantile(boot, 0.975)),
+    }
 
 
 def distribution(values: Sequence[float]) -> Dict[str, Any]:
@@ -429,17 +582,21 @@ def branch_for(point: Mapping[str, Any], action: Optional[int]) -> Optional[Mapp
 
 
 def label_rates(episodes: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str, Any]]:
-    """Random-alternative rescue / avoid / re-death rates per point label (fatal)."""
+    """Random-alternative rescue / avoid / re-death rates and mean signed gain per point
+    label (fatal; the chaos baseline)."""
     by_label: Dict[str, Dict[str, List[float]]] = {}
     for ep in episodes:
+        base = float(ep["original_mi"])
         for point in ep["points"]:
             alts = alternatives(point)
             if not alts:
                 continue
             row = by_label.setdefault(
-                point["label"], {"rescue": [], "avoid": [], "redeath": [], "alternatives": []}
+                point["label"],
+                {"rescue": [], "avoid": [], "redeath": [], "alternatives": [], "gain": []},
             )
             row["rescue"].append(float(np.mean([b["rescued"] for b in alts])))
+            row["gain"].append(float(np.mean([float(b["mi"]) - base for b in alts])))
             avoid = [b for b in alts if b.get("avoid") is not None]
             if avoid:
                 row["avoid"].append(float(np.mean([bool(b["avoid"]) for b in avoid])))
@@ -454,6 +611,7 @@ def label_rates(episodes: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str, An
             "rescue_rate": simple_bootstrap_mean(row["rescue"], b=2000),
             "avoid_rate": simple_bootstrap_mean(row["avoid"], b=2000),
             "redeath_300_rate": simple_bootstrap_mean(row["redeath"], b=2000),
+            "mean_signed_gain": simple_bootstrap_mean(row["gain"], b=2000),
             "mean_alternatives": float(np.mean(row["alternatives"])),
         }
     return out
@@ -466,7 +624,11 @@ def _label_order(label: str) -> Tuple[int, int]:
 
 
 def placebo_harm(episodes: Sequence[Mapping[str, Any]], n_total: int) -> Dict[str, Any]:
-    """Harm of overriding v8 in the 13 non-fatal runs: random, hq alternative, feature rules."""
+    """Harm of overriding v8 in the 13 non-fatal runs: random, hq alternative, feature rules.
+
+    Every placebo branch runs to H5000 (A1), so ``delta_mi`` is exact unless the branch was
+    CPU-capped (``exact`` false: a lower bound on the branch's mass integral).
+    """
     out: Dict[str, Any] = {"runs": len(episodes)}
     random_rows: Dict[str, Dict[str, List[float]]] = {}
     for ep in episodes:
@@ -474,13 +636,15 @@ def placebo_harm(episodes: Sequence[Mapping[str, Any]], n_total: int) -> Dict[st
             alts = alternatives(point)
             if not alts:
                 continue
-            row = random_rows.setdefault(point["label"], {"died": [], "delta": []})
+            row = random_rows.setdefault(point["label"], {"died": [], "delta": [], "dead": []})
             row["died"].append(float(np.mean([not b["rescued"] for b in alts])))
+            row["dead"].append(float(np.mean([b.get("death_t") is not None for b in alts])))
             row["delta"].append(float(np.mean([b["delta_mi"] for b in alts])))
     out["random_alternative_by_label"] = {
         label: {
             "points": len(row["died"]),
             "death_in_window_rate": float(np.mean(row["died"])),
+            "death_before_horizon_rate": float(np.mean(row["dead"])),
             "mean_delta_mi": float(np.mean(row["delta"])),
         }
         for label, row in sorted(random_rows.items(), key=lambda kv: _label_order(kv[0]))
@@ -558,6 +722,53 @@ def decide(
     fidelity_ok: bool,
     provenance_ok: bool,
     missing_episodes: int,
+    incomplete_episodes: int,
+    capped_share: float,
+    g_in_streak: float,
+    g_in_streak_by_mix: Mapping[str, float],
+    mde_gate_by_mix: Mapping[str, float],
+    g_delta_le_32: float,
+    upper_in_streak: float,
+    upper_delta_le_32: float,
+    gradient_lower95: Optional[float],
+    r300: Optional[float],
+) -> Dict[str, Any]:
+    """The pre-registered rule as amended by A1 (README section 6), evaluated in order."""
+    mixes_passing = sorted(
+        m
+        for m in mde_gate_by_mix
+        if float(g_in_streak_by_mix.get(m, 0.0)) >= GO_A_MDE_MULTIPLE * float(mde_gate_by_mix[m])
+    )
+    checks = {
+        "go_a_gain": g_in_streak >= GO_A_MIN_GAIN,
+        "go_a_mde_mixes": len(mixes_passing) >= GO_A_MIXES_REQUIRED,
+        "go_a_redeath": r300 is not None and r300 < REDEATH_LIMIT,
+        "go_b_gain": g_delta_le_32 >= GO_B_MIN_GAIN,
+        "go_b_chaos_guard": gradient_lower95 is not None and gradient_lower95 > GO_B_GRADIENT_LOWER,
+        "stop_ceiling": upper_in_streak < STOP_IN_STREAK_UPPER
+        and upper_delta_le_32 < STOP_DELTA32_UPPER,
+        "stop_redeath": r300 is not None and r300 >= REDEATH_LIMIT,
+    }
+    if not (fidelity_ok and provenance_ok):
+        outcome = "INVALID"
+    elif missing_episodes or incomplete_episodes or capped_share > MAX_CAPPED_SHARE:
+        outcome = "INCOMPLETE"
+    elif checks["go_a_gain"] and checks["go_a_mde_mixes"] and checks["go_a_redeath"]:
+        outcome = "GO-A"
+    elif checks["go_b_gain"] and checks["go_b_chaos_guard"]:
+        outcome = "GO-B"
+    elif checks["stop_ceiling"] or checks["stop_redeath"]:
+        outcome = "STOP"
+    else:
+        outcome = "RERUN"
+    return {"outcome": outcome, "checks": checks, "go_a_mixes_passing": mixes_passing}
+
+
+def decide_original(
+    *,
+    fidelity_ok: bool,
+    provenance_ok: bool,
+    missing_episodes: int,
     episode_cpu_capped: int,
     capped_share: float,
     g_in_streak: float,
@@ -566,30 +777,27 @@ def decide(
     upper_delta_le_32: float,
     mde_probe: float,
     r300: Optional[float],
-) -> Dict[str, Any]:
-    """The pre-registered rule (README section 6), evaluated in order."""
-    checks = {
-        "go_a_gain": g_in_streak >= GO_A_MIN_GAIN,
-        "go_a_mde": g_in_streak >= GO_A_MDE_MULTIPLE * mde_probe,
-        "go_a_redeath": r300 is not None and r300 < REDEATH_LIMIT,
-        "go_b_gain": g_delta_le_32 >= GO_B_MIN_GAIN,
-        "stop_ceiling": upper_in_streak < STOP_IN_STREAK_UPPER
-        and upper_delta_le_32 < STOP_DELTA32_UPPER,
-        "stop_redeath": r300 is not None and r300 >= REDEATH_LIMIT,
-    }
+) -> str:
+    """The superseded pre-A1 rule (commit 3565b5c); reported for transparency, not binding."""
     if not (fidelity_ok and provenance_ok):
-        outcome = "INVALID"
-    elif missing_episodes or episode_cpu_capped or capped_share > MAX_CAPPED_SHARE:
-        outcome = "INCOMPLETE"
-    elif checks["go_a_gain"] and checks["go_a_mde"] and checks["go_a_redeath"]:
-        outcome = "GO-A"
-    elif checks["go_b_gain"]:
-        outcome = "GO-B"
-    elif checks["stop_ceiling"] or checks["stop_redeath"]:
-        outcome = "STOP"
-    else:
-        outcome = "RERUN"
-    return {"outcome": outcome, "checks": checks}
+        return "INVALID"
+    if missing_episodes or episode_cpu_capped or capped_share > MAX_CAPPED_SHARE:
+        return "INCOMPLETE"
+    if (
+        g_in_streak >= GO_A_MIN_GAIN
+        and g_in_streak >= GO_A_MDE_MULTIPLE * mde_probe
+        and r300 is not None
+        and r300 < REDEATH_LIMIT
+    ):
+        return "GO-A"
+    if g_delta_le_32 >= GO_B_MIN_GAIN:
+        return "GO-B"
+    stop_ceiling = upper_in_streak < STOP_IN_STREAK_UPPER and upper_delta_le_32 < (
+        STOP_DELTA32_UPPER
+    )
+    if stop_ceiling or (r300 is not None and r300 >= REDEATH_LIMIT):
+        return "STOP"
+    return "RERUN"
 
 
 # ---------------------------------------------------------------------------
@@ -617,7 +825,9 @@ def summarize(
 
     g_table: Dict[str, Any] = {}
     for scope in level1_scopes():
-        kinds = ("best_l1", "best_rec", "hq_first", "hq_last")
+        kinds = ["best_l1", "best_rec", "hq_first", "hq_last", "hq_first_floored"]
+        if scope in RECURSIVE_SCOPES:
+            kinds += [f"best_rec_d{depth}" for depth in DEPTHS]
         row: Dict[str, Any] = {}
         for kind in kinds:
             vals = per_episode(scope, kind)
@@ -628,8 +838,8 @@ def summarize(
                 full = [vals.get(k, 0.0) for k in mix_keys]
                 by_mix[mix] = simple_bootstrap_mean(full)
             row[kind] = {"pooled": pooled, "by_mix": by_mix}
-        row["chaos_inflation_l1"] = row["best_l1"]["pooled"]["mean"] - (
-            row["hq_first"]["pooled"]["mean"]
+        row["chaos_inflation_l1"] = (
+            row["best_l1"]["pooled"]["mean"] - row["hq_first_floored"]["pooled"]["mean"]
         )
         rec = per_episode(scope, "best_rec")
         dist = distribution([rec.get(k, 0.0) for k in keys])
@@ -637,56 +847,111 @@ def summarize(
         row["per_world_rec_fatal_only"] = distribution([rec[k] for k in gains])
         row["mde_probe_rec"] = mde(dist.get("sd", 0.0), boundary=c)
         row["mde_probe_rec_by_mix"] = {}
+        row["mde_gate_rec_by_mix"] = {}
+        row["gain_over_mde_gate_by_mix"] = {}
+        row["sd_probe_rec_by_mix"] = {}
         for mix in mixes:
-            mix_dist = distribution([rec.get(k, 0.0) for k in keys if k[0] == mix])
-            row["mde_probe_rec_by_mix"][mix] = mde(mix_dist.get("sd", 0.0), boundary=c)
-        redeath = [episode_redeath(ep, scope) for ep in fatal]
-        redeath = [r for r in redeath if r is not None]
-        row["r300"] = float(np.mean(redeath)) if redeath else None
-        row["r300_episodes"] = len(redeath)
-        avoid_pooled = [
-            b for ep in fatal for p in ep["points"] if in_scope(p, scope) for b in alternatives(p)
-        ]
-        avoiding = [b for b in avoid_pooled if b.get("avoid")]
-        row["r300_branch_pooled"] = (
-            float(np.mean([bool(b["redeath"]) for b in avoiding])) if avoiding else None
-        )
+            mix_vals = [rec.get(k, 0.0) for k in keys if k[0] == mix]
+            mix_dist = distribution(mix_vals)
+            sd = mix_dist.get("sd", 0.0)
+            row["sd_probe_rec_by_mix"][mix] = sd
+            row["mde_probe_rec_by_mix"][mix] = mde(sd, boundary=c)
+            row["mde_gate_rec_by_mix"][mix] = mde_gate(sd, mix, c)
+            row["gain_over_mde_gate_by_mix"][mix] = gain_mde_ratio_ci(mix_vals, mix, c)
+        hero = [hero_redeath(ep, scope) for ep in fatal]
+        hero = [h for h in hero if h is not None]
+        row["r300"] = float(np.mean(hero)) if hero else None
+        row["r300_episodes"] = len(hero)
+        share = [episode_redeath_branch_share(ep, scope) for ep in fatal]
+        share = [r for r in share if r is not None]
+        row["r300_branch_share_diagnostic"] = float(np.mean(share)) if share else None
+        row["r300_branch_share_episodes"] = len(share)
         row["episodes_any_rescue"] = sum(
             any(b["rescued"] for p in ep["points"] if in_scope(p, scope) for b in alternatives(p))
             for ep in fatal
         )
         g_table[scope] = row
 
-    level1 = [b for ep in fatal for p in ep["points"] for b in alternatives(p)]
+    contrast = {(ep["mix"], int(ep["world_seed"])): near_far_contrast(ep) for ep in fatal}
+    contrast_keys = [k for k, v in contrast.items() if v is not None]
+    gradient = cluster_bootstrap_mean(
+        {k: float(contrast[k]) for k in contrast_keys}, sorted(contrast_keys)
+    )
+    gradient["near_labels"] = list(NEAR_LABELS)
+    gradient["far_label"] = FAR_LABEL
+
+    level1 = [
+        b for ep in list(fatal) + list(placebo) for p in ep["points"] for b in alternatives(p)
+    ]
     capped = sum(1 for b in level1 if b.get("stop_reason") == "cpu_cap")
     capped_share = capped / len(level1) if level1 else 0.0
-    episode_capped = sum(bool(ep.get("flags", {}).get("episode_cpu_capped")) for ep in fatal)
+    flags = [ep.get("flags", {}) for ep in list(fatal) + list(placebo)]
+    episode_capped = sum(bool(f.get("episode_cpu_capped")) for f in flags)
+    incomplete = sum(bool(f.get("incomplete")) for f in flags)
+    recursion_errors = sum(int(f.get("recursion_errors", 0)) for f in flags)
     in_streak = g_table["in_streak"]
     d32 = g_table["delta_le_32"]
+    g_by_mix = {m: in_streak["best_rec"]["by_mix"][m]["mean"] or 0.0 for m in mixes}
     decision = decide(
         fidelity_ok=fidelity_ok,
         provenance_ok=provenance_ok,
         missing_episodes=missing_episodes,
-        episode_cpu_capped=episode_capped,
+        incomplete_episodes=incomplete,
         capped_share=capped_share,
         g_in_streak=in_streak["best_rec"]["pooled"]["mean"],
+        g_in_streak_by_mix=g_by_mix,
+        mde_gate_by_mix=in_streak["mde_gate_rec_by_mix"],
         g_delta_le_32=d32["best_rec"]["pooled"]["mean"],
         upper_in_streak=in_streak["best_rec"]["pooled"]["upper95"],
         upper_delta_le_32=d32["best_rec"]["pooled"]["upper95"],
-        mde_probe=in_streak["mde_probe_rec"],
+        gradient_lower95=gradient["lower95"] if contrast_keys else None,
         r300=in_streak["r300"],
     )
     decision["inputs"] = {
         "G_in_streak": in_streak["best_rec"]["pooled"],
+        "G_in_streak_by_mix": g_by_mix,
+        "MDE_gate_by_mix": in_streak["mde_gate_rec_by_mix"],
+        "SD_probe_by_mix": in_streak["sd_probe_rec_by_mix"],
+        "SD_strict_by_mix": {m: sd_strict(m) for m in mixes},
         "G_delta_le_32": d32["best_rec"]["pooled"],
-        "MDE_probe": in_streak["mde_probe_rec"],
+        "near_far_gradient": gradient,
+        "R300_hero": in_streak["r300"],
+        "R300_hero_episodes": in_streak["r300_episodes"],
         "c_final": c,
-        "R300": in_streak["r300"],
         "capped_share": capped_share,
+        "incomplete_episodes": incomplete,
         "episode_cpu_capped": episode_capped,
+        "recursion_errors": recursion_errors,
         "missing_episodes": missing_episodes,
         "fidelity_ok": fidelity_ok,
         "provenance_ok": provenance_ok,
+    }
+    decision["annotations"] = {
+        "MDE_probe_pooled_no_noise": in_streak["mde_probe_rec"],
+        "R300_branch_share_diagnostic": in_streak["r300_branch_share_diagnostic"],
+        "G_in_streak_depth": {
+            str(k): in_streak[f"best_rec_d{k}"]["pooled"]["mean"] for k in DEPTHS
+        },
+        "G_delta_le_32_depth": {str(k): d32[f"best_rec_d{k}"]["pooled"]["mean"] for k in DEPTHS},
+        "G_hq_first_in_streak": in_streak["hq_first"]["pooled"]["mean"],
+        "G_hq_first_delta_le_32": d32["hq_first"]["pooled"]["mean"],
+        "chaos_inflation_l1_in_streak": in_streak["chaos_inflation_l1"],
+        "chaos_inflation_l1_delta_le_32": d32["chaos_inflation_l1"],
+        "original_rule_outcome_not_binding": decide_original(
+            fidelity_ok=fidelity_ok,
+            provenance_ok=provenance_ok,
+            missing_episodes=missing_episodes,
+            episode_cpu_capped=sum(
+                bool(ep.get("flags", {}).get("episode_cpu_capped")) for ep in fatal
+            ),
+            capped_share=capped_share,
+            g_in_streak=in_streak["best_rec"]["pooled"]["mean"],
+            g_delta_le_32=d32["best_rec"]["pooled"]["mean"],
+            upper_in_streak=in_streak["best_rec"]["pooled"]["upper95"],
+            upper_delta_le_32=d32["best_rec"]["pooled"]["upper95"],
+            mde_probe=in_streak["mde_probe_rec"],
+            r300=in_streak["r300_branch_share_diagnostic"],
+        ),
     }
     features = {
         scope: {name: feature_auc(fatal, scope, name) for name in FEATURE_NAMES}
@@ -699,6 +964,7 @@ def summarize(
         "branches_level1": len(level1),
         "branches_cpu_capped": capped,
         "G": g_table,
+        "near_far_gradient": gradient,
         "rates_by_label": label_rates(fatal),
         "placebo": placebo_harm(placebo, n),
         "one_shot_at_streak_start": one_shot_gains(fatal, n),

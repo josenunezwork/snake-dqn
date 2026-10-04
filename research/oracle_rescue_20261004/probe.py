@@ -8,18 +8,16 @@ rule: ``research/oracle_rescue_20261004/README.md``. Three subcommands:
   non-fatal ``no_spacious`` runs) and its branch points, snapshot the pinned checkpoints,
   assign episodes to shards; writes ``<root>/plan.json`` (create-only).
 * ``run --shard k``: one shard on one CPU slot (pool 3, 2 threads). Per episode: base
-  replay (F1, snapshots, features), keep-v8 forks (F2), every masked-legal alternative as a
-  joint-deepcopy fork, one replayed alternative (F3), recursive rescues (F4). Results are
-  written atomically and create-only; ``--resume`` skips finished episodes.
-* ``merge``: every shard's results -> ``merged/summary.json`` and ``merged/decision.json``.
+  replay (F1, snapshots, features), one sampled alternative forked and replayed first (F3),
+  keep-v8 forks (F2), every masked-legal alternative as a joint-deepcopy fork, recursive
+  rescues (F4). Results are written atomically and create-only; ``--resume`` skips finished
+  episodes; ``--retry-incomplete`` re-runs capped/incomplete episodes as new attempts. A
+  fidelity failure writes ``<root>/INVALID.json``, which stops every shard. Exit codes:
+  0 done, 2 refused, 3 INVALID, 4 stopped for safety (resume later).
+* ``merge``: every shard's results -> ``merged/summary.json`` and ``merged/decision.json``
+  (refused until the run is finished, unless ``--partial`` -> ``merged-partial-<n>/``).
 
-Usage (one tmux window per shard, under caffeinate; see the README for the full list)::
-
-  E="env SNAKE_DQN_DEVICE=cpu OMP_NUM_THREADS=2 MKL_NUM_THREADS=2"
-  $E ./venv/bin/python research/oracle_rescue_20261004/probe.py plan
-  caffeinate -dimsu $E ./venv/bin/python research/oracle_rescue_20261004/probe.py run --shard 1
-  ... run --shard 2 ; ... run --shard 3
-  $E ./venv/bin/python research/oracle_rescue_20261004/probe.py merge
+Usage: README section 11 (one tmux session per shard, under caffeinate).
 """
 
 from __future__ import annotations
@@ -40,7 +38,7 @@ import sys  # noqa: E402
 import time  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
 from pathlib import Path  # noqa: E402
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple  # noqa: E402
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple  # noqa: E402
 
 import numpy as np  # noqa: E402
 
@@ -69,6 +67,31 @@ EPISODE_CPU_SECONDS = 7200.0
 NO_SPACIOUS = census.REASONS.index("no_spacious")
 README = Path(__file__).resolve().parent / "README.md"
 RULE_BEGIN, RULE_END = "<!-- DECISION-RULE-BEGIN -->", "<!-- DECISION-RULE-END -->"
+INVALID_SENTINEL = "INVALID.json"
+
+
+class SafetyStop(RuntimeError):
+    """AC power, lid or thermal stop: the shard stops cleanly (exit 4); resume later."""
+
+
+class RunInvalidated(RuntimeError):
+    """``<root>/INVALID.json`` exists: a fidelity check failed somewhere; every shard stops."""
+
+
+# Never swallowed by the per-scope recursion error handler.
+PASSTHROUGH = (engine.FidelityError, SafetyStop, RunInvalidated, MemoryError)
+
+
+class ProbeMonitor(census.SafetyMonitor):
+    """The census AC/lid monitor; an over-long pause raises :class:`SafetyStop`."""
+
+    def wait_if_unsafe(self) -> None:
+        try:
+            super().wait_if_unsafe()
+        except SafetyStop:
+            raise
+        except RuntimeError as exc:
+            raise SafetyStop(str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -267,12 +290,16 @@ def build_population(census_info: Mapping[str, Any]) -> List[Dict[str, Any]]:
 
 
 def cost_proxy(spec: Mapping[str, Any]) -> float:
-    """Simulated-frame estimate used only to balance shards (deterministic)."""
+    """Simulated-frame estimate used only to balance shards (deterministic).
+
+    Fatal alternatives mostly die near ``d`` (a rescued one runs on to H5000); placebo
+    alternatives mostly survive and run to H5000 (A1).
+    """
     alts = 4.0 * len(spec["points"])
     if spec["population"] == "fatal":
         tail = max(0, HORIZON - 1 - int(spec["W"]))
         return int(spec["d"]) + alts * (350.0 + 0.4 * tail) + 0.25 * int(spec["d"])
-    return int(spec["W"]) + alts * 400.0
+    return int(spec["W"]) + alts * (50.0 + 0.85 * max(0, HORIZON - int(spec["s"])))
 
 
 def assign_shards(population: Sequence[Mapping[str, Any]], shards: int) -> Dict[str, int]:
@@ -293,6 +320,14 @@ def plan_main(args: argparse.Namespace) -> int:
     if (root / "plan.json").exists():
         print(f"refusing: {root / 'plan.json'} exists (create-only)", file=sys.stderr)
         return 2
+    git = _git()
+    if not args.smoke and git["dirty_paths"]:
+        print(
+            "refusing: working tree is dirty (the real plan is written from the clean commit "
+            f"the shards will run): {git['dirty_paths']}",
+            file=sys.stderr,
+        )
+        return 2
     info = load_census(Path(args.census_root))
     population = build_population(info)
     counts = {
@@ -312,7 +347,7 @@ def plan_main(args: argparse.Namespace) -> int:
         "schema_version": SCHEMA,
         "authority": AUTHORITY,
         "created_utc": datetime.now(timezone.utc).isoformat(),
-        "git": _git(),
+        "git": git,
         "smoke": bool(args.smoke),
         "census": {k: v for k, v in info.items() if k != "episodes"},
         "census_keys": sorted([[e["mix"], int(e["world_seed"])] for e in info["episodes"]]),
@@ -345,6 +380,12 @@ def design_constants() -> Dict[str, Any]:
         "vector61_forward": engine.VECTOR61_FORWARD,
         "features": list(an.FEATURE_NAMES),
         "v9_vendored_git_blob": "88d9e438af83851ca136c782560c754ce021e572",
+        "decision_rule_amendment": "A1",
+        "sd_strict_by_mix": dict(an.SD_STRICT_BY_MIX),
+        "go_a_mixes_required": an.GO_A_MIXES_REQUIRED,
+        "go_b_near_labels": list(an.NEAR_LABELS),
+        "go_b_far_label": an.FAR_LABEL,
+        "placebo_branches_to_horizon": True,
     }
 
 
@@ -404,21 +445,31 @@ def world_for(spec: Mapping[str, Any], runtime: Mapping[str, Any]) -> engine.Wor
 # Episode
 # ---------------------------------------------------------------------------
 class Path_:
-    """One lineage: the original or a branch (override chain) with its full MA array."""
+    """One lineage: the original or a branch (override chain) with its full MA array.
+
+    ``log_frames``/``log_reasons`` are this lineage's own v8 decisions from decision frame
+    ``log_from`` on; earlier decisions are the ``parent``'s (:meth:`EpisodeRunner.full_log`).
+    """
 
     def __init__(
         self,
         overrides: Mapping[int, int],
         ma: np.ndarray,
         death_t: Optional[int],
-        log: Mapping[str, Sequence[int]],
+        log_frames: Sequence[int],
+        log_reasons: Sequence[int],
         exact: bool,
+        parent: Optional["Path_"] = None,
+        log_from: int = 0,
     ) -> None:
         self.overrides = dict(sorted((int(k), int(v)) for k, v in overrides.items()))
         self.ma = ma
         self.death_t = death_t
-        self.log = log
+        self.log_frames = np.asarray(log_frames, dtype=np.int32)
+        self.log_reasons = np.asarray(log_reasons, dtype=np.int16)
         self.exact = exact
+        self.parent = parent
+        self.log_from = int(log_from)
 
     @property
     def key(self) -> Tuple[Tuple[int, int], ...]:
@@ -427,6 +478,10 @@ class Path_:
     @property
     def mi(self) -> float:
         return float(self.ma.sum()) / float(HORIZON)
+
+
+def key_hash(key: Tuple[Tuple[int, int], ...]) -> str:
+    return hashlib.sha1(repr(tuple(key)).encode("utf-8")).hexdigest()[:8]
 
 
 def _span_mismatch(
@@ -457,12 +512,39 @@ def _decisions_between(ctx: engine.RunContext, f0: int, f1: int) -> List[Tuple[i
     ]
 
 
+def _ma_sum(ctx: engine.RunContext, t0: int, t1: int) -> int:
+    """Integer sum of alive mass over loop indices ``[t0, t1]`` of ``ctx``."""
+    traj = ctx.trajectory()
+    i0, i1 = int(t0) - ctx.t_start, int(t1) - ctx.t_start + 1
+    return int(np.where(traj["alive"][i0:i1], traj["mass"][i0:i1], 0).sum())
+
+
+def f2_mismatch(keep: engine.RunContext, base: engine.RunContext, b: int) -> Optional[str]:
+    """F2: the keep-v8 fork at ``b`` must equal the base over the whole branch window:
+    stop, death frame and cause, trajectory, world digests, decisions and mass integral."""
+    if keep.t_stop != base.t_stop or keep.stop_reason != base.stop_reason:
+        return f"stop {keep.t_stop}/{keep.stop_reason} vs " f"{base.t_stop}/{base.stop_reason}"
+    if (keep.death_t, keep.death_cause) != (base.death_t, base.death_cause):
+        return f"death {keep.death_t}/{keep.death_cause} vs " f"{base.death_t}/{base.death_cause}"
+    span = _span_mismatch(keep, base, b - 1, keep.t_stop)
+    if span is not None:
+        return span
+    if _ma_sum(keep, b - 1, keep.t_stop) != _ma_sum(base, b - 1, keep.t_stop):
+        return "mass integral"
+    return None
+
+
 def legal_alternatives(record: Mapping[str, Any]) -> List[int]:
     return [a for a in range(6) if record["mask"][a] and a != int(record["final"])]
 
 
 class EpisodeRunner:
-    """Runs one population episode (README sections 2-4)."""
+    """Runs one population episode (README sections 2-4).
+
+    ``checkpoint(stage)`` (optional) is called before the base replay, the F3 branch, every
+    level-1 branch point and every recursion branch point; the shard uses it for the
+    INVALID sentinel and the AC/lid/thermal checks (it raises to stop the shard).
+    """
 
     def __init__(
         self,
@@ -477,6 +559,7 @@ class EpisodeRunner:
         continuation_cap: Optional[int] = None,
         max_recursive: int = an.MAX_RECURSIVE_RESCUES,
         feature_fn: Any = None,
+        checkpoint: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.spec, self.world, self.arrays = spec, world, arrays
         self.monitor, self.log = monitor, (log or (lambda event: None))
@@ -484,6 +567,7 @@ class EpisodeRunner:
         self.continuation_cap = continuation_cap
         self.max_recursive = int(max_recursive)
         self.feature_fn = feature_fn
+        self.checkpoint = checkpoint
         self.fatal = spec["population"] == "fatal"
         self.cpu0 = time.process_time()
         self.wall0 = time.perf_counter()
@@ -494,8 +578,8 @@ class EpisodeRunner:
         self.cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         self.paths: Dict[Tuple[Any, ...], Path_] = {}
         self.f4: List[Dict[str, Any]] = []
+        self.recursion_errors: List[Dict[str, Any]] = []
         self._reruns: Dict[Tuple[Any, ...], engine.RunContext] = {}
-        self._recurse_stop = "no_gain"
         alive = np.asarray(arrays["alive_post"], dtype=bool)
         mass = np.asarray(arrays["mass_post"], dtype=np.int64)
         self.orig_ma = np.where(alive, mass, 0).astype(np.int64)
@@ -504,14 +588,18 @@ class EpisodeRunner:
     def _ctx(self, **kwargs: Any) -> engine.RunContext:
         return engine.RunContext(monitor=self.monitor, **kwargs)
 
+    def _check(self, stage: str) -> None:
+        if self.checkpoint is not None:
+            self.checkpoint(stage)
+
     def _budget_left(self) -> bool:
         if time.process_time() - self.cpu0 > self.episode_cpu:
             self.episode_capped = True
         return not self.episode_capped
 
     def _stop_for_alternative(self, window_end: int) -> int:
-        if not self.fatal:
-            return int(window_end)
+        """Every alternative (fatal and placebo, A1) runs to H5000 unless the smoke-only
+        continuation cap shortens it."""
         if self.continuation_cap is None:
             return HORIZON - 1
         return min(HORIZON - 1, int(window_end) + int(self.continuation_cap))
@@ -545,21 +633,21 @@ class EpisodeRunner:
         ma[t0:] = 0
         ma[t0 : t0 + len(traj["mass"])] = np.where(traj["alive"], traj["mass"], 0)
         exact = ctx.stop_reason == "death" or ctx.t_stop >= HORIZON - 1
-        if self.fatal and ctx.stop_reason == "window" and ctx.t_stop < HORIZON - 1:
+        if ctx.stop_reason == "window" and ctx.t_stop < HORIZON - 1:
             self.continuation_capped += 1
         flags = an.classify(ctx.death_t, ctx.t_stop, d, window_end)
-        if self.fatal:
-            delta = (float(ma.sum()) - float(parent.ma.sum())) / float(HORIZON)
-        elif ctx.death_t is not None:
-            delta = (float(ma[t0:].sum()) - float(self.orig_ma[t0:].sum())) / float(HORIZON)
-        else:  # placebo survivor: window-truncated delta
-            t1 = ctx.t_stop
-            delta = (float(ma[t0 : t1 + 1].sum()) - float(self.orig_ma[t0 : t1 + 1].sum())) / (
-                float(HORIZON)
-            )
-        placebo_exact = (not self.fatal) and ctx.death_t is not None
-        log = {k: list(v) for k, v in ctx.decisions.items() if k in ("frame", "reason")}
-        path = Path_(dict(overrides), ma, ctx.death_t, log, exact)
+        # Exact H5000 delta against the parent lineage (a lower bound when CPU-capped).
+        delta = (float(ma.sum()) - float(parent.ma.sum())) / float(HORIZON)
+        path = Path_(
+            dict(overrides),
+            ma,
+            ctx.death_t,
+            ctx.decisions["frame"],
+            ctx.decisions["reason"],
+            exact,
+            parent=parent,
+            log_from=int(frame),
+        )
         row = {
             "action": int(overrides[int(frame)]),
             "level": int(level),
@@ -572,12 +660,12 @@ class EpisodeRunner:
             "avoid": flags["avoid"],
             "redeath": flags["redeath"],
             "mi": path.mi,
-            "exact": bool(exact if self.fatal else placebo_exact),
+            "exact": bool(exact),
             "delta_mi": delta,
             "frames": len(ctx.alive),
             "cpu_seconds": ctx.cpu_seconds(),
         }
-        tag = f"L{level}_b{frame}_a{overrides[int(frame)]}_p{len(overrides)}"
+        tag = f"L{level}_b{frame}_a{overrides[int(frame)]}_p{key_hash(parent.key)}"
         self.branch_arrays[f"{tag}_mass"] = traj["mass"].astype(np.int32)
         self.branch_arrays[f"{tag}_alive"] = traj["alive"]
         return row, ctx, path
@@ -587,6 +675,7 @@ class EpisodeRunner:
         spec = self.spec
         frames = [int(p["frame"]) for p in spec["points"]]
         stop_base = int(spec["d"]) if self.fatal else int(spec["W"])
+        self._check("base")
         base = self._ctx(
             t_start=0,
             stop_t=stop_base,
@@ -611,25 +700,47 @@ class EpisodeRunner:
         }
         if not f1["ok"]:
             return self._finish(result, ok=False)
-        original = Path_({}, self.orig_ma, spec["d"], {}, True)
+        original = Path_(
+            {},
+            self.orig_ma,
+            spec["d"],
+            np.asarray(self.arrays["dec_frame"]),
+            np.asarray(self.arrays["dec_reason"]),
+            True,
+        )
         self.paths[()] = original
+        for b in frames:
+            if b not in base.points or b not in base.snapshots:
+                raise engine.FidelityError(f"base run has no decision/snapshot at {b}")
         jobs = [
-            (p, a)
-            for p in spec["points"]
-            if int(p["frame"]) in base.points
-            for a in legal_alternatives(base.points[int(p["frame"])])
+            (p, a) for p in spec["points"] for a in legal_alternatives(base.points[int(p["frame"])])
         ]
         f3_i = an.f3_index(spec["population"], spec["mix"], int(spec["world_seed"]), len(jobs))
         f3_job = None if f3_i is None else (int(jobs[f3_i][0]["frame"]), int(jobs[f3_i][1]))
-        f2_fail: List[Dict[str, Any]] = []
-        f3_ctx: Optional[engine.RunContext] = None
         window_end = int(spec["W"])
         d = spec["d"]
+        stop_alt = self._stop_for_alternative(window_end)
+        done: Dict[Tuple[int, int], Tuple[Dict[str, Any], engine.RunContext, Path_]] = {}
+        # F3 first: the sampled alternative is forked and replayed before anything else, so
+        # every episode with an alternative is fork-vs-replay checked within minutes.
+        f3_ctx: Optional[engine.RunContext] = None
+        if f3_job is not None:
+            b3, a3 = f3_job
+            self._check(f"f3@{b3}")
+            done[f3_job] = self._branch(
+                base.snapshots[b3], b3, {b3: a3}, original, d, window_end, stop_alt, digest=True
+            )
+            f3_ctx = done[f3_job][1]
+        result["fidelity"]["F3"] = self.check_f3(base, f3_job, f3_ctx)
+        if not result["fidelity"]["F3"]["ok"]:
+            return self._finish(result, ok=False)
+        f2_fail: List[Dict[str, Any]] = []
         for point in spec["points"]:
+            if self.episode_capped:
+                break
             b = int(point["frame"])
-            record = base.points.get(b)
-            if record is None or b not in base.snapshots:
-                raise engine.FidelityError(f"base run has no decision/snapshot at {b}")
+            self._check(f"point@{b}")
+            record = base.points[b]
             snap = base.snapshots[b]
             row = {**point, "decision": record, "branches": []}
             # F2: keep v8's own final action.
@@ -642,36 +753,24 @@ class EpisodeRunner:
             )
             engine.fork(snap, b, keep_ctx)
             self.frames += len(keep_ctx.alive)
-            span_end = min(keep_ctx.t_stop, base.t_stop)
-            mismatch = (
-                _span_mismatch(keep_ctx, base, b - 1, span_end)
-                if keep_ctx.t_stop == base.t_stop and keep_ctx.stop_reason == base.stop_reason
-                else f"stop {keep_ctx.t_stop}/{keep_ctx.stop_reason} vs "
-                f"{base.t_stop}/{base.stop_reason}"
-            )
+            mismatch = f2_mismatch(keep_ctx, base, b)
             row["keep"] = {"t_stop": keep_ctx.t_stop, "identical": mismatch is None}
             if mismatch is not None:
                 f2_fail.append({"frame": b, "mismatch": mismatch})
             for action in legal_alternatives(record):
-                if not self._budget_left():
-                    break
-                is_f3 = f3_job == (b, action)
-                branch, ctx, path = self._branch(
-                    snap,
-                    b,
-                    {b: action},
-                    original,
-                    d,
-                    window_end,
-                    self._stop_for_alternative(window_end),
-                    digest=is_f3,
-                )
+                if (b, action) in done:
+                    branch, ctx, path = done[(b, action)]
+                else:
+                    if not self._budget_left():
+                        break
+                    branch, ctx, path = self._branch(
+                        snap, b, {b: action}, original, d, window_end, stop_alt
+                    )
                 branch["q"] = float(record["q"][action])
+                branch["f3"] = (b, action) == f3_job
                 row["branches"].append(branch)
                 self.cache[((), b, action)] = branch
                 self.paths[path.key] = path
-                if is_f3:
-                    f3_ctx = ctx
             result["points"].append(row)
             if f2_fail:
                 break  # fail fast: the fork is not faithful
@@ -681,9 +780,6 @@ class EpisodeRunner:
             "ok": not f2_fail,
         }
         if f2_fail:
-            return self._finish(result, ok=False)
-        result["fidelity"]["F3"] = self.check_f3(base, f3_job, f3_ctx)
-        if not result["fidelity"]["F3"]["ok"]:
             return self._finish(result, ok=False)
         if self.fatal:
             result["recursion"] = {
@@ -707,11 +803,18 @@ class EpisodeRunner:
             v.get("ok", False) for k, v in result["fidelity"].items() if k != "ok"
         )
         level1 = [b for p in result["points"] for b in p["branches"] if b["level"] == 1]
+        recursion = [row for key, row in self.cache.items() if key[0]]
+        result["recursion_errors"] = list(self.recursion_errors)
         result["flags"] = {
             "episode_cpu_capped": self.episode_capped,
             "cpu_capped_branches": sum(b["stop_reason"] == "cpu_cap" for b in level1),
+            "recursion_cpu_capped_branches": sum(r["stop_reason"] == "cpu_cap" for r in recursion),
             "continuation_capped_branches": self.continuation_capped,
             "level1_branches": len(level1),
+            "recursion_branches": len(recursion),
+            "recursion_errors": len(self.recursion_errors),
+            # README section 6 (A1): an incomplete episode makes the run INCOMPLETE.
+            "incomplete": bool(self.episode_capped or self.recursion_errors),
         }
         result["timing"] = {
             "cpu_seconds": time.process_time() - self.cpu0,
@@ -783,10 +886,9 @@ class EpisodeRunner:
         if job is None:
             return {"checked": 0, "ok": True, "note": "no alternative branch in this episode"}
         if fork_ctx is None:
-            if self.episode_capped:  # the episode is INCOMPLETE through its cap flag
-                return {"checked": 0, "ok": True, "note": "sampled fork not run (episode cap)"}
             return {"checked": 0, "ok": False, "note": "the sampled fork was not run"}
         b, action = job
+        self._check(f"f3-replay@{b}")
         ctx = self._ctx(t_start=0, stop_t=fork_ctx.t_stop, overrides={b: action}, digest=True)
         engine.replay(self.world, ctx)
         self.frames += len(ctx.alive)
@@ -797,10 +899,11 @@ class EpisodeRunner:
         span = _span_mismatch(fork_ctx, ctx, b - 1, fork_ctx.t_stop)
         if span is not None:
             problems.append(f"fork vs replay: {span}")
-        if (ctx.t_stop, ctx.stop_reason, ctx.death_t) != (
+        if (ctx.t_stop, ctx.stop_reason, ctx.death_t, ctx.death_cause) != (
             fork_ctx.t_stop,
             fork_ctx.stop_reason,
             fork_ctx.death_t,
+            fork_ctx.death_cause,
         ) and fork_ctx.stop_reason != "cpu_cap":
             problems.append("outcome")
         if fork_ctx.stop_reason != "cpu_cap" and ctx.final_state_digest != (
@@ -812,11 +915,48 @@ class EpisodeRunner:
             "frame": b,
             "action": action,
             "t_stop": ctx.t_stop,
+            "fork_stop_reason": fork_ctx.stop_reason,
             "problems": problems,
             "ok": not problems,
         }
 
     # -- recursion ------------------------------------------------------------
+    def full_log(self, path: Path_) -> Tuple[np.ndarray, np.ndarray]:
+        """The lineage's whole v8 decision series: the parents' decisions before this
+        path's own fork frame, then its own."""
+        if path.parent is None:
+            return path.log_frames, path.log_reasons
+        frames, reasons = self.full_log(path.parent)
+        keep = frames < path.log_from
+        return (
+            np.concatenate([frames[keep], path.log_frames]),
+            np.concatenate([reasons[keep], path.log_reasons]),
+        )
+
+    def recursion_anchor(self, path: Path_) -> Dict[str, Any]:
+        """Where a re-dying path's own streak starts (README section 4).
+
+        ``no_spacious`` is False when the fatal decision was not ``no_spacious`` (the
+        recursion then stops for this scope); otherwise ``s``/``streak_length`` come from
+        the full lineage log, so a streak that began before the last override is anchored
+        at its true start.
+        """
+        frames, reasons = self.full_log(path)
+        d2 = int(path.death_t)
+        if not len(frames) or int(frames[-1]) != d2 + 1:
+            raise engine.FidelityError("a path's decision log does not end at its death")
+        if np.any(np.diff(frames) <= 0):
+            raise engine.FidelityError("a path's joined decision log is not increasing")
+        last = int(reasons[-1])
+        out: Dict[str, Any] = {
+            "death_reason": census.REASONS[last] if 0 <= last < len(census.REASONS) else last,
+            "no_spacious": an.last_reason_is(reasons, NO_SPACIOUS),
+        }
+        if out["no_spacious"]:
+            s, length, censored = an.streak_start_from_reasons(frames, reasons, NO_SPACIOUS)
+            out.update({"s": s, "streak_length": length, "censored": censored})
+        return out
+
     def recursive_oracle(
         self, scope: str, points: Sequence[Mapping[str, Any]], base: engine.RunContext
     ) -> Dict[str, Any]:
@@ -825,8 +965,32 @@ class EpisodeRunner:
         original = self.paths[()]
         found = an.best_branch(points, scope)
         chain: List[Dict[str, Any]] = []
+        steps: List[Dict[str, Any]] = []
+        error: Optional[str] = None
+        depths = range(1, 2 + self.max_recursive)
+
+        def pack(path: Path_, stopped: str) -> Dict[str, Any]:
+            by_depth = {
+                str(k): (
+                    max(0.0, float(chain[min(k, len(chain)) - 1]["mi"]) - original.mi)
+                    if chain
+                    else 0.0
+                )
+                for k in depths
+            }
+            return {
+                "chain": chain,
+                "steps": steps,
+                "final_mi": path.mi,
+                "gain": max(0.0, path.mi - original.mi),
+                "gain_by_depth": by_depth,
+                "stopped": stopped,
+                "exact": path.exact,
+                "error": error,
+            }
+
         if found is None or float(found[1]["mi"]) <= original.mi:
-            return {"chain": chain, "final_mi": original.mi, "gain": 0.0, "stopped": "no_gain"}
+            return pack(original, "no_gain")
         point, branch = found
         path = self.paths[((int(point["frame"]), int(branch["action"])),)]
         chain.append(
@@ -838,7 +1002,7 @@ class EpisodeRunner:
                 "death_t": path.death_t,
             }
         )
-        stopped = "survived"
+        stopped = "survived" if path.exact else "censored"
         for level in range(2, 2 + self.max_recursive):
             if path.death_t is None:
                 stopped = "survived" if path.exact else "censored"
@@ -846,9 +1010,21 @@ class EpisodeRunner:
             if not self._budget_left():
                 stopped = "episode_cpu_cap"
                 break
-            nxt = self._recurse_once(path, scope, level, base)
+            try:
+                nxt, step = self._recurse_once(path, scope, level, base)
+            except PASSTHROUGH:
+                raise
+            except Exception as exc:  # a bug in one scope's recursion: flag, never crash
+                error = f"{type(exc).__name__}: {exc}"
+                self.recursion_errors.append({"scope": scope, "level": level, "error": error})
+                self.log(
+                    {"event": "recursion_error", "scope": scope, "level": level, "error": error}
+                )
+                stopped = "error"
+                break
+            steps.append(step)
             if nxt is None:
-                stopped = self._recurse_stop
+                stopped = str(step["stop"])
                 break
             path, frame, action = nxt
             chain.append(
@@ -861,34 +1037,36 @@ class EpisodeRunner:
                 }
             )
         else:
-            stopped = "max_recursion" if path.death_t is not None else "survived"
-        return {
-            "chain": chain,
-            "final_mi": path.mi,
-            "gain": max(0.0, path.mi - original.mi),
-            "stopped": stopped,
-            "exact": path.exact,
-        }
+            if path.death_t is not None:
+                stopped = "max_recursion"
+            else:
+                stopped = "survived" if path.exact else "censored"
+        return pack(path, stopped)
 
     def _recurse_once(
         self, path: Path_, scope: str, level: int, base: engine.RunContext
-    ) -> Optional[Tuple[Path_, int, int]]:
+    ) -> Tuple[Optional[Tuple[Path_, int, int]], Dict[str, Any]]:
         d2 = int(path.death_t)
-        frames, reasons = path.log["frame"], path.log["reason"]
-        if not frames or frames[-1] != d2 + 1:
-            raise engine.FidelityError("a path's decision log does not end at its death")
-        s2, _length, _censored = an.streak_start_from_reasons(frames, reasons, NO_SPACIOUS)
+        anchor = self.recursion_anchor(path)
+        step: Dict[str, Any] = {"level": int(level), "d": d2, **anchor, "stop": None}
+        if not anchor["no_spacious"]:
+            step["stop"] = "death_not_in_no_spacious"
+            return None, step
         last = max(path.overrides)
-        all_points = [p for p in an.branch_points(s2, d2 + 1) if int(p["frame"]) > last]
+        grid = an.branch_points(int(anchor["s"]), d2 + 1)
+        all_points = [p for p in grid if int(p["frame"]) > last]
         points = [p for p in all_points if an.in_scope(p, scope)]
+        step["points_in_scope"] = sum(an.in_scope(p, scope) for p in grid)
+        step["points_after_last_override"] = len(points)
         if not points:
-            self._recurse_stop = "no_points_after_last_override"
-            return None
+            step["stop"] = "no_points_after_last_override"
+            return None, step
         rerun = self._rerun(path, all_points, base)
         window_end = min(d2 + an.REDEATH_WINDOW, HORIZON - 1)
         best: Optional[Tuple[Path_, int, int]] = None
         for point in points:
             b = int(point["frame"])
+            self._check(f"recursion-L{level}@{b}")
             record = rerun.points.get(b)
             if record is None or b not in rerun.snapshots:
                 raise engine.FidelityError(f"re-run has no decision/snapshot at {b}")
@@ -914,9 +1092,9 @@ class EpisodeRunner:
                 if best is None or child.mi > best[0].mi:
                     best = (child, b, action)
         if best is None or best[0].mi <= path.mi:
-            self._recurse_stop = "no_gain"
-            return None
-        return best
+            step["stop"] = "no_gain"
+            return None, step
+        return best, step
 
     def _rerun(
         self, path: Path_, points: Sequence[Mapping[str, Any]], base: engine.RunContext
@@ -970,6 +1148,12 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     run.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     run.add_argument("--shard", type=int, required=True)
     run.add_argument("--resume", action="store_true")
+    run.add_argument(
+        "--retry-incomplete",
+        action="store_true",
+        help="after the shard finished: re-run its incomplete/capped episodes as new attempts "
+        "(caps may only be raised)",
+    )
     run.add_argument("--smoke", action="store_true")
     run.add_argument("--only", default=None, help="smoke only: comma-separated episode keys")
     run.add_argument("--continuation-cap", type=int, default=None, help="smoke only")
@@ -983,6 +1167,11 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     merge = sub.add_parser("merge", help="merge shard results into merged/")
     merge.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     merge.add_argument("--smoke", action="store_true")
+    merge.add_argument(
+        "--partial",
+        action="store_true",
+        help="merge an unfinished/incomplete run into merged-partial-<n>/ (never merged/)",
+    )
     return parser.parse_args(argv)
 
 
@@ -999,6 +1188,32 @@ def load_plan(root: Path) -> Dict[str, Any]:
     return json.loads((Path(root) / "plan.json").read_text())
 
 
+def sentinel_path(root: Path) -> Path:
+    return Path(root) / INVALID_SENTINEL
+
+
+def write_sentinel(root: Path, info: Mapping[str, Any]) -> None:
+    """Create-only ``<root>/INVALID.json``: every shard and every later run refuses."""
+    try:
+        write_once_json(sentinel_path(root), dict(info))
+    except FileExistsError:
+        pass
+
+
+def failed_episodes(root: Path) -> List[str]:
+    """Keys of written episode results (any attempt) whose fidelity failed."""
+    out: List[str] = []
+    for path in sorted(Path(root).glob("shard-*/episodes/*.json")):
+        try:
+            result = json.loads(path.read_text())
+        except (OSError, ValueError):
+            out.append(f"{path.name} (unreadable)")
+            continue
+        if not result.get("fidelity", {}).get("ok", False):
+            out.append(str(result.get("key", path.name)))
+    return out
+
+
 def run_refusal(args: argparse.Namespace, plan: Optional[Mapping[str, Any]]) -> Optional[str]:
     """Pre-flight refusals (no side effects)."""
     if plan is None:
@@ -1007,18 +1222,26 @@ def run_refusal(args: argparse.Namespace, plan: Optional[Mapping[str, Any]]) -> 
         return "smoke flag differs from the plan's"
     if not 1 <= int(args.shard) <= int(plan["shards"]):
         return f"--shard must be in 1..{plan['shards']}"
+    if args.resume and args.retry_incomplete:
+        return "--resume and --retry-incomplete are exclusive"
+    if sentinel_path(args.root).exists():
+        return f"the run is INVALID ({sentinel_path(args.root)} exists); nothing more to run"
+    failed = failed_episodes(args.root)
+    if failed:
+        return f"the run is INVALID (fidelity failed in {failed}); nothing more to run"
     if not args.smoke:
         if (
             args.only is not None
             or args.continuation_cap is not None
             or args.max_recursive != an.MAX_RECURSIVE_RESCUES
-            or args.branch_cpu_seconds != BRANCH_CPU_SECONDS
-            or args.episode_cpu_seconds != EPISODE_CPU_SECONDS
         ):
-            return (
-                "--only/--continuation-cap/--max-recursive/--branch-cpu-seconds/"
-                "--episode-cpu-seconds overrides are smoke-only"
-            )
+            return "--only/--continuation-cap/--max-recursive overrides are smoke-only"
+        caps = (float(args.branch_cpu_seconds), float(args.episode_cpu_seconds))
+        if args.retry_incomplete:
+            if caps[0] < BRANCH_CPU_SECONDS or caps[1] < EPISODE_CPU_SECONDS:
+                return "--retry-incomplete may only raise the CPU caps"
+        elif caps != (BRANCH_CPU_SECONDS, EPISODE_CPU_SECONDS):
+            return "CPU-cap overrides need --retry-incomplete (or --smoke)"
         if _git()["dirty_paths"]:
             return "working tree is dirty (real shards run from a clean commit)"
         if plan["git"]["commit"] != _git()["commit"]:
@@ -1063,6 +1286,28 @@ def intent_fields(args: argparse.Namespace, plan: Mapping[str, Any]) -> Dict[str
     }
 
 
+def lock_shard(root: Path, shard: int) -> Any:
+    """Hold ``<root>/.shard-<k>.lock`` exclusively for this process (None when held)."""
+    import fcntl
+
+    handle = (Path(root) / f".shard-{int(shard)}.lock").open("a")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
+
+
+def unlock_shard(handle: Any) -> None:
+    import fcntl
+
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
 def run_main(args: argparse.Namespace, argv: Sequence[str] | None) -> int:
     root = Path(args.root).resolve()
     args.root = root
@@ -1072,30 +1317,131 @@ def run_main(args: argparse.Namespace, argv: Sequence[str] | None) -> int:
         print(f"refusing: {refusal}", file=sys.stderr)
         return 2
     assert plan is not None
-    out = root / f"shard-{int(args.shard)}"
-    fields = intent_fields(args, plan)
-    if out.exists():
-        if not args.resume:
-            print(f"refusing: {out} exists (create-only; pass --resume)", file=sys.stderr)
-            return 2
-        first = json.loads((out / "intent.json").read_text())
-        if {k: first[k] for k in fields} != fields:
-            print("refusing: --resume with different plan/commit/parameters", file=sys.stderr)
-            return 2
-    elif args.resume:
-        print(f"refusing: --resume but {out} does not exist", file=sys.stderr)
+    lock = lock_shard(root, int(args.shard))
+    if lock is None:
+        print(f"refusing: another process is running shard {args.shard}", file=sys.stderr)
         return 2
-    from research.apex_safety_20260926 import dev_screen as ds
+    try:
+        out = root / f"shard-{int(args.shard)}"
+        fields = intent_fields(args, plan)
+        started = (out / "intent.json").is_file()
+        if args.retry_incomplete:
+            if not (out / "summary.json").is_file():
+                print("refusing: --retry-incomplete needs a finished shard", file=sys.stderr)
+                return 2
+            first = json.loads((out / "intent.json").read_text())
+            pinned = ("plan_sha256", "git_commit", "shard", "smoke", "only", "max_recursive")
+            if {k: first[k] for k in pinned} != {k: fields[k] for k in pinned}:
+                print("refusing: retry with a different plan/commit/parameters", file=sys.stderr)
+                return 2
+        elif started:
+            if not args.resume:
+                print(f"refusing: {out} exists (create-only; pass --resume)", file=sys.stderr)
+                return 2
+            first = json.loads((out / "intent.json").read_text())
+            if {k: first[k] for k in fields} != fields:
+                print("refusing: --resume with different plan/commit/parameters", file=sys.stderr)
+                return 2
+        elif args.resume:
+            print(f"refusing: --resume but {out} was never started", file=sys.stderr)
+            return 2
+        from research.apex_safety_20260926 import dev_screen as ds
 
-    try:
-        slots = ds.acquire_cpu_slots(SLOT_ROOT, 1, float(args.slot_timeout), pool=SLOT_POOL)
-    except (FileNotFoundError, TimeoutError) as exc:
-        print(f"refusing: {exc}", file=sys.stderr)
-        return 2
-    try:
-        return _run_shard(args, plan, out, fields, Path(slots[0].name).name, argv)
+        try:
+            slots = ds.acquire_cpu_slots(SLOT_ROOT, 1, float(args.slot_timeout), pool=SLOT_POOL)
+        except (FileNotFoundError, TimeoutError) as exc:
+            print(f"refusing: {exc}", file=sys.stderr)
+            return 2
+        try:
+            return _run_shard(args, plan, out, fields, Path(slots[0].name).name, argv)
+        finally:
+            ds.release_cpu_slots(slots)
     finally:
-        ds.release_cpu_slots(slots)
+        unlock_shard(lock)
+
+
+# Factories (tests replace them; the real ones touch torch, pmset and ioreg).
+def configure_torch() -> Dict[str, int]:
+    import torch
+
+    torch.set_num_threads(2)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass
+    return {"intraop": torch.get_num_threads(), "interop": torch.get_num_interop_threads()}
+
+
+def make_monitor(args: argparse.Namespace, log: Any) -> "ProbeMonitor":
+    return ProbeMonitor(max_pause=float(args.max_pause_seconds), log=log).start()
+
+
+def make_guard() -> Any:
+    from research.compute.thermal_guard import ThermalGuard
+
+    return ThermalGuard(ac_reader=census.on_ac_power)
+
+
+def load_episode_inputs(plan: Mapping[str, Any], spec: Mapping[str, Any]) -> Dict[str, Any]:
+    root = Path(plan["census"]["root"])
+    name = f"{spec['mix']}-{int(spec['world_seed'])}.npz"
+    path = root / spec["census_shard"] / "trajectories" / name
+    if sha256_file(path) != spec["census_npz_sha256"]:
+        raise SystemExit(f"census trajectory of {spec['key']} changed")
+    return census_arrays(root, spec["census_shard"], spec["mix"], int(spec["world_seed"]))
+
+
+def make_runner(
+    spec: Mapping[str, Any],
+    runtime: Mapping[str, Any],
+    arrays: Mapping[str, Any],
+    args: argparse.Namespace,
+    monitor: Any,
+    log: Any,
+    checkpoint: Callable[[str], None],
+) -> EpisodeRunner:
+    from research.oracle_rescue_20261004 import features
+
+    return EpisodeRunner(
+        spec,
+        world_for(spec, runtime),
+        arrays,
+        monitor=monitor,
+        log=log,
+        branch_cpu=float(args.branch_cpu_seconds),
+        episode_cpu=float(args.episode_cpu_seconds),
+        continuation_cap=args.continuation_cap,
+        max_recursive=int(args.max_recursive),
+        feature_fn=features.decision_features,
+        checkpoint=checkpoint,
+    )
+
+
+def parse_result_name(path: Path) -> Tuple[str, int]:
+    """``<key>.json`` is attempt 1; ``<key>.attempt-<n>.json`` is attempt ``n``."""
+    stem = path.name[: -len(".json")]
+    if ".attempt-" in stem:
+        key, n = stem.split(".attempt-", 1)
+        return key, int(n)
+    return stem, 1
+
+
+def latest_attempt(episodes: Path, key: str) -> Tuple[int, Optional[Dict[str, Any]]]:
+    best_n, best = 0, None
+    for path in list(episodes.glob(f"{key}.json")) + list(episodes.glob(f"{key}.attempt-*.json")):
+        found, n = parse_result_name(path)
+        if found == key and n > best_n:
+            best_n, best = n, json.loads(path.read_text())
+    return best_n, best
+
+
+def needs_retry(result: Mapping[str, Any]) -> bool:
+    flags = result.get("flags", {})
+    return bool(result.get("fidelity", {}).get("ok")) and bool(
+        flags.get("incomplete")
+        or flags.get("cpu_capped_branches")
+        or flags.get("recursion_cpu_capped_branches")
+    )
 
 
 def _run_shard(
@@ -1106,25 +1452,19 @@ def _run_shard(
     slot: str,
     argv: Sequence[str] | None,
 ) -> int:
-    import torch
+    from research.compute.thermal_guard import admit_next_episode
 
-    from research.compute.thermal_guard import ThermalGuard, admit_next_episode
-    from research.oracle_rescue_20261004 import features
-
-    torch.set_num_threads(2)
-    try:
-        torch.set_num_interop_threads(1)
-    except RuntimeError:
-        pass
-    resumed = out.exists()
+    threads = configure_torch()
+    resumed = (out / "intent.json").is_file()
     (out / "episodes").mkdir(parents=True, exist_ok=True)
     log = EventLog(out / "events.jsonl")
-    monitor = census.SafetyMonitor(max_pause=float(args.max_pause_seconds), log=log).start()
-    guard = ThermalGuard(ac_reader=census.on_ac_power)
+    monitor = make_monitor(args, log)
+    guard = make_guard()
     intent = {
         **fields,
         "schema_version": SCHEMA,
         "authority": AUTHORITY,
+        "retry_incomplete": bool(args.retry_incomplete),
         "argv": list(sys.argv if argv is None else argv),
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "git": _git(),
@@ -1132,22 +1472,32 @@ def _run_shard(
             "slot": slot,
             "slot_pool": SLOT_POOL,
             "env": {k: os.environ.get(k) for k in REQUIRED_ENV},
-            "torch_intraop": torch.get_num_threads(),
-            "torch_interop": torch.get_num_interop_threads(),
+            "torch_intraop": threads["intraop"],
+            "torch_interop": threads["interop"],
             "thermal_guard": guard.config(),
             "monitor_poll_seconds": census.MONITOR_POLL_SECONDS,
             "max_pause_seconds": float(args.max_pause_seconds),
         },
     }
-    if resumed:
+    retry_n = 0
+    if args.retry_incomplete:
+        retry_n = len(list(out.glob("intent-retry-*.json"))) + 1
+        write_once_json(out / f"intent-retry-{retry_n}.json", intent)
+    elif resumed:
         n = len(list(out.glob("intent-resume-*.json"))) + 1
         write_once_json(out / f"intent-resume-{n}.json", intent)
     else:
         write_once_json(out / "intent.json", intent)
-    log({"event": "start", "slot": slot, "resumed": resumed, **monitor.state})
+    log({"event": "start", "slot": slot, "resumed": resumed, "retry": retry_n, **monitor.state})
+    sentinel = sentinel_path(args.root)
 
-    def admit(stage: str) -> None:
+    def gate(stage: str, episode: bool) -> None:
+        """INVALID sentinel, AC/lid pause, then pmset thermal (+ slowdown) admission."""
+        if sentinel.exists():
+            raise RunInvalidated(f"{stage}: {sentinel} exists")
         monitor.wait_if_unsafe()
+        if not episode and guard.check()["ok"]:
+            return  # quiet per-point check; a not-ok reading goes through the logged path
         ok, reason, _counts = admit_next_episode(
             guard,
             backoff_seconds=float(args.thermal_backoff_seconds),
@@ -1159,59 +1509,49 @@ def _run_shard(
         )
         if not ok:
             log({"event": "stop", "stage": stage, "reason": reason})
-            raise RuntimeError(f"{stage}: {reason}")
+            raise SafetyStop(f"{stage}: {reason}")
 
     runtime = load_runtime(plan)
     specs = shard_specs(plan, args)
     code = 0
+    retried: List[str] = []
     try:
         with engine.hooks_installed():
             for spec in specs:
-                target = out / "episodes" / f"{spec['key']}.json"
-                if target.exists():
-                    log({"event": "skip_done", "key": spec["key"]})
-                    continue
-                orphan = target.with_suffix(".npz")
+                key = spec["key"]
+                attempt = 1
+                if args.retry_incomplete:
+                    latest_n, latest = latest_attempt(out / "episodes", key)
+                    if latest is None or not needs_retry(latest):
+                        continue
+                    attempt = latest_n + 1
+                    stem = f"{key}.attempt-{attempt}"
+                else:
+                    stem = key
+                    if (out / "episodes" / f"{stem}.json").exists():
+                        log({"event": "skip_done", "key": key})
+                        continue
+                target = out / "episodes" / f"{stem}.json"
+                orphan = out / "episodes" / f"{stem}.npz"
                 if orphan.exists():  # killed between the two writes: keep it, never overwrite
                     (out / "orphans").mkdir(exist_ok=True)
-                    os.rename(orphan, out / "orphans" / f"{orphan.stem}.{int(time.time())}.npz")
-                    log({"event": "orphan_moved", "key": spec["key"]})
-                admit(spec["key"])
-                arrays = census_arrays(
-                    Path(plan["census"]["root"]),
-                    spec["census_shard"],
-                    spec["mix"],
-                    int(spec["world_seed"]),
-                )
-                if (
-                    sha256_file(
-                        Path(plan["census"]["root"])
-                        / spec["census_shard"]
-                        / "trajectories"
-                        / f"{spec['mix']}-{int(spec['world_seed'])}.npz"
-                    )
-                    != spec["census_npz_sha256"]
-                ):
-                    raise SystemExit(f"census trajectory of {spec['key']} changed")
-                runner = EpisodeRunner(
-                    spec,
-                    world_for(spec, runtime),
-                    arrays,
-                    monitor=monitor,
-                    log=log,
-                    branch_cpu=float(args.branch_cpu_seconds),
-                    episode_cpu=float(args.episode_cpu_seconds),
-                    continuation_cap=args.continuation_cap,
-                    max_recursive=int(args.max_recursive),
-                    feature_fn=features.decision_features,
-                )
+                    moved = out / "orphans" / f"{stem}.{time.time_ns()}.{os.getpid()}.npz"
+                    os.rename(orphan, moved)
+                    log({"event": "orphan_moved", "key": key, "to": moved.name})
+                gate(key, episode=True)
+                arrays = load_episode_inputs(plan, spec)
+
+                def checkpoint(stage: str, key: str = key) -> None:
+                    gate(f"{key}:{stage}", episode=False)
+
+                runner = make_runner(spec, runtime, arrays, args, monitor, log, checkpoint)
                 try:
                     result = runner.run()
                 except engine.FidelityError as exc:
                     result = runner._finish(
                         {
                             "schema_version": SCHEMA,
-                            "key": spec["key"],
+                            "key": key,
                             "population": spec["population"],
                             "mix": spec["mix"],
                             "world_seed": int(spec["world_seed"]),
@@ -1220,15 +1560,23 @@ def _run_shard(
                         },
                         ok=False,
                     )
+                result["attempt"] = attempt
+                result["caps"] = {
+                    "branch_cpu_seconds": float(args.branch_cpu_seconds),
+                    "episode_cpu_seconds": float(args.episode_cpu_seconds),
+                }
                 frames_k = max(1.0, result["timing"]["frames_simulated"] / 1000.0)
                 guard.record_episode(
                     spec["population"], result["timing"]["wall_seconds"] / frames_k
                 )
-                write_once_npz(out / "episodes" / f"{spec['key']}.npz", runner.branch_arrays)
+                write_once_npz(out / "episodes" / f"{stem}.npz", runner.branch_arrays)
                 write_once_json(target, result)
+                retried.append(stem)
                 summary_line = {
-                    "key": spec["key"],
+                    "key": key,
+                    "attempt": attempt,
                     "fidelity_ok": result["fidelity"]["ok"],
+                    "incomplete": result["flags"]["incomplete"],
                     "branches": result["flags"]["level1_branches"],
                     "frames": result["timing"]["frames_simulated"],
                     "wall": round(result["timing"]["wall_seconds"], 1),
@@ -1236,27 +1584,60 @@ def _run_shard(
                 log({"event": "episode_done", **summary_line})
                 print(json.dumps(summary_line), flush=True)
                 if not result["fidelity"]["ok"]:
-                    log({"event": "fidelity_failure", "key": spec["key"]})
-                    print(f"FIDELITY FAILURE in {spec['key']}: run is INVALID", file=sys.stderr)
+                    write_sentinel(
+                        args.root,
+                        {
+                            "schema_version": SCHEMA,
+                            "utc": datetime.now(timezone.utc).isoformat(),
+                            "shard": int(args.shard),
+                            "key": key,
+                            "attempt": attempt,
+                            "fidelity": result["fidelity"],
+                        },
+                    )
+                    log({"event": "fidelity_failure", "key": key})
+                    print(f"FIDELITY FAILURE in {key}: run is INVALID", file=sys.stderr)
                     code = 3
                     break
+    except RunInvalidated as exc:
+        log({"event": "stop_invalid", "reason": str(exc)})
+        print(f"stopping: the run is INVALID ({exc})", file=sys.stderr)
+        code = 3
+    except SafetyStop as exc:
+        log({"event": "stop_safety", "reason": str(exc)})
+        print(f"stopped for safety ({exc}); resume later", file=sys.stderr)
+        code = 4
     finally:
         monitor.stop()
     if code == 0:
-        done = sorted(p.stem for p in (out / "episodes").glob("*.json"))
-        summary_path = out / "summary.json"
-        if not summary_path.exists():
+        if args.retry_incomplete:
             write_once_json(
-                summary_path,
+                out / f"retry-{retry_n}-summary.json",
                 {
                     "schema_version": SCHEMA,
                     "finished_utc": datetime.now(timezone.utc).isoformat(),
-                    "episodes_done": done,
-                    "expected": sorted(s["key"] for s in specs),
-                    "safety_pauses": monitor.pauses,
-                    "safety_paused_seconds": monitor.paused_seconds,
+                    "attempts_written": retried,
                 },
             )
+        else:
+            done = sorted(
+                parse_result_name(p)[0]
+                for p in (out / "episodes").glob("*.json")
+                if parse_result_name(p)[1] == 1
+            )
+            summary_path = out / "summary.json"
+            if not summary_path.exists():
+                write_once_json(
+                    summary_path,
+                    {
+                        "schema_version": SCHEMA,
+                        "finished_utc": datetime.now(timezone.utc).isoformat(),
+                        "episodes_done": done,
+                        "expected": sorted(s["key"] for s in specs),
+                        "safety_pauses": monitor.pauses,
+                        "safety_paused_seconds": monitor.paused_seconds,
+                    },
+                )
         log({"event": "done"})
     return code
 
@@ -1264,6 +1645,38 @@ def _run_shard(
 # ---------------------------------------------------------------------------
 # Merge
 # ---------------------------------------------------------------------------
+def collect_results(root: Path) -> Dict[str, Any]:
+    """Every shard's results: the latest attempt per key, plus every attempt's fidelity."""
+    per_key: Dict[str, Dict[int, Tuple[str, Dict[str, Any]]]] = {}
+    problems: List[str] = []
+    for shard in sorted(Path(root).glob("shard-*")):
+        for path in sorted((shard / "episodes").glob("*.json")):
+            key, attempt = parse_result_name(path)
+            result = json.loads(path.read_text())
+            if result.get("key") != key:
+                problems.append(f"{shard.name}/{path.name}: key {result.get('key')} != {key}")
+            per_key.setdefault(key, {})[attempt] = (shard.name, result)
+    results: Dict[str, Dict[str, Any]] = {}
+    used: Dict[str, int] = {}
+    failed_attempts: List[str] = []
+    for key, attempts in sorted(per_key.items()):
+        shards = {name for name, _ in attempts.values()}
+        if len(shards) > 1:
+            problems.append(f"duplicate result {key} in {sorted(shards)}")
+        n = max(attempts)
+        results[key] = attempts[n][1]
+        used[key] = n
+        failed_attempts += [
+            f"{key}#{k}" for k, (_, r) in sorted(attempts.items()) if not r["fidelity"]["ok"]
+        ]
+    return {
+        "results": results,
+        "attempts_used": used,
+        "failed_attempts": failed_attempts,
+        "problems": problems,
+    }
+
+
 def merge_main(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     if not (root / "plan.json").is_file():
@@ -1273,23 +1686,24 @@ def merge_main(args: argparse.Namespace) -> int:
     if bool(plan["smoke"]) != bool(args.smoke):
         print("refusing: smoke flag differs from the plan's", file=sys.stderr)
         return 2
-    out = root / "merged"
-    if out.exists():
-        print(f"refusing: {out} exists (create-only)", file=sys.stderr)
-        return 2
     plan_sha = sha256_file(root / "plan.json")
-    intents, results = [], {}
+    intents: List[Dict[str, Any]] = []
     problems: List[str] = []
     for shard in sorted(root.glob("shard-*")):
-        intent = json.loads((shard / "intent.json").read_text())
-        intents.append(intent)
-        if intent["plan_sha256"] != plan_sha:
-            problems.append(f"{shard.name}: plan sha differs")
-        for path in sorted((shard / "episodes").glob("*.json")):
-            result = json.loads(path.read_text())
-            if result["key"] in results:
-                problems.append(f"duplicate result {result['key']}")
-            results[result["key"]] = result
+        names = ["intent.json"] + sorted(
+            p.name for p in shard.glob("intent-*.json") if p.name != "intent.json"
+        )
+        for name in names:
+            if not (shard / name).is_file():
+                problems.append(f"{shard.name}: {name} missing")
+                continue
+            intent = json.loads((shard / name).read_text())
+            intents.append(intent)
+            if intent["plan_sha256"] != plan_sha:
+                problems.append(f"{shard.name}/{name}: plan sha differs")
+    collected = collect_results(root)
+    results = collected["results"]
+    problems += collected["problems"]
     commits = {i["git_commit"] for i in intents}
     if len(commits) > 1:
         problems.append(f"shards ran from different commits {sorted(commits)}")
@@ -1300,11 +1714,42 @@ def merge_main(args: argparse.Namespace) -> int:
     if problems and not args.smoke:
         print(f"refusing: {problems}", file=sys.stderr)
         return 2
+    sentinel = sentinel_path(root).exists()
+    invalid = sentinel or bool(collected["failed_attempts"])
     expected = [p["key"] for p in plan["population"]]
     missing = [k for k in expected if k not in results]
+    unfinished = [
+        k
+        for k in range(1, int(plan["shards"]) + 1)
+        if not (root / f"shard-{k}" / "summary.json").is_file()
+    ]
+    incomplete = sorted(k for k, r in results.items() if r.get("flags", {}).get("incomplete"))
+    if (
+        not args.smoke
+        and not args.partial
+        and not invalid
+        and (unfinished or missing or incomplete)
+    ):
+        print(
+            "refusing: the run is not finished "
+            f"(shards without summary.json {unfinished}, {len(missing)} missing episodes, "
+            f"incomplete episodes {incomplete}). Resume/retry first, or pass --partial to "
+            "write merged-partial-<n>/ (never merged/).",
+            file=sys.stderr,
+        )
+        return 2
+    if args.partial:
+        n = 1
+        while (root / f"merged-partial-{n}").exists():
+            n += 1
+        out = root / f"merged-partial-{n}"
+    else:
+        out = root / "merged"
+        if out.exists():
+            print(f"refusing: {out} exists (create-only)", file=sys.stderr)
+            return 2
     fatal = [results[k] for k in expected if k in results and k.startswith("fatal-")]
     placebo = [results[k] for k in expected if k in results and k.startswith("placebo-")]
-    fidelity_ok = all(r["fidelity"]["ok"] for r in results.values())
     usable_fatal = [r for r in fatal if r["fidelity"]["ok"]]
     usable_placebo = [r for r in placebo if r["fidelity"]["ok"]]
     keys = [(m, int(s)) for m, s in plan["census_keys"]]
@@ -1312,7 +1757,7 @@ def merge_main(args: argparse.Namespace) -> int:
         usable_fatal,
         usable_placebo,
         keys,
-        fidelity_ok=fidelity_ok,
+        fidelity_ok=not invalid,
         provenance_ok=not plan["census"]["problems"] and not problems,
         missing_episodes=len(missing),
     )
@@ -1327,6 +1772,8 @@ def merge_main(args: argparse.Namespace) -> int:
         }
         for name in ("F1", "F2", "F3", "F4", "engine_error")
     }
+    fidelity["failed_attempts"] = collected["failed_attempts"]
+    fidelity["invalid_sentinel"] = sentinel
     timing = {
         "cpu_seconds": sum(r["timing"]["cpu_seconds"] for r in results.values()),
         "wall_seconds": sum(r["timing"]["wall_seconds"] for r in results.values()),
@@ -1338,9 +1785,13 @@ def merge_main(args: argparse.Namespace) -> int:
             "authority": AUTHORITY,
             "finished_utc": datetime.now(timezone.utc).isoformat(),
             "smoke": bool(args.smoke),
+            "partial": bool(args.partial),
             "plan_sha256": plan_sha,
             "git_commits": sorted(commits),
             "missing": missing,
+            "unfinished_shards": unfinished,
+            "incomplete_episodes": incomplete,
+            "attempts_used": {k: n for k, n in collected["attempts_used"].items() if n > 1},
             "merge_problems": problems,
             "fidelity": fidelity,
             "timing": timing,
@@ -1349,7 +1800,7 @@ def merge_main(args: argparse.Namespace) -> int:
     out.mkdir()
     write_once_json(out / "summary.json", summary)
     write_once_json(out / "decision.json", summary["decision"])
-    print(json.dumps(summary["decision"], indent=1, default=_json_default))
+    print(json.dumps({"merged": str(out), **summary["decision"]}, indent=1, default=_json_default))
     return 0
 
 

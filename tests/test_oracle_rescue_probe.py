@@ -47,8 +47,11 @@ def runners_fatal(monkeypatch):
     def boom(*_args, **_kwargs):
         raise AssertionError("an episode runner was called in an oracle-rescue unit test")
 
+    from research.apex_safety_20260926 import dev_screen as ds
+
     monkeypatch.setattr(ee, "run_simd_eval", boom)
     monkeypatch.setattr(te, "rollout", boom)
+    monkeypatch.setattr(ds, "acquire_cpu_slots", boom)
     monkeypatch.setattr(engine, "replay", boom)
     monkeypatch.setattr(engine, "fork", boom)
     monkeypatch.setattr(engine, "drive", boom)
@@ -194,15 +197,74 @@ def test_best_and_hq_rules():
     assert an.episode_gains(ep2)["in_streak"]["best_rec"] == 77.0
 
 
-def test_redeath_fraction():
+def test_redeath_branch_share_diagnostic():
     ep = _episode()
     # in-streak avoiders: delta_0 (3 branches, one re-death) and streak_+4 (2 branches)
-    assert an.episode_redeath(ep, "in_streak") == pytest.approx(1 / 5)
+    assert an.episode_redeath_branch_share(ep, "in_streak") == pytest.approx(1 / 5)
     none = _episode()
     for p in none["points"]:
         for b in p["branches"]:
             b["avoid"] = False
-    assert an.episode_redeath(none, "all") is None
+    assert an.episode_redeath_branch_share(none, "all") is None
+
+
+def test_hero_redeath_uses_the_oracle_selected_rescue():
+    ep = _episode()
+    # in-streak best-by-mass = delta_0 action 2 (mi 50): avoids and survives the window
+    assert an.hero_redeath(ep, "in_streak") is False
+    ep["points"][1]["branches"][1]["redeath"] = True  # the selected rescue re-dies
+    assert an.hero_redeath(ep, "in_streak") is True
+    # many chaotic avoiders re-die, the selected one does not: hero level says False
+    chaos = _episode()
+    for p in chaos["points"]:
+        for b in p["branches"]:
+            b["redeath"] = True
+    chaos["points"][1]["branches"][1]["redeath"] = False
+    assert an.hero_redeath(chaos, "in_streak") is False
+    assert an.episode_redeath_branch_share(chaos, "in_streak") == pytest.approx(4 / 5)
+    # no gain over the original: the oracle does not intervene -> not a rescued hero
+    assert an.hero_redeath(_episode(original=60.0), "in_streak") is None
+    # the best branch does not avoid the original death -> not a rescued hero
+    dead = _episode()
+    dead["points"][1]["branches"][1]["avoid"] = False
+    assert an.hero_redeath(dead, "in_streak") is None
+
+
+def _far_episode(near_best, far_best, original=10.0):
+    """Points at Delta 128, 32, 16, 8, 4, 0 with one alternative each (mi = original + g)."""
+    pts = {p["label"]: p for p in an.branch_points(400, 400)}
+    q = [6.0, 5.0, 4.0, 3.0, 2.0, 1.0]
+    points = [_point(pts["delta_128"], q, [_branch(1, original + far_best, far_best > 0)])]
+    for label, gain in zip(an.NEAR_LABELS, near_best):
+        points.append(
+            _point(pts[label], q, [_branch(1, original + gain, gain > 0, avoid=gain > 0)])
+        )
+    return {"mix": "frozen", "world_seed": 1, "original_mi": original, "points": points}
+
+
+def test_near_far_contrast():
+    ep = _far_episode([10.0, 20.0, 0.0, -5.0, 25.0], far_best=4.0)
+    # best gains floored at 0: near mean (10 + 20 + 0 + 0 + 25) / 5 = 11, far 4
+    assert an.near_far_contrast(ep) == pytest.approx(7.0)
+    assert an.label_best_gain(ep, "delta_4") == 0.0
+    assert an.label_best_gain(ep, "delta_64") is None
+    no_far = _episode()  # its streak starts at 300: no Delta=128 point in the synthetic grid
+    no_far["points"] = [p for p in no_far["points"] if p["label"] != "delta_128"]
+    assert an.near_far_contrast(no_far) is None
+
+
+def test_recursion_depth_gains():
+    ep = _episode(
+        recursion={
+            s: {"gain": 30.0, "gain_by_depth": {"1": 5.0, "2": 12.0, "3": 30.0, "4": 30.0}}
+            for s in an.RECURSIVE_SCOPES
+        }
+    )
+    row = an.episode_gains(ep)["in_streak"]
+    assert (row["best_rec_d1"], row["best_rec_d3"], row["best_rec_d4"]) == (5.0, 30.0, 30.0)
+    plain = an.episode_gains(_episode())["delta_8"]  # not a recursive scope
+    assert plain["best_rec_d2"] == plain["best_l1"] == plain["best_rec"]
+    assert plain["hq_first_floored"] == max(0.0, plain["hq_first"])
 
 
 def test_cluster_bootstrap_and_mde():
@@ -212,10 +274,27 @@ def test_cluster_bootstrap_and_mde():
     assert out["mean"] == pytest.approx(36.0 / 12)
     assert out["lower95"] <= out["mean"] <= out["upper95"]
     assert out == an.cluster_bootstrap_mean(vals, keys, b=500, seed=7)
+    assert out["nonzero"] == 2 and out["upper95_seed_t"] > out["mean"]
+    assert out["upper95_bca"] is None or out["upper95_bca"] >= out["lower95"]
     assert an.c_final(249) == pytest.approx(2.1734446, abs=1e-6)
     assert an.mde(130.0, boundary=2.1734446) == pytest.approx(
         (2.1734446 + 0.841621) * 130 / math.sqrt(249)
     )
+    assert an.t_quantile(0.975, 59) == pytest.approx(2.000995, abs=1e-4)
+    assert an.t_quantile(0.975, 10) == pytest.approx(2.228139, abs=2e-3)
+
+
+def test_mde_gate_includes_the_strict_noise_floor():
+    c = 2.1734446
+    k = (c + 0.841621) / math.sqrt(249)
+    assert an.mde_gate(0.0, "mixed", c) == pytest.approx(k * 124.1)
+    assert an.mde_gate(90.0, "frozen", c) == pytest.approx(k * math.hypot(90.0, 136.4))
+    assert an.mde_gate(0.0, "unknown-mix", c) == pytest.approx(k * 165.0)  # largest SD
+    vals = [0.0] * 50 + [200.0] * 10
+    ci = an.gain_mde_ratio_ci(vals, "scripted", c, b=500)
+    expected = np.mean(vals) / (k * math.hypot(np.std(vals, ddof=1), 165.0))
+    assert ci["ratio"] == pytest.approx(expected)
+    assert ci["lower95"] <= ci["ratio"] <= ci["upper95"]
 
 
 def test_feature_auc_and_rules():
@@ -259,18 +338,23 @@ def test_placebo_harm():
     assert harm["by_rule"]["feature:v7_area"]["fired"] == 0
 
 
+MIXES3 = ("frozen", "mixed", "scripted")
+
+
 def _decide(**overrides):
     base = dict(
         fidelity_ok=True,
         provenance_ok=True,
         missing_episodes=0,
-        episode_cpu_capped=0,
+        incomplete_episodes=0,
         capped_share=0.0,
         g_in_streak=5.0,
+        g_in_streak_by_mix={m: 5.0 for m in MIXES3},
+        mde_gate_by_mix={m: 30.0 for m in MIXES3},
         g_delta_le_32=15.0,
         upper_in_streak=12.0,
         upper_delta_le_32=30.0,
-        mde_probe=4.0,
+        gradient_lower95=1.0,
         r300=0.3,
     )
     base.update(overrides)
@@ -278,31 +362,89 @@ def _decide(**overrides):
 
 
 def test_decision_rule_order():
+    go_a = dict(
+        g_in_streak=70.0,
+        g_in_streak_by_mix={"frozen": 60.0, "mixed": 61.0, "scripted": 10.0},
+        mde_gate_by_mix={m: 30.0 for m in MIXES3},
+        upper_in_streak=90.0,
+    )
     assert _decide() == "RERUN"
     assert _decide(fidelity_ok=False, g_in_streak=99.0) == "INVALID"
     assert _decide(provenance_ok=False) == "INVALID"
     assert _decide(missing_episodes=1) == "INCOMPLETE"
-    assert _decide(episode_cpu_capped=1) == "INCOMPLETE"
+    assert _decide(incomplete_episodes=1) == "INCOMPLETE"
     assert _decide(capped_share=0.011) == "INCOMPLETE"
     assert _decide(capped_share=0.01) == "RERUN"
-    assert _decide(g_in_streak=20.0, mde_probe=10.0, upper_in_streak=40.0) == "GO-A"
-    assert _decide(g_in_streak=20.0, mde_probe=10.01, upper_in_streak=40.0) == "RERUN"
-    assert _decide(g_in_streak=25.0, mde_probe=5.0, upper_in_streak=40.0, r300=0.5) == "STOP"
-    assert _decide(g_in_streak=25.0, mde_probe=5.0, upper_in_streak=40.0, r300=None) == "RERUN"
+    assert _decide(**go_a) == "GO-A"  # two of three mixes clear 2 x MDE_gate
+    other_two = {**go_a, "g_in_streak_by_mix": {"frozen": 60.0, "mixed": 59.9, "scripted": 99.0}}
+    assert _decide(**other_two) == "GO-A"
+    two_short = {**go_a, "g_in_streak_by_mix": {"frozen": 60.0, "mixed": 59.9, "scripted": 1.0}}
+    assert _decide(**two_short) == "RERUN"
+    assert _decide(**{**go_a, "g_in_streak": 19.9}) == "RERUN"  # pooled +20 still required
+    assert _decide(**{**go_a, "r300": 0.5}) == "STOP"  # hero re-death overrides the gains
+    assert _decide(**{**go_a, "r300": None}) == "RERUN"
     assert _decide(g_delta_le_32=50.0, upper_delta_le_32=80.0, r300=0.9) == "GO-B"
+    assert _decide(g_delta_le_32=50.0, upper_delta_le_32=80.0, gradient_lower95=0.0) == "RERUN"
+    assert _decide(g_delta_le_32=50.0, upper_delta_le_32=80.0, gradient_lower95=None) == "RERUN"
+    assert (
+        _decide(g_delta_le_32=50.0, upper_delta_le_32=80.0, gradient_lower95=-3.0, r300=0.6)
+        == "STOP"
+    )
     assert _decide(upper_in_streak=9.9, upper_delta_le_32=24.9) == "STOP"
     assert _decide(upper_in_streak=9.9, upper_delta_le_32=25.0) == "RERUN"
     assert _decide(r300=0.5) == "STOP"
     assert _decide(r300=None) == "RERUN"
+    checks = an.decide(
+        **{
+            **dict(
+                fidelity_ok=True,
+                provenance_ok=True,
+                missing_episodes=0,
+                incomplete_episodes=0,
+                capped_share=0.0,
+                g_delta_le_32=0.0,
+                upper_delta_le_32=0.0,
+                gradient_lower95=None,
+                r300=0.1,
+            ),
+            **go_a,
+        }
+    )
+    assert checks["go_a_mixes_passing"] == ["frozen", "mixed"]
+
+
+def test_original_rule_is_reported_not_binding():
+    kwargs = dict(
+        fidelity_ok=True,
+        provenance_ok=True,
+        missing_episodes=0,
+        episode_cpu_capped=0,
+        capped_share=0.0,
+        g_in_streak=25.0,
+        g_delta_le_32=10.0,
+        upper_in_streak=40.0,
+        upper_delta_le_32=30.0,
+        mde_probe=5.0,
+        r300=0.4,
+    )
+    assert an.decide_original(**kwargs) == "GO-A"
+    assert an.decide_original(**{**kwargs, "r300": 0.9}) == "STOP"
+    assert an.decide_original(**{**kwargs, "g_delta_le_32": 50.0, "r300": 0.9}) == "GO-B"
 
 
 def test_readme_rule_matches_constants():
     text = probe.decision_rule_text()
+    flat = " ".join(text.split())
     for token in (
+        "Amendment A1",
         "`G_in_streak >= +20`",
-        "`G_in_streak >= 2 * MDE_probe`",
+        "`G_in_streak[m] >= 2 * MDE_gate[m]` in at least 2 of the 3 mixes",
+        "sqrt(SD_probe[m]^2 + SD_strict[m]^2) / sqrt(249)",
+        "frozen 136.4, mixed 124.1, scripted 165.0",
         "`R300 < 0.50`",
-        "`G_delta_le_32 >= +50`",
+        "`R300` (hero level)",
+        "`G_delta_le_32 >= +50` AND `lower95(Gamma) > 0`",
+        "`Delta in {32, 16, 8, 4, 0}`",
         "`upper95(G_in_streak) < +10`",
         "`upper95(G_delta_le_32) < +25`",
         "`R300 >= 0.50`",
@@ -310,17 +452,41 @@ def test_readme_rule_matches_constants():
         "default_rng(20261004)",
         "sequential_gate_plan(249)",
         "z_0.80 = 0.841621",
-        "more than 1% of level-1 branches",
-        "at most 3 recursive rescues",
+        "more than 1% of level-1 branches (both populations)",
+        "at most 3 recursive rescues after it",
+        "(fatal or placebo)",
     ):
-        assert token in text, token
+        assert token in flat, token
     assert (an.GO_A_MIN_GAIN, an.GO_A_MDE_MULTIPLE, an.GO_B_MIN_GAIN) == (20.0, 2.0, 50.0)
     assert (an.STOP_IN_STREAK_UPPER, an.STOP_DELTA32_UPPER, an.REDEATH_LIMIT) == (10.0, 25.0, 0.5)
     assert (an.BOOTSTRAP_B, an.BOOTSTRAP_SEED, an.N_GATE) == (10_000, 20261004, 249)
     assert (an.MAX_CAPPED_SHARE, an.MAX_RECURSIVE_RESCUES, an.POWER_Z) == (0.01, 3, 0.841621)
+    assert an.SD_STRICT_BY_MIX == {"frozen": 136.4, "mixed": 124.1, "scripted": 165.0}
+    assert (an.GO_A_MIXES_REQUIRED, an.GO_B_GRADIENT_LOWER) == (2, 0.0)
+    assert an.NEAR_LABELS == ("delta_32", "delta_16", "delta_8", "delta_4", "delta_0")
+    assert an.FAR_LABEL == "delta_128"
     order = [m.group(1) for m in re.finditer(r"^\d\. `([A-Z-]+)`", text, re.M)]
     assert order == ["INVALID", "INCOMPLETE", "GO-A", "GO-B", "STOP"]
     assert "Otherwise `RERUN`" in text
+
+
+def test_readme_keeps_the_superseded_rule_verbatim():
+    import subprocess
+
+    readme = probe.README.read_text(encoding="utf-8")
+    try:
+        old = subprocess.run(
+            ["git", "show", "3565b5c:research/oracle_rescue_20261004/README.md"],
+            capture_output=True,
+            text=True,
+            check=True,
+            cwd=probe.REPO,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip("pre-registration commit not available")
+    old_rule = old.split(probe.RULE_BEGIN, 1)[1].split(probe.RULE_END, 1)[0].strip()
+    section = readme.split("### 6a.", 1)[1].split("```text", 1)[1].split("```", 1)[0].strip()
+    assert section == old_rule
 
 
 def test_summarize_end_to_end():
@@ -333,13 +499,46 @@ def test_summarize_end_to_end():
         for p in ep["points"]:
             p["decision"]["features"] = {n: [0] * 6 for n in an.FEATURE_NAMES}
             p["decision"]["features"]["q_rank"] = [1, 2, 3, 4, 5, 6]
+    far = _far_episode([30.0, 0.0, 0.0, 0.0, 0.0], far_best=0.0)
+    far.update({"mix": "scripted", "world_seed": 1})
+    fatal.append(far)
     out = an.summarize(
         fatal, [], keys, fidelity_ok=True, provenance_ok=True, missing_episodes=0, boundary=2.17
     )
-    assert out["G"]["all"]["best_l1"]["pooled"]["mean"] == pytest.approx((40.0 + 10.0) / 6)
+    assert out["G"]["all"]["best_l1"]["pooled"]["mean"] == pytest.approx((40.0 + 10.0 + 30.0) / 6)
+    assert out["G"]["all"]["best_l1"]["pooled"]["nonzero"] == 3
     assert out["decision"]["outcome"] in an.OUTCOMES
     assert out["G"]["in_streak"]["episodes_any_rescue"] == 2
+    # hero-level R300: both synthetic episodes' selected in-streak rescue survives
+    assert out["G"]["in_streak"]["r300"] == 0.0 and out["G"]["in_streak"]["r300_episodes"] == 2
+    assert out["G"]["in_streak"]["r300_branch_share_diagnostic"] == pytest.approx(0.2)
+    assert out["near_far_gradient"]["n"] == 1
+    assert out["near_far_gradient"]["mean"] == pytest.approx(6.0)
+    inputs = out["decision"]["inputs"]
+    assert set(inputs["MDE_gate_by_mix"]) == {"frozen", "mixed", "scripted"}
+    assert inputs["SD_strict_by_mix"]["mixed"] == 124.1
+    notes = out["decision"]["annotations"]
+    assert notes["original_rule_outcome_not_binding"] in an.OUTCOMES
+    assert set(notes["G_in_streak_depth"]) == {"1", "2", "3", "4"}
     json.dumps(out, allow_nan=False)
+
+
+def test_summarize_counts_placebo_and_recursion_incompleteness():
+    keys = [(m, 1) for m in ("frozen", "mixed", "scripted")]
+    ep = _episode("frozen", 1)
+    ep["flags"] = {"incomplete": True, "recursion_errors": 1}
+    pl = _episode("mixed", 1)
+    pl["flags"] = {"incomplete": True, "episode_cpu_capped": True}
+    for e in (ep, pl):
+        for p in e["points"]:
+            p["decision"]["features"] = {n: [0] * 6 for n in an.FEATURE_NAMES}
+            p["decision"]["features"]["q_rank"] = [1, 2, 3, 4, 5, 6]
+    out = an.summarize(
+        [ep], [pl], keys, fidelity_ok=True, provenance_ok=True, missing_episodes=0, boundary=2.17
+    )
+    assert out["decision"]["outcome"] == "INCOMPLETE"
+    assert out["decision"]["inputs"]["incomplete_episodes"] == 2
+    assert out["decision"]["inputs"]["recursion_errors"] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -496,13 +695,19 @@ def test_run_refusals(runners_fatal, tmp_path, monkeypatch):
     assert probe.main(["run", "--root", str(root), "--shard", "1", "--smoke"]) == 2
     monkeypatch.setattr(census, "lid_open", lambda: True)
     (root / "shard-1").mkdir()
+    (root / "shard-1" / "intent.json").write_text("{}")
     assert probe.main(["run", "--root", str(root), "--shard", "1", "--smoke"]) == 2  # exists
+    args = probe.parse_args(["run", "--root", str(root), "--shard", "1", "--smoke", "--resume"])
+    args.retry_incomplete = True
+    assert "exclusive" in probe.run_refusal(args, probe.load_plan(root))
     assert probe.main(["plan", "--root", str(root)]) == 2  # plan.json exists
 
 
 def test_real_run_refuses_a_dirty_tree_or_another_commit(runners_fatal, tmp_path, monkeypatch):
     monkeypatch.setattr(census, "on_ac_power", lambda: True)
     monkeypatch.setattr(census, "lid_open", lambda: True)
+    for k, v in probe.REQUIRED_ENV.items():
+        monkeypatch.setenv(k, v)
     root = tmp_path / "root"
     _write_plan(root, smoke=False)
     monkeypatch.setattr(probe, "_git", lambda: {"commit": "abc", "dirty_paths": "M x"})
@@ -510,6 +715,21 @@ def test_real_run_refuses_a_dirty_tree_or_another_commit(runners_fatal, tmp_path
     assert "dirty" in probe.run_refusal(args, probe.load_plan(root))
     monkeypatch.setattr(probe, "_git", lambda: {"commit": "def", "dirty_paths": ""})
     assert "HEAD differs" in probe.run_refusal(args, probe.load_plan(root))
+    monkeypatch.setattr(probe, "_git", lambda: {"commit": "abc", "dirty_paths": ""})
+    capped = ["run", "--root", str(root), "--shard", "1", "--episode-cpu-seconds", "9000"]
+    assert "--retry-incomplete" in probe.run_refusal(
+        probe.parse_args(capped), probe.load_plan(root)
+    )
+    retry = probe.parse_args(capped + ["--retry-incomplete"])
+    assert probe.run_refusal(retry, probe.load_plan(root)) is None
+    lower = probe.parse_args(capped[:-1] + ["100", "--retry-incomplete"])
+    assert "only raise" in probe.run_refusal(lower, probe.load_plan(root))
+
+
+def test_real_plan_refuses_a_dirty_tree(runners_fatal, tmp_path, monkeypatch):
+    monkeypatch.setattr(probe, "_git", lambda: {"commit": "abc", "dirty_paths": "M x"})
+    assert probe.main(["plan", "--root", str(tmp_path / "p")]) == 2
+    assert not (tmp_path / "p" / "plan.json").exists()
 
 
 def _result(key, mix, seed, population="fatal", ok=True):
@@ -519,7 +739,7 @@ def _result(key, mix, seed, population="fatal", ok=True):
             "key": key,
             "population": population,
             "fidelity": {"F1": {"ok": ok}, "ok": ok},
-            "flags": {"episode_cpu_capped": False},
+            "flags": {"episode_cpu_capped": False, "incomplete": False, "level1_branches": 7},
             "timing": {"cpu_seconds": 1.0, "wall_seconds": 1.0, "frames_simulated": 10},
             "recursion": {s: {"gain": 1.0} for s in an.RECURSIVE_SCOPES},
         }
@@ -571,6 +791,339 @@ def test_merge(runners_fatal, tmp_path):
         )
     assert probe.main(["merge", "--root", str(bad), "--smoke"]) == 0
     assert json.loads((bad / "merged" / "decision.json").read_text())["outcome"] == "INVALID"
+
+
+# ---------------------------------------------------------------------------
+# The shard loop, driven by stub runners (no episode, no slot, no pmset)
+# ---------------------------------------------------------------------------
+class _StubMonitor:
+    state = {"ac_power": True, "lid_open": True, "safe": True, "t": 0.0}
+    pauses, paused_seconds = 0, 0.0
+
+    def wait_if_unsafe(self):
+        pass
+
+    def stop(self):
+        pass
+
+
+class _StubGuard:
+    max_slowdown_backoffs = 2
+
+    def __init__(self, ok=True):
+        self.ok = ok
+        self.checks = 0
+
+    def config(self):
+        return {"stub": True}
+
+    def check(self):
+        self.checks += 1
+        return {"ok": self.ok, "reasons": [] if self.ok else ["stub_hot"], "readings": {}}
+
+    def record_episode(self, key, seconds):
+        pass
+
+    def acknowledge_slowdown(self):
+        pass
+
+
+class _FakeSlot:
+    name = "/fake/cpu-slot-3.lock"
+
+
+class _StubRunner:
+    script: dict = {}
+    calls: list = []
+
+    def __init__(self, spec, checkpoint, args):
+        self.spec, self.checkpoint, self.args = spec, checkpoint, args
+        self.branch_arrays = {"m": np.zeros(2, np.int32)}
+
+    @classmethod
+    def reset(cls, script=None):
+        cls.script, cls.calls = dict(script or {}), []
+
+    def run(self):
+        key = self.spec["key"]
+        _StubRunner.calls.append(key)
+        behavior = _StubRunner.script.get(key, "ok")
+        if behavior == "invalidate":  # another shard failed meanwhile
+            probe.write_sentinel(self.args.root, {"key": "elsewhere"})
+        self.checkpoint("point@1")
+        result = _result(
+            key, self.spec["mix"], self.spec["world_seed"], self.spec["population"], ok=True
+        )
+        if behavior == "fail":
+            result["fidelity"] = {"F2": {"ok": False}, "ok": False}
+        if behavior == "incomplete" and self.args.episode_cpu_seconds <= probe.EPISODE_CPU_SECONDS:
+            result["flags"].update({"incomplete": True, "episode_cpu_capped": True})
+        return result
+
+    def _finish(self, result, ok):
+        raise AssertionError("not used")
+
+
+def _stub_shard_env(tmp_path, monkeypatch, keys, guard_ok=True):
+    import contextlib
+
+    from research.apex_safety_20260926 import dev_screen as ds
+
+    monkeypatch.setattr(census, "on_ac_power", lambda: True)
+    monkeypatch.setattr(census, "lid_open", lambda: True)
+    for k, v in probe.REQUIRED_ENV.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(probe, "_git", lambda: {"commit": "abc", "dirty_paths": ""})
+    monkeypatch.setattr(ds, "acquire_cpu_slots", lambda *a, **k: [_FakeSlot()])
+    monkeypatch.setattr(ds, "release_cpu_slots", lambda handles: None)
+    monkeypatch.setattr(probe, "configure_torch", lambda: {"intraop": 2, "interop": 1})
+    monkeypatch.setattr(probe, "make_monitor", lambda args, log: _StubMonitor())
+    guard = _StubGuard(guard_ok)
+    monkeypatch.setattr(probe, "make_guard", lambda: guard)
+    monkeypatch.setattr(probe, "load_runtime", lambda plan: {})
+    monkeypatch.setattr(probe, "load_episode_inputs", lambda plan, spec: {})
+    monkeypatch.setattr(engine, "hooks_installed", contextlib.nullcontext)
+    monkeypatch.setattr(
+        probe,
+        "make_runner",
+        lambda spec, runtime, arrays, args, monitor, log, checkpoint: _StubRunner(
+            spec, checkpoint, args
+        ),
+    )
+    population = [
+        {
+            "key": k,
+            "population": k.split("-")[0],
+            "mix": k.split("-")[1],
+            "world_seed": int(k.split("-")[2]),
+            "points": [],
+            "d": 100 + 10 * i,
+            "W": 400 + 10 * i,
+            "s": 90,
+        }
+        for i, k in enumerate(keys)
+    ]
+    root = tmp_path / "root"
+    _write_plan(
+        root,
+        smoke=False,
+        population=population,
+        assignment={k: 1 for k in keys},
+        census_keys=[[m, 1] for m in ("frozen", "mixed", "scripted")],
+    )
+    _StubRunner.reset()
+    return root, guard
+
+
+KEYS3 = ["fatal-frozen-1", "fatal-mixed-1", "fatal-scripted-1"]
+
+
+def _run(root, *extra):
+    return probe.main(["run", "--root", str(root), "--shard", "1", *extra])
+
+
+def test_shard_loop_fidelity_failure_invalidates_the_run(runners_fatal, tmp_path, monkeypatch):
+    root, guard = _stub_shard_env(tmp_path, monkeypatch, KEYS3)
+    _StubRunner.reset({"fatal-mixed-1": "fail"})
+    assert _run(root) == 3
+    episodes = root / "shard-1" / "episodes"
+    assert (root / "INVALID.json").exists()
+    assert _StubRunner.calls == ["fatal-frozen-1", "fatal-mixed-1"]  # stops at once
+    assert not (episodes / "fatal-scripted-1.json").exists()
+    assert not (root / "shard-1" / "summary.json").exists()
+    assert guard.checks >= 4  # per-episode and per-point checks
+    assert _run(root, "--resume") == 2  # the sentinel refuses
+    (root / "INVALID.json").unlink()
+    assert _run(root, "--resume") == 2  # the failed result alone refuses too
+    assert _StubRunner.calls == ["fatal-frozen-1", "fatal-mixed-1"]
+    assert probe.main(["merge", "--root", str(root)]) == 0  # an INVALID run merges as is
+    assert json.loads((root / "merged" / "decision.json").read_text())["outcome"] == "INVALID"
+
+
+def test_shard_loop_stops_when_another_shard_invalidated(runners_fatal, tmp_path, monkeypatch):
+    root, _ = _stub_shard_env(tmp_path, monkeypatch, KEYS3)
+    _StubRunner.reset({"fatal-frozen-1": "invalidate"})
+    assert _run(root) == 3
+    assert list((root / "shard-1" / "episodes").glob("*.json")) == []
+    events = (root / "shard-1" / "events.jsonl").read_text()
+    assert "stop_invalid" in events
+
+
+def test_shard_loop_safety_stop_then_resume(runners_fatal, tmp_path, monkeypatch):
+    root, guard = _stub_shard_env(tmp_path, monkeypatch, KEYS3, guard_ok=False)
+    fast = ["--thermal-backoff-seconds", "0", "--thermal-max-backoffs", "0"]
+    assert _run(root, *fast) == 4
+    assert _StubRunner.calls == [] and not (root / "shard-1" / "summary.json").exists()
+    assert _run(root, *fast) == 2  # started: needs --resume
+    guard.ok = True
+    assert _run(root, "--resume", *fast) == 0
+    assert _StubRunner.calls == KEYS3
+    assert (root / "shard-1" / "summary.json").exists()
+    assert (root / "shard-1" / "intent-resume-1.json").exists()
+
+
+def test_shard_lock_refuses_a_second_process(runners_fatal, tmp_path, monkeypatch):
+    root, _ = _stub_shard_env(tmp_path, monkeypatch, KEYS3)
+    handle = probe.lock_shard(root, 1)
+    try:
+        assert _run(root) == 2
+        assert not (root / "shard-1").exists()
+    finally:
+        probe.unlock_shard(handle)
+    assert _run(root) == 0
+
+
+def test_retry_incomplete_and_merge_completeness(runners_fatal, tmp_path, monkeypatch):
+    root, _ = _stub_shard_env(tmp_path, monkeypatch, KEYS3)
+    _StubRunner.reset({"fatal-mixed-1": "incomplete"})
+    assert probe.main(["merge", "--root", str(root)]) == 2  # nothing finished yet
+    assert _run(root) == 0
+    assert probe.main(["merge", "--root", str(root)]) == 2  # an incomplete episode
+    assert not (root / "merged").exists()
+    assert probe.main(["merge", "--root", str(root), "--partial"]) == 0
+    partial = json.loads((root / "merged-partial-1" / "decision.json").read_text())
+    assert partial["outcome"] == "INCOMPLETE"
+    assert _run(root, "--retry-incomplete", "--episode-cpu-seconds", "100") == 2  # lower cap
+    _StubRunner.reset({"fatal-mixed-1": "incomplete"})
+    assert _run(root, "--retry-incomplete", "--episode-cpu-seconds", "14400") == 0
+    assert _StubRunner.calls == ["fatal-mixed-1"]  # only the incomplete episode
+    episodes = root / "shard-1" / "episodes"
+    assert (episodes / "fatal-mixed-1.attempt-2.json").exists()
+    assert (root / "shard-1" / "intent-retry-1.json").exists()
+    assert probe.latest_attempt(episodes, "fatal-mixed-1")[0] == 2
+    assert probe.parse_result_name(episodes / "fatal-mixed-1.attempt-2.json") == (
+        "fatal-mixed-1",
+        2,
+    )
+    _StubRunner.reset()
+    assert _run(root, "--retry-incomplete", "--episode-cpu-seconds", "14400") == 0
+    assert _StubRunner.calls == []  # nothing left to retry
+    assert probe.main(["merge", "--root", str(root)]) == 0
+    summary = json.loads((root / "merged" / "summary.json").read_text())
+    assert summary["attempts_used"] == {"fatal-mixed-1": 2}
+    assert summary["decision"]["outcome"] != "INCOMPLETE"
+    assert summary["incomplete_episodes"] == []
+    assert probe.main(["merge", "--root", str(root)]) == 2  # merged/ is create-only
+
+
+# ---------------------------------------------------------------------------
+# Recursion anchors and errors, F2 (constructed paths; runners fatal)
+# ---------------------------------------------------------------------------
+def _bare_runner(frames, reasons):
+    spec = {"population": "fatal", "key": "fatal-frozen-1"}
+    arrays = {
+        "alive_post": np.ones(5000, bool),
+        "mass_post": np.full(5000, 10),
+        "dec_frame": np.asarray(frames),
+        "dec_reason": np.asarray(reasons),
+    }
+    return probe.EpisodeRunner(spec, None, arrays)
+
+
+def _lineage():
+    """Original: no_spacious from frame 81, dies at loop 99. Child forks at 90, stays in
+    no_spacious and dies at loop 129 with more mass."""
+    frames = np.arange(1, 101)
+    reasons = np.where(frames >= 81, NS, KEPT)
+    runner = _bare_runner(frames, reasons)
+    ma = runner.orig_ma.copy()
+    ma[99:] = 0
+    runner.orig_ma = ma
+    original = probe.Path_({}, ma, 99, frames, reasons, True)
+    runner.paths[()] = original
+    own_f = np.arange(90, 131)
+    child_ma = ma.copy()
+    child_ma[89:130] = 20
+    child = probe.Path_(
+        {90: 2}, child_ma, 129, own_f, np.full(own_f.size, NS), True, original, log_from=90
+    )
+    runner.paths[child.key] = child
+    return runner, original, child
+
+
+def test_recursion_anchor_uses_the_full_lineage(runners_fatal):
+    runner, original, child = _lineage()
+    anchor = runner.recursion_anchor(child)
+    # the child's own log starts at its fork (90); the true streak began at 81
+    assert anchor["no_spacious"] and anchor["s"] == 81 and anchor["streak_length"] == 50
+    assert anchor["censored"] is False
+    frames, _ = runner.full_log(child)
+    assert frames[0] == 1 and frames[-1] == 130 and np.all(np.diff(frames) == 1)
+    broken = probe.Path_(
+        {90: 2}, child.ma, 140, child.log_frames, child.log_reasons, True, original, 90
+    )
+    with pytest.raises(engine.FidelityError):
+        runner.recursion_anchor(broken)  # its log does not end at its death
+
+
+def test_recursion_stops_on_a_death_not_in_no_spacious(runners_fatal):
+    runner, original, child = _lineage()
+    reasons = child.log_reasons.copy()
+    reasons[-1] = KEPT  # e.g. a head-on death after v8 kept its action
+    kept = probe.Path_({90: 2}, child.ma, 129, child.log_frames, reasons, True, original, 90)
+    nxt, step = runner._recurse_once(kept, "in_streak", 2, base=None)
+    assert nxt is None and step["stop"] == "death_not_in_no_spacious"
+    assert step["death_reason"] == "kept"
+    runner.paths[kept.key] = kept
+    pts = {p["label"]: p for p in an.branch_points(82, 100)}
+    point = _point(pts["streak_+8"], [0.0] * 6, [_branch(2, kept.mi, False)])
+    out = runner.recursive_oracle("in_streak", [point], base=None)
+    assert out["stopped"] == "death_not_in_no_spacious" and len(out["chain"]) == 1
+    gain = kept.mi - original.mi
+    assert out["gain"] == pytest.approx(gain)
+    assert out["gain_by_depth"] == {str(k): pytest.approx(gain) for k in (1, 2, 3, 4)}
+    assert runner.recursion_errors == []
+
+
+def test_recursion_errors_are_flagged_and_stops_pass_through(runners_fatal, monkeypatch):
+    runner, original, child = _lineage()
+    pts = {p["label"]: p for p in an.branch_points(82, 100)}
+    point = _point(pts["streak_+8"], [0.0] * 6, [_branch(2, child.mi, False)])
+
+    def boom(*_a, **_k):
+        raise ValueError("unexpected")
+
+    monkeypatch.setattr(runner, "_recurse_once", boom)
+    out = runner.recursive_oracle("all", [point], base=None)
+    assert out["stopped"] == "error" and "ValueError" in out["error"]
+    assert out["gain"] == pytest.approx(child.mi - original.mi)
+    flags = runner._finish({"fidelity": {}, "points": []}, ok=True)["flags"]
+    assert flags["incomplete"] and flags["recursion_errors"] == 1
+    for exc in (engine.FidelityError("x"), probe.SafetyStop("x"), probe.RunInvalidated("x")):
+
+        def stop(*_a, exc=exc, **_k):
+            raise exc
+
+        monkeypatch.setattr(runner, "_recurse_once", stop)
+        with pytest.raises(type(exc)):
+            runner.recursive_oracle("all", [point], base=None)
+
+
+def _ctx_from(t_start, alive, mass, death_cause=None, stop="death"):
+    ctx = engine.RunContext(t_start=t_start, stop_t=t_start + len(alive) - 1)
+    ctx.alive, ctx.mass = list(alive), list(mass)
+    ctx.head = [(i, 0) for i in range(t_start, t_start + len(alive))]
+    ctx.digests = [f"d{i}" for i in range(t_start, t_start + len(alive))]
+    ctx.next_t = t_start + len(alive)
+    ctx.stop_reason = stop
+    ctx.death_t = ctx.t_stop if not alive[-1] else None
+    ctx.death_cause = death_cause
+    frames = list(range(t_start + 1, t_start + len(alive) + 1))
+    ctx.decisions = {k: list(frames) if k == "frame" else [0] * len(frames) for k in ctx.decisions}
+    return ctx
+
+
+def test_f2_mismatch_checks_death_cause_and_mass():
+    alive = [True] * 12 + [False]
+    base = _ctx_from(0, alive, [10] * 13, death_cause=1)
+    keep = _ctx_from(9, alive[9:], [10] * 4, death_cause=1)
+    assert probe.f2_mismatch(keep, base, 10) is None
+    other_cause = _ctx_from(9, alive[9:], [10] * 4, death_cause=2)
+    assert "death" in probe.f2_mismatch(other_cause, base, 10)
+    heavier = _ctx_from(9, alive[9:], [10, 10, 11, 10], death_cause=1)
+    assert probe.f2_mismatch(heavier, base, 10) == "t=11 trajectory"
+    later = _ctx_from(9, [True] * 4, [10] * 4, stop="window")
+    assert probe.f2_mismatch(later, base, 10).startswith("stop")
 
 
 # ---------------------------------------------------------------------------
@@ -873,7 +1426,13 @@ def test_tiny_world_fork_equals_replay(setup_config, tmp_path):
             fid = result["fidelity"]
             assert fid["ok"], json.dumps(fid, default=str)
             assert fid["F3"]["checked"] == 1 and fid["F2"]["checked"] == len(points)
-            assert result["flags"]["level1_branches"] > 0
+            assert result["flags"]["level1_branches"] > 0 and not result["flags"]["incomplete"]
+            assert sum(b.get("f3", False) for p in result["points"] for b in p["branches"]) == 1
+            for rec in result["recursion"].values():
+                assert set(rec["gain_by_depth"]) == {"1", "2"}  # max_recursive=1
+                assert rec["stopped"] != "error", rec
+                for step in rec["steps"]:
+                    assert step["no_spacious"] or step["stop"] == "death_not_in_no_spacious"
             # A placebo-style window on the same world (its 300-frame window may cross the
             # hero's death, which exercises the placebo F1 death branch too).
             s_p = max(20, d // 2)
@@ -900,7 +1459,9 @@ def test_tiny_world_fork_equals_replay(setup_config, tmp_path):
             assert "recursion" not in placebo
             for point in placebo["points"]:
                 for branch in point["branches"]:
-                    assert branch["exact"] == (branch["death_t"] is not None)
+                    # A1: every placebo alternative runs to the horizon or death (exact)
+                    assert branch["exact"] and branch["stop_reason"] in ("death", "window")
+                    assert branch["death_t"] is not None or branch["t_stop"] == frames - 1
             summary = an.summarize(
                 [json.loads(json.dumps(result))],
                 [json.loads(json.dumps(placebo))],
