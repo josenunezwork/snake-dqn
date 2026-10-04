@@ -844,3 +844,13 @@ caffeinate -dimsu env SNAKE_DQN_DEVICE=cpu OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
 env SNAKE_DQN_DEVICE=cpu OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
   $PY research/oracle_rescue_20261004/probe.py merge --root $S --smoke
 ```
+
+## Owner approval
+
+Amendment A2, including the post-review revision in b77ed9b/f67f3c1, was approved on 2026-10-04 by the research loop owner under the user's standing authority. The approval covers four changes:
+- terminal stage 2, deciding on point estimates;
+- Gamma_in measured over the first three in-streak points;
+- clause 5d requiring GO-B to be closed;
+- an open_entry anchor mismatch is excluded and reported, not treated as INVALID.
+
+Approved before `plan`.
