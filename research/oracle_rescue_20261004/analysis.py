@@ -2,9 +2,11 @@
 
 Every function here reads episode result dicts (``probe.run_episode`` output) and never
 plays a frame. The decision rule is the README's pre-registered rule (section 6, as
-amended by A1 before any population run); the constants below are its numbers and a test
-keeps them in sync with the README text. :func:`decide_original` evaluates the superseded
-pre-A1 rule and is reported for transparency only.
+amended by A1 and A2 before any population run); the constants below are its numbers and a
+test keeps them in sync with the README text. :func:`decide_original` and
+:func:`decide_a1` evaluate the superseded rules and are reported for transparency only.
+:func:`open_entry_summary` reports the descriptive ``open_entry`` scope (A2), which the
+decision rule never reads.
 """
 
 from __future__ import annotations
@@ -31,12 +33,25 @@ AUC_BOOTSTRAP_B = 2_000
 GO_A_MIN_GAIN = 20.0
 GO_A_MDE_MULTIPLE = 2.0
 GO_A_MIXES_REQUIRED = 2
+GO_A_GRADIENT_LOWER = 0.0  # A2: lower95(Gamma_in) > 0
 GO_B_MIN_GAIN = 50.0
 GO_B_GRADIENT_LOWER = 0.0
 STOP_IN_STREAK_UPPER = 10.0
 STOP_DELTA32_UPPER = 25.0
+STOP_RATIO_UPPER = GO_A_MDE_MULTIPLE  # A2 (5c): upper95(Ratio[m]) < 2 ...
+STOP_MIXES_REQUIRED = GO_A_MIXES_REQUIRED  # ... in at least 2 of 3 mixes
+STOP_GRADIENT_IN_UPPER = 0.0  # A2 (5d): upper95(Gamma_in) <= 0
 REDEATH_LIMIT = 0.50
 MAX_CAPPED_SHARE = 0.01
+# A2: the pre-registered bootstrap of Ratio[m] = G_in_streak[m] / MDE_gate[m] (per mix, over
+# its 60 world seeds; a fresh generator with this seed for each mix).
+RATIO_BOOTSTRAP_B = 10_000
+RATIO_BOOTSTRAP_SEED = 20261006
+# A2 (descriptive): stratified bootstrap of the open_entry class rates and gaps.
+OPEN_ENTRY_BOOTSTRAP_B = 10_000
+OPEN_ENTRY_BOOTSTRAP_SEED = 20261007
+OPEN_ENTRY_CLASSES = ("decisive", "control", "other")
+NUM_DIRECTIONS = 3
 # Per-mix paired SDs of the v8 strict gate (v7 -> v8, 187 worlds per mix, receipt
 # 29b1f7f6...; docs/experiments/apex_veto_v8_2026-10-03/README.md section 3): the noise
 # floor a real rescue layer's strict gate would face. Pre-declared in amendment A1.
@@ -305,10 +320,11 @@ def label_best_gain(ep: Mapping[str, Any], label: str) -> Optional[float]:
     return max(0.0, max(float(b["mi"]) for b in alts) - float(ep["original_mi"]))
 
 
-def near_far_contrast(ep: Mapping[str, Any]) -> Optional[float]:
-    """GO-B chaos guard unit (A1): mean per-point best gain over the ``Delta <= 32`` labels
-    minus the best gain at ``Delta = 128`` (one point each, so each term is a best-of-the-
-    point's-alternatives draw). None when the episode has no ``Delta = 128`` point."""
+def near_far_contrast_unmatched(ep: Mapping[str, Any]) -> Optional[float]:
+    """A1's GO-B chaos guard unit (superseded by A2, reported as an annotation): mean
+    per-point best gain over the ``Delta <= 32`` labels minus the best gain at
+    ``Delta = 128``, each the best of all of that point's alternatives (unmatched draws).
+    None when the episode has no ``Delta = 128`` point."""
     far = label_best_gain(ep, FAR_LABEL)
     if far is None:
         return None
@@ -317,6 +333,86 @@ def near_far_contrast(ep: Mapping[str, Any]) -> Optional[float]:
     if not near_vals:
         return None
     return float(np.mean(near_vals)) - far
+
+
+def expected_best_of_k(values: Sequence[float], k: int) -> float:
+    """Expected maximum of ``k`` of ``values`` drawn without replacement, exactly over all
+    ``k``-subsets: with the values sorted ascending, position ``i`` (0-based) is the maximum
+    of ``C(i, k - 1)`` of the ``C(n, k)`` subsets. 0.0 for no values or ``k <= 0``."""
+    vals = sorted(float(v) for v in values)
+    n = len(vals)
+    if n == 0 or int(k) <= 0:
+        return 0.0
+    k = min(int(k), n)
+    total = math.comb(n, k)
+    return float(sum(v * math.comb(i, k - 1) for i, v in enumerate(vals)) / total)
+
+
+def floored_alternative_gains(ep: Mapping[str, Any], point: Mapping[str, Any]) -> List[float]:
+    base = float(ep["original_mi"])
+    return [max(0.0, float(b["mi"]) - base) for b in alternatives(point)]
+
+
+def matched_contrast(
+    ep: Mapping[str, Any],
+    near_points: Sequence[Mapping[str, Any]],
+    far_point: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """A2's matched-k near/far unit: ``mean(best_k(near)) - best_k(far)``.
+
+    ``k`` is the smallest number of alternatives among the compared points that have any;
+    ``best_k`` is :func:`expected_best_of_k` of a point's floored gains (0 for a point
+    without alternatives), so every compared point gets the same number of draws.
+    """
+    compared = list(near_points) + [far_point]
+    counts = [len(alternatives(p)) for p in compared]
+    have = [c for c in counts if c > 0]
+    k = min(have) if have else 0
+
+    def score(point: Mapping[str, Any]) -> float:
+        return expected_best_of_k(floored_alternative_gains(ep, point), k)
+
+    near = [score(p) for p in near_points]
+    return {
+        "value": float(np.mean(near)) - score(far_point),
+        "k": int(k),
+        "alternatives": {p["label"]: len(alternatives(p)) for p in compared},
+    }
+
+
+def _far_point(ep: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+    found = [p for p in ep["points"] if p["label"] == FAR_LABEL]
+    return found[0] if found else None
+
+
+def near_far_detail(ep: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """GO-B chaos guard unit (A2, matched-k): near = the ``Delta in {32, 16, 8, 4, 0}``
+    points, far = the ``Delta = 128`` point. None without a far or a near point."""
+    far = _far_point(ep)
+    near = [p for p in ep["points"] if p["label"] in NEAR_LABELS]
+    if far is None or not near:
+        return None
+    return matched_contrast(ep, near, far)
+
+
+def near_far_contrast(ep: Mapping[str, Any]) -> Optional[float]:
+    detail = near_far_detail(ep)
+    return None if detail is None else float(detail["value"])
+
+
+def in_streak_far_detail(ep: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """GO-A chaos guard unit (A2, matched-k): near = every in-streak point ``s + 4j``,
+    far = the ``Delta = 128`` point. None without a far or an in-streak point."""
+    far = _far_point(ep)
+    near = [p for p in ep["points"] if p["kind"] == "streak"]
+    if far is None or not near:
+        return None
+    return matched_contrast(ep, near, far)
+
+
+def in_streak_far_contrast(ep: Mapping[str, Any]) -> Optional[float]:
+    detail = in_streak_far_detail(ep)
+    return None if detail is None else float(detail["value"])
 
 
 # ---------------------------------------------------------------------------
@@ -355,12 +451,17 @@ def cluster_bootstrap_mean(
     *,
     b: int = BOOTSTRAP_B,
     seed: int = BOOTSTRAP_SEED,
+    resampled_sizes: bool = True,
 ) -> Dict[str, Any]:
     """Mean over ``keys`` (missing = 0) and its world-seed cluster bootstrap 95% CI.
 
-    ``lower95``/``upper95`` are the percentile bounds (the pre-registered ones). Reported
-    alongside: the BCa upper bound and the seed-level t upper bound (the per-seed means
-    treated as the sample), both diagnostics for the zero-inflated, skewed gains.
+    ``lower95``/``upper95`` are the percentile bounds (the pre-registered ones). Each draw
+    is the mean over the episodes it drew (A2: the drawn clusters' summed sizes are the
+    denominator; identical to A1 when every seed carries the same number of episodes, as
+    for the pooled G). ``resampled_sizes=False`` reproduces A1's fixed denominator (used
+    only for the A1 annotation). Reported alongside: the BCa upper bound and the seed-level
+    t upper bound (the per-seed means treated as the sample), both diagnostics for the
+    zero-inflated, skewed gains.
     """
     seeds = sorted({int(s) for _, s in keys})
     index = {s: i for i, s in enumerate(seeds)}
@@ -378,7 +479,10 @@ def cluster_bootstrap_mean(
         return {"mean": 0.0, "lower95": 0.0, "upper95": 0.0, "n": 0, "nonzero": 0}
     rng = np.random.default_rng(seed)
     draws = rng.integers(0, len(seeds), size=(int(b), len(seeds)))
-    boot = sums[draws].sum(axis=1) / n
+    if resampled_sizes:
+        boot = sums[draws].sum(axis=1) / sizes[draws].sum(axis=1)
+    else:
+        boot = sums[draws].sum(axis=1) / n
     out: Dict[str, Any] = {
         "mean": mean,
         "lower95": float(np.quantile(boot, 0.025)),
@@ -441,9 +545,15 @@ def mde_gate(sd_probe: float, mix: str, boundary: float, n: int = N_GATE) -> flo
 
 
 def gain_mde_ratio_ci(
-    values: Sequence[float], mix: str, boundary: float, *, b: int = BOOTSTRAP_B
+    values: Sequence[float],
+    mix: str,
+    boundary: float,
+    *,
+    b: int = RATIO_BOOTSTRAP_B,
+    seed: int = RATIO_BOOTSTRAP_SEED,
 ) -> Dict[str, Optional[float]]:
-    """``G_m / MDE_gate_m`` and its world bootstrap 95% CI (MDE recomputed per draw)."""
+    """``Ratio[m] = G_m / MDE_gate_m`` and its pre-registered world bootstrap 95% CI (A2:
+    B = 10000, ``default_rng(20261006)`` fresh for each mix, MDE recomputed per draw)."""
     vals = np.asarray(list(values), dtype=np.float64)
     if vals.size < 2:
         return {"ratio": None, "lower95": None, "upper95": None}
@@ -454,7 +564,7 @@ def gain_mde_ratio_ci(
         sd = sample.std(axis=-1, ddof=1)
         return sample.mean(axis=-1) / (k * np.sqrt(sd**2 + noise**2))
 
-    rng = np.random.default_rng(BOOTSTRAP_SEED + 2)
+    rng = np.random.default_rng(int(seed))
     boot = ratio(vals[rng.integers(0, vals.size, size=(int(b), vals.size))])
     return {
         "ratio": float(ratio(vals)),
@@ -727,13 +837,89 @@ def decide(
     g_in_streak: float,
     g_in_streak_by_mix: Mapping[str, float],
     mde_gate_by_mix: Mapping[str, float],
+    ratio_upper95_by_mix: Mapping[str, Optional[float]],
+    g_delta_le_32: float,
+    upper_in_streak: float,
+    upper_delta_le_32: float,
+    gradient_lower95: Optional[float],
+    gradient_in_lower95: Optional[float],
+    gradient_in_upper95: Optional[float],
+    r300: Optional[float],
+) -> Dict[str, Any]:
+    """The pre-registered rule as amended by A1 and A2 (README section 6), in order."""
+    mixes_passing = sorted(
+        m
+        for m in mde_gate_by_mix
+        if float(g_in_streak_by_mix.get(m, 0.0)) >= GO_A_MDE_MULTIPLE * float(mde_gate_by_mix[m])
+    )
+    mixes_undetectable = sorted(
+        m
+        for m in mde_gate_by_mix
+        if ratio_upper95_by_mix.get(m) is not None
+        and float(ratio_upper95_by_mix[m]) < STOP_RATIO_UPPER  # type: ignore[arg-type]
+    )
+    go_b_gain = g_delta_le_32 >= GO_B_MIN_GAIN
+    go_b_guard = gradient_lower95 is not None and gradient_lower95 > GO_B_GRADIENT_LOWER
+    checks = {
+        "go_a_gain": g_in_streak >= GO_A_MIN_GAIN,
+        "go_a_mde_mixes": len(mixes_passing) >= GO_A_MIXES_REQUIRED,
+        "go_a_redeath": r300 is not None and r300 < REDEATH_LIMIT,
+        "go_a_chaos_guard": gradient_in_lower95 is not None
+        and gradient_in_lower95 > GO_A_GRADIENT_LOWER,
+        "go_b_gain": go_b_gain,
+        "go_b_chaos_guard": go_b_guard,
+        "stop_ceiling": upper_in_streak < STOP_IN_STREAK_UPPER
+        and upper_delta_le_32 < STOP_DELTA32_UPPER,
+        "stop_redeath": r300 is not None and r300 >= REDEATH_LIMIT,
+        "stop_undetectable": len(mixes_undetectable) >= STOP_MIXES_REQUIRED
+        and not (go_b_gain and go_b_guard),
+        "stop_chaos": gradient_in_upper95 is not None
+        and gradient_in_upper95 <= STOP_GRADIENT_IN_UPPER,
+    }
+    stop_keys = ("stop_ceiling", "stop_redeath", "stop_undetectable", "stop_chaos")
+    if not (fidelity_ok and provenance_ok):
+        outcome = "INVALID"
+    elif missing_episodes or incomplete_episodes or capped_share > MAX_CAPPED_SHARE:
+        outcome = "INCOMPLETE"
+    elif (
+        checks["go_a_gain"]
+        and checks["go_a_mde_mixes"]
+        and checks["go_a_redeath"]
+        and checks["go_a_chaos_guard"]
+    ):
+        outcome = "GO-A"
+    elif checks["go_b_gain"] and checks["go_b_chaos_guard"]:
+        outcome = "GO-B"
+    elif any(checks[k] for k in stop_keys):
+        outcome = "STOP"
+    else:
+        outcome = "RERUN"
+    return {
+        "outcome": outcome,
+        "checks": checks,
+        "go_a_mixes_passing": mixes_passing,
+        "stop_undetectable_mixes": mixes_undetectable,
+        "stop_clauses_holding": [k for k in stop_keys if checks[k]],
+    }
+
+
+def decide_a1(
+    *,
+    fidelity_ok: bool,
+    provenance_ok: bool,
+    missing_episodes: int,
+    incomplete_episodes: int,
+    capped_share: float,
+    g_in_streak: float,
+    g_in_streak_by_mix: Mapping[str, float],
+    mde_gate_by_mix: Mapping[str, float],
     g_delta_le_32: float,
     upper_in_streak: float,
     upper_delta_le_32: float,
     gradient_lower95: Optional[float],
     r300: Optional[float],
 ) -> Dict[str, Any]:
-    """The pre-registered rule as amended by A1 (README section 6), evaluated in order."""
+    """The superseded A1 rule (commit 6dd4cfe); reported for transparency, not binding."""
     mixes_passing = sorted(
         m
         for m in mde_gate_by_mix
@@ -801,8 +987,212 @@ def decide_original(
 
 
 # ---------------------------------------------------------------------------
+# open_entry (A2; descriptive, never read by the decision rule)
+# ---------------------------------------------------------------------------
+def speed_mode(action: int) -> str:
+    return "boost" if int(action) >= NUM_DIRECTIONS else "normal"
+
+
+def open_entry_death(ep: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """Per-death open_entry metrics (None when the episode has no open_entry point)."""
+    oe = ep.get("open_entry")
+    if not oe or oe.get("class") in (None, "censored") or oe.get("frame") is None:
+        return None
+    base = float(ep["original_mi"])
+    branches = list(oe.get("branches", []))
+    opened = [b for b in branches if b.get("open")]
+
+    def mean(rows: Sequence[Mapping[str, Any]], fn: Callable[[Mapping[str, Any]], float]) -> Any:
+        return float(np.mean([fn(b) for b in rows])) if rows else None
+
+    return {
+        "key": ep.get("key"),
+        "mix": ep.get("mix"),
+        "class": oe["class"],
+        "frame": int(oe["frame"]),
+        "before_death": oe.get("before_death"),
+        "alternatives": len(branches),
+        "open_alternatives": len(opened),
+        "complete": bool(oe.get("complete", True)),
+        "rescue_all": mean(branches, lambda b: float(bool(b["rescued"]))),
+        "rescue_open": mean(opened, lambda b: float(bool(b["rescued"]))),
+        "any_rescued": (any(bool(b["rescued"]) for b in branches) if branches else None),
+        "any_open_rescued": (any(bool(b["rescued"]) for b in opened) if opened else None),
+        "gain_all": mean(branches, lambda b: float(b["mi"]) - base),
+        "gain_open": mean(opened, lambda b: float(b["mi"]) - base),
+        "best_gain": (max(0.0, max(float(b["mi"]) for b in branches) - base) if branches else None),
+    }
+
+
+def _stratified_gap(
+    a: Sequence[float], c: Sequence[float], *, b: int, seed: int
+) -> Dict[str, Optional[float]]:
+    """``mean(a) - mean(c)`` with a percentile CI (each group resampled within itself)."""
+    va, vc = np.asarray(list(a), np.float64), np.asarray(list(c), np.float64)
+    if not va.size or not vc.size:
+        return {"gap": None, "lower95": None, "upper95": None}
+    rng = np.random.default_rng(int(seed))
+    ba = va[rng.integers(0, va.size, size=(int(b), va.size))].mean(axis=1)
+    bc = vc[rng.integers(0, vc.size, size=(int(b), vc.size))].mean(axis=1)
+    boot = ba - bc
+    return {
+        "gap": float(va.mean() - vc.mean()),
+        "lower95": float(np.quantile(boot, 0.025)),
+        "upper95": float(np.quantile(boot, 0.975)),
+    }
+
+
+def open_entry_summary(
+    fatal: Sequence[Mapping[str, Any]],
+    *,
+    b: int = OPEN_ENTRY_BOOTSTRAP_B,
+    seed: int = OPEN_ENTRY_BOOTSTRAP_SEED,
+) -> Dict[str, Any]:
+    """Decisive vs control (and other) at the last open moment (README sections 3-5).
+
+    Rescued = alive at ``W = min(d + 300, 4999)``. Gains are exact H5000 deltas
+    ``MI - MI_original`` (lower bounds for CPU-capped branches). Rates and gains are means
+    over deaths of per-death means; CIs are percentile bootstraps over deaths (stratified
+    by class for the gaps).
+    """
+    deaths = [d for d in (open_entry_death(ep) for ep in fatal) if d is not None]
+    censored = sum(1 for ep in fatal if (ep.get("open_entry") or {}).get("class") == "censored")
+    metrics = (
+        "rescue_open",
+        "rescue_all",
+        "any_rescued",
+        "any_open_rescued",
+        "gain_open",
+        "gain_all",
+        "best_gain",
+    )
+
+    def values(cls: str, metric: str) -> List[float]:
+        return [float(d[metric]) for d in deaths if d["class"] == cls and d[metric] is not None]
+
+    by_class: Dict[str, Any] = {}
+    for cls in OPEN_ENTRY_CLASSES:
+        rows = [d for d in deaths if d["class"] == cls]
+        by_class[cls] = {
+            "deaths": len(rows),
+            "incomplete": sum(not d["complete"] for d in rows),
+            "alternatives": sum(d["alternatives"] for d in rows),
+            "open_alternatives": sum(d["open_alternatives"] for d in rows),
+            **{m: simple_bootstrap_mean(values(cls, m), b=b, seed=seed) for m in metrics},
+        }
+    gaps = {
+        m: _stratified_gap(values("decisive", m), values("control", m), b=b, seed=seed)
+        for m in metrics
+    }
+    modes: List[Dict[str, Any]] = []
+    other_mode, same_mode = [], []
+    for ep in fatal:
+        oe = ep.get("open_entry") or {}
+        if oe.get("class") != "decisive":
+            continue
+        final = int(oe["frozen"]["decision"]["final"])
+        moves = []
+        for branch in oe.get("branches", []):
+            if not branch.get("open"):
+                continue
+            other = speed_mode(branch["action"]) != speed_mode(final)
+            (other_mode if other else same_mode).append(float(bool(branch["rescued"])))
+            moves.append(
+                {
+                    "action": int(branch["action"]),
+                    "mode": speed_mode(branch["action"]),
+                    "other_mode": other,
+                    "rescued": bool(branch["rescued"]),
+                    "death_t": branch.get("death_t"),
+                    "gain": float(branch["mi"]) - float(ep["original_mi"]),
+                }
+            )
+        modes.append(
+            {
+                "key": ep.get("key"),
+                "frame": int(oe["frame"]),
+                "before_death": oe.get("before_death"),
+                "final": final,
+                "final_mode": speed_mode(final),
+                "open_only_in_other_mode": bool(oe["frozen"].get("open_only_in_other_mode")),
+                "open_moves": moves,
+            }
+        )
+    agree, open_agree, compared = 0, 0, 0
+    for ep in fatal:
+        oe = ep.get("open_entry") or {}
+        feats = (oe.get("decision") or {}).get("features")
+        if not feats or "frozen" not in oe:
+            continue
+        frozen, cap = oe["frozen"], int(oe["frozen"]["cap"])
+        for action in range(6):
+            if not oe["decision"]["mask"][action] or int(frozen["areas"][action]) < 0:
+                continue
+            compared += 1
+            live = int(feats["v7_area"][action])
+            agree += int(live == int(frozen["areas"][action]))
+            open_agree += int(
+                (live >= int(feats["v7_cap"])) == (int(frozen["areas"][action]) >= cap)
+            )
+    return {
+        "deaths_with_point": len(deaths),
+        "censored": censored,
+        "by_class": by_class,
+        "decisive_minus_control": gaps,
+        "decisive_speed_modes": {
+            "deaths": len(modes),
+            "open_only_in_other_mode": sum(m["open_only_in_other_mode"] for m in modes),
+            "rescue_rate_other_mode_open_moves": safe_mean(other_mode),
+            "other_mode_open_moves": len(other_mode),
+            "rescue_rate_same_mode_open_moves": safe_mean(same_mode),
+            "same_mode_open_moves": len(same_mode),
+            "per_death": modes,
+        },
+        "live_v7_area_agreement": {
+            "legal_actions_compared": compared,
+            "equal_area": agree,
+            "same_open_flag": open_agree,
+        },
+        "per_death": deaths,
+        "note": "descriptive; not read by the decision rule (README section 3, A2)",
+    }
+
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
+def gradient_summary(
+    fatal: Sequence[Mapping[str, Any]],
+    detail_fn: Callable[[Mapping[str, Any]], Optional[Dict[str, Any]]],
+    near_labels: Sequence[str],
+) -> Dict[str, Any]:
+    """Cluster bootstrap of a matched-k near/far contrast over the qualifying episodes, with
+    the mean number of alternatives per compared label and the mean ``k`` (A2)."""
+    details = {(ep["mix"], int(ep["world_seed"])): detail_fn(ep) for ep in fatal}
+    keys = sorted(k for k, v in details.items() if v is not None)
+    out = cluster_bootstrap_mean({k: float(details[k]["value"]) for k in keys}, keys)
+    per_label: Dict[str, List[float]] = {}
+    for key in keys:
+        for label, count in details[key]["alternatives"].items():
+            group = "in_streak" if label.startswith("streak_+") else label
+            if "in_streak" in near_labels and label == "delta_0":
+                group = "in_streak"
+            per_label.setdefault(group, []).append(float(count))
+    out.update(
+        {
+            "near_labels": list(near_labels),
+            "far_label": FAR_LABEL,
+            "matched": "exact expected best of k alternatives over all k-subsets",
+            "mean_k": safe_mean([float(details[k]["k"]) for k in keys]),
+            "mean_alternatives_by_label": {
+                label: float(np.mean(v))
+                for label, v in sorted(per_label.items(), key=lambda kv: kv[0])
+            },
+        }
+    )
+    return out
+
+
 def summarize(
     fatal: Sequence[Mapping[str, Any]],
     placebo: Sequence[Mapping[str, Any]],
@@ -872,13 +1262,16 @@ def summarize(
         )
         g_table[scope] = row
 
-    contrast = {(ep["mix"], int(ep["world_seed"])): near_far_contrast(ep) for ep in fatal}
-    contrast_keys = [k for k, v in contrast.items() if v is not None]
-    gradient = cluster_bootstrap_mean(
-        {k: float(contrast[k]) for k in contrast_keys}, sorted(contrast_keys)
+    gradient = gradient_summary(fatal, near_far_detail, list(NEAR_LABELS))
+    gradient_in = gradient_summary(fatal, in_streak_far_detail, ["in_streak"])
+    unmatched = {
+        (ep["mix"], int(ep["world_seed"])): near_far_contrast_unmatched(ep) for ep in fatal
+    }
+    unmatched_keys = sorted(k for k, v in unmatched.items() if v is not None)
+    gradient_a1 = cluster_bootstrap_mean(
+        {k: float(unmatched[k]) for k in unmatched_keys}, unmatched_keys, resampled_sizes=False
     )
-    gradient["near_labels"] = list(NEAR_LABELS)
-    gradient["far_label"] = FAR_LABEL
+    gradient_a1["note"] = "A1's unmatched Gamma with A1's fixed-denominator bootstrap"
 
     level1 = [
         b for ep in list(fatal) + list(placebo) for p in ep["points"] for b in alternatives(p)
@@ -892,7 +1285,8 @@ def summarize(
     in_streak = g_table["in_streak"]
     d32 = g_table["delta_le_32"]
     g_by_mix = {m: in_streak["best_rec"]["by_mix"][m]["mean"] or 0.0 for m in mixes}
-    decision = decide(
+    ratio_by_mix = in_streak["gain_over_mde_gate_by_mix"]
+    common = dict(
         fidelity_ok=fidelity_ok,
         provenance_ok=provenance_ok,
         missing_episodes=missing_episodes,
@@ -904,8 +1298,14 @@ def summarize(
         g_delta_le_32=d32["best_rec"]["pooled"]["mean"],
         upper_in_streak=in_streak["best_rec"]["pooled"]["upper95"],
         upper_delta_le_32=d32["best_rec"]["pooled"]["upper95"],
-        gradient_lower95=gradient["lower95"] if contrast_keys else None,
         r300=in_streak["r300"],
+    )
+    decision = decide(
+        **common,
+        ratio_upper95_by_mix={m: ratio_by_mix[m]["upper95"] for m in mixes},
+        gradient_lower95=gradient["lower95"] if gradient["n"] else None,
+        gradient_in_lower95=gradient_in["lower95"] if gradient_in["n"] else None,
+        gradient_in_upper95=gradient_in["upper95"] if gradient_in["n"] else None,
     )
     decision["inputs"] = {
         "G_in_streak": in_streak["best_rec"]["pooled"],
@@ -913,8 +1313,11 @@ def summarize(
         "MDE_gate_by_mix": in_streak["mde_gate_rec_by_mix"],
         "SD_probe_by_mix": in_streak["sd_probe_rec_by_mix"],
         "SD_strict_by_mix": {m: sd_strict(m) for m in mixes},
+        "Ratio_by_mix": {m: ratio_by_mix[m] for m in mixes},
+        "ratio_bootstrap": {"b": RATIO_BOOTSTRAP_B, "seed": RATIO_BOOTSTRAP_SEED},
         "G_delta_le_32": d32["best_rec"]["pooled"],
         "near_far_gradient": gradient,
+        "near_far_gradient_in_streak": gradient_in,
         "R300_hero": in_streak["r300"],
         "R300_hero_episodes": in_streak["r300_episodes"],
         "c_final": c,
@@ -952,6 +1355,10 @@ def summarize(
             mde_probe=in_streak["mde_probe_rec"],
             r300=in_streak["r300_branch_share_diagnostic"],
         ),
+        "a1_rule_outcome_not_binding": decide_a1(
+            **common, gradient_lower95=gradient_a1["lower95"] if unmatched_keys else None
+        )["outcome"],
+        "near_far_gradient_a1_unmatched": gradient_a1,
     }
     features = {
         scope: {name: feature_auc(fatal, scope, name) for name in FEATURE_NAMES}
@@ -965,7 +1372,9 @@ def summarize(
         "branches_cpu_capped": capped,
         "G": g_table,
         "near_far_gradient": gradient,
+        "near_far_gradient_in_streak": gradient_in,
         "rates_by_label": label_rates(fatal),
+        "open_entry": open_entry_summary(fatal),
         "placebo": placebo_harm(placebo, n),
         "one_shot_at_streak_start": one_shot_gains(fatal, n),
         "features": features,

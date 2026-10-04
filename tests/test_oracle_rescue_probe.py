@@ -253,6 +253,75 @@ def test_near_far_contrast():
     assert an.near_far_contrast(no_far) is None
 
 
+def test_expected_best_of_k_is_exact():
+    assert an.expected_best_of_k([0.0, 10.0, 20.0], 1) == pytest.approx(10.0)
+    assert an.expected_best_of_k([20.0, 0.0, 10.0], 2) == pytest.approx((10 + 20 + 20) / 3)
+    assert an.expected_best_of_k([0.0, 10.0, 20.0], 3) == pytest.approx(20.0)
+    assert an.expected_best_of_k([5.0], 4) == 5.0 and an.expected_best_of_k([], 2) == 0.0
+    assert an.expected_best_of_k([1.0, 2.0], 0) == 0.0
+    import itertools
+
+    vals = [0.0, 0.0, 3.0, 7.5, 11.0]
+    for k in range(1, 6):
+        subsets = list(itertools.combinations(vals, k))
+        brute = sum(max(s) for s in subsets) / len(subsets)
+        assert an.expected_best_of_k(vals, k) == pytest.approx(brute)
+
+
+def test_matched_k_contrast_draws_the_same_number_at_every_point():
+    pts = {p["label"]: p for p in an.branch_points(400, 404)}
+    q = [6.0, 5.0, 4.0, 3.0, 2.0, 1.0]
+    base = 10.0
+    # far point: 3 alternatives, one rescues (+30); near points: one alternative each
+    far = _point(
+        pts["delta_128"],
+        q,
+        [_branch(1, base, False), _branch(2, base - 1, False), _branch(3, base + 30, True)],
+    )
+    near = [_point(pts[label], q, [_branch(1, base + 6.0, True)]) for label in an.NEAR_LABELS]
+    streak = _point(pts["streak_+4"], q, [_branch(1, base, False), _branch(2, base + 12, True)])
+    ep = {"mix": "frozen", "world_seed": 1, "original_mi": base, "points": [far] + near + [streak]}
+    # A1 (unmatched): near best 6 vs far best-of-3 30
+    assert an.near_far_contrast_unmatched(ep) == pytest.approx(6.0 - 30.0)
+    # A2 (matched, k = 1): near 6 vs far expected single draw 30/3 = 10
+    detail = an.near_far_detail(ep)
+    assert detail["k"] == 1 and detail["alternatives"]["delta_128"] == 3
+    assert an.near_far_contrast(ep) == pytest.approx(6.0 - 10.0)
+    # Gamma_in: in-streak points delta_0 (one alternative, +6) and streak_+4 (+0, +12);
+    # k = 1: mean(6, 6) - 10
+    din = an.in_streak_far_detail(ep)
+    assert din["k"] == 1 and set(din["alternatives"]) == {"delta_0", "streak_+4", "delta_128"}
+    assert an.in_streak_far_contrast(ep) == pytest.approx(6.0 - 10.0)
+    # with k = 2 everywhere the far point's expected best of 2 is (0 + 30 + 30) / 3 = 20
+    for point in near + [streak]:
+        point["branches"].append(_branch(5, base, False))
+    assert an.near_far_detail(ep)["k"] == 2
+    assert an.near_far_contrast(ep) == pytest.approx(6.0 - 20.0)
+    # streak_+4 now has (0, 12, 0): expected best of 2 = (0 + 12 + 12) / 3 = 8
+    assert an.in_streak_far_contrast(ep) == pytest.approx((6.0 + 8.0) / 2 - 20.0)
+    # a compared point without alternatives scores 0 and does not set k to 0
+    near[0]["branches"] = []
+    assert an.near_far_detail(ep)["k"] == 2
+    no_far = {**ep, "points": near}
+    assert an.near_far_contrast(no_far) is None and an.in_streak_far_contrast(no_far) is None
+
+
+def test_cluster_bootstrap_divides_by_the_episodes_drawn():
+    # seed 1 carries one episode (10), seed 2 carries three (0): mean 10 / 4
+    keys = [("frozen", 1), ("frozen", 2), ("mixed", 2), ("scripted", 2)]
+    vals = {("frozen", 1): 10.0}
+    a2 = an.cluster_bootstrap_mean(vals, keys, b=4000, seed=3)
+    a1 = an.cluster_bootstrap_mean(vals, keys, b=4000, seed=3, resampled_sizes=False)
+    assert a2["mean"] == a1["mean"] == pytest.approx(2.5)
+    # a draw of seed 1 twice is the mean of the two episodes it drew (10), not 20 / 4
+    assert a2["upper95"] == pytest.approx(10.0) and a1["upper95"] == pytest.approx(5.0)
+    # equal cluster sizes (the pooled G): A1 and A2 bounds coincide
+    eq = [(m, s) for s in (1, 2, 3) for m in MIXES3]
+    v = {("frozen", 1): 9.0, ("mixed", 3): 3.0}
+    x, y = an.cluster_bootstrap_mean(v, eq), an.cluster_bootstrap_mean(v, eq, resampled_sizes=False)
+    assert (x["lower95"], x["upper95"]) == pytest.approx((y["lower95"], y["upper95"]))
+
+
 def test_recursion_depth_gains():
     ep = _episode(
         recursion={
@@ -356,6 +425,9 @@ def _decide(**overrides):
         upper_delta_le_32=30.0,
         gradient_lower95=1.0,
         r300=0.3,
+        ratio_upper95_by_mix={m: 2.5 for m in MIXES3},
+        gradient_in_lower95=1.0,
+        gradient_in_upper95=5.0,
     )
     base.update(overrides)
     return an.decide(**base)["outcome"]
@@ -406,11 +478,122 @@ def test_decision_rule_order():
                 upper_delta_le_32=0.0,
                 gradient_lower95=None,
                 r300=0.1,
+                ratio_upper95_by_mix={m: 3.0 for m in MIXES3},
+                gradient_in_lower95=2.0,
+                gradient_in_upper95=9.0,
             ),
             **go_a,
         }
     )
     assert checks["go_a_mixes_passing"] == ["frozen", "mixed"]
+    assert checks["outcome"] == "GO-A" and checks["stop_clauses_holding"] == []
+
+
+def test_a2_go_a_chaos_guard_and_stop_clauses():
+    go_a = dict(
+        g_in_streak=70.0,
+        g_in_streak_by_mix={"frozen": 60.0, "mixed": 61.0, "scripted": 10.0},
+        mde_gate_by_mix={m: 30.0 for m in MIXES3},
+        upper_in_streak=90.0,
+    )
+    assert _decide(**go_a) == "GO-A"
+    # (A2) the in-streak chaos guard is a binding GO-A co-condition
+    assert _decide(**go_a, gradient_in_lower95=0.0) == "RERUN"  # CI contains 0: uncertain
+    assert _decide(**go_a, gradient_in_lower95=None, gradient_in_upper95=None) == "RERUN"
+    assert _decide(**go_a, gradient_in_lower95=-4.0, gradient_in_upper95=0.0) == "STOP"  # 5d
+    assert _decide(**go_a, gradient_in_lower95=-4.0, gradient_in_upper95=0.1) == "RERUN"
+    # (5c) the ratio CI's upper end is below 2 in at least 2 of 3 mixes
+    two_low = {"frozen": 1.9, "mixed": 1.99, "scripted": 9.0}
+    assert _decide(ratio_upper95_by_mix=two_low) == "STOP"
+    one_low = {"frozen": 1.9, "mixed": 2.0, "scripted": 9.0}
+    assert _decide(ratio_upper95_by_mix=one_low) == "RERUN"  # mixed straddles 2
+    assert _decide(ratio_upper95_by_mix={"frozen": 1.0, "mixed": None, "scripted": None}) == (
+        "RERUN"
+    )
+    # GO-B comes first (5c also states "GO-B does not hold")
+    go_b = dict(g_delta_le_32=55.0, upper_delta_le_32=90.0, gradient_lower95=2.0)
+    assert _decide(ratio_upper95_by_mix=two_low, **go_b) == "GO-B"
+    out = an.decide(
+        fidelity_ok=True,
+        provenance_ok=True,
+        missing_episodes=0,
+        incomplete_episodes=0,
+        capped_share=0.0,
+        g_in_streak=5.0,
+        g_in_streak_by_mix={m: 5.0 for m in MIXES3},
+        mde_gate_by_mix={m: 30.0 for m in MIXES3},
+        upper_in_streak=12.0,
+        r300=0.3,
+        ratio_upper95_by_mix=two_low,
+        gradient_in_lower95=1.0,
+        gradient_in_upper95=5.0,
+        **go_b,
+    )
+    assert out["outcome"] == "GO-B" and not out["checks"]["stop_undetectable"]
+    assert out["stop_undetectable_mixes"] == ["frozen", "mixed"]
+    # a GO-B gain without its chaos guard falls to 5c
+    assert _decide(ratio_upper95_by_mix=two_low, **{**go_b, "gradient_lower95": 0.0}) == "STOP"
+
+
+def _dead_zone_inputs(per_mix_values):
+    """Decision inputs from per-mix per-episode in-streak gains (60 each), computed with the
+    pre-registered MDE_gate and ratio bootstrap."""
+    c = an.c_final(249)
+    g = {m: float(np.mean(v)) for m, v in per_mix_values.items()}
+    mde = {m: an.mde_gate(float(np.std(v, ddof=1)), m, c) for m, v in per_mix_values.items()}
+    ratio = {m: an.gain_mde_ratio_ci(v, m, c) for m, v in per_mix_values.items()}
+    pooled = float(np.mean([g[m] for m in MIXES3]))
+    common = dict(
+        fidelity_ok=True,
+        provenance_ok=True,
+        missing_episodes=0,
+        incomplete_episodes=0,
+        capped_share=0.0,
+        g_in_streak=pooled,
+        g_in_streak_by_mix=g,
+        mde_gate_by_mix=mde,
+        g_delta_le_32=pooled,
+        upper_in_streak=pooled + 20.0,
+        upper_delta_le_32=pooled + 20.0,
+        gradient_lower95=-1.0,  # GO-B's chaos guard fails
+        r300=0.2,
+    )
+    a2 = dict(
+        ratio_upper95_by_mix={m: ratio[m]["upper95"] for m in MIXES3},
+        gradient_in_lower95=3.0,
+        gradient_in_upper95=12.0,
+    )
+    return common, a2, ratio
+
+
+def test_a2_dead_zone_g35_per_mix_is_stop_not_rerun():
+    """The statistics review's blocker: G_in_streak[m] = 35 in every mix (9 of 60 episodes
+    gaining 233.3 each) was RERUN under A1 and must not be RERUN under A2."""
+    vals = [0.0] * 51 + [2100.0 / 9] * 9
+    assert float(np.mean(vals)) == pytest.approx(35.0)
+    common, a2, ratio = _dead_zone_inputs({m: vals for m in MIXES3})
+    uppers = {m: ratio[m]["upper95"] for m in MIXES3}
+    assert uppers == pytest.approx(
+        {"frozen": 1.7932, "mixed": 1.9013, "scripted": 1.5743}, abs=1e-3
+    )
+    assert all(ratio[m]["ratio"] < 2.0 for m in MIXES3)
+    out = an.decide(**common, **a2)
+    assert out["outcome"] == "STOP" and out["outcome"] != "RERUN"
+    assert out["checks"]["stop_undetectable"] and out["stop_undetectable_mixes"] == list(MIXES3)
+    assert not out["checks"]["stop_ceiling"]  # A1's only gain-based STOP does not fire
+    assert an.decide_a1(**common)["outcome"] == "RERUN"  # A1's dead zone
+
+
+def test_a2_rerun_band_and_go_a_on_the_same_pipeline():
+    band = [0.0] * 45 + [240.0] * 15  # G = 60 per mix: point ratio < 2 <= upper95
+    common, a2, ratio = _dead_zone_inputs({m: band for m in MIXES3})
+    assert all(ratio[m]["ratio"] < 2.0 <= ratio[m]["upper95"] for m in MIXES3)
+    assert an.decide(**common, **a2)["outcome"] == "RERUN"
+    high = [0.0] * 30 + [240.0] * 30  # G = 120 per mix
+    common, a2, ratio = _dead_zone_inputs({m: high for m in MIXES3})
+    assert all(ratio[m]["ratio"] >= 2.0 for m in MIXES3)
+    assert an.decide(**common, **a2)["outcome"] == "GO-A"
+    assert an.decide(**common, **{**a2, "gradient_in_lower95": -1.0})["outcome"] == "RERUN"
 
 
 def test_original_rule_is_reported_not_binding():
@@ -455,6 +638,17 @@ def test_readme_rule_matches_constants():
         "more than 1% of level-1 branches (both populations)",
         "at most 3 recursive rescues after it",
         "(fatal or placebo)",
+        # Amendment A2
+        "Amendment A2",
+        "`Ratio[m] = G_in_streak[m] / MDE_gate[m]`",
+        "B = 10000, numpy `default_rng(20261006)`, a fresh generator with that seed for each mix",
+        "`upper95(Ratio[m]) < 2` in at least 2 of the 3 mixes AND GO-B does not hold",
+        "`lower95(Gamma_in) > 0` (no qualifying episode fails this clause)",
+        "(5d) `upper95(Gamma_in) <= 0`",
+        "computed exactly over all `k`-subsets",
+        "for `d > 4699` the window ends at loop index 4999",
+        "each draw is the mean over the episodes it drew",
+        "The descriptive `open_entry` scope (section 3) is not read by this rule",
     ):
         assert token in flat, token
     assert (an.GO_A_MIN_GAIN, an.GO_A_MDE_MULTIPLE, an.GO_B_MIN_GAIN) == (20.0, 2.0, 50.0)
@@ -463,6 +657,10 @@ def test_readme_rule_matches_constants():
     assert (an.MAX_CAPPED_SHARE, an.MAX_RECURSIVE_RESCUES, an.POWER_Z) == (0.01, 3, 0.841621)
     assert an.SD_STRICT_BY_MIX == {"frozen": 136.4, "mixed": 124.1, "scripted": 165.0}
     assert (an.GO_A_MIXES_REQUIRED, an.GO_B_GRADIENT_LOWER) == (2, 0.0)
+    assert (an.RATIO_BOOTSTRAP_B, an.RATIO_BOOTSTRAP_SEED) == (10_000, 20261006)
+    assert (an.STOP_RATIO_UPPER, an.STOP_MIXES_REQUIRED) == (2.0, 2)
+    assert (an.GO_A_GRADIENT_LOWER, an.STOP_GRADIENT_IN_UPPER) == (0.0, 0.0)
+    assert an.REDEATH_WINDOW == 300 and an.HORIZON == 5000  # 4699 = 4999 - 300
     assert an.NEAR_LABELS == ("delta_32", "delta_16", "delta_8", "delta_4", "delta_0")
     assert an.FAR_LABEL == "delta_128"
     order = [m.group(1) for m in re.finditer(r"^\d\. `([A-Z-]+)`", text, re.M)]
@@ -487,6 +685,27 @@ def test_readme_keeps_the_superseded_rule_verbatim():
     old_rule = old.split(probe.RULE_BEGIN, 1)[1].split(probe.RULE_END, 1)[0].strip()
     section = readme.split("### 6a.", 1)[1].split("```text", 1)[1].split("```", 1)[0].strip()
     assert section == old_rule
+
+
+def test_readme_keeps_the_a1_rule_verbatim():
+    import subprocess
+
+    readme = probe.README.read_text(encoding="utf-8")
+    try:
+        old = subprocess.run(
+            ["git", "show", "6dd4cfe:research/oracle_rescue_20261004/README.md"],
+            capture_output=True,
+            text=True,
+            check=True,
+            cwd=probe.REPO,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip("A1 commit not available")
+    a1_rule = old.split(probe.RULE_BEGIN, 1)[1].split(probe.RULE_END, 1)[0].strip()
+    assert a1_rule.startswith("Amendment A1")
+    section = readme.split("### 6c.", 1)[1].split("```text", 1)[1].split("```", 1)[0].strip()
+    assert section == a1_rule
+    assert "Amendment A2" in probe.decision_rule_text()
 
 
 def test_summarize_end_to_end():
@@ -514,6 +733,17 @@ def test_summarize_end_to_end():
     assert out["G"]["in_streak"]["r300_branch_share_diagnostic"] == pytest.approx(0.2)
     assert out["near_far_gradient"]["n"] == 1
     assert out["near_far_gradient"]["mean"] == pytest.approx(6.0)
+    assert out["near_far_gradient"]["mean_k"] == 1.0
+    assert out["near_far_gradient"]["mean_alternatives_by_label"]["delta_128"] == 1.0
+    grad_in = out["near_far_gradient_in_streak"]
+    assert grad_in["n"] == 1 and grad_in["mean"] == pytest.approx(0.0)  # delta_0 gains 0
+    assert set(grad_in["mean_alternatives_by_label"]) == {"delta_128", "in_streak"}
+    decision = out["decision"]
+    assert set(decision["inputs"]["Ratio_by_mix"]) == {"frozen", "mixed", "scripted"}
+    assert decision["inputs"]["ratio_bootstrap"] == {"b": 10_000, "seed": 20261006}
+    assert "go_a_chaos_guard" in decision["checks"] and "stop_undetectable" in decision["checks"]
+    assert decision["annotations"]["a1_rule_outcome_not_binding"] in an.OUTCOMES
+    assert out["open_entry"]["deaths_with_point"] == 0
     inputs = out["decision"]["inputs"]
     assert set(inputs["MDE_gate_by_mix"]) == {"frozen", "mixed", "scripted"}
     assert inputs["SD_strict_by_mix"]["mixed"] == 124.1
@@ -604,6 +834,8 @@ def _fake_census(tmp_path, monkeypatch):
                 mass_post=np.full(5000, 10),
                 dec_frame=frames,
                 dec_reason=reasons,
+                dec_changed=np.zeros(n, bool),
+                dec_boost=np.zeros(n, bool),
             )
             entries.append(
                 {
@@ -635,6 +867,225 @@ def test_build_population_and_shards(tmp_path, monkeypatch):
     assignment = probe.assign_shards(pop, 2)
     assert set(assignment) == {p["key"] for p in pop} and set(assignment.values()) <= {1, 2}
     assert assignment == probe.assign_shards(list(reversed(pop)), 2)
+
+
+# ---------------------------------------------------------------------------
+# open_entry (A2): frozen file, plan-time attach, run-time anchor, summary
+# ---------------------------------------------------------------------------
+DECISIVE_KEYS = {
+    "fatal-frozen-2017219618",
+    "fatal-frozen-3051452699",
+    "fatal-frozen-3989772790",
+    "fatal-scripted-3601097931",
+    "fatal-frozen-2445192694",
+    "fatal-frozen-246892295",
+    "fatal-frozen-300769531",
+    "fatal-mixed-4232137629",
+    "fatal-mixed-2610614101",
+}
+
+
+def test_open_entry_file_is_pinned_and_consistent():
+    from research.oracle_rescue_20261004 import build_open_entry as boe
+
+    frozen = probe.load_open_entry()  # sha256 must equal the pinned one
+    assert probe.sha256_file(probe.OPEN_ENTRY_FILE) == probe.OPEN_ENTRY_SHA256
+    assert frozen["counts"] == probe.EXPECTED_OPEN_ENTRY
+    deaths = frozen["deaths"]
+    assert len(deaths) == 69 and len({d["key"] for d in deaths}) == 69
+    points = [d for d in deaths if not d["censored"]]
+    assert len(points) == 61
+    assert {d["key"] for d in points if d["class"] == "decisive"} == DECISIVE_KEYS
+    for d in points:
+        rec = d["decision"]
+        assert d["frame"] == d["F"] - d["before_death"] and 2 <= d["frame"] <= d["F"]
+        assert [a != -1 for a in d["areas"]] == rec["mask"]
+        assert max(d["areas"][a] for a in range(6) if rec["mask"][a]) >= d["cap"]  # open moment
+        cls = boe.classify(d["areas"], rec["final"], d["cap"], d["fatal_length"])
+        assert cls["class"] == d["class"] and cls["open_actions"] == d["open_actions"]
+        assert set(rec) == set(probe.OPEN_ENTRY_RECORD_FIELDS)
+    decisive = [d for d in points if d["class"] == "decisive"]
+    assert all(d["chosen_area"] < 1.5 * d["fatal_length"] and d["open_actions"] for d in decisive)
+    assert sum(d["open_only_in_other_mode"] for d in decisive) == 8
+    with pytest.raises(ValueError):
+        probe.load_open_entry(sha256="0" * 64)
+
+
+def _oe_row(key, F, frame, final=1, base=1, mask=None, cls="decisive"):
+    mask = mask or [True, True, True, False, False, False]
+    areas = [(300 if a == 0 else 10) if mask[a] else -1 for a in range(6)]
+    return {
+        "key": key,
+        "F": F,
+        "censored": False,
+        "frame": frame,
+        "before_death": F - frame,
+        "decision": {
+            "base": base,
+            "final": final,
+            "mask": mask,
+            "length": 10,
+            "v2_counts": [1, 2, 3],
+            "q": [1.0, 2.0, 0.5, -1e9, -1e9, -1e9],
+        },
+        "areas": areas,
+        "cap": 32,
+        "fatal_length": 10,
+        **boe_classify(areas, final, 32, 10, cls),
+        "type": "self_own_choice",
+        "src": "window",
+        "in_census_window": True,
+    }
+
+
+def boe_classify(areas, final, cap, length, cls):
+    from research.oracle_rescue_20261004 import build_open_entry as boe
+
+    out = boe.classify(areas, final, cap, length)
+    assert out["class"] == cls
+    return out
+
+
+def test_attach_open_entry_checks_against_the_census(tmp_path, monkeypatch):
+    from research.oracle_rescue_20261004 import build_open_entry as boe
+
+    root = _fake_census(tmp_path, monkeypatch)
+    info = probe.load_census(root)
+    row = _oe_row("fatal-frozen-11", 50, 45)
+    window = {45: dict(row["decision"])}
+    monkeypatch.setattr(boe, "census_window", lambda *a: window)
+    pop = probe.build_population(info)
+    assert probe.attach_open_entry(pop, {"deaths": [row]}, root) == []
+    fatal = [p for p in pop if p["population"] == "fatal"][0]
+    assert fatal["open_entry"]["frame"] == 45 and fatal["open_entry"]["class"] == "decisive"
+    assert probe.open_entry_frame(fatal) == 45
+    assert probe.cost_proxy(fatal) > probe.cost_proxy({**fatal, "open_entry": None})
+    # a frozen record that the census window contradicts is refused
+    window[45] = {**row["decision"], "final": 2}
+    pop = probe.build_population(info)
+    problems = probe.attach_open_entry(pop, {"deaths": [row]}, root)
+    assert any("census window final" in p for p in problems)
+    # outside the window only the decision series is checked: 'changed' flag (final != base)
+    window.clear()
+    moved = _oe_row("fatal-frozen-11", 50, 45, final=0, base=1, cls="control")
+    pop = probe.build_population(info)
+    assert any("changed" in p for p in probe.attach_open_entry(pop, {"deaths": [moved]}, root))
+    # missing / unknown / wrong-frame records are refused
+    pop = probe.build_population(info)
+    assert any(
+        "no open_entry record" in p for p in probe.attach_open_entry(pop, {"deaths": []}, root)
+    )
+    stray = {**row, "key": "fatal-frozen-99"}
+    pop = probe.build_population(info)
+    assert any(
+        "outside the population" in p
+        for p in probe.attach_open_entry(pop, {"deaths": [row, stray]}, root)
+    )
+    pop = probe.build_population(info)
+    bad_frame = {**row, "before_death": 7}
+    assert any(
+        "F - before_death" in p for p in probe.attach_open_entry(pop, {"deaths": [bad_frame]}, root)
+    )
+    censored = {"key": "fatal-frozen-11", "F": 50, "censored": True}
+    pop = probe.build_population(info)
+    assert probe.attach_open_entry(pop, {"deaths": [censored]}, root) == []
+    fatal = [p for p in pop if p["population"] == "fatal"][0]
+    assert fatal["open_entry"] == {"class": "censored", "frame": None}
+    assert probe.open_entry_frame(fatal) is None
+
+
+def test_open_entry_anchor_problems():
+    frozen = _oe_row("k", 50, 45)["decision"]
+    live = {**frozen, "q": [float(np.float32(x)) for x in frozen["q"]], "reason": 3}
+    assert probe.open_entry_anchor_problems(live, frozen) == []
+    assert probe.open_entry_anchor_problems(None, frozen) == ["no replayed decision at the frame"]
+    for field, value in (
+        ("final", 2),
+        ("base", 0),
+        ("mask", [True] * 6),
+        ("length", 11),
+        ("v2_counts", [1, 2, 4]),
+        ("q", [1.0, 2.0, 0.6, -1e9, -1e9, -1e9]),
+    ):
+        problems = probe.open_entry_anchor_problems({**live, field: value}, frozen)
+        assert len(problems) == 1 and problems[0].startswith(field)
+
+
+def _oe_episode(key, cls, outcomes, original=10.0, final=1, opens=(0,)):
+    """A fatal result with an open_entry block; outcomes: {action: (rescued, gain)}."""
+    branches = []
+    for action, (rescued, gain) in sorted(outcomes.items()):
+        branches.append(
+            {
+                **_branch(action, original + gain, rescued),
+                "open": action in opens,
+                "shared": False,
+                "death_t": None if rescued else 120,
+            }
+        )
+    feats = {"v7_area": [300, 10, 10, -1, -1, -1], "v7_cap": 32}
+    mask = [True, True, True, False, False, False]
+    frozen = {
+        "decision": {"final": final},
+        "areas": [300, 10, 10, -1, -1, -1],
+        "cap": 32,
+        "open_only_in_other_mode": False,
+    }
+    return {
+        "key": key,
+        "mix": "frozen",
+        "world_seed": 1,
+        "original_mi": original,
+        "points": [],
+        "open_entry": {
+            "class": cls,
+            "frame": 100,
+            "before_death": 20,
+            "frozen": frozen,
+            "decision": {"mask": mask, "features": feats, "final": final},
+            "branches": branches,
+            "complete": True,
+        },
+    }
+
+
+def test_open_entry_summary():
+    eps = [
+        _oe_episode("d1", "decisive", {0: (True, 50.0), 2: (False, -1.0)}),
+        _oe_episode("d2", "decisive", {0: (False, -2.0), 2: (False, -1.0)}),
+        _oe_episode("c1", "control", {0: (False, -3.0), 2: (False, 0.0)}, final=0, opens=()),
+        _oe_episode("c2", "control", {0: (True, 20.0), 2: (False, -1.0)}, final=3),
+        _oe_episode("o1", "other", {0: (False, 0.0)}),
+        {
+            "key": "x",
+            "mix": "frozen",
+            "world_seed": 2,
+            "original_mi": 1.0,
+            "points": [],
+            "open_entry": {"class": "censored", "frame": None},
+        },
+        {"key": "y", "mix": "frozen", "world_seed": 3, "original_mi": 1.0, "points": []},
+    ]
+    out = an.open_entry_summary(eps, b=500)
+    assert out["deaths_with_point"] == 5 and out["censored"] == 1
+    dec, ctl = out["by_class"]["decisive"], out["by_class"]["control"]
+    assert dec["deaths"] == 2 and dec["rescue_open"]["mean"] == pytest.approx(0.5)
+    assert dec["rescue_all"]["mean"] == pytest.approx(0.25)
+    assert dec["gain_open"]["mean"] == pytest.approx(24.0)
+    assert dec["best_gain"]["mean"] == pytest.approx(25.0)
+    # control: c1 has no open alternative (excluded from the open metrics), c2's open move rescues
+    assert ctl["rescue_open"]["n"] == 1 and ctl["rescue_open"]["mean"] == 1.0
+    gap = out["decisive_minus_control"]["rescue_all"]
+    assert gap["gap"] == pytest.approx(0.25 - 0.25)
+    assert gap["lower95"] <= gap["gap"] <= gap["upper95"]
+    modes = out["decisive_speed_modes"]
+    assert modes["deaths"] == 2 and modes["same_mode_open_moves"] == 2
+    assert modes["rescue_rate_same_mode_open_moves"] == pytest.approx(0.5)
+    assert modes["other_mode_open_moves"] == 0
+    assert modes["per_death"][0]["open_moves"][0]["mode"] == "normal"
+    agree = out["live_v7_area_agreement"]
+    assert agree["legal_actions_compared"] == 15 and agree["equal_area"] == 15
+    json.dumps(out, allow_nan=False)
 
 
 def test_load_census_flags_provenance(tmp_path, monkeypatch):
@@ -971,6 +1422,51 @@ def test_shard_lock_refuses_a_second_process(runners_fatal, tmp_path, monkeypatc
     finally:
         probe.unlock_shard(handle)
     assert _run(root) == 0
+
+
+def test_needs_retry_flags():
+    ok = {"fidelity": {"ok": True}}
+    assert not probe.needs_retry({**ok, "flags": {}})
+    for name in probe.RETRY_FLAGS:
+        assert probe.needs_retry({**ok, "flags": {name: 1}}), name
+    # a recursion error alone is deterministic: a retry would reproduce it
+    assert not probe.needs_retry({**ok, "flags": {"incomplete": True, "recursion_errors": 1}})
+    assert not probe.needs_retry({"fidelity": {"ok": False}, "flags": {"cpu_capped_branches": 2}})
+    rows = [
+        {"points": [{"branches": [{"stop_reason": "cpu_cap"}, {"stop_reason": "death"}]}]},
+        {"points": [{"branches": [{"stop_reason": "window"}, {"stop_reason": "death"}]}]},
+    ]
+    assert probe.level1_capped_share(rows) == pytest.approx(0.25)
+
+
+def test_merge_refuses_while_an_episode_needs_a_retry(runners_fatal, tmp_path, monkeypatch, capsys):
+    root, _ = _stub_shard_env(tmp_path, monkeypatch, KEYS3)
+    assert _run(root) == 0
+    episodes = root / "shard-1" / "episodes"
+    capped = _result("fatal-mixed-1", "mixed", 1)
+    capped["flags"]["open_entry_cpu_capped_branches"] = 1
+    probe.write_once_json(episodes / "fatal-mixed-1.attempt-2.json", capped)
+    assert probe.main(["merge", "--root", str(root)]) == 2
+    err = capsys.readouterr().err
+    assert "episodes needing a retry ['fatal-mixed-1']" in err
+    assert '"open_entry_cpu_capped_branches": 1' in err
+    assert not (root / "merged").exists()
+    assert probe.main(["merge", "--root", str(root), "--partial"]) == 0
+    summary = json.loads((root / "merged-partial-1" / "summary.json").read_text())
+    assert set(summary["episodes_needing_retry"]) == {"fatal-mixed-1"}
+    # a level-1 capped share above 1% also refuses
+    share = _result("fatal-mixed-1", "mixed", 1)
+    share["points"][0]["branches"][0]["stop_reason"] = "cpu_cap"
+    share["flags"]["cpu_capped_branches"] = 0  # even if the flag were missing
+    probe.write_once_json(episodes / "fatal-mixed-1.attempt-3.json", share)
+    assert probe.main(["merge", "--root", str(root)]) == 2
+    assert "CPU-capped share" in capsys.readouterr().err
+    # recursion errors are named with the code-fix note
+    rec = _result("fatal-mixed-1", "mixed", 1)
+    rec["flags"].update({"incomplete": True, "recursion_errors": 1})
+    probe.write_once_json(episodes / "fatal-mixed-1.attempt-4.json", rec)
+    assert probe.main(["merge", "--root", str(root)]) == 2
+    assert "new plan" in capsys.readouterr().err
 
 
 def test_retry_incomplete_and_merge_completeness(runners_fatal, tmp_path, monkeypatch):
@@ -1362,6 +1858,7 @@ def test_tiny_world_fork_equals_replay(setup_config, tmp_path):
     seeds = tuple(range(3, 15))
     hero, rosters = _tiny_rosters(make, seeds)
     checked = 0
+    open_entry_checked = 0
     with engine.hooks_installed():
         for seed in seeds:
             world = engine.WorldSpec("tiny", seed, hero, tuple(rosters[seed]), profile, frames)
@@ -1398,6 +1895,43 @@ def test_tiny_world_fork_equals_replay(setup_config, tmp_path):
                 "dec_frame": np.asarray(frames_d),
                 "dec_reason": np.asarray(reasons),
             }
+            # A2 open_entry point: off the level-1 grid in the first world, shared with the
+            # streak start (delta_0) in the second. Its frozen record is read from a short
+            # replay, as the census windows were recorded from the census run.
+            point_frames = {int(p["frame"]) for p in points}
+            if checked == 0:
+                candidates = [f for f in range(s - 3, 1, -1) if f not in point_frames]
+            else:
+                candidates = [int(s)]
+            oe_record = None
+            for oe_frame in candidates[:40]:
+                probe_ctx = engine.RunContext(
+                    t_start=0,
+                    stop_t=oe_frame - 1,
+                    feature_frames=[oe_frame],
+                    feature_fn=features.decision_features,
+                )
+                engine.replay(world, probe_ctx)
+                rec = probe_ctx.points.get(oe_frame)
+                if rec is not None and probe.legal_alternatives(rec):
+                    oe_record = rec
+                    break
+            open_entry = None
+            if oe_record is not None:
+                alts = probe.legal_alternatives(oe_record)
+                feats = oe_record["features"]
+                open_entry = {
+                    "class": "decisive",
+                    "frame": oe_frame,
+                    "before_death": d + 1 - oe_frame,
+                    "decision": {k: oe_record[k] for k in probe.OPEN_ENTRY_RECORD_FIELDS},
+                    "areas": [
+                        int(feats["v7_area"][a]) if oe_record["mask"][a] else -1 for a in range(6)
+                    ],
+                    "cap": int(feats["v7_cap"]),
+                    "open_actions": [alts[0]],
+                    "open_only_in_other_mode": False,
+                }
             spec = {
                 "key": f"fatal-tiny-{seed}",
                 "population": "fatal",
@@ -1413,6 +1947,7 @@ def test_tiny_world_fork_equals_replay(setup_config, tmp_path):
                 "original_mi": plain["mass_integral"],
                 "points": points,
                 "episode_death_t": d,
+                "open_entry": open_entry,
             }
             old_h = probe.HORIZON
             probe.HORIZON = frames
@@ -1427,6 +1962,46 @@ def test_tiny_world_fork_equals_replay(setup_config, tmp_path):
             assert fid["ok"], json.dumps(fid, default=str)
             assert fid["F3"]["checked"] == 1 and fid["F2"]["checked"] == len(points)
             assert result["flags"]["level1_branches"] > 0 and not result["flags"]["incomplete"]
+            if open_entry is not None:
+                open_entry_checked += 1
+                assert fid["F1"]["open_entry_anchor"] == {"frame": oe_frame, "problems": []}
+                block = result["open_entry"]
+                assert block["frame"] == oe_frame and block["complete"]
+                assert [b["action"] for b in block["branches"]] == probe.legal_alternatives(
+                    oe_record
+                )
+                for branch in block["branches"]:
+                    assert branch["exact"] and branch["stop_reason"] in ("death", "window")
+                    assert branch["death_t"] is not None or branch["t_stop"] == frames - 1
+                    assert branch["open"] == (branch["action"] == open_entry["open_actions"][0])
+                if checked == 0:
+                    assert block["shared_label"] is None and block["keep"]["identical"]
+                    assert not any(b["shared"] for b in block["branches"])
+                else:
+                    assert block["shared_label"] == "delta_0" and block["keep"] is None
+                    assert all(b["shared"] for b in block["branches"])
+                assert result["flags"]["open_entry_branches"] == len(block["branches"])
+                assert not result["flags"]["open_entry_incomplete"]
+                assert not probe.needs_retry(result)
+                # the binding level-1 results do not contain the open_entry point
+                assert all(p["label"] != "open_entry" for p in result["points"])
+                # an anchor that does not reproduce fails F1 (the run would be INVALID)
+                wrong = json.loads(json.dumps(open_entry))
+                wrong["decision"]["final"] = probe.legal_alternatives(oe_record)[0]
+                probe.HORIZON = frames
+                try:
+                    bad = probe.EpisodeRunner(
+                        {**spec, "open_entry": wrong},
+                        world,
+                        arrays,
+                        max_recursive=1,
+                        feature_fn=features.decision_features,
+                    ).run()
+                finally:
+                    probe.HORIZON = old_h
+                assert not bad["fidelity"]["ok"] and not bad["fidelity"]["F1"]["ok"]
+                assert bad["fidelity"]["F1"]["open_entry_anchor"]["problems"]
+                assert bad["points"] == [] and "open_entry" not in bad
             assert sum(b.get("f3", False) for p in result["points"] for b in p["branches"]) == 1
             for rec in result["recursion"].values():
                 assert set(rec["gain_by_depth"]) == {"1", "2"}  # max_recursive=1
@@ -1447,6 +2022,7 @@ def test_tiny_world_fork_equals_replay(setup_config, tmp_path):
                 "W": min(s_p + 3 + 300, frames - 1),
                 "cause": None,
                 "points": an.branch_points(s_p, s_p + 4, deltas=(8,)),
+                "open_entry": None,
             }
             probe.HORIZON = frames
             try:
@@ -1471,7 +2047,11 @@ def test_tiny_world_fork_equals_replay(setup_config, tmp_path):
                 missing_episodes=0,
             )
             json.dumps(summary, allow_nan=False)
+            if open_entry is not None:
+                assert summary["open_entry"]["by_class"]["decisive"]["deaths"] == 1
+                assert placebo["flags"]["open_entry_branches"] == 0
             checked += 1
             if checked >= 2:
                 break
     assert checked >= 1
+    assert open_entry_checked >= 1  # the A2 open_entry path was exercised

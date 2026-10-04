@@ -1,0 +1,4647 @@
+{
+ "census_domain": "apex-veto-v8-census-v1",
+ "census_root": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/death-census-v8-20261003/run-v1",
+ "counts": {
+  "censored": 8,
+  "control": 46,
+  "decisive": 9,
+  "other": 6
+ },
+ "deaths": [
+  {
+   "F": 4957,
+   "areas": [
+    1522,
+    1522,
+    -1,
+    -1,
+    1522,
+    -1
+   ],
+   "before_death": 4,
+   "cap": 1522,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-3",
+   "chosen_area": 1522,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 4,
+    "final": 4,
+    "length": 761,
+    "mask": [
+     true,
+     true,
+     false,
+     false,
+     true,
+     false
+    ],
+    "q": [
+     3.768998146057129,
+     14.788412094116211,
+     -1000000000.0,
+     -1000000000.0,
+     26.42284393310547,
+     -1000000000.0
+    ],
+    "v2_counts": [
+     160,
+     160,
+     0
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": false,
+    "chosen_area": 1522,
+    "chosen_open": true,
+    "fatal_length": 761
+   },
+   "fatal_length": 761,
+   "final_mode": "boost",
+   "frame": 4953,
+   "id": "frozen-1134874983",
+   "in_census_window": true,
+   "key": "fatal-frozen-1134874983",
+   "length_at_b": 761,
+   "mix": "frozen",
+   "open_action_modes": {
+    "0": "normal",
+    "1": "normal"
+   },
+   "open_actions": [
+    0,
+    1
+   ],
+   "open_only_in_other_mode": true,
+   "src": "window",
+   "type": "self_closed_by_world",
+   "world_seed": 1134874983
+  },
+  {
+   "F": 3120,
+   "areas": [
+    1034,
+    1034,
+    1034,
+    1034,
+    -1,
+    1034
+   ],
+   "before_death": 6,
+   "cap": 1034,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-2",
+   "chosen_area": 1034,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 1,
+    "final": 1,
+    "length": 517,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     false,
+     true
+    ],
+    "q": [
+     8.11465835571289,
+     16.882701873779297,
+     15.88970947265625,
+     -14.26103401184082,
+     -1000000000.0,
+     10.004951477050781
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1034,
+    "chosen_open": true,
+    "fatal_length": 517
+   },
+   "fatal_length": 517,
+   "final_mode": "normal",
+   "frame": 3114,
+   "id": "frozen-1493755140",
+   "in_census_window": true,
+   "key": "fatal-frozen-1493755140",
+   "length_at_b": 517,
+   "mix": "frozen",
+   "open_action_modes": {
+    "0": "normal",
+    "2": "normal",
+    "3": "boost",
+    "5": "boost"
+   },
+   "open_actions": [
+    0,
+    2,
+    3,
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "self_unresolved",
+   "world_seed": 1493755140
+  },
+  {
+   "F": 4044,
+   "areas": [
+    1324,
+    -1,
+    85,
+    1324,
+    -1,
+    84
+   ],
+   "before_death": 1,
+   "cap": 1324,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 1324,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 3,
+    "final": 3,
+    "length": 662,
+    "mask": [
+     true,
+     false,
+     true,
+     true,
+     false,
+     true
+    ],
+    "q": [
+     48.93666076660156,
+     -1000000000.0,
+     28.425472259521484,
+     50.710330963134766,
+     -1000000000.0,
+     39.44554901123047
+    ],
+    "v2_counts": [
+     160,
+     0,
+     85
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": false,
+    "chosen_area": 1324,
+    "chosen_open": true,
+    "fatal_length": 663
+   },
+   "fatal_length": 663,
+   "final_mode": "boost",
+   "frame": 4043,
+   "id": "frozen-1579456056",
+   "in_census_window": true,
+   "key": "fatal-frozen-1579456056",
+   "length_at_b": 662,
+   "mix": "frozen",
+   "open_action_modes": {
+    "0": "normal"
+   },
+   "open_actions": [
+    0
+   ],
+   "open_only_in_other_mode": true,
+   "src": "window",
+   "type": "self_closed_by_world",
+   "world_seed": 1579456056
+  },
+  {
+   "F": 4845,
+   "captured_decisions": 120,
+   "censored": true,
+   "census_shard": "shard-3",
+   "class": "censored",
+   "fatal_length": 763,
+   "id": "frozen-1687545306",
+   "key": "fatal-frozen-1687545306",
+   "mix": "frozen",
+   "src": "window",
+   "type": "self_own_choice",
+   "world_seed": 1687545306
+  },
+  {
+   "F": 4553,
+   "areas": [
+    711,
+    -1,
+    1240,
+    710,
+    -1,
+    1240
+   ],
+   "before_death": 257,
+   "cap": 1240,
+   "captured_decisions": 1500,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 710,
+   "chosen_open": false,
+   "class": "decisive",
+   "decision": {
+    "base": 3,
+    "final": 3,
+    "length": 620,
+    "mask": [
+     true,
+     false,
+     true,
+     true,
+     false,
+     true
+    ],
+    "q": [
+     3.0317134857177734,
+     -1000000000.0,
+     -5.036614894866943,
+     15.928958892822266,
+     -1000000000.0,
+     8.441366195678711
+    ],
+    "v2_counts": [
+     160,
+     0,
+     8
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 710,
+    "chosen_open": false,
+    "fatal_length": 626
+   },
+   "fatal_length": 626,
+   "final_mode": "boost",
+   "frame": 4296,
+   "id": "frozen-2017219618",
+   "in_census_window": false,
+   "key": "fatal-frozen-2017219618",
+   "length_at_b": 620,
+   "mix": "frozen",
+   "open_action_modes": {
+    "2": "normal",
+    "5": "boost"
+   },
+   "open_actions": [
+    2,
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "ring_overlap_checked": 120,
+   "ring_source": "L_s1_frozen3.pkl",
+   "src": "long",
+   "type": "self_closed_by_world",
+   "world_seed": 2017219618
+  },
+  {
+   "F": 2581,
+   "areas": [
+    906,
+    906,
+    906,
+    906,
+    -1,
+    906
+   ],
+   "before_death": 37,
+   "cap": 906,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-2",
+   "chosen_area": 906,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 1,
+    "final": 1,
+    "length": 453,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     false,
+     true
+    ],
+    "q": [
+     10.584626197814941,
+     14.759041786193848,
+     13.462122917175293,
+     -30.679527282714844,
+     -1000000000.0,
+     -9.153525352478027
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 906,
+    "chosen_open": true,
+    "fatal_length": 452
+   },
+   "fatal_length": 452,
+   "final_mode": "normal",
+   "frame": 2544,
+   "id": "frozen-217747886",
+   "in_census_window": true,
+   "key": "fatal-frozen-217747886",
+   "length_at_b": 453,
+   "mix": "frozen",
+   "open_action_modes": {
+    "0": "normal",
+    "2": "normal",
+    "3": "boost",
+    "5": "boost"
+   },
+   "open_actions": [
+    0,
+    2,
+    3,
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "self_own_choice",
+   "world_seed": 217747886
+  },
+  {
+   "F": 1793,
+   "areas": [
+    538,
+    -1,
+    596,
+    537,
+    -1,
+    -1
+   ],
+   "before_death": 109,
+   "cap": 596,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 538,
+   "chosen_open": false,
+   "class": "other",
+   "decision": {
+    "base": 0,
+    "final": 0,
+    "length": 298,
+    "mask": [
+     true,
+     false,
+     true,
+     true,
+     false,
+     false
+    ],
+    "q": [
+     30.98285675048828,
+     -1000000000.0,
+     4.594217300415039,
+     9.218494415283203,
+     -1000000000.0,
+     -1000000000.0
+    ],
+    "v2_counts": [
+     160,
+     0,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 538,
+    "chosen_open": false,
+    "fatal_length": 298
+   },
+   "fatal_length": 298,
+   "final_mode": "normal",
+   "frame": 1684,
+   "id": "frozen-2190843356",
+   "in_census_window": true,
+   "key": "fatal-frozen-2190843356",
+   "length_at_b": 298,
+   "mix": "frozen",
+   "open_action_modes": {
+    "2": "normal"
+   },
+   "open_actions": [
+    2
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "self_unresolved",
+   "world_seed": 2190843356
+  },
+  {
+   "F": 1538,
+   "areas": [
+    460,
+    460,
+    -1,
+    460,
+    460,
+    -1
+   ],
+   "before_death": 34,
+   "cap": 460,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 460,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 3,
+    "final": 3,
+    "length": 230,
+    "mask": [
+     true,
+     true,
+     false,
+     true,
+     true,
+     false
+    ],
+    "q": [
+     15.531633377075195,
+     15.710258483886719,
+     -1000000000.0,
+     17.40496826171875,
+     -4.87641716003418,
+     -1000000000.0
+    ],
+    "v2_counts": [
+     160,
+     160,
+     0
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 460,
+    "chosen_open": true,
+    "fatal_length": 230
+   },
+   "fatal_length": 230,
+   "final_mode": "boost",
+   "frame": 1504,
+   "id": "frozen-232375110",
+   "in_census_window": true,
+   "key": "fatal-frozen-232375110",
+   "length_at_b": 230,
+   "mix": "frozen",
+   "open_action_modes": {
+    "0": "normal",
+    "1": "normal",
+    "4": "boost"
+   },
+   "open_actions": [
+    0,
+    1,
+    4
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "encirclement",
+   "world_seed": 232375110
+  },
+  {
+   "F": 968,
+   "areas": [
+    5,
+    5,
+    292,
+    -1,
+    -1,
+    292
+   ],
+   "before_death": 0,
+   "cap": 292,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-3",
+   "chosen_area": 292,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 2,
+    "final": 2,
+    "length": 146,
+    "mask": [
+     true,
+     true,
+     true,
+     false,
+     false,
+     true
+    ],
+    "q": [
+     11.006294250488281,
+     13.583827018737793,
+     33.4771728515625,
+     -1000000000.0,
+     -1000000000.0,
+     15.792335510253906
+    ],
+    "v2_counts": [
+     5,
+     5,
+     140
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": false,
+    "chosen_area": 292,
+    "chosen_open": true,
+    "fatal_length": 146
+   },
+   "fatal_length": 146,
+   "final_mode": "normal",
+   "frame": 968,
+   "id": "frozen-242882632",
+   "in_census_window": true,
+   "key": "fatal-frozen-242882632",
+   "length_at_b": 146,
+   "mix": "frozen",
+   "open_action_modes": {
+    "5": "boost"
+   },
+   "open_actions": [
+    5
+   ],
+   "open_only_in_other_mode": true,
+   "src": "window",
+   "type": "wall_or_headon",
+   "world_seed": 242882632
+  },
+  {
+   "F": 1836,
+   "areas": [
+    544,
+    544,
+    544,
+    544,
+    544,
+    544
+   ],
+   "before_death": 86,
+   "cap": 544,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-3",
+   "chosen_area": 544,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 4,
+    "final": 4,
+    "length": 272,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "q": [
+     23.031219482421875,
+     24.05766487121582,
+     11.81793212890625,
+     22.78873062133789,
+     24.7601318359375,
+     16.224756240844727
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 544,
+    "chosen_open": true,
+    "fatal_length": 270
+   },
+   "fatal_length": 270,
+   "final_mode": "boost",
+   "frame": 1750,
+   "id": "frozen-2433501026",
+   "in_census_window": true,
+   "key": "fatal-frozen-2433501026",
+   "length_at_b": 272,
+   "mix": "frozen",
+   "open_action_modes": {
+    "0": "normal",
+    "1": "normal",
+    "2": "normal",
+    "3": "boost",
+    "5": "boost"
+   },
+   "open_actions": [
+    0,
+    1,
+    2,
+    3,
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "self_own_choice",
+   "world_seed": 2433501026
+  },
+  {
+   "F": 1419,
+   "areas": [
+    468,
+    -1,
+    238,
+    -1,
+    -1,
+    237
+   ],
+   "before_death": 81,
+   "cap": 468,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-2",
+   "chosen_area": 237,
+   "chosen_open": false,
+   "class": "decisive",
+   "decision": {
+    "base": 5,
+    "final": 5,
+    "length": 234,
+    "mask": [
+     true,
+     false,
+     true,
+     false,
+     false,
+     true
+    ],
+    "q": [
+     30.65691375732422,
+     -1000000000.0,
+     29.691003799438477,
+     -1000000000.0,
+     -1000000000.0,
+     31.515243530273438
+    ],
+    "v2_counts": [
+     160,
+     0,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": false,
+    "chosen_area": 237,
+    "chosen_open": false,
+    "fatal_length": 235
+   },
+   "fatal_length": 235,
+   "final_mode": "boost",
+   "frame": 1338,
+   "id": "frozen-2445192694",
+   "in_census_window": true,
+   "key": "fatal-frozen-2445192694",
+   "length_at_b": 234,
+   "mix": "frozen",
+   "open_action_modes": {
+    "0": "normal"
+   },
+   "open_actions": [
+    0
+   ],
+   "open_only_in_other_mode": true,
+   "src": "window",
+   "type": "self_closed_by_world",
+   "world_seed": 2445192694
+  },
+  {
+   "F": 2714,
+   "areas": [
+    579,
+    -1,
+    1056,
+    578,
+    -1,
+    -1
+   ],
+   "before_death": 158,
+   "cap": 1056,
+   "captured_decisions": 1500,
+   "censored": false,
+   "census_shard": "shard-2",
+   "chosen_area": 578,
+   "chosen_open": false,
+   "class": "decisive",
+   "decision": {
+    "base": 3,
+    "final": 3,
+    "length": 528,
+    "mask": [
+     true,
+     false,
+     true,
+     true,
+     false,
+     false
+    ],
+    "q": [
+     28.892457962036133,
+     -1000000000.0,
+     28.97003173828125,
+     32.78199005126953,
+     -1000000000.0,
+     -1000000000.0
+    ],
+    "v2_counts": [
+     160,
+     0,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": false,
+    "chosen_area": 578,
+    "chosen_open": false,
+    "fatal_length": 534
+   },
+   "fatal_length": 534,
+   "final_mode": "boost",
+   "frame": 2556,
+   "id": "frozen-246892295",
+   "in_census_window": false,
+   "key": "fatal-frozen-246892295",
+   "length_at_b": 528,
+   "mix": "frozen",
+   "open_action_modes": {
+    "2": "normal"
+   },
+   "open_actions": [
+    2
+   ],
+   "open_only_in_other_mode": true,
+   "ring_overlap_checked": 120,
+   "ring_source": "L_s2_frozen2.pkl",
+   "src": "long",
+   "type": "self_own_choice",
+   "world_seed": 246892295
+  },
+  {
+   "F": 1991,
+   "areas": [
+    608,
+    -1,
+    -1,
+    608,
+    -1,
+    -1
+   ],
+   "before_death": 29,
+   "cap": 608,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-2",
+   "chosen_area": 608,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 0,
+    "final": 0,
+    "length": 304,
+    "mask": [
+     true,
+     false,
+     false,
+     true,
+     false,
+     false
+    ],
+    "q": [
+     27.645055770874023,
+     -1000000000.0,
+     -1000000000.0,
+     12.666254043579102,
+     -1000000000.0,
+     -1000000000.0
+    ],
+    "v2_counts": [
+     160,
+     0,
+     0
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": false,
+    "chosen_area": 608,
+    "chosen_open": true,
+    "fatal_length": 303
+   },
+   "fatal_length": 303,
+   "final_mode": "normal",
+   "frame": 1962,
+   "id": "frozen-2733064976",
+   "in_census_window": true,
+   "key": "fatal-frozen-2733064976",
+   "length_at_b": 304,
+   "mix": "frozen",
+   "open_action_modes": {
+    "3": "boost"
+   },
+   "open_actions": [
+    3
+   ],
+   "open_only_in_other_mode": true,
+   "src": "window",
+   "type": "self_unresolved",
+   "world_seed": 2733064976
+  },
+  {
+   "F": 285,
+   "areas": [
+    3,
+    -1,
+    98,
+    -1,
+    -1,
+    -1
+   ],
+   "before_death": 2,
+   "cap": 98,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-2",
+   "chosen_area": 98,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 2,
+    "final": 2,
+    "length": 49,
+    "mask": [
+     true,
+     false,
+     true,
+     false,
+     false,
+     false
+    ],
+    "q": [
+     25.527286529541016,
+     -1000000000.0,
+     50.108604431152344,
+     -1000000000.0,
+     -1000000000.0,
+     -1000000000.0
+    ],
+    "v2_counts": [
+     3,
+     0,
+     98
+    ]
+   },
+   "diagnostic": {
+    "alt_open": false,
+    "alt_open_same_mode": false,
+    "chosen_area": 98,
+    "chosen_open": true,
+    "fatal_length": 50
+   },
+   "fatal_length": 50,
+   "final_mode": "normal",
+   "frame": 283,
+   "id": "frozen-297298207",
+   "in_census_window": true,
+   "key": "fatal-frozen-297298207",
+   "length_at_b": 49,
+   "mix": "frozen",
+   "open_action_modes": {},
+   "open_actions": [],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "encirclement",
+   "world_seed": 297298207
+  },
+  {
+   "F": 2643,
+   "areas": [
+    -1,
+    914,
+    195,
+    -1,
+    -1,
+    194
+   ],
+   "before_death": 41,
+   "cap": 914,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-2",
+   "chosen_area": 194,
+   "chosen_open": false,
+   "class": "decisive",
+   "decision": {
+    "base": 5,
+    "final": 5,
+    "length": 457,
+    "mask": [
+     false,
+     true,
+     true,
+     false,
+     false,
+     true
+    ],
+    "q": [
+     -1000000000.0,
+     16.84143829345703,
+     14.160158157348633,
+     -1000000000.0,
+     -1000000000.0,
+     17.656288146972656
+    ],
+    "v2_counts": [
+     0,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": false,
+    "chosen_area": 194,
+    "chosen_open": false,
+    "fatal_length": 456
+   },
+   "fatal_length": 456,
+   "final_mode": "boost",
+   "frame": 2602,
+   "id": "frozen-300769531",
+   "in_census_window": true,
+   "key": "fatal-frozen-300769531",
+   "length_at_b": 457,
+   "mix": "frozen",
+   "open_action_modes": {
+    "1": "normal"
+   },
+   "open_actions": [
+    1
+   ],
+   "open_only_in_other_mode": true,
+   "src": "window",
+   "type": "self_closed_by_world",
+   "world_seed": 300769531
+  },
+  {
+   "F": 4415,
+   "areas": [
+    1262,
+    1262,
+    1262,
+    1262,
+    -1,
+    1262
+   ],
+   "before_death": 220,
+   "cap": 1262,
+   "captured_decisions": 1500,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 1262,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 1,
+    "final": 1,
+    "length": 631,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     false,
+     true
+    ],
+    "q": [
+     25.98027992248535,
+     38.30113220214844,
+     17.54610252380371,
+     11.10808277130127,
+     -1000000000.0,
+     7.111279487609863
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1262,
+    "chosen_open": true,
+    "fatal_length": 637
+   },
+   "fatal_length": 637,
+   "final_mode": "normal",
+   "frame": 4195,
+   "id": "frozen-304421070",
+   "in_census_window": false,
+   "key": "fatal-frozen-304421070",
+   "length_at_b": 631,
+   "mix": "frozen",
+   "open_action_modes": {
+    "0": "normal",
+    "2": "normal",
+    "3": "boost",
+    "5": "boost"
+   },
+   "open_actions": [
+    0,
+    2,
+    3,
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "ring_overlap_checked": 120,
+   "ring_source": "L_s1_frozen0.pkl",
+   "src": "long",
+   "type": "self_own_choice",
+   "world_seed": 304421070
+  },
+  {
+   "F": 2501,
+   "areas": [
+    790,
+    -1,
+    312,
+    -1,
+    -1,
+    311
+   ],
+   "before_death": 97,
+   "cap": 790,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 311,
+   "chosen_open": false,
+   "class": "decisive",
+   "decision": {
+    "base": 5,
+    "final": 5,
+    "length": 395,
+    "mask": [
+     true,
+     false,
+     true,
+     false,
+     false,
+     true
+    ],
+    "q": [
+     26.201231002807617,
+     -1000000000.0,
+     15.921181678771973,
+     -1000000000.0,
+     -1000000000.0,
+     29.35555648803711
+    ],
+    "v2_counts": [
+     160,
+     0,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": false,
+    "chosen_area": 311,
+    "chosen_open": false,
+    "fatal_length": 391
+   },
+   "fatal_length": 391,
+   "final_mode": "boost",
+   "frame": 2404,
+   "id": "frozen-3051452699",
+   "in_census_window": true,
+   "key": "fatal-frozen-3051452699",
+   "length_at_b": 395,
+   "mix": "frozen",
+   "open_action_modes": {
+    "0": "normal"
+   },
+   "open_actions": [
+    0
+   ],
+   "open_only_in_other_mode": true,
+   "src": "window",
+   "type": "self_unresolved",
+   "world_seed": 3051452699
+  },
+  {
+   "F": 3167,
+   "captured_decisions": 120,
+   "censored": true,
+   "census_shard": "shard-1",
+   "class": "censored",
+   "fatal_length": 502,
+   "id": "frozen-3160278589",
+   "key": "fatal-frozen-3160278589",
+   "mix": "frozen",
+   "src": "window",
+   "type": "self_own_choice",
+   "world_seed": 3160278589
+  },
+  {
+   "F": 4897,
+   "areas": [
+    1282,
+    1282,
+    1282,
+    1281,
+    1281,
+    1330
+   ],
+   "before_death": 164,
+   "cap": 1330,
+   "captured_decisions": 1500,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 1281,
+   "chosen_open": false,
+   "class": "other",
+   "decision": {
+    "base": 3,
+    "final": 3,
+    "length": 665,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "q": [
+     22.096351623535156,
+     22.056734085083008,
+     7.1101884841918945,
+     24.587772369384766,
+     -12.883295059204102,
+     2.863335609436035
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1281,
+    "chosen_open": false,
+    "fatal_length": 671
+   },
+   "fatal_length": 671,
+   "final_mode": "boost",
+   "frame": 4733,
+   "id": "frozen-3540219289",
+   "in_census_window": false,
+   "key": "fatal-frozen-3540219289",
+   "length_at_b": 665,
+   "mix": "frozen",
+   "open_action_modes": {
+    "5": "boost"
+   },
+   "open_actions": [
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "ring_overlap_checked": 120,
+   "ring_source": "L_s1_frozen0.pkl",
+   "src": "long",
+   "type": "self_closed_by_world",
+   "world_seed": 3540219289
+  },
+  {
+   "F": 1729,
+   "areas": [
+    2,
+    -1,
+    656,
+    1,
+    -1,
+    656
+   ],
+   "before_death": 2,
+   "cap": 656,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-2",
+   "chosen_area": 656,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 2,
+    "final": 2,
+    "length": 328,
+    "mask": [
+     true,
+     false,
+     true,
+     true,
+     false,
+     true
+    ],
+    "q": [
+     -17.8792781829834,
+     -1000000000.0,
+     19.798065185546875,
+     -19.982372283935547,
+     -1000000000.0,
+     18.991079330444336
+    ],
+    "v2_counts": [
+     2,
+     0,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": false,
+    "chosen_area": 656,
+    "chosen_open": true,
+    "fatal_length": 328
+   },
+   "fatal_length": 328,
+   "final_mode": "normal",
+   "frame": 1727,
+   "id": "frozen-3558696429",
+   "in_census_window": true,
+   "key": "fatal-frozen-3558696429",
+   "length_at_b": 328,
+   "mix": "frozen",
+   "open_action_modes": {
+    "5": "boost"
+   },
+   "open_actions": [
+    5
+   ],
+   "open_only_in_other_mode": true,
+   "src": "window",
+   "type": "self_closed_by_world",
+   "world_seed": 3558696429
+  },
+  {
+   "F": 3971,
+   "areas": [
+    304,
+    304,
+    304,
+    1142,
+    102,
+    98
+   ],
+   "before_death": 42,
+   "cap": 1142,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 304,
+   "chosen_open": false,
+   "class": "decisive",
+   "decision": {
+    "base": 1,
+    "final": 1,
+    "length": 571,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "q": [
+     22.948204040527344,
+     26.918540954589844,
+     21.95897674560547,
+     9.509973526000977,
+     -3.1317901611328125,
+     7.980552673339844
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": false,
+    "chosen_area": 304,
+    "chosen_open": false,
+    "fatal_length": 571
+   },
+   "fatal_length": 571,
+   "final_mode": "normal",
+   "frame": 3929,
+   "id": "frozen-3989772790",
+   "in_census_window": true,
+   "key": "fatal-frozen-3989772790",
+   "length_at_b": 571,
+   "mix": "frozen",
+   "open_action_modes": {
+    "3": "boost"
+   },
+   "open_actions": [
+    3
+   ],
+   "open_only_in_other_mode": true,
+   "src": "window",
+   "type": "self_own_choice",
+   "world_seed": 3989772790
+  },
+  {
+   "F": 582,
+   "areas": [
+    214,
+    214,
+    214,
+    214,
+    214,
+    214
+   ],
+   "before_death": 3,
+   "cap": 214,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-3",
+   "chosen_area": 214,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 3,
+    "final": 3,
+    "length": 107,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "q": [
+     48.4123649597168,
+     47.5332145690918,
+     46.96708679199219,
+     48.553123474121094,
+     46.894901275634766,
+     45.200260162353516
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 214,
+    "chosen_open": true,
+    "fatal_length": 108
+   },
+   "fatal_length": 108,
+   "final_mode": "boost",
+   "frame": 579,
+   "id": "frozen-430889619",
+   "in_census_window": true,
+   "key": "fatal-frozen-430889619",
+   "length_at_b": 107,
+   "mix": "frozen",
+   "open_action_modes": {
+    "0": "normal",
+    "1": "normal",
+    "2": "normal",
+    "4": "boost",
+    "5": "boost"
+   },
+   "open_actions": [
+    0,
+    1,
+    2,
+    4,
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "encirclement",
+   "world_seed": 430889619
+  },
+  {
+   "F": 3354,
+   "areas": [
+    1080,
+    1080,
+    1080,
+    1080,
+    1080,
+    1080
+   ],
+   "before_death": 84,
+   "cap": 1080,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-2",
+   "chosen_area": 1080,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 1,
+    "final": 1,
+    "length": 540,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "q": [
+     16.75124168395996,
+     19.13290023803711,
+     18.25165367126465,
+     14.350096702575684,
+     8.378623008728027,
+     14.544528007507324
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1080,
+    "chosen_open": true,
+    "fatal_length": 540
+   },
+   "fatal_length": 540,
+   "final_mode": "normal",
+   "frame": 3270,
+   "id": "frozen-457599717",
+   "in_census_window": true,
+   "key": "fatal-frozen-457599717",
+   "length_at_b": 540,
+   "mix": "frozen",
+   "open_action_modes": {
+    "0": "normal",
+    "2": "normal",
+    "3": "boost",
+    "4": "boost",
+    "5": "boost"
+   },
+   "open_actions": [
+    0,
+    2,
+    3,
+    4,
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "self_closed_by_world",
+   "world_seed": 457599717
+  },
+  {
+   "F": 3327,
+   "areas": [
+    1170,
+    1170,
+    1170,
+    1170,
+    -1,
+    -1
+   ],
+   "before_death": 109,
+   "cap": 1170,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 1170,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 2,
+    "final": 2,
+    "length": 585,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     false,
+     false
+    ],
+    "q": [
+     6.170299530029297,
+     43.49476623535156,
+     47.9830322265625,
+     24.013504028320312,
+     -1000000000.0,
+     -1000000000.0
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1170,
+    "chosen_open": true,
+    "fatal_length": 588
+   },
+   "fatal_length": 588,
+   "final_mode": "normal",
+   "frame": 3218,
+   "id": "frozen-899365883",
+   "in_census_window": true,
+   "key": "fatal-frozen-899365883",
+   "length_at_b": 585,
+   "mix": "frozen",
+   "open_action_modes": {
+    "0": "normal",
+    "1": "normal",
+    "3": "boost"
+   },
+   "open_actions": [
+    0,
+    1,
+    3
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "self_own_choice",
+   "world_seed": 899365883
+  },
+  {
+   "F": 4504,
+   "areas": [
+    1408,
+    -1,
+    1408,
+    1408,
+    -1,
+    -1
+   ],
+   "before_death": 13,
+   "cap": 1408,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 1408,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 2,
+    "final": 2,
+    "length": 704,
+    "mask": [
+     true,
+     false,
+     true,
+     true,
+     false,
+     false
+    ],
+    "q": [
+     22.951662063598633,
+     -1000000000.0,
+     27.401535034179688,
+     4.838985443115234,
+     -1000000000.0,
+     -1000000000.0
+    ],
+    "v2_counts": [
+     160,
+     0,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1408,
+    "chosen_open": true,
+    "fatal_length": 703
+   },
+   "fatal_length": 703,
+   "final_mode": "normal",
+   "frame": 4491,
+   "id": "mixed-1309884985",
+   "in_census_window": true,
+   "key": "fatal-mixed-1309884985",
+   "length_at_b": 704,
+   "mix": "mixed",
+   "open_action_modes": {
+    "0": "normal",
+    "3": "boost"
+   },
+   "open_actions": [
+    0,
+    3
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "wall_or_headon",
+   "world_seed": 1309884985
+  },
+  {
+   "F": 2917,
+   "captured_decisions": 120,
+   "censored": true,
+   "census_shard": "shard-3",
+   "class": "censored",
+   "fatal_length": 544,
+   "id": "mixed-1453301343",
+   "key": "fatal-mixed-1453301343",
+   "mix": "mixed",
+   "src": "window",
+   "type": "self_unresolved",
+   "world_seed": 1453301343
+  },
+  {
+   "F": 1609,
+   "areas": [
+    510,
+    510,
+    510,
+    509,
+    509,
+    509
+   ],
+   "before_death": 104,
+   "cap": 510,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-2",
+   "chosen_area": 510,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 1,
+    "final": 1,
+    "length": 255,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "q": [
+     18.450387954711914,
+     20.747570037841797,
+     20.515708923339844,
+     19.075315475463867,
+     3.3756589889526367,
+     10.186319351196289
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 510,
+    "chosen_open": true,
+    "fatal_length": 255
+   },
+   "fatal_length": 255,
+   "final_mode": "normal",
+   "frame": 1505,
+   "id": "mixed-1493755140",
+   "in_census_window": true,
+   "key": "fatal-mixed-1493755140",
+   "length_at_b": 255,
+   "mix": "mixed",
+   "open_action_modes": {
+    "0": "normal",
+    "2": "normal"
+   },
+   "open_actions": [
+    0,
+    2
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "self_unresolved",
+   "world_seed": 1493755140
+  },
+  {
+   "F": 3305,
+   "areas": [
+    950,
+    950,
+    950,
+    950,
+    911,
+    950
+   ],
+   "before_death": 341,
+   "cap": 950,
+   "captured_decisions": 1500,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 950,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 1,
+    "final": 1,
+    "length": 475,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "q": [
+     7.989447593688965,
+     37.65008544921875,
+     25.319982528686523,
+     8.15077018737793,
+     -10.072616577148438,
+     31.69251823425293
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 950,
+    "chosen_open": true,
+    "fatal_length": 484
+   },
+   "fatal_length": 484,
+   "final_mode": "normal",
+   "frame": 2964,
+   "id": "mixed-1594272284",
+   "in_census_window": false,
+   "key": "fatal-mixed-1594272284",
+   "length_at_b": 475,
+   "mix": "mixed",
+   "open_action_modes": {
+    "0": "normal",
+    "2": "normal",
+    "3": "boost",
+    "5": "boost"
+   },
+   "open_actions": [
+    0,
+    2,
+    3,
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "ring_overlap_checked": 120,
+   "ring_source": "L_s1_mixed3.pkl",
+   "src": "long",
+   "type": "self_closed_by_world",
+   "world_seed": 1594272284
+  },
+  {
+   "F": 4293,
+   "captured_decisions": 120,
+   "censored": true,
+   "census_shard": "shard-2",
+   "class": "censored",
+   "fatal_length": 635,
+   "id": "mixed-1759212747",
+   "key": "fatal-mixed-1759212747",
+   "mix": "mixed",
+   "src": "window",
+   "type": "self_unresolved",
+   "world_seed": 1759212747
+  },
+  {
+   "F": 3141,
+   "areas": [
+    -1,
+    1056,
+    1056,
+    -1,
+    1056,
+    -1
+   ],
+   "before_death": 26,
+   "cap": 1056,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 1056,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 2,
+    "final": 2,
+    "length": 528,
+    "mask": [
+     false,
+     true,
+     true,
+     false,
+     true,
+     false
+    ],
+    "q": [
+     -1000000000.0,
+     40.27450180053711,
+     40.30458450317383,
+     -1000000000.0,
+     32.175777435302734,
+     -1000000000.0
+    ],
+    "v2_counts": [
+     0,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1056,
+    "chosen_open": true,
+    "fatal_length": 531
+   },
+   "fatal_length": 531,
+   "final_mode": "normal",
+   "frame": 3115,
+   "id": "mixed-232375110",
+   "in_census_window": true,
+   "key": "fatal-mixed-232375110",
+   "length_at_b": 528,
+   "mix": "mixed",
+   "open_action_modes": {
+    "1": "normal",
+    "4": "boost"
+   },
+   "open_actions": [
+    1,
+    4
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "self_closed_by_world",
+   "world_seed": 232375110
+  },
+  {
+   "F": 2885,
+   "areas": [
+    -1,
+    1024,
+    1024,
+    -1,
+    1024,
+    -1
+   ],
+   "before_death": 7,
+   "cap": 1024,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-3",
+   "chosen_area": 1024,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 1,
+    "final": 1,
+    "length": 512,
+    "mask": [
+     false,
+     true,
+     true,
+     false,
+     true,
+     false
+    ],
+    "q": [
+     -1000000000.0,
+     30.108116149902344,
+     28.44536590576172,
+     -1000000000.0,
+     29.778522491455078,
+     -1000000000.0
+    ],
+    "v2_counts": [
+     0,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1024,
+    "chosen_open": true,
+    "fatal_length": 512
+   },
+   "fatal_length": 512,
+   "final_mode": "normal",
+   "frame": 2878,
+   "id": "mixed-242882632",
+   "in_census_window": true,
+   "key": "fatal-mixed-242882632",
+   "length_at_b": 512,
+   "mix": "mixed",
+   "open_action_modes": {
+    "2": "normal",
+    "4": "boost"
+   },
+   "open_actions": [
+    2,
+    4
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "encirclement",
+   "world_seed": 242882632
+  },
+  {
+   "F": 2950,
+   "captured_decisions": 120,
+   "censored": true,
+   "census_shard": "shard-2",
+   "class": "censored",
+   "fatal_length": 370,
+   "id": "mixed-246892295",
+   "key": "fatal-mixed-246892295",
+   "mix": "mixed",
+   "src": "window",
+   "type": "wall_or_headon",
+   "world_seed": 246892295
+  },
+  {
+   "F": 3827,
+   "areas": [
+    1232,
+    301,
+    301,
+    -1,
+    300,
+    300
+   ],
+   "before_death": 109,
+   "cap": 1232,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-3",
+   "chosen_area": 300,
+   "chosen_open": false,
+   "class": "decisive",
+   "decision": {
+    "base": 5,
+    "final": 5,
+    "length": 616,
+    "mask": [
+     true,
+     true,
+     true,
+     false,
+     true,
+     true
+    ],
+    "q": [
+     -0.46184444427490234,
+     18.108112335205078,
+     17.457138061523438,
+     -1000000000.0,
+     -20.458114624023438,
+     20.00324058532715
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": false,
+    "chosen_area": 300,
+    "chosen_open": false,
+    "fatal_length": 615
+   },
+   "fatal_length": 615,
+   "final_mode": "boost",
+   "frame": 3718,
+   "id": "mixed-2610614101",
+   "in_census_window": true,
+   "key": "fatal-mixed-2610614101",
+   "length_at_b": 616,
+   "mix": "mixed",
+   "open_action_modes": {
+    "0": "normal"
+   },
+   "open_actions": [
+    0
+   ],
+   "open_only_in_other_mode": true,
+   "src": "window",
+   "type": "self_own_choice",
+   "world_seed": 2610614101
+  },
+  {
+   "F": 2666,
+   "areas": [
+    758,
+    758,
+    758,
+    758,
+    758,
+    758
+   ],
+   "before_death": 50,
+   "cap": 758,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-2",
+   "chosen_area": 758,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 0,
+    "final": 0,
+    "length": 379,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "q": [
+     42.040855407714844,
+     17.63738250732422,
+     22.664892196655273,
+     -13.504837036132812,
+     -1.1299114227294922,
+     9.365528106689453
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 758,
+    "chosen_open": true,
+    "fatal_length": 381
+   },
+   "fatal_length": 381,
+   "final_mode": "normal",
+   "frame": 2616,
+   "id": "mixed-2733064976",
+   "in_census_window": true,
+   "key": "fatal-mixed-2733064976",
+   "length_at_b": 379,
+   "mix": "mixed",
+   "open_action_modes": {
+    "1": "normal",
+    "2": "normal",
+    "3": "boost",
+    "4": "boost",
+    "5": "boost"
+   },
+   "open_actions": [
+    1,
+    2,
+    3,
+    4,
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "encirclement",
+   "world_seed": 2733064976
+  },
+  {
+   "F": 1861,
+   "areas": [
+    -1,
+    548,
+    548,
+    -1,
+    548,
+    548
+   ],
+   "before_death": 2,
+   "cap": 548,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 548,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 1,
+    "final": 1,
+    "length": 274,
+    "mask": [
+     false,
+     true,
+     true,
+     false,
+     true,
+     true
+    ],
+    "q": [
+     -1000000000.0,
+     49.10824966430664,
+     48.46638107299805,
+     -1000000000.0,
+     48.89560317993164,
+     46.78523254394531
+    ],
+    "v2_counts": [
+     0,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 548,
+    "chosen_open": true,
+    "fatal_length": 274
+   },
+   "fatal_length": 274,
+   "final_mode": "normal",
+   "frame": 1859,
+   "id": "mixed-3051452699",
+   "in_census_window": true,
+   "key": "fatal-mixed-3051452699",
+   "length_at_b": 274,
+   "mix": "mixed",
+   "open_action_modes": {
+    "2": "normal",
+    "4": "boost",
+    "5": "boost"
+   },
+   "open_actions": [
+    2,
+    4,
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "self_closed_by_world",
+   "world_seed": 3051452699
+  },
+  {
+   "F": 706,
+   "areas": [
+    -1,
+    208,
+    208,
+    -1,
+    208,
+    208
+   ],
+   "before_death": 8,
+   "cap": 208,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 208,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 1,
+    "final": 1,
+    "length": 104,
+    "mask": [
+     false,
+     true,
+     true,
+     false,
+     true,
+     true
+    ],
+    "q": [
+     -1000000000.0,
+     22.045654296875,
+     17.286691665649414,
+     -1000000000.0,
+     14.923725128173828,
+     6.155550479888916
+    ],
+    "v2_counts": [
+     0,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 208,
+    "chosen_open": true,
+    "fatal_length": 104
+   },
+   "fatal_length": 104,
+   "final_mode": "normal",
+   "frame": 698,
+   "id": "mixed-3601097931",
+   "in_census_window": true,
+   "key": "fatal-mixed-3601097931",
+   "length_at_b": 104,
+   "mix": "mixed",
+   "open_action_modes": {
+    "2": "normal",
+    "4": "boost",
+    "5": "boost"
+   },
+   "open_actions": [
+    2,
+    4,
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "encirclement",
+   "world_seed": 3601097931
+  },
+  {
+   "F": 4196,
+   "areas": [
+    1286,
+    1286,
+    1286,
+    1286,
+    1286,
+    1286
+   ],
+   "before_death": 319,
+   "cap": 1286,
+   "captured_decisions": 1500,
+   "censored": false,
+   "census_shard": "shard-3",
+   "chosen_area": 1286,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 3,
+    "final": 3,
+    "length": 643,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "q": [
+     38.50459671020508,
+     38.99425506591797,
+     37.978797912597656,
+     40.84126281738281,
+     37.51108932495117,
+     35.9998893737793
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1286,
+    "chosen_open": true,
+    "fatal_length": 649
+   },
+   "fatal_length": 649,
+   "final_mode": "boost",
+   "frame": 3877,
+   "id": "mixed-3868608451",
+   "in_census_window": false,
+   "key": "fatal-mixed-3868608451",
+   "length_at_b": 643,
+   "mix": "mixed",
+   "open_action_modes": {
+    "0": "normal",
+    "1": "normal",
+    "2": "normal",
+    "4": "boost",
+    "5": "boost"
+   },
+   "open_actions": [
+    0,
+    1,
+    2,
+    4,
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "ring_overlap_checked": 120,
+   "ring_source": "L_s3_mixed0.pkl",
+   "src": "long",
+   "type": "self_own_choice",
+   "world_seed": 3868608451
+  },
+  {
+   "F": 3548,
+   "areas": [
+    1208,
+    1208,
+    1208,
+    1208,
+    -1,
+    1
+   ],
+   "before_death": 131,
+   "cap": 1208,
+   "captured_decisions": 1500,
+   "censored": false,
+   "census_shard": "shard-3",
+   "chosen_area": 1208,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 1,
+    "final": 1,
+    "length": 604,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     false,
+     true
+    ],
+    "q": [
+     40.255516052246094,
+     48.20677947998047,
+     37.78558349609375,
+     32.090030670166016,
+     -1000000000.0,
+     37.235103607177734
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1208,
+    "chosen_open": true,
+    "fatal_length": 606
+   },
+   "fatal_length": 606,
+   "final_mode": "normal",
+   "frame": 3417,
+   "id": "mixed-398432583",
+   "in_census_window": false,
+   "key": "fatal-mixed-398432583",
+   "length_at_b": 604,
+   "mix": "mixed",
+   "open_action_modes": {
+    "0": "normal",
+    "2": "normal",
+    "3": "boost"
+   },
+   "open_actions": [
+    0,
+    2,
+    3
+   ],
+   "open_only_in_other_mode": false,
+   "ring_overlap_checked": 120,
+   "ring_source": "L_s3_mixed3.pkl",
+   "src": "long",
+   "type": "self_own_choice",
+   "world_seed": 398432583
+  },
+  {
+   "F": 3834,
+   "areas": [
+    1141,
+    1141,
+    1256,
+    1140,
+    -1,
+    -1
+   ],
+   "before_death": 276,
+   "cap": 1256,
+   "captured_decisions": 1500,
+   "censored": false,
+   "census_shard": "shard-3",
+   "chosen_area": 1141,
+   "chosen_open": false,
+   "class": "other",
+   "decision": {
+    "base": 1,
+    "final": 1,
+    "length": 628,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     false,
+     false
+    ],
+    "q": [
+     15.031959533691406,
+     16.253402709960938,
+     -4.092565536499023,
+     6.5754594802856445,
+     -1000000000.0,
+     -1000000000.0
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1141,
+    "chosen_open": false,
+    "fatal_length": 634
+   },
+   "fatal_length": 634,
+   "final_mode": "normal",
+   "frame": 3558,
+   "id": "mixed-4072616591",
+   "in_census_window": false,
+   "key": "fatal-mixed-4072616591",
+   "length_at_b": 628,
+   "mix": "mixed",
+   "open_action_modes": {
+    "2": "normal"
+   },
+   "open_actions": [
+    2
+   ],
+   "open_only_in_other_mode": false,
+   "ring_overlap_checked": 120,
+   "ring_source": "L_s3_mixed1.pkl",
+   "src": "long",
+   "type": "self_unresolved",
+   "world_seed": 4072616591
+  },
+  {
+   "F": 4185,
+   "areas": [
+    1368,
+    -1,
+    364,
+    -1,
+    -1,
+    363
+   ],
+   "before_death": 131,
+   "cap": 1368,
+   "captured_decisions": 1500,
+   "censored": false,
+   "census_shard": "shard-2",
+   "chosen_area": 363,
+   "chosen_open": false,
+   "class": "decisive",
+   "decision": {
+    "base": 5,
+    "final": 5,
+    "length": 684,
+    "mask": [
+     true,
+     false,
+     true,
+     false,
+     false,
+     true
+    ],
+    "q": [
+     23.049724578857422,
+     -1000000000.0,
+     17.464284896850586,
+     -1000000000.0,
+     -1000000000.0,
+     25.030014038085938
+    ],
+    "v2_counts": [
+     160,
+     0,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": false,
+    "chosen_area": 363,
+    "chosen_open": false,
+    "fatal_length": 679
+   },
+   "fatal_length": 679,
+   "final_mode": "boost",
+   "frame": 4054,
+   "id": "mixed-4232137629",
+   "in_census_window": false,
+   "key": "fatal-mixed-4232137629",
+   "length_at_b": 684,
+   "mix": "mixed",
+   "open_action_modes": {
+    "0": "normal"
+   },
+   "open_actions": [
+    0
+   ],
+   "open_only_in_other_mode": true,
+   "ring_overlap_checked": 120,
+   "ring_source": "L_s2_mixed3.pkl",
+   "src": "long",
+   "type": "self_own_choice",
+   "world_seed": 4232137629
+  },
+  {
+   "F": 4377,
+   "captured_decisions": 120,
+   "censored": true,
+   "census_shard": "shard-2",
+   "class": "censored",
+   "fatal_length": 772,
+   "id": "mixed-45419443",
+   "key": "fatal-mixed-45419443",
+   "mix": "mixed",
+   "src": "window",
+   "type": "self_closed_by_world",
+   "world_seed": 45419443
+  },
+  {
+   "F": 3089,
+   "areas": [
+    -1,
+    1048,
+    1048,
+    -1,
+    1048,
+    -1
+   ],
+   "before_death": 4,
+   "cap": 1048,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-2",
+   "chosen_area": 1048,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 2,
+    "final": 2,
+    "length": 524,
+    "mask": [
+     false,
+     true,
+     true,
+     false,
+     true,
+     false
+    ],
+    "q": [
+     -1000000000.0,
+     33.7190055847168,
+     36.35048294067383,
+     -1000000000.0,
+     24.35015869140625,
+     -1000000000.0
+    ],
+    "v2_counts": [
+     0,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1048,
+    "chosen_open": true,
+    "fatal_length": 526
+   },
+   "fatal_length": 526,
+   "final_mode": "normal",
+   "frame": 3085,
+   "id": "mixed-535463076",
+   "in_census_window": true,
+   "key": "fatal-mixed-535463076",
+   "length_at_b": 524,
+   "mix": "mixed",
+   "open_action_modes": {
+    "1": "normal",
+    "4": "boost"
+   },
+   "open_actions": [
+    1,
+    4
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "encirclement",
+   "world_seed": 535463076
+  },
+  {
+   "F": 3521,
+   "captured_decisions": 120,
+   "censored": true,
+   "census_shard": "shard-2",
+   "class": "censored",
+   "fatal_length": 596,
+   "id": "mixed-560391758",
+   "key": "fatal-mixed-560391758",
+   "mix": "mixed",
+   "src": "window",
+   "type": "self_unresolved",
+   "world_seed": 560391758
+  },
+  {
+   "F": 4169,
+   "areas": [
+    1474,
+    1474,
+    -1,
+    1474,
+    1474,
+    -1
+   ],
+   "before_death": 12,
+   "cap": 1474,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-3",
+   "chosen_area": 1474,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 1,
+    "final": 1,
+    "length": 737,
+    "mask": [
+     true,
+     true,
+     false,
+     true,
+     true,
+     false
+    ],
+    "q": [
+     -11.646350860595703,
+     -6.790315628051758,
+     -1000000000.0,
+     -38.033226013183594,
+     -49.29262161254883,
+     -1000000000.0
+    ],
+    "v2_counts": [
+     160,
+     160,
+     0
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1474,
+    "chosen_open": true,
+    "fatal_length": 739
+   },
+   "fatal_length": 739,
+   "final_mode": "normal",
+   "frame": 4157,
+   "id": "scripted-1049183043",
+   "in_census_window": true,
+   "key": "fatal-scripted-1049183043",
+   "length_at_b": 737,
+   "mix": "scripted",
+   "open_action_modes": {
+    "0": "normal",
+    "3": "boost",
+    "4": "boost"
+   },
+   "open_actions": [
+    0,
+    3,
+    4
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "self_closed_by_world",
+   "world_seed": 1049183043
+  },
+  {
+   "F": 3291,
+   "areas": [
+    -1,
+    1328,
+    -1,
+    -1,
+    1328,
+    -1
+   ],
+   "before_death": 2,
+   "cap": 1328,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-3",
+   "chosen_area": 1328,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 1,
+    "final": 1,
+    "length": 664,
+    "mask": [
+     false,
+     true,
+     false,
+     false,
+     true,
+     false
+    ],
+    "q": [
+     -1000000000.0,
+     24.3112850189209,
+     -1000000000.0,
+     -1000000000.0,
+     18.123905181884766,
+     -1000000000.0
+    ],
+    "v2_counts": [
+     0,
+     160,
+     0
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": false,
+    "chosen_area": 1328,
+    "chosen_open": true,
+    "fatal_length": 664
+   },
+   "fatal_length": 664,
+   "final_mode": "normal",
+   "frame": 3289,
+   "id": "scripted-1134874983",
+   "in_census_window": true,
+   "key": "fatal-scripted-1134874983",
+   "length_at_b": 664,
+   "mix": "scripted",
+   "open_action_modes": {
+    "4": "boost"
+   },
+   "open_actions": [
+    4
+   ],
+   "open_only_in_other_mode": true,
+   "src": "window",
+   "type": "encirclement",
+   "world_seed": 1134874983
+  },
+  {
+   "F": 2950,
+   "areas": [
+    856,
+    -1,
+    804,
+    856,
+    -1,
+    803
+   ],
+   "before_death": 296,
+   "cap": 856,
+   "captured_decisions": 1500,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 803,
+   "chosen_open": false,
+   "class": "other",
+   "decision": {
+    "base": 5,
+    "final": 5,
+    "length": 428,
+    "mask": [
+     true,
+     false,
+     true,
+     true,
+     false,
+     true
+    ],
+    "q": [
+     1.5511298179626465,
+     -1000000000.0,
+     6.298757076263428,
+     2.4013571739196777,
+     -1000000000.0,
+     24.31900405883789
+    ],
+    "v2_counts": [
+     160,
+     0,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 803,
+    "chosen_open": false,
+    "fatal_length": 435
+   },
+   "fatal_length": 435,
+   "final_mode": "boost",
+   "frame": 2654,
+   "id": "scripted-1219210003",
+   "in_census_window": false,
+   "key": "fatal-scripted-1219210003",
+   "length_at_b": 428,
+   "mix": "scripted",
+   "open_action_modes": {
+    "0": "normal",
+    "3": "boost"
+   },
+   "open_actions": [
+    0,
+    3
+   ],
+   "open_only_in_other_mode": false,
+   "ring_overlap_checked": 120,
+   "ring_source": "L_s1_scripted1.pkl",
+   "src": "long",
+   "type": "self_own_choice",
+   "world_seed": 1219210003
+  },
+  {
+   "F": 236,
+   "areas": [
+    54,
+    54,
+    54,
+    1,
+    54,
+    54
+   ],
+   "before_death": 2,
+   "cap": 54,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 54,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 3,
+    "final": 0,
+    "length": 27,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "q": [
+     -1.1884346008300781,
+     39.618988037109375,
+     40.886985778808594,
+     41.98296356201172,
+     35.14649200439453,
+     32.72457504272461
+    ],
+    "v2_counts": [
+     54,
+     54,
+     54
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 54,
+    "chosen_open": true,
+    "fatal_length": 27
+   },
+   "fatal_length": 27,
+   "final_mode": "normal",
+   "frame": 234,
+   "id": "scripted-1309884985",
+   "in_census_window": true,
+   "key": "fatal-scripted-1309884985",
+   "length_at_b": 27,
+   "mix": "scripted",
+   "open_action_modes": {
+    "1": "normal",
+    "2": "normal",
+    "4": "boost",
+    "5": "boost"
+   },
+   "open_actions": [
+    1,
+    2,
+    4,
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "encirclement",
+   "world_seed": 1309884985
+  },
+  {
+   "F": 2696,
+   "areas": [
+    -1,
+    -1,
+    1230,
+    -1,
+    -1,
+    -1
+   ],
+   "before_death": 1,
+   "cap": 1230,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-3",
+   "chosen_area": 1230,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 2,
+    "final": 2,
+    "length": 615,
+    "mask": [
+     false,
+     false,
+     true,
+     false,
+     false,
+     false
+    ],
+    "q": [
+     -1000000000.0,
+     -1000000000.0,
+     6.820882797241211,
+     -1000000000.0,
+     -1000000000.0,
+     -1000000000.0
+    ],
+    "v2_counts": [
+     0,
+     0,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": false,
+    "alt_open_same_mode": false,
+    "chosen_area": 1230,
+    "chosen_open": true,
+    "fatal_length": 615
+   },
+   "fatal_length": 615,
+   "final_mode": "normal",
+   "frame": 2695,
+   "id": "scripted-1453301343",
+   "in_census_window": true,
+   "key": "fatal-scripted-1453301343",
+   "length_at_b": 615,
+   "mix": "scripted",
+   "open_action_modes": {},
+   "open_actions": [],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "self_closed_by_world",
+   "world_seed": 1453301343
+  },
+  {
+   "F": 2428,
+   "areas": [
+    1012,
+    1012,
+    1012,
+    1012,
+    1012,
+    -1
+   ],
+   "before_death": 1,
+   "cap": 1012,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-2",
+   "chosen_area": 1012,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 2,
+    "final": 2,
+    "length": 506,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     false
+    ],
+    "q": [
+     46.78839111328125,
+     47.09688949584961,
+     47.65748596191406,
+     44.907894134521484,
+     45.589637756347656,
+     -1000000000.0
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1012,
+    "chosen_open": true,
+    "fatal_length": 506
+   },
+   "fatal_length": 506,
+   "final_mode": "normal",
+   "frame": 2427,
+   "id": "scripted-1759212747",
+   "in_census_window": true,
+   "key": "fatal-scripted-1759212747",
+   "length_at_b": 506,
+   "mix": "scripted",
+   "open_action_modes": {
+    "0": "normal",
+    "1": "normal",
+    "3": "boost",
+    "4": "boost"
+   },
+   "open_actions": [
+    0,
+    1,
+    3,
+    4
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "encirclement",
+   "world_seed": 1759212747
+  },
+  {
+   "F": 2741,
+   "areas": [
+    1030,
+    1030,
+    1030,
+    1030,
+    1030,
+    1030
+   ],
+   "before_death": 4,
+   "cap": 1030,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-2",
+   "chosen_area": 1030,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 0,
+    "final": 0,
+    "length": 515,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "q": [
+     42.572479248046875,
+     38.443023681640625,
+     31.970779418945312,
+     30.31136131286621,
+     25.68151092529297,
+     33.53007125854492
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1030,
+    "chosen_open": true,
+    "fatal_length": 515
+   },
+   "fatal_length": 515,
+   "final_mode": "normal",
+   "frame": 2737,
+   "id": "scripted-217747886",
+   "in_census_window": true,
+   "key": "fatal-scripted-217747886",
+   "length_at_b": 515,
+   "mix": "scripted",
+   "open_action_modes": {
+    "1": "normal",
+    "2": "normal",
+    "3": "boost",
+    "4": "boost",
+    "5": "boost"
+   },
+   "open_actions": [
+    1,
+    2,
+    3,
+    4,
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "self_closed_by_world",
+   "world_seed": 217747886
+  },
+  {
+   "F": 2691,
+   "areas": [
+    1006,
+    1006,
+    1006,
+    1006,
+    1006,
+    20
+   ],
+   "before_death": 70,
+   "cap": 1006,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 1006,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 0,
+    "final": 0,
+    "length": 503,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "q": [
+     36.373291015625,
+     35.988502502441406,
+     33.308692932128906,
+     23.56298828125,
+     10.92525577545166,
+     20.267105102539062
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1006,
+    "chosen_open": true,
+    "fatal_length": 511
+   },
+   "fatal_length": 511,
+   "final_mode": "normal",
+   "frame": 2621,
+   "id": "scripted-2190843356",
+   "in_census_window": true,
+   "key": "fatal-scripted-2190843356",
+   "length_at_b": 503,
+   "mix": "scripted",
+   "open_action_modes": {
+    "1": "normal",
+    "2": "normal",
+    "3": "boost",
+    "4": "boost"
+   },
+   "open_actions": [
+    1,
+    2,
+    3,
+    4
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "self_own_choice",
+   "world_seed": 2190843356
+  },
+  {
+   "F": 3420,
+   "areas": [
+    1050,
+    1050,
+    1050,
+    1050,
+    1050,
+    -1
+   ],
+   "before_death": 2,
+   "cap": 1050,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-3",
+   "chosen_area": 1050,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 2,
+    "final": 2,
+    "length": 525,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     false
+    ],
+    "q": [
+     45.14997863769531,
+     45.359981536865234,
+     46.38072967529297,
+     39.40259552001953,
+     39.398197174072266,
+     -1000000000.0
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1050,
+    "chosen_open": true,
+    "fatal_length": 525
+   },
+   "fatal_length": 525,
+   "final_mode": "normal",
+   "frame": 3418,
+   "id": "scripted-2286021129",
+   "in_census_window": true,
+   "key": "fatal-scripted-2286021129",
+   "length_at_b": 525,
+   "mix": "scripted",
+   "open_action_modes": {
+    "0": "normal",
+    "1": "normal",
+    "3": "boost",
+    "4": "boost"
+   },
+   "open_actions": [
+    0,
+    1,
+    3,
+    4
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "self_closed_by_world",
+   "world_seed": 2286021129
+  },
+  {
+   "F": 2232,
+   "areas": [
+    726,
+    726,
+    726,
+    726,
+    726,
+    3
+   ],
+   "before_death": 4,
+   "cap": 726,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 726,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 2,
+    "final": 2,
+    "length": 363,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "q": [
+     45.74399185180664,
+     47.411468505859375,
+     48.02323532104492,
+     28.73074722290039,
+     31.779560089111328,
+     31.06409454345703
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 726,
+    "chosen_open": true,
+    "fatal_length": 363
+   },
+   "fatal_length": 363,
+   "final_mode": "normal",
+   "frame": 2228,
+   "id": "scripted-2454495600",
+   "in_census_window": true,
+   "key": "fatal-scripted-2454495600",
+   "length_at_b": 363,
+   "mix": "scripted",
+   "open_action_modes": {
+    "0": "normal",
+    "1": "normal",
+    "3": "boost",
+    "4": "boost"
+   },
+   "open_actions": [
+    0,
+    1,
+    3,
+    4
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "encirclement",
+   "world_seed": 2454495600
+  },
+  {
+   "F": 4710,
+   "areas": [
+    1712,
+    1712,
+    1712,
+    1712,
+    1712,
+    1712
+   ],
+   "before_death": 417,
+   "cap": 1712,
+   "captured_decisions": 1500,
+   "censored": false,
+   "census_shard": "shard-2",
+   "chosen_area": 1712,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 4,
+    "final": 4,
+    "length": 856,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "q": [
+     28.799135208129883,
+     33.49217987060547,
+     34.33298110961914,
+     25.335037231445312,
+     35.61178970336914,
+     29.47715950012207
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1712,
+    "chosen_open": true,
+    "fatal_length": 881
+   },
+   "fatal_length": 881,
+   "final_mode": "boost",
+   "frame": 4293,
+   "id": "scripted-246892295",
+   "in_census_window": false,
+   "key": "fatal-scripted-246892295",
+   "length_at_b": 856,
+   "mix": "scripted",
+   "open_action_modes": {
+    "0": "normal",
+    "1": "normal",
+    "2": "normal",
+    "3": "boost",
+    "5": "boost"
+   },
+   "open_actions": [
+    0,
+    1,
+    2,
+    3,
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "ring_overlap_checked": 120,
+   "ring_source": "L_s2_scripted2.pkl",
+   "src": "long",
+   "type": "self_own_choice",
+   "world_seed": 246892295
+  },
+  {
+   "F": 2646,
+   "areas": [
+    914,
+    914,
+    914,
+    914,
+    914,
+    914
+   ],
+   "before_death": 32,
+   "cap": 914,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-3",
+   "chosen_area": 914,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 3,
+    "final": 3,
+    "length": 457,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "q": [
+     19.045475006103516,
+     11.650057792663574,
+     19.202144622802734,
+     27.10482406616211,
+     3.970325469970703,
+     9.807708740234375
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 914,
+    "chosen_open": true,
+    "fatal_length": 464
+   },
+   "fatal_length": 464,
+   "final_mode": "boost",
+   "frame": 2614,
+   "id": "scripted-292517405",
+   "in_census_window": true,
+   "key": "fatal-scripted-292517405",
+   "length_at_b": 457,
+   "mix": "scripted",
+   "open_action_modes": {
+    "0": "normal",
+    "1": "normal",
+    "2": "normal",
+    "4": "boost",
+    "5": "boost"
+   },
+   "open_actions": [
+    0,
+    1,
+    2,
+    4,
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "self_unresolved",
+   "world_seed": 292517405
+  },
+  {
+   "F": 4473,
+   "areas": [
+    1512,
+    1512,
+    -1,
+    1512,
+    1512,
+    -1
+   ],
+   "before_death": 208,
+   "cap": 1512,
+   "captured_decisions": 1500,
+   "censored": false,
+   "census_shard": "shard-2",
+   "chosen_area": 1512,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 0,
+    "final": 0,
+    "length": 756,
+    "mask": [
+     true,
+     true,
+     false,
+     true,
+     true,
+     false
+    ],
+    "q": [
+     5.669105529785156,
+     -2.055673599243164,
+     -1000000000.0,
+     -13.803389549255371,
+     -59.36820602416992,
+     -1000000000.0
+    ],
+    "v2_counts": [
+     160,
+     160,
+     0
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1512,
+    "chosen_open": true,
+    "fatal_length": 763
+   },
+   "fatal_length": 763,
+   "final_mode": "normal",
+   "frame": 4265,
+   "id": "scripted-297298207",
+   "in_census_window": false,
+   "key": "fatal-scripted-297298207",
+   "length_at_b": 756,
+   "mix": "scripted",
+   "open_action_modes": {
+    "1": "normal",
+    "3": "boost",
+    "4": "boost"
+   },
+   "open_actions": [
+    1,
+    3,
+    4
+   ],
+   "open_only_in_other_mode": false,
+   "ring_overlap_checked": 120,
+   "ring_source": "L_s2_scripted1.pkl",
+   "src": "long",
+   "type": "self_own_choice",
+   "world_seed": 297298207
+  },
+  {
+   "F": 208,
+   "areas": [
+    86,
+    86,
+    86,
+    4,
+    86,
+    86
+   ],
+   "before_death": 3,
+   "cap": 86,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 86,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 0,
+    "final": 0,
+    "length": 43,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "q": [
+     45.150665283203125,
+     44.98369216918945,
+     44.68280029296875,
+     44.10419845581055,
+     41.11643600463867,
+     43.91970443725586
+    ],
+    "v2_counts": [
+     86,
+     86,
+     86
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 86,
+    "chosen_open": true,
+    "fatal_length": 43
+   },
+   "fatal_length": 43,
+   "final_mode": "normal",
+   "frame": 205,
+   "id": "scripted-304421070",
+   "in_census_window": true,
+   "key": "fatal-scripted-304421070",
+   "length_at_b": 43,
+   "mix": "scripted",
+   "open_action_modes": {
+    "1": "normal",
+    "2": "normal",
+    "4": "boost",
+    "5": "boost"
+   },
+   "open_actions": [
+    1,
+    2,
+    4,
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "self_closed_by_world",
+   "world_seed": 304421070
+  },
+  {
+   "F": 2517,
+   "areas": [
+    886,
+    -1,
+    936,
+    885,
+    -1,
+    936
+   ],
+   "before_death": 320,
+   "cap": 936,
+   "captured_decisions": 1500,
+   "censored": false,
+   "census_shard": "shard-3",
+   "chosen_area": 886,
+   "chosen_open": false,
+   "class": "other",
+   "decision": {
+    "base": 0,
+    "final": 0,
+    "length": 468,
+    "mask": [
+     true,
+     false,
+     true,
+     true,
+     false,
+     true
+    ],
+    "q": [
+     26.317676544189453,
+     -1000000000.0,
+     -8.110310554504395,
+     3.4488091468811035,
+     -1000000000.0,
+     -4.787552833557129
+    ],
+    "v2_counts": [
+     160,
+     0,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 886,
+    "chosen_open": false,
+    "fatal_length": 459
+   },
+   "fatal_length": 459,
+   "final_mode": "normal",
+   "frame": 2197,
+   "id": "scripted-3347205531",
+   "in_census_window": false,
+   "key": "fatal-scripted-3347205531",
+   "length_at_b": 468,
+   "mix": "scripted",
+   "open_action_modes": {
+    "2": "normal",
+    "5": "boost"
+   },
+   "open_actions": [
+    2,
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "ring_overlap_checked": 120,
+   "ring_source": "L_s3_scripted2.pkl",
+   "src": "long",
+   "type": "self_closed_by_world",
+   "world_seed": 3347205531
+  },
+  {
+   "F": 3540,
+   "areas": [
+    1,
+    1224,
+    1224,
+    -1,
+    -1,
+    1224
+   ],
+   "before_death": 79,
+   "cap": 1224,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 1224,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 2,
+    "final": 2,
+    "length": 612,
+    "mask": [
+     true,
+     true,
+     true,
+     false,
+     false,
+     true
+    ],
+    "q": [
+     -0.2496957778930664,
+     21.002620697021484,
+     25.38172721862793,
+     -1000000000.0,
+     -1000000000.0,
+     21.08443260192871
+    ],
+    "v2_counts": [
+     1,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1224,
+    "chosen_open": true,
+    "fatal_length": 613
+   },
+   "fatal_length": 613,
+   "final_mode": "normal",
+   "frame": 3461,
+   "id": "scripted-3540219289",
+   "in_census_window": true,
+   "key": "fatal-scripted-3540219289",
+   "length_at_b": 612,
+   "mix": "scripted",
+   "open_action_modes": {
+    "1": "normal",
+    "5": "boost"
+   },
+   "open_actions": [
+    1,
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "encirclement",
+   "world_seed": 3540219289
+  },
+  {
+   "F": 2672,
+   "areas": [
+    659,
+    659,
+    956,
+    657,
+    658,
+    -1
+   ],
+   "before_death": 229,
+   "cap": 956,
+   "captured_decisions": 1500,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 657,
+   "chosen_open": false,
+   "class": "decisive",
+   "decision": {
+    "base": 3,
+    "final": 3,
+    "length": 478,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     false
+    ],
+    "q": [
+     21.31545066833496,
+     14.219085693359375,
+     1.3999595642089844,
+     24.616413116455078,
+     -2.739652633666992,
+     -1000000000.0
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": false,
+    "chosen_area": 657,
+    "chosen_open": false,
+    "fatal_length": 491
+   },
+   "fatal_length": 491,
+   "final_mode": "boost",
+   "frame": 2443,
+   "id": "scripted-3601097931",
+   "in_census_window": false,
+   "key": "fatal-scripted-3601097931",
+   "length_at_b": 478,
+   "mix": "scripted",
+   "open_action_modes": {
+    "2": "normal"
+   },
+   "open_actions": [
+    2
+   ],
+   "open_only_in_other_mode": true,
+   "ring_overlap_checked": 120,
+   "ring_source": "L_s1_scripted2.pkl",
+   "src": "long",
+   "type": "self_unresolved",
+   "world_seed": 3601097931
+  },
+  {
+   "F": 4517,
+   "areas": [
+    1482,
+    1482,
+    1482,
+    1482,
+    1482,
+    1482
+   ],
+   "before_death": 25,
+   "cap": 1482,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 1482,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 1,
+    "final": 1,
+    "length": 741,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "q": [
+     16.44228744506836,
+     18.07078742980957,
+     12.213672637939453,
+     5.809717655181885,
+     -1.7089004516601562,
+     5.832417964935303
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1482,
+    "chosen_open": true,
+    "fatal_length": 742
+   },
+   "fatal_length": 742,
+   "final_mode": "normal",
+   "frame": 4492,
+   "id": "scripted-3723105688",
+   "in_census_window": true,
+   "key": "fatal-scripted-3723105688",
+   "length_at_b": 741,
+   "mix": "scripted",
+   "open_action_modes": {
+    "0": "normal",
+    "2": "normal",
+    "3": "boost",
+    "4": "boost",
+    "5": "boost"
+   },
+   "open_actions": [
+    0,
+    2,
+    3,
+    4,
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "self_own_choice",
+   "world_seed": 3723105688
+  },
+  {
+   "F": 2198,
+   "captured_decisions": 120,
+   "censored": true,
+   "census_shard": "shard-1",
+   "class": "censored",
+   "fatal_length": 432,
+   "id": "scripted-3823604251",
+   "key": "fatal-scripted-3823604251",
+   "mix": "scripted",
+   "src": "window",
+   "type": "self_closed_by_world",
+   "world_seed": 3823604251
+  },
+  {
+   "F": 2699,
+   "areas": [
+    854,
+    27,
+    27,
+    854,
+    -1,
+    26
+   ],
+   "before_death": 288,
+   "cap": 854,
+   "captured_decisions": 1500,
+   "censored": false,
+   "census_shard": "shard-3",
+   "chosen_area": 854,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 3,
+    "final": 3,
+    "length": 427,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     false,
+     true
+    ],
+    "q": [
+     41.418487548828125,
+     36.41193389892578,
+     21.893037796020508,
+     42.950111389160156,
+     -1000000000.0,
+     21.81433868408203
+    ],
+    "v2_counts": [
+     160,
+     27,
+     27
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": false,
+    "chosen_area": 854,
+    "chosen_open": true,
+    "fatal_length": 439
+   },
+   "fatal_length": 439,
+   "final_mode": "boost",
+   "frame": 2411,
+   "id": "scripted-3868608451",
+   "in_census_window": false,
+   "key": "fatal-scripted-3868608451",
+   "length_at_b": 427,
+   "mix": "scripted",
+   "open_action_modes": {
+    "0": "normal"
+   },
+   "open_actions": [
+    0
+   ],
+   "open_only_in_other_mode": true,
+   "ring_overlap_checked": 120,
+   "ring_source": "L_s3_scripted0.pkl",
+   "src": "long",
+   "type": "self_unresolved",
+   "world_seed": 3868608451
+  },
+  {
+   "F": 3692,
+   "areas": [
+    1592,
+    1592,
+    1592,
+    -1,
+    1592,
+    -1
+   ],
+   "before_death": 4,
+   "cap": 1592,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-3",
+   "chosen_area": 1592,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 1,
+    "final": 1,
+    "length": 796,
+    "mask": [
+     true,
+     true,
+     true,
+     false,
+     true,
+     false
+    ],
+    "q": [
+     18.374391555786133,
+     36.108238220214844,
+     27.077560424804688,
+     -1000000000.0,
+     24.218502044677734,
+     -1000000000.0
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1592,
+    "chosen_open": true,
+    "fatal_length": 796
+   },
+   "fatal_length": 796,
+   "final_mode": "normal",
+   "frame": 3688,
+   "id": "scripted-398432583",
+   "in_census_window": true,
+   "key": "fatal-scripted-398432583",
+   "length_at_b": 796,
+   "mix": "scripted",
+   "open_action_modes": {
+    "0": "normal",
+    "2": "normal",
+    "4": "boost"
+   },
+   "open_actions": [
+    0,
+    2,
+    4
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "self_closed_by_world",
+   "world_seed": 398432583
+  },
+  {
+   "F": 3153,
+   "areas": [
+    -1,
+    1138,
+    1138,
+    -1,
+    -1,
+    1
+   ],
+   "before_death": 3,
+   "cap": 1138,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-3",
+   "chosen_area": 1138,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 1,
+    "final": 1,
+    "length": 569,
+    "mask": [
+     false,
+     true,
+     true,
+     false,
+     false,
+     true
+    ],
+    "q": [
+     -1000000000.0,
+     36.696502685546875,
+     32.974342346191406,
+     -1000000000.0,
+     -1000000000.0,
+     26.18025016784668
+    ],
+    "v2_counts": [
+     0,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1138,
+    "chosen_open": true,
+    "fatal_length": 569
+   },
+   "fatal_length": 569,
+   "final_mode": "normal",
+   "frame": 3150,
+   "id": "scripted-4072616591",
+   "in_census_window": true,
+   "key": "fatal-scripted-4072616591",
+   "length_at_b": 569,
+   "mix": "scripted",
+   "open_action_modes": {
+    "2": "normal"
+   },
+   "open_actions": [
+    2
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "self_closed_by_world",
+   "world_seed": 4072616591
+  },
+  {
+   "F": 2267,
+   "areas": [
+    780,
+    780,
+    -1,
+    -1,
+    780,
+    -1
+   ],
+   "before_death": 3,
+   "cap": 780,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-2",
+   "chosen_area": 780,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 0,
+    "final": 0,
+    "length": 390,
+    "mask": [
+     true,
+     true,
+     false,
+     false,
+     true,
+     false
+    ],
+    "q": [
+     26.393077850341797,
+     23.845314025878906,
+     -1000000000.0,
+     -1000000000.0,
+     14.640345573425293,
+     -1000000000.0
+    ],
+    "v2_counts": [
+     160,
+     160,
+     0
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 780,
+    "chosen_open": true,
+    "fatal_length": 390
+   },
+   "fatal_length": 390,
+   "final_mode": "normal",
+   "frame": 2264,
+   "id": "scripted-4232137629",
+   "in_census_window": true,
+   "key": "fatal-scripted-4232137629",
+   "length_at_b": 390,
+   "mix": "scripted",
+   "open_action_modes": {
+    "1": "normal",
+    "4": "boost"
+   },
+   "open_actions": [
+    1,
+    4
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "self_closed_by_world",
+   "world_seed": 4232137629
+  },
+  {
+   "F": 3196,
+   "areas": [
+    974,
+    974,
+    974,
+    974,
+    972,
+    974
+   ],
+   "before_death": 206,
+   "cap": 974,
+   "captured_decisions": 1500,
+   "censored": false,
+   "census_shard": "shard-2",
+   "chosen_area": 972,
+   "chosen_open": false,
+   "class": "other",
+   "decision": {
+    "base": 4,
+    "final": 4,
+    "length": 487,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "q": [
+     19.949228286743164,
+     27.681007385253906,
+     34.40428161621094,
+     4.154960632324219,
+     38.992835998535156,
+     18.50173568725586
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 972,
+    "chosen_open": false,
+    "fatal_length": 493
+   },
+   "fatal_length": 493,
+   "final_mode": "boost",
+   "frame": 2990,
+   "id": "scripted-45419443",
+   "in_census_window": false,
+   "key": "fatal-scripted-45419443",
+   "length_at_b": 487,
+   "mix": "scripted",
+   "open_action_modes": {
+    "0": "normal",
+    "1": "normal",
+    "2": "normal",
+    "3": "boost",
+    "5": "boost"
+   },
+   "open_actions": [
+    0,
+    1,
+    2,
+    3,
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "ring_overlap_checked": 120,
+   "ring_source": "L_s2_scripted1.pkl",
+   "src": "long",
+   "type": "self_closed_by_world",
+   "world_seed": 45419443
+  },
+  {
+   "F": 4658,
+   "areas": [
+    1554,
+    1554,
+    1554,
+    1554,
+    1554,
+    -1
+   ],
+   "before_death": 1,
+   "cap": 1554,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-3",
+   "chosen_area": 1554,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 2,
+    "final": 2,
+    "length": 777,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     false
+    ],
+    "q": [
+     44.25283432006836,
+     46.319705963134766,
+     46.537532806396484,
+     45.05982971191406,
+     45.502845764160156,
+     -1000000000.0
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1554,
+    "chosen_open": true,
+    "fatal_length": 777
+   },
+   "fatal_length": 777,
+   "final_mode": "normal",
+   "frame": 4657,
+   "id": "scripted-485335515",
+   "in_census_window": true,
+   "key": "fatal-scripted-485335515",
+   "length_at_b": 777,
+   "mix": "scripted",
+   "open_action_modes": {
+    "0": "normal",
+    "1": "normal",
+    "3": "boost",
+    "4": "boost"
+   },
+   "open_actions": [
+    0,
+    1,
+    3,
+    4
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "encirclement",
+   "world_seed": 485335515
+  },
+  {
+   "F": 4434,
+   "areas": [
+    1648,
+    1648,
+    1648,
+    1648,
+    1648,
+    1648
+   ],
+   "before_death": 33,
+   "cap": 1648,
+   "captured_decisions": 120,
+   "censored": false,
+   "census_shard": "shard-1",
+   "chosen_area": 1648,
+   "chosen_open": true,
+   "class": "control",
+   "decision": {
+    "base": 2,
+    "final": 2,
+    "length": 824,
+    "mask": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "q": [
+     10.85620403289795,
+     21.652673721313477,
+     23.99690818786621,
+     -9.971858024597168,
+     16.896942138671875,
+     21.318653106689453
+    ],
+    "v2_counts": [
+     160,
+     160,
+     160
+    ]
+   },
+   "diagnostic": {
+    "alt_open": true,
+    "alt_open_same_mode": true,
+    "chosen_area": 1648,
+    "chosen_open": true,
+    "fatal_length": 827
+   },
+   "fatal_length": 827,
+   "final_mode": "normal",
+   "frame": 4401,
+   "id": "scripted-712019834",
+   "in_census_window": true,
+   "key": "fatal-scripted-712019834",
+   "length_at_b": 824,
+   "mix": "scripted",
+   "open_action_modes": {
+    "0": "normal",
+    "1": "normal",
+    "3": "boost",
+    "4": "boost",
+    "5": "boost"
+   },
+   "open_actions": [
+    0,
+    1,
+    3,
+    4,
+    5
+   ],
+   "open_only_in_other_mode": false,
+   "src": "window",
+   "type": "self_closed_by_world",
+   "world_seed": 712019834
+  }
+ ],
+ "decisive_factor": 1.5,
+ "definition": "last decision at which some masked-legal move reached a v7-style tail-aware post-move area >= v8's area cap max(1, min(max(32, 2L), 4096, open cells)); decisive: hero area < 1.5 x fatal length while another move reached the cap; control: hero area at the cap; other: neither; censored: no open move in the captured decisions",
+ "schema_version": "oracle-rescue-open-entry/v1",
+ "sources_sha256": {
+  "L_s1_frozen0.pkl": "765e1ac7a5169953fc305e66c92767f420616e8c45126ea279ec3bc9ae39d573",
+  "L_s1_frozen3.pkl": "5e9028409c3f5a1f2a5841aa8a280ad2c9f45dcc4c83563968dcb36d036d0956",
+  "L_s1_mixed3.pkl": "ba4dfed50a0e8cb523f3e292ccf8ce801e7bf2b460f74fc0710c6c5b182c83e8",
+  "L_s1_scripted1.pkl": "ffcf83ace35ffb2d0845204cfa1a178cc94bdc39268db029a554260ffc81be4c",
+  "L_s1_scripted2.pkl": "dd23d1fb3c4e9a0dd7e80ab23803ffe6fc1e71f653e56a673e42230d45b9b798",
+  "L_s2_frozen2.pkl": "7e518f0b60fada9ff9cf8a3510a1e7fa23ea60cc294e97499fd4bcbff9b0d31e",
+  "L_s2_mixed3.pkl": "883b23b55f29ae8bf712bf6c7b1603b56fb01209249bea33963daf5e20d0cce1",
+  "L_s2_scripted1.pkl": "8e83cccedb2fe4a14729a21c45c6694de8b5f354a21f2f6fe0e24d920a5a3420",
+  "L_s2_scripted2.pkl": "be2c134dcc44d10f5c946e6144700f0026e118b6e5188a2ba0f38e0aadb5cad4",
+  "L_s3_mixed0.pkl": "9e217f23864050044af74f6b5e0a80abdbe7d6da7a2523dde425a1d390e30ea2",
+  "L_s3_mixed1.pkl": "9843ff2d513dff86eb2a5a1217d2685a8bbcefc5cbfd75dc2147e4a53d4cad44",
+  "L_s3_mixed3.pkl": "5e2817d14d55dee74142eb297a83ad1a3dcc1639289fda22da107c9adaf7544c",
+  "L_s3_scripted0.pkl": "8c9f0d4c37358d13e87c9cf45573ee851b29d192e06241952199be31f5245e15",
+  "L_s3_scripted2.pkl": "9c634d27a591be6ef6ed1c3b0c42c47d0c4a9b8ea6a39f9c4c7eb428cbf103fd",
+  "death_windows.json": "6e7343664ee4554de1093ee56979b5b6eaa176fe68d222ac7d1fd779de4e4246",
+  "open_entry.json": "55dba2ccc66d615582546db9135bd48886baa4f750d2a5bb6a9f648e661e43b6"
+ }
+}

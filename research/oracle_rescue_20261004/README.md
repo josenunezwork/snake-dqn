@@ -71,7 +71,8 @@ new plan, and R300 windows are censored at the horizon.
   trajectory arrays, the per-decision v8 reason codes equal the census decision series, and
   for each of the 69 deaths the death frame, the cause and the mass integral (to 1e-9) equal
   the census record.
-- **F2 keep-v8 identity.** At every branch point a fork that forces v8's own final action is
+- **F2 keep-v8 identity.** At every branch point (and at each `open_entry` point that is not
+  also a level-1 point, A2) a fork that forces v8's own final action is
   bit-identical to the base over the whole branch window: stop frame and reason, death frame
   and **death cause**, per-frame hero alive, mass, head cell and a per-frame world digest
   (frame, alive, lengths, heads, directions, boost counters, segment counts, food cells of
@@ -129,8 +130,9 @@ is made in loop iteration `t = f - 1`; trajectories are indexed by `t`.
   captured decisions). The points are frozen, with their decision records and the
   diagnostic's areas, in `open_entry_points.json` (sha256 pinned in `probe.py` and recorded
   in `plan.json`; built by `build_open_entry.py`). Each death is classed once, at freezing:
-  - **decisive** (9): the hero chose a region smaller than 1.5 times its length while
-    another masked-legal move reached open space;
+  - **decisive** (9): the hero chose a region smaller than 1.5 times its length (its
+    census fatal length, as in the diagnostic) while another masked-legal move reached open
+    space;
   - **control** (46): the hero's own move already reached open space;
   - **other** (6): the hero's move did not reach open space but its region was at least 1.5
     times its length.
@@ -569,11 +571,28 @@ bootstrap, everything else as computed for A2).
   `88d9e438af83851ca136c782560c754ce021e572`; its v2-v8 imports are identical on `main`).
   `plan.json` records the decision-rule text and its sha256; `run` refuses if the README
   rule block changed after the plan.
+- **A2 files.** `open_entry_points.json` (the 69 deaths: 61 frozen last-open-moment points
+  with their decision records, areas and classes, 8 censored; sha256
+  `aa484b5657d2ed99769e7b3970b072b7ec6ec76e4ce226bc72160de1a1a97115`, pinned as
+  `probe.OPEN_ENTRY_SHA256`) and `build_open_entry.py`, which made it once from the
+  read-only diagnostic (`/private/tmp/claude-501/vision-check`: `open_entry.json`,
+  `death_windows.json` and 14 long same-seed re-captures `L_*.pkl`, their sha256s recorded
+  in the file) and re-checked every point against the census: 45 points lie in the census
+  death window and match its full decision record; the other 16 come from re-captures that
+  equal the census window bit for bit on all 1,920 decisions both recorded (Q included), and
+  match the census decision series (`changed`, `boost`) at the point. `plan` repeats the
+  census checks and F1 checks every point against the probe's own replay.
 - `tests/test_oracle_rescue_probe.py`: unit tests with every episode runner fatal (including
   the shard loop driven by stub runners: sentinel, resume refusal, safety stop, retry, shard
   lock, merge refusal), plus one opt-in tiny-world integration test
   (`SNAKE_ORACLE_TINY_ROLLOUT=1`) that checks F1-F4 and fork == replay on real (tiny)
-  episodes.
+  episodes. A2 adds decide() tests (5c, 5d, the GO-A guard, and the dead-zone case
+  `G_in_streak[m] = 35` that must be STOP and not RERUN, through the real MDE and ratio
+  bootstrap), matched-k and bootstrap tests, the frozen file's pin and consistency, the
+  plan-time and run-time anchor checks, the open_entry summary, retry eligibility and the
+  merge refusals; the tiny test plays an `open_entry` point (off the grid in its first world,
+  at the streak start in its second when that decision has an alternative), checks that it
+  never enters the level-1 results, and that a non-reproducing anchor fails F1.
 - **Smoke 1** (pre-A1 code 754d4d2, scratch root, one slot, two deaths, full protocol, no
   caps): `fatal-frozen-3540219289` (death 4896, streak 73, 25 points, 74 alternatives) and
   `fatal-scripted-304421070` (death 207, streak 3, 7 points, 30 alternatives). F1-F4 passed
@@ -598,10 +617,14 @@ From the smoke speed (3.8 ms per simulated frame, **one shard running alone**) a
   runs to H5000; an independent rebuild from the census gave the same numbers).
 - Recursion: roughly 0.3-0.8 slot-hours at realistic rescue rates, more at very high ones.
 - Placebo alternatives to H5000 (A1): about 0.75 slot-hours (most placebo branches survive).
+- `open_entry` (A2): 209 alternatives at 61 points plus 60 keep-v8 forks: about 0.03
+  slot-hours if every alternative dies soon after `d`, at most about 0.5 if every one
+  survived to H5000.
 
 Late deaths (the majority) rescue few alternatives (3 of 74 in smoke 1) and early deaths many
-(25 of 30), so **about 3-4.5 slot-hours is expected**, i.e. **about 1-1.5 h wall on 3 slots**;
-the bound for 100% rescue plus recursion is **about 8-9 slot-hours (about 3 h wall)**. Three
+(25 of 30), so **about 3.2-5 slot-hours is expected** with A2's `open_entry`, i.e. **about
+1-1.7 h wall on 3 slots**; the bound for 100% rescue plus recursion is **about 9-10
+slot-hours (about 3-3.5 h wall)**. Three
 concurrent shards on 6 P-cores and 12 E-cores may run slower than the single-shard smoke.
 The shard assignment balances an a-priori frame proxy, so shards can finish up to ~30 min
 apart.
@@ -646,20 +669,29 @@ SNAKE_DQN_DEVICE=cpu OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 $PY \
 research/oracle_rescue_20261004/probe.py run --shard $K --resume \
 >> $R/run-v1-shard$K.console.log 2>&1; echo exit=\$? >> $R/run-v1-shard$K.console.log"
 
-# 5. Only if merge refuses because episodes are incomplete (episode cap, recursion error), or
-#    the shard's episodes report CPU-capped branches: retry them with higher caps
-#    (deterministic; the result equals a higher-cap first run). Set K to the shard first.
+# 5. Only if merge refuses and lists episodes needing a retry (episode cap, or CPU-capped
+#    level-1, recursion or open_entry branches; merge prints their counts): retry that
+#    shard's capped episodes with higher caps (deterministic; the result equals a higher-cap
+#    first run). Set K to the shard first. A recursion error is NOT retried (a retry would
+#    reproduce it): it needs a code fix, a commit, a new plan under a new root and a full
+#    rerun (section 4).
 tmux new-session -d -s oracle-rescue-$K-retry1 "cd $PWD && caffeinate -dimsu env \
 SNAKE_DQN_DEVICE=cpu OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 $PY \
 research/oracle_rescue_20261004/probe.py run --shard $K --retry-incomplete \
 --episode-cpu-seconds 21600 --branch-cpu-seconds 900 \
 >> $R/run-v1-shard$K.console.log 2>&1; echo exit=\$? >> $R/run-v1-shard$K.console.log"
 
-# 6. Merge and decide (refuses until every shard wrote summary.json and nothing is missing
-#    or incomplete, unless the run is INVALID)
+# 6. Merge and decide (refuses until every shard wrote summary.json, nothing is missing or
+#    incomplete, no episode needs a retry and at most 1% of level-1 branches are capped,
+#    unless the run is INVALID; `merge --partial` writes merged-partial-<n>/ for a look)
 env SNAKE_DQN_DEVICE=cpu OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
   $PY research/oracle_rescue_20261004/probe.py merge
 cat $R/run-v1/merged/decision.json
+#    the descriptive open_entry report (not read by the decision rule)
+$PY -c 'import json, sys; s = json.load(open(sys.argv[1])); o = s["open_entry"]; \
+print(json.dumps({k: o[k] for k in ("by_class", "decisive_minus_control", \
+"decisive_speed_modes", "live_v7_area_agreement")}, indent=1))' \
+  $R/run-v1/merged/summary.json
 ```
 
 Smoke (the commands that were run, with a scratch root `S`):

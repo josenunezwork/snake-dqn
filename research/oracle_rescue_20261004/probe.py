@@ -5,17 +5,20 @@ Not a screen and not gate evidence. Design, fidelity gate and the pre-registered
 rule: ``research/oracle_rescue_20261004/README.md``. Three subcommands:
 
 * ``plan``: read the v8 death census (read only), build the population (69 deaths, 13
-  non-fatal ``no_spacious`` runs) and its branch points, snapshot the pinned checkpoints,
+  non-fatal ``no_spacious`` runs) and its branch points, attach and check the frozen
+  ``open_entry`` points (A2, ``open_entry_points.json``), snapshot the pinned checkpoints,
   assign episodes to shards; writes ``<root>/plan.json`` (create-only).
 * ``run --shard k``: one shard on one CPU slot (pool 3, 2 threads). Per episode: base
   replay (F1, snapshots, features), one sampled alternative forked and replayed first (F3),
   keep-v8 forks (F2), every masked-legal alternative as a joint-deepcopy fork, recursive
-  rescues (F4). Results are written atomically and create-only; ``--resume`` skips finished
+  rescues (F4), then the descriptive ``open_entry`` branches (A2; anchor checked in F1).
+  Results are written atomically and create-only; ``--resume`` skips finished
   episodes; ``--retry-incomplete`` re-runs capped/incomplete episodes as new attempts. A
   fidelity failure writes ``<root>/INVALID.json``, which stops every shard. Exit codes:
   0 done, 2 refused, 3 INVALID, 4 stopped for safety (resume later).
 * ``merge``: every shard's results -> ``merged/summary.json`` and ``merged/decision.json``
-  (refused until the run is finished, unless ``--partial`` -> ``merged-partial-<n>/``).
+  (refused until the run is finished and no episode needs a retry, unless ``--partial`` ->
+  ``merged-partial-<n>/``).
 
 Usage: README section 11 (one tmux session per shard, under caffeinate).
 """
@@ -68,6 +71,11 @@ NO_SPACIOUS = census.REASONS.index("no_spacious")
 README = Path(__file__).resolve().parent / "README.md"
 RULE_BEGIN, RULE_END = "<!-- DECISION-RULE-BEGIN -->", "<!-- DECISION-RULE-END -->"
 INVALID_SENTINEL = "INVALID.json"
+# A2: the frozen open_entry points (README section 3); built once by build_open_entry.py.
+OPEN_ENTRY_FILE = Path(__file__).resolve().parent / "open_entry_points.json"
+OPEN_ENTRY_SHA256 = "aa484b5657d2ed99769e7b3970b072b7ec6ec76e4ce226bc72160de1a1a97115"
+EXPECTED_OPEN_ENTRY = {"censored": 8, "control": 46, "decisive": 9, "other": 6}
+OPEN_ENTRY_RECORD_FIELDS = ("base", "final", "mask", "length", "v2_counts", "q")
 
 
 class SafetyStop(RuntimeError):
@@ -293,13 +301,91 @@ def cost_proxy(spec: Mapping[str, Any]) -> float:
     """Simulated-frame estimate used only to balance shards (deterministic).
 
     Fatal alternatives mostly die near ``d`` (a rescued one runs on to H5000); placebo
-    alternatives mostly survive and run to H5000 (A1).
+    alternatives mostly survive and run to H5000 (A1). A fatal episode's open_entry point
+    (A2) counts as one more point.
     """
-    alts = 4.0 * len(spec["points"])
+    alts = 4.0 * (len(spec["points"]) + int(open_entry_frame(spec) is not None))
     if spec["population"] == "fatal":
         tail = max(0, HORIZON - 1 - int(spec["W"]))
         return int(spec["d"]) + alts * (350.0 + 0.4 * tail) + 0.25 * int(spec["d"])
     return int(spec["W"]) + alts * (50.0 + 0.85 * max(0, HORIZON - int(spec["s"])))
+
+
+def open_entry_frame(spec: Mapping[str, Any]) -> Optional[int]:
+    """The decision frame of a fatal spec's open_entry point (None: no point)."""
+    oe = spec.get("open_entry")
+    if not oe or oe.get("frame") is None:
+        return None
+    return int(oe["frame"])
+
+
+OPEN_ENTRY_SPEC_FIELDS = (
+    "class",
+    "frame",
+    "before_death",
+    "decision",
+    "areas",
+    "cap",
+    "open_actions",
+    "chosen_area",
+    "chosen_open",
+    "final_mode",
+    "open_action_modes",
+    "open_only_in_other_mode",
+    "type",
+    "src",
+    "fatal_length",
+    "in_census_window",
+)
+
+
+def load_open_entry(
+    path: Path = OPEN_ENTRY_FILE, sha256: str = OPEN_ENTRY_SHA256
+) -> Dict[str, Any]:
+    """The frozen open_entry points; refuses (ValueError) unless the bytes are the pinned ones."""
+    actual = sha256_file(path)
+    if actual != sha256:
+        raise ValueError(f"{path} has sha256 {actual}, pinned {sha256}")
+    return json.loads(Path(path).read_text())
+
+
+def attach_open_entry(
+    population: Sequence[Dict[str, Any]], frozen: Mapping[str, Any], census_root: Path
+) -> List[str]:
+    """Attach each death's frozen open_entry point to its fatal spec and check it against
+    the census (read only; README section 2). Returns the problems (empty: all match)."""
+    from research.oracle_rescue_20261004 import build_open_entry as boe
+
+    problems: List[str] = []
+    by_key = {row["key"]: row for row in frozen["deaths"]}
+    fatal = [spec for spec in population if spec["population"] == "fatal"]
+    unknown = sorted(set(by_key) - {spec["key"] for spec in fatal})
+    if unknown:
+        problems.append(f"open_entry points for deaths outside the population {unknown}")
+    for spec in fatal:
+        row = by_key.get(spec["key"])
+        if row is None:
+            problems.append(f"{spec['key']}: no open_entry record")
+            spec["open_entry"] = None
+            continue
+        if int(row["F"]) != int(spec["F"]):
+            problems.append(f"{spec['key']}: open_entry F {row['F']} != {spec['F']}")
+        if row["censored"]:
+            spec["open_entry"] = {"class": "censored", "frame": None}
+            continue
+        if int(row["frame"]) != int(spec["F"]) - int(row["before_death"]):
+            problems.append(f"{spec['key']}: open_entry frame is not F - before_death")
+        ident = f"{spec['mix']}-{int(spec['world_seed'])}"
+        series = boe.census_series(census_root, spec["census_shard"], ident)
+        window = boe.census_window(census_root, spec["census_shard"], ident)
+        problems += [f"{spec['key']}: {p}" for p in boe.check_against_census(row, series, window)]
+        cls = boe.classify(
+            row["areas"], int(row["decision"]["final"]), int(row["cap"]), int(row["fatal_length"])
+        )["class"]
+        if cls != row["class"]:
+            problems.append(f"{spec['key']}: class {row['class']} does not follow its areas")
+        spec["open_entry"] = {k: row[k] for k in OPEN_ENTRY_SPEC_FIELDS}
+    return problems
 
 
 def assign_shards(population: Sequence[Mapping[str, Any]], shards: int) -> Dict[str, int]:
@@ -340,6 +426,17 @@ def plan_main(args: argparse.Namespace) -> int:
     if info["problems"]:
         print(f"refusing: census provenance {info['problems']}", file=sys.stderr)
         return 2
+    try:
+        frozen = load_open_entry()
+    except (OSError, ValueError) as exc:
+        print(f"refusing: open_entry points: {exc}", file=sys.stderr)
+        return 2
+    oe_problems = attach_open_entry(population, frozen, Path(args.census_root))
+    if frozen["counts"] != EXPECTED_OPEN_ENTRY:
+        oe_problems.append(f"open_entry counts {frozen['counts']} != {EXPECTED_OPEN_ENTRY}")
+    if oe_problems:
+        print(f"refusing: open_entry points do not match the census {oe_problems}", file=sys.stderr)
+        return 2
     rule = decision_rule_text()
     root.mkdir(parents=True, exist_ok=True)
     snapshots = ds.snapshot_checkpoints(ds.DEFAULT_CHECKPOINT_DIR, root)
@@ -359,6 +456,11 @@ def plan_main(args: argparse.Namespace) -> int:
         "decision_rule": rule,
         "decision_rule_sha256": sha256_bytes(rule.encode("utf-8")),
         "readme_sha256": sha256_file(README),
+        "open_entry": {
+            "file": str(OPEN_ENTRY_FILE.relative_to(REPO)),
+            "sha256": OPEN_ENTRY_SHA256,
+            "counts": frozen["counts"],
+        },
         "design": design_constants(),
     }
     write_once_json(root / "plan.json", plan)
@@ -380,12 +482,28 @@ def design_constants() -> Dict[str, Any]:
         "vector61_forward": engine.VECTOR61_FORWARD,
         "features": list(an.FEATURE_NAMES),
         "v9_vendored_git_blob": "88d9e438af83851ca136c782560c754ce021e572",
-        "decision_rule_amendment": "A1",
+        "decision_rule_amendment": "A2",
         "sd_strict_by_mix": dict(an.SD_STRICT_BY_MIX),
         "go_a_mixes_required": an.GO_A_MIXES_REQUIRED,
+        "go_a_in_streak_guard_lower": an.GO_A_GRADIENT_LOWER,
         "go_b_near_labels": list(an.NEAR_LABELS),
         "go_b_far_label": an.FAR_LABEL,
+        "gamma_matched_k": "exact expected best of k alternatives over all k-subsets",
+        "stop_ratio_upper": an.STOP_RATIO_UPPER,
+        "stop_mixes_required": an.STOP_MIXES_REQUIRED,
+        "stop_gradient_in_upper": an.STOP_GRADIENT_IN_UPPER,
+        "ratio_bootstrap": {"b": an.RATIO_BOOTSTRAP_B, "seed": an.RATIO_BOOTSTRAP_SEED},
+        "cluster_bootstrap_resampled_sizes": True,
         "placebo_branches_to_horizon": True,
+        "open_entry": {
+            "sha256": OPEN_ENTRY_SHA256,
+            "expected": dict(EXPECTED_OPEN_ENTRY),
+            "bootstrap": {
+                "b": an.OPEN_ENTRY_BOOTSTRAP_B,
+                "seed": an.OPEN_ENTRY_BOOTSTRAP_SEED,
+            },
+            "read_by_decision_rule": False,
+        },
     }
 
 
@@ -538,6 +656,31 @@ def legal_alternatives(record: Mapping[str, Any]) -> List[int]:
     return [a for a in range(6) if record["mask"][a] and a != int(record["final"])]
 
 
+def open_entry_anchor_problems(
+    record: Optional[Mapping[str, Any]], frozen: Mapping[str, Any]
+) -> List[str]:
+    """F1 (A2): the replayed decision at an open_entry frame must equal the frozen census
+    record (base and final action, mask, length, v2 counts, masked Q as float32)."""
+    if record is None:
+        return ["no replayed decision at the frame"]
+    problems = []
+    for field in OPEN_ENTRY_RECORD_FIELDS:
+        live, want = record.get(field), frozen.get(field)
+        if field == "q":
+            same = live is not None and np.array_equal(
+                np.asarray(live, np.float32), np.asarray(want, np.float32)
+            )
+        elif field == "mask":
+            same = live is not None and [bool(x) for x in live] == [bool(x) for x in want]
+        elif field == "v2_counts":
+            same = live is not None and [int(x) for x in live] == [int(x) for x in want]
+        else:
+            same = live is not None and int(live) == int(want)
+        if not same:
+            problems.append(f"{field}: replay {live} != frozen {want}")
+    return problems
+
+
 class EpisodeRunner:
     """Runs one population episode (README sections 2-4).
 
@@ -615,6 +758,7 @@ class EpisodeRunner:
         stop_t: int,
         digest: bool = False,
         level: int = 1,
+        prefix: str = "L",
     ) -> Tuple[Dict[str, Any], engine.RunContext, Path_]:
         ctx = self._ctx(
             t_start=int(frame) - 1,
@@ -665,7 +809,7 @@ class EpisodeRunner:
             "frames": len(ctx.alive),
             "cpu_seconds": ctx.cpu_seconds(),
         }
-        tag = f"L{level}_b{frame}_a{overrides[int(frame)]}_p{key_hash(parent.key)}"
+        tag = f"{prefix}{level}_b{frame}_a{overrides[int(frame)]}_p{key_hash(parent.key)}"
         self.branch_arrays[f"{tag}_mass"] = traj["mass"].astype(np.int32)
         self.branch_arrays[f"{tag}_alive"] = traj["alive"]
         return row, ctx, path
@@ -674,19 +818,33 @@ class EpisodeRunner:
     def run(self) -> Dict[str, Any]:
         spec = self.spec
         frames = [int(p["frame"]) for p in spec["points"]]
+        oe_frame = open_entry_frame(spec) if self.fatal else None
+        base_frames = sorted(set(frames) | ({oe_frame} if oe_frame is not None else set()))
         stop_base = int(spec["d"]) if self.fatal else int(spec["W"])
         self._check("base")
         base = self._ctx(
             t_start=0,
             stop_t=stop_base,
-            snapshot_frames=frames,
-            feature_frames=frames,
+            snapshot_frames=base_frames,
+            feature_frames=base_frames,
             feature_fn=self.feature_fn,
             digest=True,
         )
         engine.replay(self.world, base)
         self.frames += len(base.alive)
         f1 = self.check_f1(base)
+        if oe_frame is not None:
+            anchor = open_entry_anchor_problems(
+                base.points.get(oe_frame), spec["open_entry"]["decision"]
+            )
+            if oe_frame not in base.snapshots:
+                anchor.append("no snapshot at the frame")
+            f1["open_entry_anchor"] = {"frame": oe_frame, "problems": anchor}
+            if anchor:
+                f1["problems"] = list(f1["problems"]) + [
+                    f"open_entry anchor at {oe_frame}: {p}" for p in anchor
+                ]
+                f1["ok"] = False
         result: Dict[str, Any] = {
             "schema_version": SCHEMA,
             "key": spec["key"],
@@ -791,6 +949,17 @@ class EpisodeRunner:
                 for key, row in self.cache.items()
                 if key[0]
             ]
+            oe = spec.get("open_entry")
+            if oe is not None:
+                if oe_frame is None:
+                    result["open_entry"] = {"class": oe.get("class"), "frame": None}
+                else:
+                    block, f2_oe = self.run_open_entry(base, result["points"])
+                    result["open_entry"] = block
+                    if f2_oe is not None:
+                        result["fidelity"]["F2"]["failures"].append(f2_oe)
+                        result["fidelity"]["F2"]["ok"] = False
+                        return self._finish(result, ok=False)
         result["fidelity"]["F4"] = {
             "checked": len(self.f4),
             "failures": [x for x in self.f4 if not x["identical"]],
@@ -798,12 +967,80 @@ class EpisodeRunner:
         }
         return self._finish(result, ok=result["fidelity"]["F4"]["ok"])
 
+    def run_open_entry(
+        self, base: engine.RunContext, points: Sequence[Mapping[str, Any]]
+    ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+        """The descriptive open_entry point (A2, README sections 3-4): every masked-legal
+        alternative branched once (no recursion) to H5000 or death, a keep-v8 fork for F2
+        unless the frame is a level-1 point (whose branches are then reused). Never touches
+        the binding flags; returns ``(block, F2 failure or None)``."""
+        spec = self.spec
+        oe = spec["open_entry"]
+        b = int(oe["frame"])
+        record = base.points[b]
+        snap = base.snapshots[b]
+        d, window_end = spec["d"], int(spec["W"])
+        stop_alt = self._stop_for_alternative(window_end)
+        shared = [p for p in points if int(p["frame"]) == b]
+        open_actions = {int(a) for a in oe["open_actions"]}
+        final = int(record["final"])
+        expected = legal_alternatives(record)
+        block: Dict[str, Any] = {
+            "class": oe["class"],
+            "frame": b,
+            "before_death": oe.get("before_death"),
+            "shared_label": shared[0]["label"] if shared else None,
+            "frozen": dict(oe),
+            "decision": record,
+            "keep": None,
+            "branches": [],
+            "alternatives_expected": len(expected),
+            "complete": True,
+        }
+        self._check(f"open-entry@{b}")
+        if not shared:
+            keep_ctx = self._ctx(
+                t_start=b - 1,
+                stop_t=window_end,
+                overrides={b: final},
+                digest=True,
+                cpu_cap=self.branch_cpu,
+            )
+            engine.fork(snap, b, keep_ctx)
+            self.frames += len(keep_ctx.alive)
+            mismatch = f2_mismatch(keep_ctx, base, b)
+            block["keep"] = {"t_stop": keep_ctx.t_stop, "identical": mismatch is None}
+            if mismatch is not None:
+                return block, {"frame": b, "mismatch": mismatch, "open_entry": True}
+        original = self.paths[()]
+        for action in expected:
+            cached = self.cache.get(((), b, action))
+            if cached is not None:
+                row = dict(cached)
+                row["shared"] = True
+            else:
+                if self.episode_capped or time.process_time() - self.cpu0 > self.episode_cpu:
+                    block["complete"] = False  # never sets the binding episode flag
+                    break
+                row, _ctx, _path = self._branch(
+                    snap, b, {b: action}, original, d, window_end, stop_alt, prefix="OE"
+                )
+                row["shared"] = False
+                row["q"] = float(record["q"][action])
+            row["open"] = action in open_actions
+            row["mode"] = an.speed_mode(action)
+            row["other_mode"] = an.speed_mode(action) != an.speed_mode(final)
+            block["branches"].append(row)
+        return block, None
+
     def _finish(self, result: Dict[str, Any], ok: bool) -> Dict[str, Any]:
         result["fidelity"]["ok"] = bool(ok) and all(
             v.get("ok", False) for k, v in result["fidelity"].items() if k != "ok"
         )
         level1 = [b for p in result["points"] for b in p["branches"] if b["level"] == 1]
         recursion = [row for key, row in self.cache.items() if key[0]]
+        oe_block = result.get("open_entry") or {}
+        oe_rows = [b for b in oe_block.get("branches", []) if not b.get("shared")]
         result["recursion_errors"] = list(self.recursion_errors)
         result["flags"] = {
             "episode_cpu_capped": self.episode_capped,
@@ -815,6 +1052,12 @@ class EpisodeRunner:
             "recursion_errors": len(self.recursion_errors),
             # README section 6 (A1): an incomplete episode makes the run INCOMPLETE.
             "incomplete": bool(self.episode_capped or self.recursion_errors),
+            # A2 (descriptive scope): never part of "incomplete"; retry-eligible.
+            "open_entry_branches": len(oe_block.get("branches", [])),
+            "open_entry_cpu_capped_branches": sum(b["stop_reason"] == "cpu_cap" for b in oe_rows),
+            "open_entry_incomplete": bool(oe_block)
+            and oe_block.get("frame") is not None
+            and not oe_block.get("complete", True),
         }
         result["timing"] = {
             "cpu_seconds": time.process_time() - self.cpu0,
@@ -1435,13 +1678,43 @@ def latest_attempt(episodes: Path, key: str) -> Tuple[int, Optional[Dict[str, An
     return best_n, best
 
 
+RETRY_FLAGS = (
+    "episode_cpu_capped",
+    "cpu_capped_branches",
+    "recursion_cpu_capped_branches",
+    "open_entry_cpu_capped_branches",
+    "open_entry_incomplete",
+)
+
+
 def needs_retry(result: Mapping[str, Any]) -> bool:
+    """A higher-cap retry would complete this attempt (README section 4).
+
+    CPU caps only: a recursion error is deterministic, so a retry would reproduce it (it
+    needs a code fix and a new plan, A2), and a failed fidelity check makes the run INVALID.
+    """
     flags = result.get("flags", {})
-    return bool(result.get("fidelity", {}).get("ok")) and bool(
-        flags.get("incomplete")
-        or flags.get("cpu_capped_branches")
-        or flags.get("recursion_cpu_capped_branches")
+    return bool(result.get("fidelity", {}).get("ok")) and any(
+        bool(flags.get(name)) for name in RETRY_FLAGS
     )
+
+
+def capped_counts(result: Mapping[str, Any]) -> Dict[str, Any]:
+    flags = result.get("flags", {})
+    return {name: flags.get(name) for name in RETRY_FLAGS + ("recursion_errors",)}
+
+
+def level1_capped_share(results: Sequence[Mapping[str, Any]]) -> float:
+    """CPU-capped share of the level-1 alternatives (both populations; section 6)."""
+    level1 = [
+        b
+        for r in results
+        for p in r.get("points", [])
+        for b in p.get("branches", [])
+        if not b.get("keep")
+    ]
+    capped = sum(1 for b in level1 if b.get("stop_reason") == "cpu_cap")
+    return capped / len(level1) if level1 else 0.0
 
 
 def _run_shard(
@@ -1724,19 +1997,34 @@ def merge_main(args: argparse.Namespace) -> int:
         if not (root / f"shard-{k}" / "summary.json").is_file()
     ]
     incomplete = sorted(k for k, r in results.items() if r.get("flags", {}).get("incomplete"))
+    retry = sorted(k for k, r in results.items() if needs_retry(r))
+    recursion_errors = sorted(
+        k for k, r in results.items() if r.get("flags", {}).get("recursion_errors")
+    )
+    capped_share = level1_capped_share(list(results.values()))
     if (
         not args.smoke
         and not args.partial
         and not invalid
-        and (unfinished or missing or incomplete)
+        and (unfinished or missing or incomplete or retry or capped_share > an.MAX_CAPPED_SHARE)
     ):
         print(
             "refusing: the run is not finished "
             f"(shards without summary.json {unfinished}, {len(missing)} missing episodes, "
-            f"incomplete episodes {incomplete}). Resume/retry first, or pass --partial to "
-            "write merged-partial-<n>/ (never merged/).",
+            f"incomplete episodes {incomplete}, episodes needing a retry {retry}, level-1 "
+            f"CPU-capped share {capped_share:.4f}). Resume/retry first, or pass --partial "
+            "to write merged-partial-<n>/ (never merged/).",
             file=sys.stderr,
         )
+        for key in sorted(set(retry) | set(incomplete)):
+            print(f"  {key}: {json.dumps(capped_counts(results[key]))}", file=sys.stderr)
+        if recursion_errors:
+            print(
+                f"  recursion errors in {recursion_errors}: a retry reproduces them "
+                "(deterministic); fix the code, commit, and write a new plan under a new "
+                "root (README section 4)",
+                file=sys.stderr,
+            )
         return 2
     if args.partial:
         n = 1
@@ -1791,6 +2079,8 @@ def merge_main(args: argparse.Namespace) -> int:
             "missing": missing,
             "unfinished_shards": unfinished,
             "incomplete_episodes": incomplete,
+            "episodes_needing_retry": {k: capped_counts(results[k]) for k in retry},
+            "open_entry_file_sha256": (plan.get("open_entry") or {}).get("sha256"),
             "attempts_used": {k: n for k, n in collected["attempts_used"].items() if n > 1},
             "merge_problems": problems,
             "fidelity": fidelity,
