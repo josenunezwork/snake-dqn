@@ -27,7 +27,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
 
 import numpy as np
 import torch
@@ -348,6 +348,7 @@ class ApexActor(mp.Process):
         shared_progress: Optional[SharedActorProgress] = None,
         environment_frame_budget: Optional[SharedEnvironmentFrameBudget] = None,
         base_seed: Optional[int] = None,
+        gate_world: Optional[Mapping[str, Any]] = None,
     ):
         """
         Initialize Ape-X Actor.
@@ -397,6 +398,12 @@ class ApexActor(mp.Process):
                 heartbeat/counter reports, which bounds frame-budget in-flight work.
             shared_progress: Lossless latest actor telemetry used by the coordinator.
             environment_frame_budget: Shared pre-step reservation budget.
+            gate_world: Opt-in (default None = the training arena above) gate-world
+                spec mapping (:class:`src.training.gate_world.GateWorldSpec`): play the
+                promotion-v2 deployment world (full board, frozen pool opponents that
+                respawn, terminal hero, optional v8 veto with veto-routed exploration)
+                and push only the hero's transitions. ``env_*`` and opponent-pool
+                arguments are ignored in this mode.
         """
         super(ApexActor, self).__init__()
 
@@ -489,6 +496,16 @@ class ApexActor(mp.Process):
         self.environment_frame_budget = environment_frame_budget
         self.base_seed = base_seed
         self.agent_transition_count = 0
+        # Opt-in gate-world mode (validated here, in the parent, so a bad spec fails
+        # before any process starts).
+        self.gate_world_spec = None
+        if gate_world is not None:
+            from src.training.gate_world import GateWorldSpec, empty_gate_stats
+
+            self.gate_world_spec = GateWorldSpec.from_mapping(gate_world)
+            self.gate_stats: Dict[str, Any] = empty_gate_stats()
+        self._gate_runner = None
+        self._gate_hero_policy = None
 
         # Compute actor-specific epsilon using Ape-X formula
         self.epsilon = compute_actor_epsilon(actor_id, num_actors, base_epsilon, epsilon_alpha)
@@ -509,8 +526,12 @@ class ApexActor(mp.Process):
             if hasattr(snake, "last_state") and hasattr(snake, "last_action")
         ]
 
-    def run(self) -> None:
-        """Main actor loop - runs in separate process."""
+    def _initialize_runtime(self) -> None:
+        """Config, RNG streams, local networks and the environment (start of ``run``).
+
+        Split out of :meth:`run` unchanged so an in-process caller (the FRP-v2
+        gate-world fidelity checks) can prepare an actor without its main loop.
+        """
         # Re-initialize the config in this spawned process. Under the "spawn"
         # start method the child does NOT inherit the main process's mutated
         # config singleton, so without this GameConfig falls back to defaults
@@ -549,25 +570,38 @@ class ApexActor(mp.Process):
         # Sync initial weights from shared network
         self._sync_weights_from_shared()
 
-        # Create the actor replay environment. The default is deliberately
-        # collision-dense so distributed replay carries terminal examples.
-        self.env = GameState(
-            headless=True,
-            num_snakes=self.env_num_snakes,
-            board_scale=self.env_board_scale,
-            food_multiplier=self.env_food_multiplier,
-        )
+        if self.gate_world_spec is not None:
+            # Opt-in gate world: episodes are built per reset (gate_world.py).
+            self._init_gate_world(net_input, net_hidden, net_output)
+        else:
+            # Create the actor replay environment. The default is deliberately
+            # collision-dense so distributed replay carries terminal examples.
+            self.env = GameState(
+                headless=True,
+                num_snakes=self.env_num_snakes,
+                board_scale=self.env_board_scale,
+                food_multiplier=self.env_food_multiplier,
+            )
 
-        # Override the snake's epsilon with this actor's epsilon
-        self._override_snake_epsilon()
+            # Override the snake's epsilon with this actor's epsilon
+            self._override_snake_epsilon()
 
-        # Sync local network weights into the snake's policy
-        self._sync_snake_policy_weights()
+            # Sync local network weights into the snake's policy
+            self._sync_snake_policy_weights()
 
-        # Scan the opponent pool once at startup (child process). An empty or
-        # missing pool falls back to pure mirror self-play.
-        self._pool_checkpoint_paths = self._scan_opponent_pool()
+            # Scan the opponent pool once at startup (child process). An empty or
+            # missing pool falls back to pure mirror self-play.
+            self._pool_checkpoint_paths = self._scan_opponent_pool()
 
+        if self.gate_world_spec is not None:
+            gate = self.gate_world_spec
+            print(
+                f"[Actor {self.actor_id}] Started (gate world) | epsilon={self.epsilon:.4f} | "
+                f"horizon={gate.horizon} | veto={gate.veto}(lambda={gate.veto_lambda}) | "
+                f"explore_through_veto={gate.explore_through_veto} | "
+                f"world stream={gate.seed_domain}/{gate.purpose_for(self.actor_id)}"
+            )
+            return
         print(
             f"[Actor {self.actor_id}] Started | epsilon={self.epsilon:.4f} | "
             f"env_snakes={self.env_num_snakes} | "
@@ -578,6 +612,10 @@ class ApexActor(mp.Process):
             f"opponent_pool={len(self._pool_checkpoint_paths)} ckpts | "
             f"pool_latest_fraction={self.pool_latest_fraction:.2f}"
         )
+
+    def run(self) -> None:
+        """Main actor loop - runs in separate process."""
+        self._initialize_runtime()
 
         # Training loop
         episode = 0
@@ -691,7 +729,13 @@ class ApexActor(mp.Process):
 
         Frozen opponent policies are skipped: their whole point is to keep the
         pool checkpoint's weights, so latest-weight syncs must not touch them.
+        In gate-world mode only the hero policy is synced (the frozen opponents
+        there are plain inference policies without the frozen marker).
         """
+        if self.gate_world_spec is not None:
+            if self._gate_hero_policy is not None:
+                self._gate_hero_policy.dqn.load_state_dict(self.local_network.state_dict())
+            return
         synced_policies = set()
         for snake in self._get_replay_snakes():
             policy = getattr(snake, "policy", None)
@@ -834,6 +878,11 @@ class ApexActor(mp.Process):
         Returns:
             Tuple of (episode_reward, episode_steps, unsent experiences)
         """
+        if self.gate_world_spec is not None:
+            return self._run_gate_world_episode(
+                stream_to_buffer=stream_to_buffer,
+                total_steps_before_episode=total_steps_before_episode,
+            )
         self.env.reset()
 
         # Ensure epsilon override persists across resets
@@ -964,6 +1013,173 @@ class ApexActor(mp.Process):
                 collect_experience(experience)
                 n_step_buffer.popleft()
 
+        return episode_reward, episode_steps, experiences
+
+    # ------------------------------------------------------------------
+    # Opt-in gate world (FRP-v2): deployment world, hero-only transitions
+    # ------------------------------------------------------------------
+
+    def _init_gate_world(self, net_input: int, net_hidden: int, net_output: int) -> None:
+        """Build the hero policy (latest weights) and this actor's episode runner."""
+        from src.training.apex_policy import ApexPolicy
+        from src.training.gate_world import GateWorldRunner
+
+        hero_policy = ApexPolicy(
+            net_input, net_hidden, net_output, training=False, device=self.device
+        )
+        hero_policy.epsilon = 0.0
+        hero_policy.dqn.load_state_dict(self.local_network.state_dict())
+        hero_policy.dqn.eval()
+        self._gate_hero_policy = hero_policy
+        self._gate_runner = GateWorldRunner(self.gate_world_spec, self.actor_id, hero_policy)
+        self.env = None
+
+    def _gate_world_episode_counts(self, episode: Any) -> None:
+        """Fold one finished episode's veto/explore counters into ``gate_stats``."""
+        hero = episode.hero
+        explore = getattr(hero, "explore_veto_counts", None) or {}
+        for key, value in explore.items():
+            self.gate_stats["explore"][key] = self.gate_stats["explore"].get(key, 0) + int(value)
+        veto = episode.veto
+        if veto is not None:
+            counters = veto.counters.to_dict()
+            for key in ("decisions", "kept_base", "vetoes_applied", "fallback_no_spacious"):
+                self.gate_stats["veto"][key] += int(counters.get(key, 0))
+        self.gate_stats["seed_skips"] = int(self._gate_runner.seeds.skipped)
+
+    def _run_gate_world_episode(
+        self,
+        stream_to_buffer: bool = False,
+        total_steps_before_episode: int = 0,
+        world_seed: Optional[int] = None,
+        on_transition: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Tuple[float, int, List[Experience]]:
+        """Play one gate-world episode; only the hero's transitions become replay rows.
+
+        The hero's death is terminal and ends the episode (no n-step row spans it);
+        reaching the spec horizon truncates the episode and its tail rows bootstrap
+        (non-terminal). ``world_seed`` (fidelity checks only) overrides the seed stream;
+        ``on_transition`` (fidelity checks only) sees every collected hero transition.
+        """
+        from src.training.gate_world import mass_band, release_gate_episode_world, step_gate_episode
+
+        spec = self.gate_world_spec
+        episode = self._gate_runner.new_episode(
+            epsilon=self.epsilon,
+            boost_exploration_rate=self.boost_exploration_rate,
+            danger_exploration_rate=self.danger_exploration_rate,
+            world_seed=world_seed,
+        )
+        self.env = episode.game_state
+        hero = episode.hero
+        gs = episode.game_state
+        stats = self.gate_stats
+        stats["episodes"] += 1
+        experiences: List[Experience] = []
+        n_step_buffer: deque = deque(maxlen=self.n_step)
+        episode_reward = 0.0
+        episode_steps = 0
+        ended = "interrupted"
+
+        def collect_experience(experience: Optional[Experience]) -> None:
+            if experience is None:
+                return
+            experiences.append(experience)
+            if stream_to_buffer and len(experiences) >= self.batch_send_size:
+                self._send_experience_batch(experiences)
+                experiences.clear()
+
+        try:
+            while episode_steps < spec.horizon and not self.stop_event.is_set():
+                if episode_steps > 0 and episode_steps % self.weight_sync_interval == 0:
+                    self._check_weight_queue()
+                if not hero.is_alive:
+                    ended = "dead"
+                    break
+                if (
+                    self.environment_frame_budget is not None
+                    and not self.environment_frame_budget.reserve_one()
+                ):
+                    self.stop_event.set()
+                    break
+                pre_mass = int(hero._logical_length())
+                step_gate_episode(episode)
+                episode_steps += 1
+                if getattr(hero, "last_transition_frame", None) != gs.frame:
+                    continue
+                pre_state = getattr(hero, "last_state", None)
+                action = getattr(hero, "last_action", None)
+                if pre_state is None or action is None:
+                    continue
+                self.agent_transition_count += 1
+                reward = float(getattr(hero, "last_reward", 0.0))
+                done = bool(getattr(hero, "last_done", not hero.is_alive))
+                transition = {
+                    "state": pre_state,
+                    "action": action,
+                    "reward": reward,
+                    "next_state": getattr(hero, "last_next_state", None),
+                    "next_action_mask": getattr(hero, "last_next_action_mask", None),
+                    "next_action_mask_mode": mask_semantics_to_mode(
+                        getattr(hero, "last_next_action_mask_semantics", None)
+                    ),
+                    "done": done,
+                }
+                band = mass_band(pre_mass)
+                stats["hero_frames"] += 1
+                stats["frames_by_mass_band"][band] += 1
+                stats["max_mass"] = max(stats["max_mass"], pre_mass)
+                if on_transition is not None:
+                    on_transition(
+                        {
+                            "frame": int(gs.frame),
+                            "pre_mass": pre_mass,
+                            "post_mass": int(hero._logical_length()),
+                            "reward": reward,
+                            "breakdown": dict(getattr(hero, "last_reward_breakdown", None) or {}),
+                            "done": done,
+                            "action": int(action),
+                            "death_cause": gs.frame_death_causes.get(hero.id) if done else None,
+                        }
+                    )
+                n_step_buffer.append(transition)
+                if len(n_step_buffer) == self.n_step or done:
+                    collect_experience(self._compute_n_step_experience(n_step_buffer))
+                    n_step_buffer.popleft()
+                episode_reward += reward
+                if done:
+                    # Terminal: flush every window ending at the death, then stop.
+                    while n_step_buffer:
+                        collect_experience(self._compute_n_step_experience(n_step_buffer))
+                        n_step_buffer.popleft()
+                    cause = gs.frame_death_causes.get(hero.id) or "unknown"
+                    stats["hero_deaths"] += 1
+                    stats["deaths_by_cause"][cause] = stats["deaths_by_cause"].get(cause, 0) + 1
+                    stats["deaths_by_mass_band"][band] += 1
+                    ended = "dead"
+                    break
+                if episode_steps % self.progress_report_interval_frames == 0:
+                    self._send_stats(
+                        episode=0,
+                        avg_reward=episode_reward,
+                        total_steps=total_steps_before_episode + episode_steps,
+                    )
+            else:
+                if episode_steps >= spec.horizon:
+                    ended = "truncated"
+            if ended == "truncated":
+                stats["truncations"] += 1
+            elif ended == "interrupted":
+                stats["interrupted"] += 1
+            # Truncation (or interruption) leaves a live tail: non-terminal rows that
+            # bootstrap from the last next_state with 1..n-1 steps.
+            while n_step_buffer:
+                collect_experience(self._compute_n_step_experience(n_step_buffer))
+                n_step_buffer.popleft()
+            self._gate_world_episode_counts(episode)
+        finally:
+            release_gate_episode_world(gs)
+            self.env = None
         return episode_reward, episode_steps, experiences
 
     def _compute_n_step_experience(
@@ -1368,6 +1584,10 @@ class ApexActor(mp.Process):
             ),
             "pool_exposure_mix": pool_exposure_mix,
         }
+        if self.gate_world_spec is not None:
+            import copy
+
+            stats["gate_world"] = copy.deepcopy(self.gate_stats)
         if self.shared_progress is not None:
             self.shared_progress.report(
                 environment_frames=total_steps,
