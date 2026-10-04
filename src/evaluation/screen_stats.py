@@ -26,6 +26,11 @@ Four tools, pure numpy/stdlib:
    stop with pre-declared looks and Lan-DeMets O'Brien-Fleming-type alpha
    spending.  Boundaries are computed exactly (numerical recursive
    integration), not from tables.
+5. :func:`mh_rate_ratio` and :func:`cluster_bootstrap_rate_ratio` -- a
+   stratified event-rate ratio over person-time (Mantel-Haenszel with the
+   Greenland-Robins variance) and its world-cluster bootstrap cross-check.
+   The long-horizon screen (LH-1, ``research/longh_screen``) uses it for the
+   big-body death-rate ratio, strata = world x mass band x time window.
 
 Sign convention: every effect is ``candidate - baseline``; positive favours the
 candidate.  All intervals are two-sided at ``confidence`` unless stated.
@@ -46,6 +51,7 @@ from src.scripts.eval_stats import student_t_isf, student_t_sf
 __all__ = [
     "FutilityPlan",
     "chi2_sf",
+    "cluster_bootstrap_rate_ratio",
     "crossed_seed_world_mean",
     "curve_auc",
     "evaluate_futility_look",
@@ -55,6 +61,7 @@ __all__ = [
     "gate_pass_probabilities_for_effect",
     "last_k_mean",
     "learning_curve_contrast",
+    "mh_rate_ratio",
     "obf_spending",
     "per_seed_effects",
     "random_effects_pool",
@@ -1064,4 +1071,180 @@ def futility_stop_probability(
         "cumulative_stop": [float(c) for c in cumulative],
         "stop_probability": float(cumulative[-1]),
         "expected_worlds": float(expected),
+    }
+
+
+# --------------------------------------------------------------------------- 5. rate ratios
+
+
+def _rate_strata(strata: object, name: str = "strata") -> np.ndarray:
+    """Validate ``(events_c, exposure_c, events_b, exposure_b)`` rows (finite, >= 0)."""
+    array = np.asarray(strata, dtype=float)
+    if array.ndim != 2 or array.shape[1] != 4:
+        raise ValueError(f"{name} must be rows of (events_c, exposure_c, events_b, exposure_b)")
+    if array.shape[0] == 0:
+        raise ValueError(f"{name} must not be empty")
+    if not np.all(np.isfinite(array)):
+        raise ValueError(f"{name} must contain only finite values")
+    if np.any(array < 0.0):
+        raise ValueError(f"{name} must be non-negative")
+    return array
+
+
+def _mh_terms(array: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Per-stratum ``R_i = a N0 / T``, ``S_i = b N1 / T``, ``P_i = M N1 N0 / T^2`` and the
+    usable mask (both exposures > 0); unusable strata contribute zeros."""
+    a, n1, b, n0 = array.T
+    usable = (n1 > 0.0) & (n0 > 0.0)
+    total = np.where(usable, n1 + n0, 1.0)
+    r = np.where(usable, a * n0 / total, 0.0)
+    s = np.where(usable, b * n1 / total, 0.0)
+    p = np.where(usable, (a + b) * n1 * n0 / total**2, 0.0)
+    return r, s, p, usable
+
+
+def mh_rate_ratio(strata: object, *, confidence: float = 0.95) -> dict[str, Any]:
+    """Mantel-Haenszel rate ratio (candidate / baseline) of events per unit exposure.
+
+    ``strata`` is a sequence of ``(events_c, exposure_c, events_b, exposure_b)`` rows,
+    one per stratum (for LH-1: world x mass band x time window, exposure = frames at
+    risk).  With ``T_i = N1_i + N0_i`` (Rothman & Greenland, person-time data)::
+
+        RR_MH = sum_i a_i N0_i / T_i  /  sum_i b_i N1_i / T_i
+        Var(log RR_MH) = sum_i M_i N1_i N0_i / T_i^2 / (R * S)   (Greenland-Robins 1985)
+
+    where ``M_i = a_i + b_i``, ``R`` and ``S`` are the numerator and denominator sums.
+    Only strata with exposure in **both** arms contribute ("usable"); a stratum that
+    only one arm reaches drops out, which removes between-stratum selection.  The CI is
+    the two-sided Wald interval on the log scale at ``confidence``; ``lower_above_one``
+    is therefore a one-sided test at ``(1 - confidence) / 2``.
+
+    When ``R`` or ``S`` is zero the ratio is not estimable on the log scale:
+    ``estimable`` is False, ``rate_ratio`` is ``0``, ``inf`` or ``None`` (both zero)
+    and ``reason`` says why; the CI and SE are ``None``.
+    """
+    array = _rate_strata(strata)
+    confidence = _probability(confidence, "confidence")
+    r, s, p, usable = _mh_terms(array)
+    a, n1, b, n0 = array.T
+    informative = usable & (a + b > 0.0)
+    r_sum, s_sum, p_sum = float(r.sum()), float(s.sum()), float(p.sum())
+    z = _norm_ppf(1.0 - (1.0 - confidence) / 2.0)
+    out: dict[str, Any] = {
+        "rate_ratio": None,
+        "log_rate_ratio": None,
+        "se_log": None,
+        "ci": None,
+        "confidence": confidence,
+        "critical": z,
+        "estimable": False,
+        "reason": None,
+        "lower_above_one": False,
+        "upper_below_one": False,
+        "mh_numerator": r_sum,
+        "mh_denominator": s_sum,
+        "strata": int(array.shape[0]),
+        "strata_usable": int(usable.sum()),
+        "strata_informative": int(informative.sum()),
+        "events_candidate": float(a[usable].sum()),
+        "events_baseline": float(b[usable].sum()),
+        "exposure_candidate": float(n1[usable].sum()),
+        "exposure_baseline": float(n0[usable].sum()),
+        "events_candidate_all": float(a.sum()),
+        "events_baseline_all": float(b.sum()),
+        "exposure_candidate_all": float(n1.sum()),
+        "exposure_baseline_all": float(n0.sum()),
+    }
+    for arm, events, exposure in (
+        ("candidate", out["events_candidate"], out["exposure_candidate"]),
+        ("baseline", out["events_baseline"], out["exposure_baseline"]),
+    ):
+        out[f"crude_rate_{arm}"] = events / exposure if exposure > 0.0 else None
+    if r_sum > 0.0 and s_sum > 0.0:
+        ratio = r_sum / s_sum
+        se = math.sqrt(p_sum / (r_sum * s_sum))
+        log_ratio = math.log(ratio)
+        ci = [math.exp(log_ratio - z * se), math.exp(log_ratio + z * se)]
+        out.update(
+            {
+                "rate_ratio": ratio,
+                "log_rate_ratio": log_ratio,
+                "se_log": se,
+                "ci": ci,
+                "estimable": True,
+                "lower_above_one": bool(ci[0] > 1.0),
+                "upper_below_one": bool(ci[1] < 1.0),
+            }
+        )
+    elif r_sum == 0.0 and s_sum == 0.0:
+        out["reason"] = "no events in usable strata"
+    elif s_sum == 0.0:
+        out["rate_ratio"] = math.inf
+        out["reason"] = "baseline has no events in usable strata"
+    else:
+        out["rate_ratio"] = 0.0
+        out["reason"] = "candidate has no events in usable strata"
+    return out
+
+
+def cluster_bootstrap_rate_ratio(
+    clusters: Sequence[object],
+    *,
+    resamples: int = 2000,
+    seed: int = 0,
+    confidence: float = 0.95,
+) -> dict[str, Any]:
+    """Cluster (world) bootstrap percentile CI for :func:`mh_rate_ratio`.
+
+    ``clusters[c]`` holds cluster ``c``'s strata rows (as :func:`mh_rate_ratio`); every
+    stratum belongs to exactly one cluster (LH-1: a world's mass-band x window cells), so
+    the MH sums of a resample are the sums of the drawn clusters' contributions.  Worlds
+    are drawn with replacement ``resamples`` times from ``numpy.random.default_rng(seed)``
+    (deterministic).  A replicate whose numerator or denominator is zero gives a ratio of
+    ``0`` or ``inf`` (both zero: undefined, counted in ``degenerate`` and dropped); the
+    inverted-CDF percentile CI (no interpolation, so ``inf`` replicates stay ordered) is
+    taken over the defined replicates.  A cross-check only: the
+    Greenland-Robins interval is the decision statistic.
+    """
+    if len(clusters) < 2:
+        raise ValueError("cluster bootstrap needs at least 2 clusters")
+    resamples = _positive_int(resamples, "resamples")
+    confidence = _probability(confidence, "confidence")
+    if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)):
+        raise TypeError("seed must be an integer")
+    r_c = np.zeros(len(clusters))
+    s_c = np.zeros(len(clusters))
+    for index, rows in enumerate(clusters):
+        r, s, _p, _usable = _mh_terms(_rate_strata(rows, f"clusters[{index}]"))
+        r_c[index], s_c[index] = float(r.sum()), float(s.sum())
+    rng = np.random.default_rng(int(seed))
+    draws = rng.integers(0, len(clusters), size=(resamples, len(clusters)))
+    r_b = r_c[draws].sum(axis=1)
+    s_b = s_c[draws].sum(axis=1)
+    defined = (r_b > 0.0) | (s_b > 0.0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratios = np.where(s_b > 0.0, r_b / np.where(s_b > 0.0, s_b, 1.0), math.inf)
+    ratios = ratios[defined]
+    tail = (1.0 - confidence) / 2.0
+    point = mh_rate_ratio(np.concatenate([np.asarray(rows, float) for rows in clusters]))
+    # Inverted-CDF percentiles (no interpolation), so infinite replicates stay ordered.
+    ci = (
+        [
+            float(np.quantile(ratios, tail, method="inverted_cdf")),
+            float(np.quantile(ratios, 1.0 - tail, method="inverted_cdf")),
+        ]
+        if ratios.size
+        else None
+    )
+    return {
+        "rate_ratio": point["rate_ratio"],
+        "ci": ci,
+        "confidence": confidence,
+        "resamples": resamples,
+        "seed": int(seed),
+        "clusters": len(clusters),
+        "degenerate": int((~defined).sum()),
+        "infinite": int(np.isinf(ratios).sum()),
+        "zero": int((ratios == 0.0).sum()),
+        "lower_above_one": bool(ci is not None and ci[0] > 1.0),
     }

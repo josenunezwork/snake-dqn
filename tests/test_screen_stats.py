@@ -9,6 +9,7 @@ import pytest
 from src.evaluation.screen_stats import (
     FutilityPlan,
     chi2_sf,
+    cluster_bootstrap_rate_ratio,
     crossed_seed_world_mean,
     curve_auc,
     evaluate_futility_look,
@@ -18,6 +19,7 @@ from src.evaluation.screen_stats import (
     gate_pass_probabilities_for_effect,
     last_k_mean,
     learning_curve_contrast,
+    mh_rate_ratio,
     obf_spending,
     per_seed_effects,
     random_effects_pool,
@@ -376,3 +378,111 @@ def test_stratified_mean_of_means_welch_oracle():
         stratified_mean_of_means({"a": [1.0]})
     with pytest.raises(ValueError):
         stratified_mean_of_means({})
+
+
+# --------------------------------------------------------------------------- rate ratios
+
+
+def test_mh_rate_ratio_hand_computed_two_strata():
+    # Stratum 1: T=200, R=2*100/200=1, S=1*100/200=0.5, P=3*100*100/200^2=0.75.
+    # Stratum 2: T=200, R=3*150/200=2.25, S=1*50/200=0.25, P=4*50*150/200^2=0.75.
+    out = mh_rate_ratio([(2, 100, 1, 100), (3, 50, 1, 150)])
+    assert out["mh_numerator"] == pytest.approx(3.25)
+    assert out["mh_denominator"] == pytest.approx(0.75)
+    assert out["rate_ratio"] == pytest.approx(13.0 / 3.0)
+    se = math.sqrt(1.5 / (3.25 * 0.75))
+    assert out["se_log"] == pytest.approx(se)
+    lo, hi = out["ci"]
+    assert lo == pytest.approx(13.0 / 3.0 * math.exp(-Z975 * se))
+    assert hi == pytest.approx(13.0 / 3.0 * math.exp(Z975 * se))
+    assert out["estimable"] and not out["lower_above_one"] and not out["upper_below_one"]
+    assert out["strata_usable"] == out["strata_informative"] == 2
+    assert out["events_candidate"] == 5 and out["events_baseline"] == 2
+    assert out["crude_rate_candidate"] == pytest.approx(5 / 150)
+
+
+def test_mh_rate_ratio_single_stratum_is_the_crude_ratio_with_wald_variance():
+    out = mh_rate_ratio([(30, 1000, 10, 2000)], confidence=0.90)
+    assert out["rate_ratio"] == pytest.approx((30 / 1000) / (10 / 2000))
+    assert out["se_log"] == pytest.approx(math.sqrt(1 / 30 + 1 / 10))
+    assert out["critical"] == pytest.approx(N.inv_cdf(0.95))
+    assert out["lower_above_one"]
+
+
+def test_mh_rate_ratio_drops_strata_one_arm_never_reaches():
+    base = mh_rate_ratio([(2, 100, 1, 100), (3, 50, 1, 150)])
+    more = mh_rate_ratio([(2, 100, 1, 100), (3, 50, 1, 150), (5, 100, 0, 0), (0, 0, 4, 80)])
+    for key in ("rate_ratio", "se_log", "ci"):
+        assert more[key] == pytest.approx(base[key])
+    assert (more["strata"], more["strata_usable"]) == (4, 2)
+    assert (more["events_candidate"], more["events_candidate_all"]) == (5, 10)
+    assert (more["events_baseline"], more["events_baseline_all"]) == (2, 6)
+    # A usable stratum without events changes the exposure totals but not R or S.
+    zero = mh_rate_ratio([(2, 100, 1, 100), (3, 50, 1, 150), (0, 10, 0, 10)])
+    assert zero["rate_ratio"] == pytest.approx(base["rate_ratio"])
+    assert (zero["strata_usable"], zero["strata_informative"]) == (3, 2)
+
+
+def test_mh_rate_ratio_swapping_arms_inverts_the_ratio():
+    rows = [(4, 300, 2, 250), (1, 80, 3, 120), (6, 500, 5, 400)]
+    out = mh_rate_ratio(rows)
+    swapped = mh_rate_ratio([(b, n0, a, n1) for a, n1, b, n0 in rows])
+    assert swapped["rate_ratio"] == pytest.approx(1.0 / out["rate_ratio"])
+    assert swapped["se_log"] == pytest.approx(out["se_log"])
+
+
+def test_mh_rate_ratio_recovers_a_common_ratio_across_heterogeneous_strata():
+    # Baseline rates differ 10x across strata; the candidate is exactly 2x in each.
+    rows = [(20, 1000, 10, 1000), (4, 2000, 1, 1000), (60, 500, 30, 500)]
+    assert mh_rate_ratio(rows)["rate_ratio"] == pytest.approx(2.0)
+
+
+def test_mh_rate_ratio_degenerate_cases():
+    none = mh_rate_ratio([(0, 10, 0, 10), (3, 5, 0, 0)])
+    assert not none["estimable"] and none["rate_ratio"] is None and none["ci"] is None
+    assert none["reason"] == "no events in usable strata"
+    inf = mh_rate_ratio([(2, 10, 0, 10)])
+    assert inf["rate_ratio"] == math.inf and not inf["estimable"]
+    assert not inf["lower_above_one"]
+    zero = mh_rate_ratio([(0, 10, 2, 10)])
+    assert zero["rate_ratio"] == 0.0 and zero["reason"].startswith("candidate")
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [[], [(1, 2, 3)], [(1, -2, 3, 4)], [(1, 2, float("nan"), 4)], [[(1, 2, 3, 4)]]],
+)
+def test_mh_rate_ratio_rejects_bad_tables(rows):
+    with pytest.raises(ValueError):
+        mh_rate_ratio(rows)
+
+
+def test_mh_rate_ratio_rejects_bad_confidence():
+    with pytest.raises(ValueError):
+        mh_rate_ratio([(1, 2, 3, 4)], confidence=1.0)
+
+
+def test_cluster_bootstrap_rate_ratio_is_deterministic_and_brackets_the_point():
+    rng = np.random.default_rng(7)
+    clusters = []
+    for _ in range(60):
+        n1, n0 = rng.integers(200, 2000, size=2)
+        clusters.append([(rng.poisson(2e-3 * n1), n1, rng.poisson(1e-3 * n0), n0), (0, 50, 0, 0)])
+    out = cluster_bootstrap_rate_ratio(clusters, resamples=500, seed=3)
+    again = cluster_bootstrap_rate_ratio(clusters, resamples=500, seed=3)
+    assert out == again
+    point = mh_rate_ratio([row for rows in clusters for row in rows])["rate_ratio"]
+    assert out["rate_ratio"] == pytest.approx(point)
+    assert out["ci"][0] < point < out["ci"][1]
+    assert out["clusters"] == 60 and out["resamples"] == 500
+    assert out["lower_above_one"] == (out["ci"][0] > 1.0)
+
+
+def test_cluster_bootstrap_rate_ratio_counts_degenerate_replicates():
+    clusters = [[(0, 10, 0, 10)], [(0, 10, 0, 10)], [(1, 10, 0, 10)]]
+    out = cluster_bootstrap_rate_ratio(clusters, resamples=200, seed=1)
+    assert out["degenerate"] > 0
+    assert out["infinite"] == 200 - out["degenerate"]
+    assert out["ci"] == [math.inf, math.inf]
+    with pytest.raises(ValueError):
+        cluster_bootstrap_rate_ratio([[(1, 1, 1, 1)]])
