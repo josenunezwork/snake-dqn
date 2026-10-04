@@ -3,14 +3,16 @@
 
 Commands (run from the repo with the project venv)::
 
-    runner.py plan    JOB.json [--budget USD]            # dry run: capacity probe (read-only),
-                                                         #   cost estimate, upload manifest
-    runner.py run     JOB.json --budget USD --confirm    # real RunPod run (spends money)
+    runner.py plan    JOB.json [--budget USD]            # dry run (serverless default; read-only):
+                                                         #   sizing / speed-cost table, seed state
+    runner.py run     JOB.json --budget USD --confirm    # real RunPod run (spends money); default
+                                                         #   backend serverless (serverless.py)
+    runner.py run     JOB.json --backend pods ...        # CPU pods (explicit fallback)
     runner.py run     JOB.json --backend local           # same episodes on this Mac, 1 slot
     runner.py status  [RUN_DIR]                          # run state + live runner pods
     runner.py cleanup --job-id ID [--confirm]            # delete ONLY rpf-<ID>-- pods
     runner.py compare RUN_DIR_A RUN_DIR_B                # per-episode deterministic equality
-    runner.py merge   RUN_DIR... --out DIR               # one records tree; mixed platforms refused
+    runner.py merge   RUN_DIR... --out DIR               # one records tree, per-world platform rule
 
 A run writes create-only to ``<artifacts>/runpod-fanout/<job_id>/<run-name>/``:
 ``job.json``, ``plan.json``, ``events.jsonl``, ``state.json`` (rewritten), ``receipt.json``
@@ -48,15 +50,18 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from research.runpod_fanout import jobspec  # noqa: E402
+from research.runpod_fanout import jobspec, platform_rule  # noqa: E402
 from research.runpod_fanout.rp_client import RpClient, RunPodError  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 AGENT_SOURCE = HERE / "pod_agent.py"
+from research.runpod_fanout.ledger import DuplicateRun, SharedLedger  # noqa: E402
 from research.runpod_fanout.tls import USER_AGENT, preflight, ssl_context  # noqa: E402
 
 STOCKED = ("High", "Medium", "Low")
 RECEIPT_SCHEMA = "runpod-fanout-receipt/v1"
+BACKENDS = ("serverless", "pods", "local", "runpod")  # runpod = pods (old name)
+EXIT_DUPLICATE = 6  # job already has a live or successful run: refused, nothing spent
 NET_ERRORS = (urllib.error.URLError, OSError, ValueError, http.client.HTTPException)
 
 
@@ -71,6 +76,91 @@ def spec_sha256(ep: Mapping[str, Any]) -> str:
     ).hexdigest()
 
 
+def parallelism_plan(
+    policy: Mapping[str, Any],
+    episodes: Sequence[Mapping[str, Any]],
+    budget: float,
+    max_wall_minutes: float,
+    stock_rows: Optional[Sequence[Mapping[str, Any]]] = None,
+    target_wall_minutes: float = 120.0,
+) -> Dict[str, Any]:
+    """Effective parallelism the budget/stock/caps allow, expected wall time and cost.
+
+    Model: V vCPUs run continuously (V/2 workers); wall = setup x (1 + replacements) +
+    max(longest episode, total episode-seconds / workers). The budget must cover what is
+    spent by the end plus the last reservations: 1.02 x rate x V x (wall + horizon), with
+    horizon = min(max wall, pod max lifetime + grace). Stock: one pod per stocked
+    (size, data center) row, at most max_pods (an estimate; stock changes by the minute).
+    """
+    secs = [episode_seconds(policy, ep) for ep in episodes]
+    total, longest = sum(secs), max(secs)
+    per_vcpu = 0.03
+    if stock_rows:
+        per_vcpu = max(float(r["usd_per_hr"]) / int(r["vcpu"]) for r in stock_rows)
+    life = float(policy["pod_max_lifetime_seconds"])
+    horizon_h = min(
+        max_wall_minutes / 60.0, (life + float(policy["pod_delete_grace_seconds"])) / 3600
+    )
+    setup = float(policy["pod_setup_seconds"])
+    cap_v = int(policy["max_pods"]) * max(policy["vcpu_sizes_desc"])
+    cap_v = min(cap_v, int(policy["max_live_pods"]) * max(policy["vcpu_sizes_desc"]))
+    stock_v = None
+    if stock_rows is not None:
+        stock_v = sum(int(r["vcpu"]) for r in list(stock_rows)[: int(policy["max_pods"])])
+
+    def wall_s(v: int) -> float:
+        work = max(longest, total / max(1, v // int(policy["threads_per_episode"])))
+        return setup * (1 + math.floor(work / life)) + work
+
+    def worst(v: int) -> float:
+        return 1.02 * per_vcpu * v * (wall_s(v) / 3600 + horizon_h)
+
+    def expected(v: int) -> float:
+        return per_vcpu * v * wall_s(v) / 3600
+
+    vs = list(range(2, cap_v + 1, 2))
+    v_budget = max([v for v in vs if worst(v) <= budget], default=0)
+    v_eff = min(x for x in (v_budget, stock_v if stock_v is not None else cap_v, cap_v))
+    v_eff -= v_eff % 2
+
+    def need_for(minutes: float) -> Optional[Dict[str, Any]]:
+        ok = [v for v in vs if wall_s(v) <= minutes * 60]
+        if not ok:
+            return None
+        v = ok[0]
+        return {
+            "vcpu": v,
+            "budget_usd": round(worst(v), 2),
+            "expected_usd": round(expected(v), 2),
+            "wall_minutes": round(wall_s(v) / 60, 1),
+        }
+
+    return {
+        "pod_episode_seconds_total_est": round(total, 1),
+        "longest_episode_seconds_est": round(longest, 1),
+        "usd_per_vcpu_hr": per_vcpu,
+        "reservation_horizon_hours": round(horizon_h, 3),
+        "parallelism": {
+            "vcpu_allowed_by_budget": v_budget,
+            "vcpu_allowed_by_stock_est": stock_v,
+            "vcpu_allowed_by_caps": cap_v,
+            "effective_vcpu": v_eff,
+            "effective_workers": v_eff // int(policy["threads_per_episode"]),
+            "expected_wall_minutes": round(wall_s(v_eff) / 60, 1) if v_eff else None,
+            "expected_cost_usd": round(expected(v_eff), 3) if v_eff else None,
+            "fits_max_wall": bool(v_eff) and wall_s(v_eff) <= max_wall_minutes * 60,
+        },
+        "budget_for_max_wall": need_for(max_wall_minutes),
+        f"budget_for_{int(target_wall_minutes)}_min": need_for(target_wall_minutes),
+    }
+
+
+def owned_name(prefix: str, name: Any) -> bool:
+    """``name`` is exactly ``prefix`` + a pod counter (so run ``a`` never matches ``a-2``)."""
+    name = str(name or "")
+    return name.startswith(prefix) and name[len(prefix) :].isdigit()
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -83,6 +173,19 @@ def episode_seconds(policy: Mapping[str, Any], ep: Mapping[str, Any]) -> float:
     t = policy["pod_seconds_per_episode"]
     eng = ep["engine"]
     return float(t[f"{eng}_fixed"]) + float(t[f"{eng}_per_frame"]) * int(ep["horizon"])
+
+
+def numerics_env(policy: Mapping[str, Any]) -> Dict[str, str]:
+    """Worker numerics for every backend: fixed OMP/MKL threads plus the policy's
+    ``numerics_env`` (MKL_CBWR=COMPATIBLE: the same MKL code path on AVX2 and AVX-512
+    hosts); an ``isa_cap`` overrides MKL_CBWR and caps oneDNN as before."""
+    threads = str(policy["threads_per_episode"])
+    env = {"OMP_NUM_THREADS": threads, "MKL_NUM_THREADS": threads}
+    env.update({str(k): str(v) for k, v in (policy.get("numerics_env") or {}).items()})
+    isa = policy.get("isa_cap")
+    if isa:
+        env.update({"ONEDNN_MAX_CPU_ISA": isa, "MKL_ENABLE_INSTRUCTIONS": isa, "MKL_CBWR": isa})
+    return env
 
 
 def ram_gb(policy: Mapping[str, Any], vcpu: int) -> int:
@@ -168,7 +271,11 @@ def pod_body(
     token_sha: str,
     deadline_epoch: float,
     job_id: str,
+    until_epoch: Optional[float] = None,
 ) -> Dict[str, Any]:
+    """``deadline_epoch``: the agent stops work; ``until_epoch``: the pod deletes itself
+    (pod-scoped RunPod credentials) if the runner and watchdog have not by then."""
+    until_epoch = until_epoch or (deadline_epoch + float(policy["watchdog_grace_seconds"]) + 240)
     pip = [
         ["pip", "install", "-q", "--no-cache-dir", *policy["pip_pins"]],
         [
@@ -200,10 +307,9 @@ def pod_body(
             "FANOUT_THREADS": str(policy["threads_per_episode"]),
             "FANOUT_WORKERS": str(workers_for(policy, vcpu)),
             "FANOUT_ISA_CAP": policy["isa_cap"] or "",
-            "FANOUT_SELF_DELETE_EPOCH": str(
-                int(deadline_epoch + float(policy["watchdog_grace_seconds"]) + 240)
-            ),
+            "FANOUT_SELF_DELETE_EPOCH": str(int(until_epoch)),
             "FANOUT_JOB": job_id,
+            "FANOUT_NUMERICS_JSON": json.dumps(numerics_env(policy), sort_keys=True),
         },
         "dockerStartCmd": agent_start_command(),
     }
@@ -233,6 +339,7 @@ class Pod:
     boot_from: float = 0.0  # start of the current startup window (create or agent restart)
     first_fail: Optional[float] = None
     cpu_model: Optional[str] = None
+    until: float = 0.0  # reservation horizon: created + max lifetime + delete grace (<= hard end)
     note: str = ""
 
     def public(self) -> Dict[str, Any]:
@@ -275,6 +382,8 @@ class Runner:
         spawn_watchdog: Optional[Callable[["Runner"], Any]] = None,
         probe_workers: int = 8,
         preflight_fn: Optional[Callable[[], List[str]]] = None,
+        ledger: Optional[SharedLedger] = None,
+        resume_from: Sequence[Path] = (),
     ):
         self.job = job
         self.policy = policy
@@ -314,9 +423,30 @@ class Runner:
         self.pod_counter = 0
         self.stop_reason: Optional[str] = None
         self.verified: set = set()  # (key, sha256 on a pod) already accepted
+        self.ledger = ledger or SharedLedger(policy, clock=clock)
+        self.run_id = f"{self.run_dir.resolve()}#{secrets.token_hex(4)}"
+        self.held: Dict[str, tuple] = {}  # failed-create reservations: name -> (rate, until, t0)
+        self.pending_creates: Dict[str, Dict[str, Any]] = {}  # name -> check state
+        self.free_redispatch: Dict[str, int] = {}
+        self.legacy_lock: Any = None
+        self.account_refusals = 0
+        self.last_reconcile = 0.0
+        self._balance: Optional[tuple] = None
         self.platform_ids: set = set()
         self.watchdog: Any = None
-        self.cpu_model_pin: Optional[str] = None
+        # Per-world units: every arm of one (wrapper, mix, world_seed) runs on ONE worker.
+        self.units: Dict[str, List[str]] = platform_rule.group_units(self.order)
+        self.unit_src: Dict[str, Optional[str]] = {}  # unit -> source of its current attempt
+        self.staged: Dict[str, Dict[str, Dict[str, Any]]] = {}  # unit -> key -> entry
+        self.seen: Dict[str, Dict[str, Any]] = {}  # key -> first entry seen (duplicate checks)
+        self.record_cache: Dict[tuple, bytes] = {}  # (key, sha) of unpublished units
+        self.unit_attempts: Dict[str, int] = {}
+        self.unit_free: Dict[str, int] = {}
+        self.workers_info: Dict[str, Dict[str, Any]] = {}  # source -> isa flags / id
+        self.numerics = numerics_env(policy)
+        self.resume_info: Optional[Dict[str, Any]] = None
+        if resume_from:
+            self.apply_resume([Path(d) for d in resume_from])
 
     # ------------------------------------------------------------ logging
     def log(self, event: str, **fields: Any) -> None:
@@ -353,27 +483,32 @@ class Runner:
         return sum(p.cost_until(now) for p in self.pods.values())
 
     def committed_worst(self) -> float:
-        """Spend if every live pod ran until the hard end (watchdog firing), plus slack.
+        """This run's spend if every live pod ran to its reservation horizon, plus slack.
 
+        A pod's horizon is ``min(hard end, created + max lifetime + delete grace)``; the
+        runner retires pods at their lifetime and the watchdog/pod self-delete enforce it.
         Slack: 2% and one extra minute per pod (billing starts before our timestamp).
         """
         total = 0.0
         for p in self.pods.values():
-            end = p.deleted if p.deleted is not None else self.hard_end
+            end = p.deleted if p.deleted is not None else (p.until or self.hard_end)
             total += p.rate * (max(0.0, end - p.created) + 60.0) / 3600.0
+        for rate, until, t0 in self.held.values():
+            total += rate * (max(0.0, until - t0) + 60.0) / 3600.0
         return total * 1.02
+
+    def pod_until(self, now: float) -> float:
+        life = float(self.policy["pod_max_lifetime_seconds"])
+        grace = float(self.policy["pod_delete_grace_seconds"])
+        return min(self.hard_end, now + life + grace)
 
     def launch_allowed(self, rate: float) -> Optional[str]:
         """None if a new pod at ``rate`` fits the job budget and the global floor."""
         now = self.clock()
-        extra = 1.02 * rate * (max(0.0, self.hard_end - now) + 60.0) / 3600.0
+        extra = 1.02 * rate * (max(0.0, self.pod_until(now) - now) + 60.0) / 3600.0
         worst = self.committed_worst() + extra
         if worst > self.budget + 1e-9:
             return f"job budget: worst case {worst:.4f} > budget {self.budget:.4f}"
-        if self.balance_start is not None:
-            floor = float(self.policy["global_floor_usd"])
-            if self.balance_start - worst < floor:
-                return f"global floor: balance {self.balance_start:.2f} - {worst:.4f} < {floor}"
         if rate > float(self.policy["max_hourly_per_pod_usd"]):
             return f"rate {rate} above policy max_hourly_per_pod_usd"
         if len([p for p in self.pods.values() if p.deleted is None]) >= int(
@@ -451,21 +586,43 @@ class Runner:
             self.stop_reason = "budget: no stocked size is affordable within the budget/floor"
             self.log("stop", reason=self.stop_reason)
 
+    def account_balance(self) -> float:
+        now = self.clock()
+        if self._balance is None or now - self._balance[0] > 60:
+            self._balance = (now, float(self.rp.balance()))
+        return self._balance[1]
+
     def create_pod(self, row: Mapping[str, Any]) -> bool:
+        now = self.clock()
+        until = self.pod_until(now)
         self.pod_counter += 1
         name = (
             f"{pod_prefix(self.policy, self.job['job_id'])}{self.run_dir.name}-{self.pod_counter}"
         )
+        try:
+            balance = self.account_balance()
+        except RunPodError as exc:
+            self.log("launch_refused_account", row=row, reason=f"balance unavailable: {exc}")
+            return False
+        try:
+            why = self.ledger.reserve_pod(
+                self.run_id, name, float(row["usd_per_hr"]), until, balance
+            )
+        except (OSError, ValueError, KeyError) as exc:
+            self.log("launch_refused_account", row=row, reason=f"ledger error: {exc}")
+            return False
+        if why:
+            self.log("launch_refused_account", row=row, reason=why)
+            self.account_refusals += 1
+            if self.account_refusals % 20 == 1:
+                print(
+                    f"note: account-level refusal ({why}); waiting for headroom",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return False
         token = secrets.token_urlsafe(32)
-        body = pod_body(
-            self.policy,
-            name,
-            row["vcpu"],
-            row["dc"],
-            hashlib.sha256(token.encode()).hexdigest(),
-            self.deadline,
-            self.job["job_id"],
-        )
+        body = self.pod_body_for(name, row, hashlib.sha256(token.encode()).hexdigest(), now, until)
         body_path = self.run_dir / "pods" / f"{name}.request.json"
         body_path.parent.mkdir(exist_ok=True)
         body_path.write_text(json.dumps(body, indent=1))
@@ -480,7 +637,11 @@ class Runner:
             self.log(
                 "create_refused", vcpu=row["vcpu"], dc=row["dc"], detail=str(exc.payload)[:300]
             )
-            self.reap_by_name(name, row)
+            status = exc.payload.get("http_status") if isinstance(exc.payload, dict) else None
+            if isinstance(status, int) and 400 <= status < 500:
+                self.ledger_call("release_pod", self.run_id, name, 0.0)  # definite refusal
+            else:  # timeout / 5xx: a pod may exist; keep the reservation until proven absent
+                self.hold_unknown_create(name, row, until, now)
             self.raise_deferred()
             return False
         except BaseException:
@@ -489,7 +650,7 @@ class Runner:
         _DEFER["active"] = False
         if not isinstance(out, dict) or not out.get("id"):
             self.log("create_no_pod", detail=str(out)[:300])
-            self.reap_by_name(name, row)
+            self.hold_unknown_create(name, row, until, now)
             self.raise_deferred()
             return False
         rate = float(out.get("costPerHr") or row["usd_per_hr"])
@@ -500,14 +661,16 @@ class Runner:
             dc=row["dc"],
             rate=rate,
             token=token,
-            created=self.clock(),
+            created=now,
+            until=until,
         )
         pod.boot_from = pod.created
         self.pods[pod.id] = pod
         self.agents[pod.id] = self.agent_factory(pod.id, token)
-        (self.run_dir / "pods" / f"{name}.response.json").write_text(
-            json.dumps({k: v for k, v in out.items() if k != "env"}, indent=1)
-        )
+        self.ledger_call("bind_pod", self.run_id, name, pod.id, rate)
+        registry = {k: v for k, v in out.items() if k != "env"}
+        registry.update({"name": name, "rpf_until_epoch": until})
+        (self.run_dir / "pods" / f"{name}.response.json").write_text(json.dumps(registry, indent=1))
         self.log(
             "pod_created",
             pod=pod.id,
@@ -521,6 +684,79 @@ class Runner:
         if self.committed_worst() > self.budget + 1e-6:
             raise Abort("committed worst case exceeds the budget after create")
         return True
+
+    def pod_body_for(
+        self, name: str, row: Mapping[str, Any], token_sha: str, now: float, until: float
+    ) -> Dict[str, Any]:
+        """The create body (subclasses, e.g. the serverless seeder, override this)."""
+        return pod_body(
+            self.policy,
+            name,
+            row["vcpu"],
+            row["dc"],
+            token_sha,
+            min(self.deadline, now + float(self.policy["pod_max_lifetime_seconds"])),
+            self.job["job_id"],
+            until_epoch=until,
+        )
+
+    def ledger_call(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        """Ledger bookkeeping must never stop cleanup: errors are logged (unreleased
+        reservations only make the account check more conservative)."""
+        try:
+            return getattr(self.ledger, method)(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            self.log("ledger_error", method=method, detail=repr(exc)[:200])
+            return None
+
+    def hold_unknown_create(
+        self, name: str, row: Mapping[str, Any], until: float, now: float
+    ) -> None:
+        """A create that may have made a pod: keep its reservation (also in this run's
+        committed worst case) until two empty listings >= 60 s apart prove no pod exists;
+        a pod that does surface is adopted and deleted (see :meth:`check_pending_creates`)."""
+        self.held[name] = (float(row["usd_per_hr"]), until, now)
+        self.pending_creates[name] = {"row": dict(row), "empty_since": None, "since": now}
+
+    def check_pending_creates(self) -> None:
+        if not self.pending_creates:
+            return
+        try:
+            listed = {str(p.get("name")): p for p in self.rp.list_pods()}
+        except RunPodError as exc:
+            self.log("list_failed", detail=str(exc)[:120])
+            return
+        now = self.clock()
+        for name, st in list(self.pending_creates.items()):
+            raw = listed.get(name)
+            if raw is not None:
+                rate = float(raw.get("costPerHr") or st["row"]["usd_per_hr"])
+                pod = Pod(
+                    id=str(raw["id"]),
+                    name=name,
+                    vcpu=int(st["row"]["vcpu"]),
+                    dc=st["row"]["dc"],
+                    rate=rate,
+                    token="",
+                    created=st["since"],
+                    until=self.held[name][1],
+                    state="lost",
+                    note="orphan create",
+                )
+                self.pods[pod.id] = pod
+                self.ledger_call("bind_pod", self.run_id, name, pod.id, rate)
+                self.held.pop(name, None)
+                self.pending_creates.pop(name)
+                self.log("orphan_create_found", pod=pod.id, name=name)
+                self.delete_pod(pod, "orphan of a failed create")
+                continue
+            if st["empty_since"] is None:
+                st["empty_since"] = now
+            elif now - st["empty_since"] >= 60:
+                self.pending_creates.pop(name)
+                self.held.pop(name, None)
+                self.ledger_call("release_pod", self.run_id, name, 0.0)
+                self.log("failed_create_confirmed_absent", name=name)
 
     @staticmethod
     def raise_deferred() -> None:
@@ -606,23 +842,119 @@ class Runner:
         else:
             return
         pod.deleted = self.clock()
+        self.ledger_call("release_pod", self.run_id, pod.name, pod.cost_until(pod.deleted))
         if pod.state != "lost":
             pod.state = "deleted"
         self.log("pod_deleted", pod=pod.id, why=why, est_cost=round(pod.cost_until(pod.deleted), 5))
 
-    def requeue(self, pod: Pod, keys: Iterable[str], why: str) -> None:
-        for key in sorted(keys):
+    def requeue(self, pod: Pod, keys: Iterable[str], why: str, penalize: bool = True) -> None:
+        """A worker lost/retired/restarted: every unit it held restarts IN FULL elsewhere."""
+        units = set()
+        for key in keys:
             pod.inflight.discard(key)
             pod.unpulled.discard(key)
-            if key in self.completed or key in self.failed or key in self.pending:
-                continue
-            self.attempts[key] += 1
-            if self.attempts[key] >= int(self.policy["max_attempts_per_episode"]):
-                self.failed[key] = {"why": why, "attempts": self.attempts[key]}
-                self.log("episode_failed", key=key, why=why)
-            else:
-                self.pending.insert(0, key)
-                self.log("episode_requeued", key=key, why=why)
+            units.add(platform_rule.unit_of_key(key))
+        for unit in sorted(units):
+            if self.unit_src.get(unit) in (pod.id, None):  # never strand a unit's keys
+                self.requeue_unit(unit, why, penalize)
+
+    # ------------------------------------------------------------ units
+    def unit_keys(self, unit: str) -> List[str]:
+        return [
+            k for k in self.units.get(unit, []) if k not in self.completed and k not in self.failed
+        ]
+
+    def unit_seconds(self, keys: Sequence[str], slots: int) -> float:
+        """Wall estimate for a unit on one worker with ``slots`` parallel episodes."""
+        longest = max(episode_seconds(self.policy, self.episodes[k]) for k in keys)
+        return math.ceil(len(keys) / max(1, slots)) * longest
+
+    def pending_units(self) -> List[str]:
+        out: List[str] = []
+        for key in self.pending:
+            u = platform_rule.unit_of_key(key)
+            if u not in out:
+                out.append(u)
+        return out
+
+    def take_unit(self, unit: str, source: str) -> List[str]:
+        """Dispatch ``unit`` (all its open keys) to ``source``: a fresh attempt."""
+        keys = self.unit_keys(unit)
+        for k in keys:
+            if k in self.pending:
+                self.pending.remove(k)
+        self.unit_src[unit] = source
+        self.staged[unit] = {}
+        return keys
+
+    def requeue_unit(self, unit: str, why: str, penalize: bool = True) -> None:
+        keys = self.unit_keys(unit)
+        for pod in self.pods.values():
+            pod.inflight.difference_update(keys)
+            pod.unpulled.difference_update(keys)
+        self.staged.pop(unit, None)  # partial results never mix with another worker's
+        self.unit_src[unit] = None
+        if not keys:
+            return
+        if not penalize and self.unit_free.get(unit, 0) < 1:
+            self.unit_free[unit] = self.unit_free.get(unit, 0) + 1
+            self.pending[:0] = [k for k in keys if k not in self.pending]
+            self.log("unit_redispatched", unit=unit, keys=len(keys), why=why)
+            return
+        self.unit_attempts[unit] = self.unit_attempts.get(unit, 0) + 1
+        for k in keys:
+            self.attempts[k] = self.attempts.get(k, 0) + 1
+        if self.unit_attempts[unit] >= int(self.policy["max_attempts_per_episode"]):
+            self.fail_unit(unit, why)
+        else:
+            self.pending[:0] = [k for k in keys if k not in self.pending]
+            self.log("unit_requeued", unit=unit, keys=len(keys), why=why)
+
+    def fail_unit(self, unit: str, why: str) -> None:
+        for k in self.unit_keys(unit):
+            if k in self.pending:
+                self.pending.remove(k)
+            self.failed[k] = {"why": why, "attempts": self.attempts.get(k, 0), "unit": unit}
+        self.staged.pop(unit, None)
+        self.unit_src[unit] = None
+        self.log("unit_failed", unit=unit, why=why)
+
+    def apply_resume(self, prior_dirs: Sequence[Path]) -> None:
+        """Skip units a prior run of THIS job completed on one platform; prior partial
+        records stay as duplicate references (a re-run must be byte-identical or abort)."""
+        want = json.dumps(self.job, sort_keys=True)
+        complete: Dict[str, str] = {}
+        for d in prior_dirs:
+            prior_job = json.loads((d / "job.json").read_text())
+            if json.dumps(prior_job, sort_keys=True) != want:
+                raise jobspec.JobError(f"{d} ran a different job file; resume refused")
+            recs = load_records(d)
+            unknown = sorted(set(recs) - set(self.episodes))
+            if unknown:
+                raise jobspec.JobError(f"{d} has records outside the job: {unknown[:3]}")
+            for k, e in recs.items():
+                prev = self.seen.get(k)
+                if prev is not None and jobspec.deterministic_bytes(
+                    prev
+                ) != jobspec.deterministic_bytes(e):
+                    raise jobspec.JobError(f"prior runs disagree on {k}; resume refused")
+                self.seen.setdefault(k, e)
+            for unit, keys in self.units.items():
+                if unit in complete or not all(k in recs for k in keys):
+                    continue
+                if len({platform_rule.platform_signature(recs[k]) for k in keys}) == 1:
+                    complete[unit] = str(d)
+        skip = {k for u in complete for k in self.units[u]}
+        self.order = [k for k in self.order if k not in skip]
+        self.pending = list(self.order)
+        self.units = platform_rule.group_units(self.order)
+        self.resume_info = {
+            "from": [str(d) for d in prior_dirs],
+            "units_already_complete": len(complete),
+            "keys_skipped": len(skip),
+            "units_to_run": len(self.units),
+            "keys_to_run": len(self.order),
+        }
 
     def bring_up(self, pod: Pod, agent: Any, health: Mapping[str, Any]) -> None:
         """Upload the repo archive and checkpoints, then setup (idempotent)."""
@@ -682,17 +1014,21 @@ class Runner:
         if pod.state == "booting":
             self.tick_booting(pod, agent, health, now)
             return
+        if self.retire_if_old(pod, now):
+            return
+        retried = set()
         for key, info in (health.get("failed") or {}).items():
             if key in pod.inflight:
                 self.log("episode_error", pod=pod.id, key=key, info=info)
                 (self.run_dir / "failures").mkdir(exist_ok=True)
                 fname = key.replace("/", "__") + f".{pod.id}.{self.attempts[key]}.json"
                 (self.run_dir / "failures" / fname).write_text(json.dumps(info, indent=1))
-                self.requeue(pod, [key], f"episode error rc={info.get('rc')}")
+                self.retry_on_pod(pod, key, info)
+                retried.add(key)
         done = set(health.get("done") or {}) & pod.inflight
         pod.inflight -= done
         pod.unpulled |= done
-        known = set(health.get("queued") or []) | set(health.get("running") or [])
+        known = set(health.get("queued") or []) | set(health.get("running") or []) | retried
         orphans = pod.inflight - known
         if orphans:  # the agent no longer knows this work (should not happen)
             self.requeue(pod, orphans, "agent lost the episode")
@@ -703,6 +1039,54 @@ class Runner:
         if pod.state == "draining" and not pod.inflight and not pod.unpulled:
             self.delete_pod(pod, "retired (drained)")
 
+    def retry_on_pod(self, pod: Pod, key: str, info: Mapping[str, Any]) -> None:
+        """An episode failed on a healthy pod: retry it on the SAME pod (same CPU model, the
+        unit stays whole); out of attempts or unreachable -> the unit restarts elsewhere."""
+        if info.get("rc") == "deadline":
+            self.requeue(pod, [key], "pod deadline", penalize=False)
+            return
+        why = f"episode error rc={info.get('rc')}"
+        if self.attempts.get(key, 0) == 0:  # first failure: one retry on the same pod
+            try:
+                out = self.agents[pod.id].post_json(
+                    "/assign",
+                    {
+                        "episodes": [{"key": key, "spec": self.episodes[key]}],
+                        "timeout_seconds": 4 * episode_seconds(self.policy, self.episodes[key])
+                        + 300,
+                    },
+                )
+            except NET_ERRORS as exc:
+                out = {"error": str(exc)[:120]}
+            if key in (out.get("accepted") or []):
+                self.attempts[key] = 1
+                self.log("episode_retry_same_pod", pod=pod.id, key=key)
+                return
+            why += " (same-pod retry refused)"
+        # again (or the pod refused): the whole unit restarts on any pod; it fails only
+        # when the unit's attempts are exhausted (a pod-local fault does not kill worlds)
+        self.requeue(pod, [key], why)
+
+    def life_left(self, pod: Pod, now: float) -> float:
+        return pod.created + float(self.policy["pod_max_lifetime_seconds"]) - now
+
+    def retire_if_old(self, pod: Pod, now: float) -> bool:
+        """Max pod lifetime: pull, re-dispatch unfinished work (no penalty), delete."""
+        left = self.life_left(pod, now)
+        idle = not pod.inflight and not pod.unpulled
+        slots = pod.slots or workers_for(self.policy, pod.vcpu)
+        shortest = min(
+            (self.unit_seconds(self.unit_keys(u), slots) for u in self.pending_units()),
+            default=0,
+        )
+        too_short = left < 1.5 * shortest + 60 if self.pending else False
+        if left > 0 and not (idle and too_short and pod.state == "ready"):
+            return False
+        self.pull(pod)
+        self.requeue(pod, pod.inflight | pod.unpulled, "pod max lifetime", penalize=False)
+        self.delete_pod(pod, "max pod lifetime reached" if left <= 0 else "retired near lifetime")
+        return True
+
     def tick_booting(self, pod: Pod, agent: Any, health: Mapping[str, Any], now: float) -> None:
         if health.get("pip") == "failed":
             pod.state = "lost"
@@ -710,14 +1094,12 @@ class Runner:
             self.delete_pod(pod, "pip install failed")
             return
         pod.cpu_model = health.get("cpu_model")
-        pinned = self.pinned_cpu_model()
-        if pinned and pod.cpu_model != pinned:
-            # One run = one platform: refuse hosts with another CPU model (MKL code paths).
-            pod.state = "lost"
-            self.bad_slots[(pod.vcpu, pod.dc)] = now + 4 * 3600
-            self.log("cpu_model_mismatch", pod=pod.id, got=pod.cpu_model, pinned=pinned)
-            self.delete_pod(pod, "cpu model differs from the run's pinned model")
-            return
+        # No run-level CPU pin: units (worlds) are pinned to one pod, so any model is usable.
+        self.workers_info[pod.id] = {
+            "isa_flags": list(health.get("isa_flags") or []),
+            "worker_id": pod.id,
+            "backend": "pods",
+        }
         try:
             self.bring_up(pod, agent, health)
             if health.get("setup") is None:
@@ -725,9 +1107,6 @@ class Runner:
         except NET_ERRORS as exc:
             self.log("upload_retry", pod=pod.id, detail=str(exc)[:160])
         if health.get("pip") == "ok" and health.get("setup") is not None:
-            if not self.pinned_cpu_model():
-                self.cpu_model_pin = pod.cpu_model
-                self.log("cpu_model_pinned", cpu_model=pod.cpu_model)
             pod.state = "ready"
             self.log(
                 "pod_ready",
@@ -735,6 +1114,7 @@ class Runner:
                 slots=pod.slots,
                 cores=health.get("cores"),
                 cpu_model=health.get("cpu_model"),
+                isa_flags=health.get("isa_flags"),
                 self_delete_capable=health.get("self_delete_capable"),
                 seconds_to_ready=round(now - pod.created, 1),
             )
@@ -743,9 +1123,6 @@ class Runner:
             self.bad_slots[(pod.vcpu, pod.dc)] = now + 1800
             self.delete_pod(pod, "not ready before the ready deadline")
             self.requeue(pod, pod.inflight | pod.unpulled, "pod lost")
-
-    def pinned_cpu_model(self) -> Optional[str]:
-        return getattr(self, "cpu_model_pin", None)
 
     def pull(self, pod: Pod) -> None:
         agent = self.agents.get(pod.id)
@@ -762,19 +1139,32 @@ class Runner:
             key = row["key"]
             if key not in self.episodes:
                 raise Abort(f"pod {pod.id} produced an unknown record {key}")
-            if (key, row["sha256"]) in self.verified:
+            ck = (key, row["sha256"])
+            unit = platform_rule.unit_of_key(key)
+            mine = self.unit_src.get(unit) == pod.id
+            if ck in self.verified and (key in self.completed or not mine):
                 pod.unpulled.discard(key)
+                if not mine:
+                    pod.inflight.discard(key)
                 continue
-            try:
-                data = agent.get_bytes("/record/" + key)
-            except NET_ERRORS as exc:
-                self.log("pull_record_failed", pod=pod.id, key=key, detail=str(exc)[:120])
+            if mine and key in self.staged.get(unit, {}):
+                pod.unpulled.discard(key)
+                pod.inflight.discard(key)
                 continue
-            if hashlib.sha256(data).hexdigest() != row["sha256"]:
-                self.log("pull_sha_mismatch", pod=pod.id, key=key)
-                continue
+            data = self.record_cache.get(ck)
+            if data is None:
+                try:
+                    data = agent.get_bytes("/record/" + key)
+                except NET_ERRORS as exc:
+                    self.log("pull_record_failed", pod=pod.id, key=key, detail=str(exc)[:120])
+                    continue
+                if hashlib.sha256(data).hexdigest() != row["sha256"]:
+                    self.log("pull_sha_mismatch", pod=pod.id, key=key)
+                    continue
+            if key not in self.completed:
+                self.record_cache[ck] = data
             self.accept_record(key, data, source=pod.id)
-            self.verified.add((key, row["sha256"]))
+            self.verified.add(ck)
             pod.unpulled.discard(key)
             pod.inflight.discard(key)
             got += 1
@@ -784,8 +1174,12 @@ class Runner:
             )
             self.write_state()
 
-    def accept_record(self, key: str, data: bytes, source: str) -> None:
-        """Validate and write-once a record; a duplicate must match deterministically."""
+    def accept_record(
+        self, key: str, data: bytes, source: str, worker: Optional[Mapping[str, Any]] = None
+    ) -> None:
+        """Validate a record; duplicates must match deterministically (any source, any
+        platform) or the run aborts; a record counts only for its unit's current attempt,
+        and a unit is published (write-once) only when complete on that one worker."""
         entry = json.loads(data)
         stamp = entry.get("fanout") or {}
         ep = self.episodes[key]
@@ -801,38 +1195,76 @@ class Runner:
         platform_id = (entry.get("platform") or {}).get("platform_id")
         if not platform_id:
             raise Abort(f"record {key} from {source} has no platform stamp")
+        platform_rule.stamp_worker(entry, worker or self.workers_info.get(source))
+        entry["platform"]["numerics_env"] = dict(self.numerics)
         self.platform_ids.add(platform_id)
-        if len(self.platform_ids) > 1:
-            raise Abort(f"mixed platforms inside one run: {sorted(self.platform_ids)}")
+        prior = self.seen.get(key)
         dest = self.run_dir / "records" / key
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if dest.exists():
-            old = json.loads(dest.read_bytes())
-            if jobspec.deterministic_bytes(old) != jobspec.deterministic_bytes(entry):
-                dup = self.run_dir / "divergent" / (key.replace("/", "__") + f".{source}.json")
-                dup.parent.mkdir(exist_ok=True)
-                dup.write_bytes(data)
-                raise Abort(f"DIVERGENT duplicate for {key} from {source}")
+        if prior is None and dest.exists():
+            prior = json.loads(dest.read_bytes())
+        if prior is not None and jobspec.deterministic_bytes(prior) != jobspec.deterministic_bytes(
+            entry
+        ):
+            dup = self.run_dir / "divergent" / (key.replace("/", "__") + f".{source}.json")
+            dup.parent.mkdir(exist_ok=True)
+            dup.write_bytes(data)
+            raise Abort(f"DIVERGENT duplicate for {key} from {source}")
+        self.seen.setdefault(key, entry)
+        if key in self.failed:
+            self.log("record_of_failed_unit", key=key, source=source)
+            return
+        if key in self.completed or dest.exists():
             self.log("duplicate_verified", key=key, source=source)
-        else:
+            return
+        unit = platform_rule.unit_of_key(key)
+        if self.unit_src.get(unit) != source:
+            self.log("stale_record", key=key, source=source, unit_source=self.unit_src.get(unit))
+            return
+        self.staged.setdefault(unit, {})[key] = entry
+        if all(k in self.staged[unit] for k in self.unit_keys(unit)):
+            self.publish_unit(unit, source)
+
+    def publish_unit(self, unit: str, source: str) -> None:
+        entries = self.staged.pop(unit)
+        sigs = {platform_rule.platform_signature(e) for e in entries.values()}
+        if len(sigs) > 1:
+            raise Abort(f"unit {unit} from {source} spans platforms {sorted(sigs)}")
+        for key, entry in sorted(entries.items()):
+            dest = self.run_dir / "records" / key
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            data = (json.dumps(entry, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
             tmp = dest.with_name(f".{dest.name}.tmp")
             tmp.write_bytes(data)
-            os.link(tmp, dest)
+            os.link(tmp, dest)  # write-once
             tmp.unlink()
-        self.completed[key] = hashlib.sha256(dest.read_bytes()).hexdigest()
-        if key in self.pending:
-            self.pending.remove(key)
+            self.completed[key] = hashlib.sha256(data).hexdigest()
+            if key in self.pending:
+                self.pending.remove(key)
+        for ck in [ck for ck in self.record_cache if ck[0] in entries]:
+            self.record_cache.pop(ck, None)
+        self.log("unit_published", unit=unit, source=source, records=len(entries))
 
     def assign(self) -> None:
+        """Whole units (all arms of one world) to one pod each, while it has free slots."""
         for pod in self.pods.values():
             if pod.state != "ready" or not self.pending:
                 continue
             free = pod.slots - len(pod.inflight)
             if free <= 0:
                 continue
-            batch = [k for k in self.pending if k not in self.completed][:free]
-            if not batch:
+            left = self.life_left(pod, self.clock())
+            chosen = []
+            for unit in self.pending_units():
+                keys = self.unit_keys(unit)
+                if not keys or 1.5 * self.unit_seconds(keys, pod.slots) + 60 > left:
+                    continue
+                chosen.append((unit, keys))
+                free -= len(keys)
+                if free <= 0:
+                    break
+            if not chosen:
                 continue
+            batch = [k for _, keys in chosen for k in keys]
             longest = max(episode_seconds(self.policy, self.episodes[k]) for k in batch)
             body = {
                 "episodes": [{"key": k, "spec": self.episodes[k]} for k in batch],
@@ -843,11 +1275,15 @@ class Runner:
             except NET_ERRORS as exc:
                 self.log("assign_failed", pod=pod.id, detail=str(exc)[:120])
                 continue
-            for key in out.get("accepted", []):
-                if key in self.pending:
-                    self.pending.remove(key)
-                pod.inflight.add(key)
-            self.log("assigned", pod=pod.id, keys=out.get("accepted", []))
+            for unit, keys in chosen:
+                self.take_unit(unit, pod.id)
+                pod.inflight.update(keys)  # accepted now, or already queued/done there
+            self.log(
+                "assigned",
+                pod=pod.id,
+                units=[u for u, _ in chosen],
+                keys=out.get("accepted", []),
+            )
 
     def retire_smaller(self) -> None:
         """Every capacity_recheck_seconds: launch a bigger size, drain the smallest pods."""
@@ -895,8 +1331,8 @@ class Runner:
         return f"{pod_prefix(self.policy, self.job['job_id'])}{self.run_dir.name}-"
 
     def owned_live_pods(self) -> List[Dict[str, Any]]:
-        prefix = self.run_prefix()
-        return [p for p in self.rp.list_pods() if str(p.get("name", "")).startswith(prefix)]
+        """This run's pods only: names are exactly ``<run prefix><counter>``."""
+        return [p for p in self.rp.list_pods() if owned_name(self.run_prefix(), p.get("name"))]
 
     def delete_everything(self, attempts: int = 10) -> List[Dict[str, Any]]:
         """Delete every runner-owned pod of this job; return GET /pods leftovers (want [])."""
@@ -929,6 +1365,7 @@ class Runner:
                 try:
                     self.rp.delete_pod(row["id"], confirm=True)
                     self.log("pod_deleted_by_sweep", pod=row["id"])
+                    self.ledger_call("release_pod", self.run_id, str(row.get("name")), 0.0)
                 except RunPodError as exc:
                     self.log("delete_failed", pod=row["id"], detail=str(exc)[:300])
             self.sleep(min(60, 10 * (i + 1)))
@@ -974,33 +1411,43 @@ class Runner:
         self.start = self.clock()
         self.deadline = self.start + 60.0 * float(self.job["max_wall_minutes"])
         self.hard_end = self.deadline + float(self.policy["watchdog_grace_seconds"]) + 300.0
+        if self.run_dir.exists():
+            raise jobspec.JobError(f"run dir {self.run_dir} already exists")
+        life = float(self.policy["pod_max_lifetime_seconds"])
+        big = workers_for(self.policy, max(self.policy["vcpu_sizes_desc"]))
+        too_long = [
+            u for u, keys in self.units.items() if 1.5 * self.unit_seconds(keys, big) + 60 >= life
+        ]
+        if too_long:
+            raise jobspec.JobError(
+                f"{len(too_long)} world units cannot fit the {life:.0f} s pod lifetime "
+                f"(e.g. {too_long[0]}); raise pod_max_lifetime_seconds"
+            )
+        self.try_legacy_lock()  # before registering: an old-format runner cannot start now
+        try:  # idempotency + account-level registration (no pod, no spend on refusal)
+            totals = self.ledger.register_run(
+                self.run_id, self.job["job_id"], self.run_id, self.budget, os.getpid()
+            )
+        except DuplicateRun as exc:
+            print(f"refusing: {exc}", file=sys.stderr)
+            self.stop_reason = f"duplicate: {exc}"
+            return EXIT_DUPLICATE
         self.run_dir.mkdir(parents=True)
         (self.run_dir / "job.json").write_text(json.dumps(self.job, indent=1, sort_keys=True))
         self.events = (self.run_dir / "events.jsonl").open("x")
+        self.log("account_ledger", **totals)
+        self.try_legacy_lock()
         workdir = Path(tempfile.mkdtemp(prefix="rpf-upload-"))
         leftovers: List[Dict[str, Any]] = [{"unknown": True}]
         old_handlers = install_signal_handlers()
         code = 1
-        lock = None
         awake = None
         try:
-            lock = acquire_global_lock(self.policy)
-            ledger = project_ledger(self.policy)
-            cap = float(self.policy["project_cap_usd"])
-            if ledger["total_usd"] + self.budget > cap:
-                raise Abort(
-                    f"project cap: spent {ledger['total_usd']:.4f} + budget {self.budget} > {cap}"
-                )
-            reserve_ledger(self.policy, self.run_dir, self.job["job_id"], self.budget)
-            self.log("project_ledger", **ledger)
             self.tls_preflight()
             manifest = self.prepare_uploads(workdir)
             self.balance_start = self.rp.balance()
-            if self.balance_start - self.budget < float(self.policy["global_floor_usd"]):
-                raise Abort(
-                    f"balance {self.balance_start:.2f} - budget {self.budget:.2f} would go "
-                    f"below the ${self.policy['global_floor_usd']} floor"
-                )
+            if self.balance_start - float(self.policy["global_floor_usd"]) <= 0:
+                raise Abort(f"balance {self.balance_start:.2f} is at or below the floor")
             plan = self.cost_plan()
             plan.update({"uploads": manifest, "balance_start": self.balance_start})
             (self.run_dir / "plan.json").write_text(json.dumps(plan, indent=1, sort_keys=True))
@@ -1025,20 +1472,35 @@ class Runner:
         finally:
             ignore_signals()  # a second Ctrl-C must not cut the cleanup short
             try:
-                if lock is not None:
-                    leftovers = self.delete_everything()
-                else:  # never got the lock: nothing was created by this run
-                    leftovers = []
+                leftovers = self.delete_everything() if self.pods else []
                 shutil.rmtree(workdir, ignore_errors=True)
                 self.finish(leftovers, code)
-                settle_ledger(self.policy, self.run_dir, self.settled_cost(), lock is not None)
+                self.ledger_call(
+                    "finish_run",
+                    self.run_id,
+                    success=(code == 0 and not leftovers),
+                    episodes_complete=len(self.completed) == len(self.order),
+                )
+                if self.legacy_lock is not None:
+                    self.legacy_lock.close()
             finally:
                 if awake is not None:
                     awake.terminate()
-                if lock is not None:
-                    lock.close()
                 restore_signal_handlers(old_handlers)
         return code if not leftovers else 5
+
+    def unit_summary(self) -> Dict[str, Any]:
+        recs = load_records(self.run_dir) if (self.run_dir / "records").is_dir() else {}
+        sigs = platform_rule.unit_signatures(recs)
+        return {
+            "units": len(self.units),
+            "units_published": len({platform_rule.unit_of_key(k) for k in self.completed}),
+            "units_failed": len({platform_rule.unit_of_key(k) for k in self.failed}),
+            "platforms_by_unit": {u: sorted(v) for u, v in sorted(sigs.items())},
+            "per_world_problems": platform_rule.check_per_world(recs),
+            "numerics_env": self.numerics,
+            "resume": self.resume_info,
+        }
 
     def settled_cost(self) -> float:
         """What this run spent: the larger of the balance delta and the pod estimate."""
@@ -1055,6 +1517,21 @@ class Runner:
         if problems:
             raise Abort("TLS preflight failed (no pod created): " + "; ".join(problems))
         self.log("tls_preflight_ok")
+
+    def try_legacy_lock(self) -> None:
+        """Hold a SHARED lock on the old single-run lock file while live, so an old-format
+        runner (exclusive lock) cannot start beside v2 runs; if one is live, its ledger rows
+        already count here and we retry each tick."""
+        if self.legacy_lock is not None:
+            return
+        root = Path(self.policy["artifacts_root"]) / "runpod-fanout"
+        root.mkdir(parents=True, exist_ok=True)
+        handle = (root / ".runpod-runner.lock").open("a")
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            self.legacy_lock = handle
+        except BlockingIOError:
+            handle.close()
 
     def check_watchdog(self, startup: bool = False) -> None:
         """The detached watchdog must be alive while pods may exist."""
@@ -1092,6 +1569,16 @@ class Runner:
                         self.pull(pod)
                 return
             self.check_watchdog()
+            self.check_pending_creates()
+            self.try_legacy_lock()
+            if now - self.last_reconcile >= 300:
+                self.last_reconcile = now
+                try:
+                    out = self.ledger.reconcile(self.rp)
+                    if out["released"] or out["deleted_overdue_dead_run_pods"]:
+                        self.log("ledger_reconciled", **out)
+                except (RunPodError, OSError, ValueError, KeyError) as exc:
+                    self.log("ledger_reconcile_failed", detail=str(exc)[:160])
             for pod in list(self.pods.values()):
                 if pod.deleted is None and pod.id not in self.agents:
                     self.delete_pod(pod, "retry delete of an orphan")
@@ -1114,31 +1601,22 @@ class Runner:
             self.sleep(hb)
 
     def cost_plan(self, sizes_rows: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
-        eps = list(self.episodes.values())
-        total = sum(episode_seconds(self.policy, ep) for ep in eps)
-        longest = max(episode_seconds(self.policy, ep) for ep in eps)
-        size = size_cap_for(self.policy, len(eps))
-        rate = 0.03 * size
-        if sizes_rows:
-            fits = [r for r in sizes_rows if r["vcpu"] <= size]
-            if fits:
-                size, rate = fits[0]["vcpu"], fits[0]["usd_per_hr"]
-        workers = workers_for(self.policy, size)
-        waves = math.ceil(len(eps) / workers)
-        wall = float(self.policy["pod_setup_seconds"]) + max(longest, waves * total / len(eps))
-        max_wall_h = float(self.job["max_wall_minutes"]) / 60.0
-        hard_h = max_wall_h + (float(self.policy["watchdog_grace_seconds"]) + 300) / 3600
+        par = parallelism_plan(
+            self.policy,
+            list(self.episodes.values()),
+            self.budget,
+            float(self.job["max_wall_minutes"]),
+            sizes_rows,
+        )
         return {
             "cost": {
-                "episodes": len(eps),
-                "pod_episode_seconds_total_est": round(total, 1),
-                "first_pod": {"vcpu": size, "workers": workers, "usd_per_hr": rate},
-                "expected_wall_minutes_one_pod": round(wall / 60, 1),
-                "expected_cost_usd_one_pod": round(rate * wall / 3600, 4),
-                "worst_case_first_pod_usd": round(rate * hard_h, 4),
+                "episodes": len(self.episodes),
                 "budget_usd_hard_cap": self.budget,
-                "note": "the runner never lets committed worst case (every live pod billed to "
-                "the watchdog hard end) exceed the budget, nor the balance drop below the floor",
+                **par,
+                "note": "the runner never lets this run's committed worst case (each live pod "
+                "billed to its reservation horizon = min(hard end, created + max pod lifetime "
+                "+ grace)) exceed the budget; account-wide, all live runs' reservations must "
+                "fit balance - floor and the project cap",
             }
         }
 
@@ -1151,9 +1629,11 @@ class Runner:
             pass
         receipt = {
             "schema": RECEIPT_SCHEMA,
+            "backend": "pods",
             "job_id": self.job["job_id"],
             "run_dir": str(self.run_dir),
             "exit_code": code,
+            **self.unit_summary(),
             "stop_reason": self.stop_reason,
             "episodes": len(self.order),
             "completed": len(self.completed),
@@ -1170,6 +1650,8 @@ class Runner:
             "cost_note": "balance delta also includes any other spend on the account in the "
             "same window; billing may lag a few seconds",
             "final_get_pods_runner_owned": leftovers,
+            "cost_basis": "estimated_cost_usd (per-pod costPerHr x lifetime) is this run's "
+            "cost; the balance delta is account-wide and includes concurrent runs",
             "finished_utc": utc_now(),
         }
         (self.run_dir / "receipt.json").write_text(json.dumps(receipt, indent=1, sort_keys=True))
@@ -1186,69 +1668,6 @@ class Runner:
 
 
 # ---------------------------------------------------------------- signals / watchdog
-
-
-def acquire_global_lock(policy: Mapping[str, Any]) -> Any:
-    """One live RunPod fan-out run per machine (shared balance, floor and cap checks)."""
-    root = Path(policy["artifacts_root"]) / "runpod-fanout"
-    root.mkdir(parents=True, exist_ok=True)
-    handle = (root / ".runpod-runner.lock").open("a")
-    try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        handle.close()
-        raise Abort("another RunPod fan-out run is live (global lock held)")
-    return handle
-
-
-def ledger_path(policy: Mapping[str, Any]) -> Path:
-    return Path(policy["artifacts_root"]) / "runpod-fanout" / "ledger.jsonl"
-
-
-def _ledger_append(policy: Mapping[str, Any], row: Mapping[str, Any]) -> None:
-    path = ledger_path(policy)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as fh:
-        fh.write(json.dumps({"utc": utc_now(), **row}, sort_keys=True) + "\n")
-
-
-def reserve_ledger(policy: Mapping[str, Any], run_dir: Path, job_id: str, budget: float) -> None:
-    _ledger_append(
-        policy,
-        {"kind": "reserve", "run": str(run_dir), "job_id": job_id, "budget_usd": float(budget)},
-    )
-
-
-def settle_ledger(policy: Mapping[str, Any], run_dir: Path, cost: float, reserved: bool) -> None:
-    if reserved:
-        _ledger_append(policy, {"kind": "settle", "run": str(run_dir), "cost_usd": float(cost)})
-
-
-def project_ledger(policy: Mapping[str, Any]) -> Dict[str, Any]:
-    """Project spend = prior spend + settled run costs + FULL budgets of unsettled runs.
-
-    One central ``ledger.jsonl`` (any --run-dir); a run that died before settling keeps
-    counting at its whole budget until a human settles it.
-    """
-    reserved: Dict[str, float] = {}
-    settled: Dict[str, float] = {}
-    path = ledger_path(policy)
-    if path.exists():
-        for line in path.read_text().splitlines():
-            row = json.loads(line)
-            if row["kind"] == "reserve":
-                reserved[row["run"]] = float(row["budget_usd"])
-            elif row["kind"] == "settle":
-                settled[row["run"]] = float(row["cost_usd"])
-    open_runs = {r: b for r, b in reserved.items() if r not in settled}
-    prior = float(policy.get("prior_spend_usd", 0.0))
-    total = prior + sum(settled.values()) + sum(open_runs.values())
-    return {
-        "prior_usd": prior,
-        "settled_runs": len(settled),
-        "unsettled_runs": len(open_runs),
-        "total_usd": round(total, 5),
-    }
 
 
 def keep_awake(pid: Optional[int]) -> Optional[subprocess.Popen]:
@@ -1346,6 +1765,8 @@ def watchdog_argv(runner: Runner, label: Optional[str]) -> List[str]:
         "--prefix",
         runner.run_prefix(),
     ]
+    if hasattr(runner, "endpoint_prefix"):  # serverless run: also tear down its endpoints
+        argv += ["--endpoint-prefix", runner.endpoint_prefix()]
     return argv + (["--launchd-label", label] if label else [])
 
 
@@ -1416,6 +1837,7 @@ def run_local(
     allowlist: Mapping[str, Mapping[str, str]],
     run_dir: Path,
     slot_timeout: float = 3600.0,
+    resume_from: Sequence[Path] = (),
 ) -> int:
     """Play the job's episodes serially on this Mac in ONE shared slot (pool 3 order)."""
     from research.apex_safety_20260926 import dev_screen as ds
@@ -1445,14 +1867,24 @@ def run_local(
             for sha, path in ckpts.items():
                 shutil.copyfile(path, cdir / f"{sha}.pth")
             out_root = work / "out"
-            runner = Runner(job, policy, allowlist, run_dir, rp=_NoRunPod(), confirm=False)
-            env = dict(
-                os.environ,
-                OMP_NUM_THREADS="2",
-                MKL_NUM_THREADS="2",
-                SNAKE_DQN_DEVICE="cpu",
-                PYTHONHASHSEED="0",
+            runner = Runner(
+                job,
+                policy,
+                allowlist,
+                run_dir,
+                rp=_NoRunPod(),
+                confirm=False,
+                resume_from=resume_from,
             )
+            for unit in runner.units:  # one worker (this Mac) holds every unit
+                runner.unit_src[unit] = "local"
+            runner.workers_info["local"] = {
+                "isa_flags": platform_rule.local_isa_flags(),
+                "worker_id": "local",
+                "backend": "local",
+            }
+            env = dict(os.environ, SNAKE_DQN_DEVICE="cpu", PYTHONHASHSEED="0")
+            env.update(runner.numerics)
             events = (run_dir / "events.jsonl").open("x")
             meta = {
                 "backend": "local",
@@ -1462,6 +1894,8 @@ def run_local(
             }
             events.write(json.dumps({"event": "start", **meta}) + "\n")
             for key in runner.order:
+                if key in runner.failed:
+                    continue  # its world already failed: no partial worlds
                 spec_path = work / "spec.json"
                 spec_path.write_text(json.dumps(runner.episodes[key]))
                 t0 = time.time()
@@ -1496,6 +1930,7 @@ def run_local(
                 }
                 if done.returncode != 0:
                     row["stderr_tail"] = done.stderr[-1500:]
+                    runner.fail_unit(platform_rule.unit_of_key(key), f"rc={done.returncode}")
                 else:
                     runner.accept_record(key, (out_root / key).read_bytes(), source="local")
                 events.write(json.dumps(row) + "\n")
@@ -1511,6 +1946,7 @@ def run_local(
                         "completed": len(runner.completed),
                         "episodes": len(runner.order),
                         "finished_utc": utc_now(),
+                        **runner.unit_summary(),
                         **meta,
                     },
                     indent=1,
@@ -1572,31 +2008,65 @@ def platform_check(records: Mapping[str, Mapping[str, Any]]) -> List[str]:
 
 
 def merge_runs(run_dirs: Sequence[Path], out: Path) -> Dict[str, Any]:
-    merged: Dict[str, bytes] = {}
-    platforms = set()
+    """One records tree from several runs under the PER-WORLD rule: each unit (all arms of
+    one wrapper/mix/world) comes from one run on one platform; any key present in several
+    runs must agree deterministically; different units may come from different platforms."""
+    runs: List[tuple] = []
     for d in run_dirs:
         root = Path(d) / "records"
+        recs = {}
         for p in sorted(root.rglob("*.json")):
             if p.name.startswith("."):
                 continue
-            key = str(p.relative_to(root))
             data = p.read_bytes()
-            entry = json.loads(data)
-            platforms.add((entry.get("platform") or {}).get("platform_id", "MISSING"))
-            if key in merged and jobspec.deterministic_bytes(
-                json.loads(merged[key])
+            recs[str(p.relative_to(root))] = (data, json.loads(data))
+        runs.append((str(d), recs))
+    first: Dict[str, Dict[str, Any]] = {}
+    for label, recs in runs:
+        for key, (_, entry) in recs.items():
+            if key in first and jobspec.deterministic_bytes(
+                first[key]
             ) != jobspec.deterministic_bytes(entry):
                 raise Abort(f"merge: {key} differs between runs")
-            merged.setdefault(key, data)
-    if len(platforms) != 1 or "MISSING" in platforms:
-        raise Abort(f"merge refuses mixed or missing platforms: {sorted(platforms)}")
+            first.setdefault(key, entry)
+    source = platform_rule.choose_unit_sources(
+        [(lb, {k: v[1] for k, v in r.items()}) for lb, r in runs]
+    )
+    merged: Dict[str, tuple] = {}
+    for label, recs in runs:
+        for key, val in recs.items():
+            if source[platform_rule.unit_of_key(key)] == label:
+                merged[key] = val
+    for label, recs in runs:  # keys of a unit only another run has: same platform only
+        for key, val in recs.items():
+            if key in merged:
+                continue
+            unit = platform_rule.unit_of_key(key)
+            sig = {
+                platform_rule.platform_signature(v[1])
+                for k, v in merged.items()
+                if platform_rule.unit_of_key(k) == unit
+            }
+            if sig != {platform_rule.platform_signature(val[1])}:
+                raise Abort(f"merge: unit {unit} would span platforms (re-run the whole unit)")
+            merged[key] = val
+    problems = platform_rule.check_per_world({k: v[1] for k, v in merged.items()})
+    if problems:
+        raise Abort("merge refuses: " + "; ".join(problems[:5]))
     Path(out).mkdir(parents=True)
-    for key, data in merged.items():
+    for key, (data, _) in merged.items():
         dest = Path(out) / "records" / key
         dest.parent.mkdir(parents=True, exist_ok=True)
         with dest.open("xb") as fh:
             fh.write(data)
-    return {"records": len(merged), "platform_id": platforms.pop(), "out": str(out)}
+    pids = sorted({(v[1].get("platform") or {}).get("platform_id") for v in merged.values()})
+    return {
+        "records": len(merged),
+        "units": len({platform_rule.unit_of_key(k) for k in merged}),
+        "platform_ids": pids,
+        "rule": "per-world: one platform per (wrapper, mix, world_seed) unit",
+        "out": str(out),
+    }
 
 
 # ---------------------------------------------------------------- CLI
@@ -1624,6 +2094,17 @@ def cmd_plan(a, job, policy, allow) -> int:
         rows = runner.probe()
         balance = runner.rp.balance()
         plan = runner.cost_plan(rows)
+        par = plan["cost"]["parallelism"]
+        print(
+            f"PLAN {job['job_id']}: {len(job['episodes'])} episodes; "
+            f"budget ${a.budget or 0} allows "
+            f"{par['vcpu_allowed_by_budget']} vCPU, "
+            f"stock ~{par['vcpu_allowed_by_stock_est']}, "
+            f"caps {par['vcpu_allowed_by_caps']} -> effective {par['effective_vcpu']} vCPU "
+            f"({par['effective_workers']} workers), expected wall "
+            f"{par['expected_wall_minutes']} min, expected cost ${par['expected_cost_usd']}",
+            file=sys.stderr,
+        )
         live = [
             p
             for p in runner.rp.list_pods()
@@ -1638,27 +2119,23 @@ def cmd_plan(a, job, policy, allow) -> int:
             **plan,
             "upload_manifest": manifest,
             "existing_runner_pods": live,
-            "pod_request_example": {
-                k: v
-                for k, v in pod_body(
-                    policy,
-                    pod_prefix(policy, job["job_id"]) + "x-1",
-                    plan["cost"]["first_pod"]["vcpu"],
-                    "<dc>",
-                    "<sha256 " "of an ephemeral token>",
-                    0,
-                    job["job_id"],
-                ).items()
-                if k != "dockerStartCmd"
+            "account": {
+                **SharedLedger(policy).peek(),
+                "headroom_usd_balance_minus_floor_minus_reserved": round(
+                    balance
+                    - float(policy["global_floor_usd"])
+                    - SharedLedger(policy).peek()["reserved_usd"],
+                    3,
+                ),
             },
         }
         if a.budget:
-            worst = plan["cost"]["worst_case_first_pod_usd"]
+            par = plan["cost"]["parallelism"]
             out["budget_check"] = {
                 "budget": a.budget,
-                "first_pod_worst_fits": worst <= a.budget,
-                "balance_minus_budget_above_floor": balance - a.budget
-                >= policy["global_floor_usd"],
+                "effective_vcpu": par["effective_vcpu"],
+                "expected_wall_minutes": par["expected_wall_minutes"],
+                "fits_max_wall": par["fits_max_wall"],
             }
         print(json.dumps(out, indent=1, sort_keys=True))
         return 0
@@ -1678,6 +2155,17 @@ def cmd_status(a, policy) -> int:
         for p in RpClient().list_pods()
         if str(p.get("name", "")).startswith(policy["pod_name_prefix"])
     ]
+    from research.runpod_fanout.serverless import load_sls_policy
+
+    eprefix = load_sls_policy()["endpoint_prefix"]
+    try:
+        out["live_runner_endpoints"] = [
+            {k: e.get(k) for k in ("id", "name", "workersMin", "workersMax")}
+            for e in RpClient().list_endpoints()
+            if str(e.get("name", "")).startswith(eprefix)
+        ]
+    except RunPodError as exc:
+        out["live_runner_endpoints"] = f"listing failed: {str(exc)[:160]}"
     print(json.dumps(out, indent=1, sort_keys=True, default=str))
     return 0
 
@@ -1687,6 +2175,11 @@ def cmd_cleanup(a, policy) -> int:
     prefix = pod_prefix(policy, a.job_id) if a.job_id else policy["pod_name_prefix"]
     if not a.job_id and not a.all_runner_pods:
         print("need --job-id ID or --all-runner-pods", file=sys.stderr)
+        return 2
+    peek = SharedLedger(policy).peek()
+    live = peek["live_jobs"] if not a.job_id else [j for j in peek["live_jobs"] if j == a.job_id]
+    if live and a.confirm and not a.force:
+        print(f"refusing: live runs would lose pods: {live} (use --force)", file=sys.stderr)
         return 2
     pods = [p for p in rp.list_pods() if str(p.get("name", "")).startswith(prefix)]
     print(
@@ -1700,10 +2193,21 @@ def cmd_cleanup(a, policy) -> int:
     )
     for p in pods:
         rp.delete_pod(p["id"], confirm=a.confirm)
+    # serverless runs of the same job(s): their endpoints too (scale to 0, then delete)
+    from research.runpod_fanout import serverless
+
+    eprefix = serverless.load_sls_policy()["endpoint_prefix"] + (
+        f"{a.job_id}--" if a.job_id else ""
+    )
+    eps = [
+        e for e in rp.list_endpoints() if str(e.get("name", "")).split(" ")[0].startswith(eprefix)
+    ]
+    print(json.dumps({"endpoint_prefix": eprefix, "endpoints": [e["id"] for e in eps]}))
     if a.confirm:
+        bad = [e["id"] for e in eps if not serverless.teardown_endpoint(rp, e["id"])]
         left = [p for p in rp.list_pods() if str(p.get("name", "")).startswith(prefix)]
-        print(json.dumps({"left": [p["id"] for p in left]}))
-        return 0 if not left else 5
+        print(json.dumps({"left": [p["id"] for p in left], "endpoints_left": bad}))
+        return 0 if not left and not bad else 5
     return 0
 
 
@@ -1713,19 +2217,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     pl = sub.add_parser("plan")
     pl.add_argument("job", type=Path)
     pl.add_argument("--budget", type=float, default=None)
+    pl.add_argument("--backend", choices=BACKENDS, default="serverless")
     r = sub.add_parser("run")
     r.add_argument("job", type=Path)
-    r.add_argument("--backend", choices=("runpod", "local"), default="runpod")
+    r.add_argument(
+        "--backend",
+        choices=BACKENDS,
+        default="serverless",
+        help="serverless (default for Tier-1 CPU jobs), pods (alias: runpod) or local",
+    )
     r.add_argument("--budget", type=float, default=None)
     r.add_argument("--confirm", action="store_true")
     r.add_argument("--run-dir", type=Path, default=None)
     r.add_argument("--slot-timeout", type=float, default=3600.0)
+    r.add_argument(
+        "--resume-from",
+        type=Path,
+        action="append",
+        default=[],
+        help="earlier run dir(s) of the SAME job: only units they did not complete run",
+    )
+    for sp_ in (pl, r):  # serverless sizing overrides (default: plan's recommendation)
+        sp_.add_argument("--flavor", choices=("cpu5c", "cpu3c"), default=None)
+        sp_.add_argument("--target-minutes", type=float, default=None)
+        sp_.add_argument("--workers", type=int, default=None)
+        sp_.add_argument("--vcpu-per-worker", type=int, default=None)
     st = sub.add_parser("status")
     st.add_argument("run_dir", nargs="?", type=Path)
     cl = sub.add_parser("cleanup")
     cl.add_argument("--job-id")
     cl.add_argument("--all-runner-pods", action="store_true")
     cl.add_argument("--confirm", action="store_true")
+    cl.add_argument("--force", action="store_true", help="even while runs are live")
     cp = sub.add_parser("compare")
     cp.add_argument("a", type=Path)
     cp.add_argument("b", type=Path)
@@ -1747,21 +2270,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     allow = jobspec.load_allowlist()
     job = jobspec.validate_job(json.loads(a.job.read_text()), policy, allow)
+    backend = "pods" if a.backend == "runpod" else a.backend
     if a.cmd == "plan":
+        if backend == "serverless":
+            from research.runpod_fanout import serverless
+
+            out = serverless.plan_serverless(
+                job,
+                policy,
+                serverless.load_sls_policy(),
+                allow,
+                float(a.budget or 0),
+                flavor=a.flavor,
+                target_minutes=a.target_minutes,
+                workers=a.workers,
+                vcpu=a.vcpu_per_worker,
+            )
+            print(json.dumps(out, indent=1, sort_keys=True))
+            return 0
         return cmd_plan(a, job, policy, allow)
-    run_dir = a.run_dir or default_run_dir(policy, job, a.backend)
-    if a.backend == "local":
-        return run_local(job, policy, allow, run_dir, a.slot_timeout)
+    run_dir = a.run_dir or default_run_dir(
+        policy, job, {"serverless": "sls", "pods": "runpod"}.get(backend, backend)
+    )
+    if backend == "local":
+        return run_local(job, policy, allow, run_dir, a.slot_timeout, a.resume_from)
     if not a.confirm or a.budget is None:
         print(
-            "run --backend runpod needs --budget USD and --confirm (dry run: use plan)",
+            f"run --backend {backend} needs --budget USD and --confirm (dry run: use plan)",
             file=sys.stderr,
         )
         return 2
     if not 0 < a.budget <= float(policy["project_cap_usd"]):
         print("--budget must be in (0, project cap]", file=sys.stderr)
         return 2
-    runner = Runner(job, policy, allow, run_dir, budget=a.budget, confirm=True)
+    if backend == "serverless":
+        from research.runpod_fanout import serverless
+
+        return serverless.run_serverless(a, job, policy, allow, run_dir)
+    runner = Runner(
+        job, policy, allow, run_dir, budget=a.budget, confirm=True, resume_from=a.resume_from
+    )
     return runner.run()
 
 
