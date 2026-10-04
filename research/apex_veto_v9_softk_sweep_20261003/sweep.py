@@ -25,6 +25,7 @@ os.environ.setdefault("MKL_NUM_THREADS", "2")
 
 import argparse  # noqa: E402
 import json  # noqa: E402
+import math  # noqa: E402
 import sys  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
 from functools import partial  # noqa: E402
@@ -73,6 +74,11 @@ PACKAGE_FILES = (
     "research/apex_veto_v9_screen_20261003/fanout_jobs.py",
     "research/apex_veto_v9_screen_20261003/screen.py",
     "research/apex_veto_v9_dev_sweep_20261003/sweep.py",
+    "research/apex_veto_v8_screen_20261002/screen.py",
+    "research/apex_veto_v7_lambda_sweep_20261002/sweep.py",
+    "research/apex_safety_20260926/dev_screen.py",
+    "src/scripts/eval_stats.py",
+    "src/evaluation/strict_promotion.py",
 )
 STATUS = "EXPLORATORY_NO_SELECTION"
 REPORT_RULE = (
@@ -242,6 +248,9 @@ def check_entry(entry: Mapping[str, Any]) -> Dict[str, List[str]]:
         failures.append(f"safety_veto probe is not arm {arm}'s veto: {exc}")
     if record.get("seed") != entry.get("world_seed"):
         failures.append("record seed differs from the entry's world seed")
+    mass = record.get("mass_integral")
+    if not isinstance(mass, (int, float)) or isinstance(mass, bool) or not math.isfinite(mass):
+        failures.append("mass_integral is not a finite number")
     counters = (probe.get("counters") or {}) if isinstance(probe, Mapping) else {}
     if record.get("evaluation_profile_digest") != dev_screen.PROFILE_DIGEST:
         failures.append("evaluation_profile_digest is not promotion-v2-watch-rect")
@@ -424,6 +433,10 @@ def export_main(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    refusal = fanout_jobs.export_refusal(commit)
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 2
     problems = fanout_jobs.runner_problems(commit, WRAPPER, PACKAGE_FILES)
     if problems:
         print(json.dumps({"runner_not_ready": problems}), file=sys.stderr)
@@ -484,9 +497,8 @@ def merge_refusal(doc: Mapping[str, Any]) -> str | None:
         return "episodes file is not this sweep's"
     if doc.get("seeds") != sweep_seeds() or doc.get("engine") != ENGINE:
         return "episodes file does not hold this sweep's worlds/engine"
-    keys = [[e["arm"], e["mix"], int(e["world_seed"])] for e in doc.get("episodes") or []]
-    if keys != plan_keys(doc["seeds"]):
-        return "episodes file differs from the pre-declared plan"
+    if doc.get("episodes") != episode_specs(doc["seeds"], doc["repo_commit"]):
+        return "episodes file differs from the pre-declared plan (recomputed specs)"
     current = fanout_jobs.source_sha256s(PACKAGE_FILES, doc["repo_commit"])
     local = {path: dev_screen.sha256_file(REPO / path) for path in PACKAGE_FILES}
     if current != doc.get("package_sha256s") or local != current:
@@ -518,7 +530,11 @@ def merge_records_main(args: argparse.Namespace) -> int:
         doc["seeds"],
         planned_keys=[[e["arm"], e["mix"], int(e["world_seed"])] for e in doc["episodes"]],
         intake_problems=problems,
-        source={"commit": doc["repo_commit"], "provenance": provenance},
+        source={
+            "commit": doc["repo_commit"],
+            "provenance": provenance,
+            "merge_source": fanout_jobs.tree_state(),
+        },
     )
     out.mkdir(parents=True)
     dev_screen.write_new_json(out / "summary.json", summary)

@@ -36,6 +36,24 @@ def resolve_commit(rev: str) -> str:
     return done.stdout.strip()
 
 
+def tree_state() -> Dict[str, Any]:
+    """The worktree's HEAD and ``git status --porcelain --untracked-files=all``."""
+    head = git("rev-parse", "HEAD").stdout.strip()
+    porcelain = git("status", "--porcelain", "--untracked-files=all").stdout
+    return {"head": head, "porcelain": porcelain, "clean": porcelain.strip() == ""}
+
+
+def export_refusal(commit: str) -> str | None:
+    """Export only from a clean tree whose HEAD is the job commit (so what was tested and
+    hashed locally is exactly what the pods archive)."""
+    state = tree_state()
+    if not state["clean"]:
+        return f"refusing to export from a dirty tree:\n{state['porcelain']}"
+    if state["head"] != commit:
+        return f"--commit {commit[:12]} is not HEAD {state['head'][:12]}"
+    return None
+
+
 def source_sha256s(paths: Sequence[str], commit: str) -> Dict[str, str]:
     """sha256 of each file as committed at ``commit`` (raises if one is missing)."""
     out = {}
@@ -142,7 +160,12 @@ def intake(
     platforms: Dict[str, int] = {}
     seen = set()
     for entry in entries:
-        key = (entry.get("arm"), entry.get("mix"), int(entry.get("world_seed", -1)))
+        try:
+            seed = int(entry.get("world_seed"))
+        except (TypeError, ValueError):
+            problems.append(f"malformed record (world_seed {entry.get('world_seed')!r})")
+            continue
+        key = (entry.get("arm"), entry.get("mix"), seed)
         name = "-".join(map(str, key))
         stamp = entry.get("fanout") if isinstance(entry.get("fanout"), Mapping) else None
         platform = entry.get("platform") if isinstance(entry.get("platform"), Mapping) else {}
@@ -165,6 +188,10 @@ def intake(
             problems.append(f"{name}: engine {stamp.get('engine')!r}, plan {doc['engine']!r}")
     if len(platforms) > 1:
         problems.append(f"records come from more than one platform: {sorted(platforms)}")
-    stripped = [{k: v for k, v in e.items() if k not in FANOUT_STAMPS} for e in entries]
+    stripped = [
+        {k: v for k, v in e.items() if k not in FANOUT_STAMPS}
+        for e in entries
+        if isinstance(e.get("world_seed"), int)
+    ]
     report = {"platform_ids": platforms, "records": len(entries)}
     return stripped, problems, report

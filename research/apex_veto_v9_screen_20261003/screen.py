@@ -74,6 +74,12 @@ PACKAGE_FILES = (
     "research/apex_veto_v9_screen_20261003/fanout_jobs.py",
     "research/apex_veto_v9_screen_20261003/protocol.md",
     "research/apex_veto_v9_dev_sweep_20261003/sweep.py",
+    # Code the decision depends on (statistics, validators, roster/world helpers).
+    "research/apex_veto_v8_screen_20261002/screen.py",
+    "research/apex_veto_v7_lambda_sweep_20261002/sweep.py",
+    "research/apex_safety_20260926/dev_screen.py",
+    "src/scripts/eval_stats.py",
+    "src/evaluation/strict_promotion.py",
 )
 # The DEV sweep that selected K8S (protocol.md, "Where K8S came from"), bound by sha256.
 SWEEP_SUMMARY = Path(
@@ -530,6 +536,10 @@ def export_main(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    refusal = fanout_jobs.export_refusal(commit)
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 2
     problems = fanout_jobs.runner_problems(commit, WRAPPER, PACKAGE_FILES)
     if problems:
         print(json.dumps({"runner_not_ready": problems}), file=sys.stderr)
@@ -591,9 +601,8 @@ def merge_refusal(doc: Mapping[str, Any]) -> str | None:
         return "episodes file is not this screen's"
     if doc.get("seeds") != screen_seeds() or doc.get("engine") != ENGINE:
         return "episodes file does not hold this screen's worlds/engine"
-    keys = [[e["arm"], e["mix"], int(e["world_seed"])] for e in doc.get("episodes") or []]
-    if keys != plan_keys(doc["seeds"]):
-        return "episodes file differs from the pre-registered plan"
+    if doc.get("episodes") != episode_specs(doc["seeds"], doc["repo_commit"]):
+        return "episodes file differs from the pre-registered plan (recomputed specs)"
     current = fanout_jobs.source_sha256s(PACKAGE_FILES, doc["repo_commit"])
     if current != doc.get("package_sha256s"):
         return "package files at the job commit differ from the exported ones"
@@ -627,7 +636,11 @@ def merge_records_main(args: argparse.Namespace) -> int:
         doc["seeds"],
         planned_keys=[[e["arm"], e["mix"], int(e["world_seed"])] for e in doc["episodes"]],
         intake_problems=problems,
-        source={"commit": doc["repo_commit"], "provenance": provenance},
+        source={
+            "commit": doc["repo_commit"],
+            "provenance": provenance,
+            "merge_source": fanout_jobs.tree_state(),
+        },
     )
     summary["episodes_file_sha256"] = dev_screen.sha256_file(Path(args.episodes))
     summary["records_root"] = str(Path(args.records_root).resolve())

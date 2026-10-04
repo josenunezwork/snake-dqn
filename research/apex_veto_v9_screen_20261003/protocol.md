@@ -140,8 +140,21 @@ Reported only: the v9 counter identities and presence of A/C's v8 counters.
 
 - Platform: the runner's policy (`research/runpod_fanout/fanout_policy.json`: cpu3c, secure
   cloud, 2 threads per episode, pinned torch/numpy). Every record of this screen must come
-  from one platform (above).
-- Budget: at most **$4** for this job (the runner's hard cap; it refuses to start a pod whose
+  from one platform (above). The runner aborts a run whose pods report different platform
+  ids (for example different CPU models); the result is then `INCOMPLETE` and the recovery
+  path below applies. It launches only pod sizes whose worst case fits the remaining
+  budget, so large pods may never start under this budget (more, smaller pods instead).
+- Export: `export-jobs` refuses unless the tree is clean (`git status --porcelain
+  --untracked-files=all` empty) and `--commit` resolves to `HEAD`, so the plan, the
+  disjointness check, the binding and the job validator ran on exactly the bytes the pods
+  archive.
+- Merge: `merge-records` pins, at the job commit, the package files AND the code the
+  decision depends on (the v8 screen's statistics, the v7 sweep helpers, `dev_screen.py`,
+  `src/scripts/eval_stats.py`, `src/evaluation/strict_promotion.py`); the merging tree must
+  hold the same bytes, the exported episode list must equal a recomputation of the plan's
+  episode specs at the job commit, and `summary.json` records the merging HEAD and its
+  `git status --porcelain` (`source.merge_source`).
+- Budget: at most **$3** for this job (the runner's hard cap; it refuses to start a pod whose
   worst case would exceed it and stops at its watchdog end). `runner.py plan` estimates the
   cost before launch. `max_wall_minutes = 240`. A stop or a budget end gives `INCOMPLETE`.
   Recovery (one mechanical-defect recovery, as Tier 1 allows): run the same job file again
@@ -161,8 +174,8 @@ cd /Users/josenunez/.codex/worktrees/veto-v9/snake-dqn   # at the job commit, tr
 PY=/Users/josenunez/Projects/ml/snake-dqn/venv/bin/python
 J=/Users/josenunez/Projects/ml/snake-dqn-artifacts/apex-veto-v9-screen-20261003/jobs-v1
 $PY research/apex_veto_v9_screen_20261003/screen.py export-jobs --out-dir $J --commit HEAD
-$PY research/runpod_fanout/runner.py plan $J/runpod_job.json --budget 4
-$PY research/runpod_fanout/runner.py run $J/runpod_job.json --budget 4 --confirm
+$PY research/runpod_fanout/runner.py plan $J/runpod_job.json --budget 3
+$PY research/runpod_fanout/runner.py run $J/runpod_job.json --budget 3 --confirm
 $PY research/apex_veto_v9_screen_20261003/screen.py merge-records \
   --records-root <run dir>/records --episodes $J/episodes.json --out $J/merged
 ```

@@ -41,15 +41,18 @@ else **`EXPLORATORY_NO_SELECTION`**. No arm is selected and no significance test
 
 ## Operations
 
-RunPod fan-out (cpu3c, the runner's policy), budget at most **$2**, `max_wall_minutes = 120`,
-dispatched from the job commit in this branch's worktree (pinned `wrappers.py`).
+RunPod fan-out (cpu3c, the runner's policy), budget at most **$1**, `max_wall_minutes = 120`,
+dispatched from the job commit in this branch's worktree (pinned `wrappers.py`). Export,
+intake and merge pinning are the screen's (clean tree at `HEAD` for export; package and
+decision code pinned at the job commit for merge; one platform; the merging HEAD and its
+porcelain recorded).
 
 ```bash
 PY=/Users/josenunez/Projects/ml/snake-dqn/venv/bin/python
 J=/Users/josenunez/Projects/ml/snake-dqn-artifacts/apex-veto-v9-softk-sweep-20261003/jobs-v1
 $PY research/apex_veto_v9_softk_sweep_20261003/sweep.py export-jobs --out-dir $J --commit HEAD
-$PY research/runpod_fanout/runner.py plan $J/runpod_job.json --budget 2
-$PY research/runpod_fanout/runner.py run $J/runpod_job.json --budget 2 --confirm
+$PY research/runpod_fanout/runner.py plan $J/runpod_job.json --budget 1
+$PY research/runpod_fanout/runner.py run $J/runpod_job.json --budget 1 --confirm
 $PY research/apex_veto_v9_softk_sweep_20261003/sweep.py merge-records \
   --records-root <run dir>/records --episodes $J/episodes.json --out $J/merged
 ```

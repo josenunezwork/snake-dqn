@@ -184,21 +184,26 @@ class TestExport:
         assert sweep.main(["export-jobs", "--out-dir", str(tmp_path / "y")]) == 2
         assert not (tmp_path / "y").exists()
 
+    # 0ac0879: the commit the DEV sweep ran from; it predates the merged runner.
+    PRE_RUNNER = "0ac087928aab4f187c9623a0a9becd481e786d06"
+
     def test_runner_readiness_is_checked_at_the_job_commit(self, tmp_path, monkeypatch):
-        """This branch's HEAD does not hold the runner: export refuses unless --draft."""
-        problems = sweep.runner_problems("HEAD")
+        """A commit without the runner is refused unless --draft; one with it is ready."""
+        problems = sweep.runner_problems(self.PRE_RUNNER)
         assert any("research/runpod_fanout" in p for p in problems)
+        assert sweep.runner_problems("HEAD") == []  # registered in wrappers.py
         _preflight_ok(monkeypatch)
-        assert sweep.main(["export-jobs", "--out-dir", str(tmp_path / "j")]) == 2
+        argv = ["export-jobs", "--out-dir", str(tmp_path / "j"), "--commit", self.PRE_RUNNER]
+        assert sweep.main(argv) == 2
         assert not (tmp_path / "j").exists()
-        assert sweep.main(["export-jobs", "--out-dir", str(tmp_path / "j"), "--draft"]) == 0
+        assert sweep.main([*argv, "--draft"]) == 0
         doc = json.loads((tmp_path / "j" / "episodes.json").read_text())
         assert doc["runner_ready"] is False and doc["runner_problems"]
         assert (tmp_path / "j" / "runpod_job.DRAFT.json").is_file()
         assert not (tmp_path / "j" / "runpod_job.json").exists()
         # Source hashes are the job commit's, not the working tree's.
         assert doc["episodes"][0]["arm_identity"]["source_sha256s"] == sweep.source_sha256s(
-            commit="HEAD"
+            commit=self.PRE_RUNNER
         )
 
     def test_export_writes_both_files(self, tmp_path, monkeypatch):

@@ -45,6 +45,7 @@ def _preflight_ok(monkeypatch, module):
     monkeypatch.setattr(dev_screen, "roster_parity_report", lambda *a: {})
     monkeypatch.setattr(fanout_jobs, "runner_problems", lambda *a: [])
     monkeypatch.setattr(fanout_jobs, "source_sha256s", local_hashes)
+    monkeypatch.setattr(fanout_jobs, "export_refusal", lambda commit: None)
 
 
 # ---------------------------------------------------------------- arms and registry
@@ -161,6 +162,26 @@ class TestPlans:
 
 
 class TestExport:
+    def test_export_refuses_a_dirty_tree_or_a_non_head_commit(self, monkeypatch):
+        head = fanout_jobs.resolve_commit("HEAD")
+        clean = {"head": head, "porcelain": "", "clean": True}
+        monkeypatch.setattr(fanout_jobs, "tree_state", lambda: clean)
+        assert fanout_jobs.export_refusal(head) is None
+        assert "not HEAD" in fanout_jobs.export_refusal("0" * 40)
+        dirty = {"head": head, "porcelain": " M x.py\n", "clean": False}
+        monkeypatch.setattr(fanout_jobs, "tree_state", lambda: dirty)
+        assert "dirty" in fanout_jobs.export_refusal(head)
+
+    def test_decision_code_is_pinned(self):
+        for module in (scr, softk):
+            for path in (
+                "research/apex_veto_v8_screen_20261002/screen.py",
+                "src/scripts/eval_stats.py",
+                "src/evaluation/strict_promotion.py",
+                "research/apex_safety_20260926/dev_screen.py",
+            ):
+                assert path in module.PACKAGE_FILES
+
     def test_export_refuses_without_a_runner_ready_commit(self, tmp_path):
         if not scr.SWEEP_SUMMARY.is_file():
             pytest.skip("v9 DEV sweep summary not available")
@@ -261,6 +282,13 @@ class TestIntake:
         mutate(records[0])
         _, problems, _ = fanout_jobs.intake(records, doc, scr.WRAPPER)
         assert any(expected in p for p in problems), problems
+
+    def test_malformed_record_is_a_problem_not_a_crash(self):
+        doc = self._doc()
+        records = [_stamped(doc, s, scr.WRAPPER) for s in doc["episodes"]]
+        records[0]["world_seed"] = "x"
+        entries, problems, _ = fanout_jobs.intake(records, doc, scr.WRAPPER)
+        assert any("malformed" in p for p in problems) and len(entries) == 3
 
     def test_duplicates_are_problems(self):
         doc = self._doc()
@@ -434,6 +462,7 @@ class TestMergeRecords:
         assert module.main(argv) == 0
         summary = json.loads((tmp_path / "m1" / "summary.json").read_text())
         assert summary["complete"]
+        assert set(summary["source"]["merge_source"]) == {"head", "porcelain", "clean"}
         if module is scr:
             assert summary["decision"] == "NOT_ADVANCED"  # all deltas 0
             assert summary["control"]["passes"]
