@@ -69,9 +69,20 @@ SCAN_ROOTS = (
     "runpod-xcheck-20261003",
     "simd-v7v8-parity-20261003",
 )
-# This study's own job files and run directories (they necessarily list its seeds).
+# This study's own job files, run directories, resume bases / remainder jobs and results
+# (they necessarily list its seeds).
 OWN_OUTPUTS = tuple(
-    ARTIFACTS / "runpod-fanout" / name for name in ("rp-bank-long-jobs", "v8refbank-a", "v8longh-b")
+    ARTIFACTS / "runpod-fanout" / name
+    for name in (
+        "rp-bank-long-jobs",
+        "rp-bank-long-jobs-v2",
+        "rp-bank-long-jobs-v3",
+        "rp-bank-long-results",
+        "v8refbank-a",
+        "v8longh-b",
+        "v8refbank-a-r1",
+        "v8longh-b-r1",
+    )
 )
 SCAN_KEYS = ("world_seed", "seeds", "paired_seeds", "world_seeds", "final_seeds", "seed")
 SCAN_MAX_BYTES = 8 << 20
