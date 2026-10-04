@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Offline analysis of the kill-opportunity census (C) and opponent-robustness probe (D).
 
-Reads fan-out run directories (``<run>/records/<wrapper>__h<H>__live/<arm>-<mix>-<seed>.json``)
-and writes one JSON summary (create-only)::
+Reads fan-out run directories (``<run>/records/<wrapper>__h<H>__live/<arm>-<mix>-<seed>.json``,
+or ``runner.py merge`` output trees) and writes one JSON summary (create-only)::
 
     ./venv/bin/python -m research.kill_robust_20261003.analyze census RUN_DIR... --out C.json
-    ./venv/bin/python -m research.kill_robust_20261003.analyze robust RUN_DIR... --out D.json
+    ./venv/bin/python -m research.kill_robust_20261003.analyze robust RUN_DIR... --out D.json \
+        [--job JOB.json] [--require-complete]
+
+Several run dirs of one study (e.g. an old pod run plus its serverless ``--resume-from``
+continuation) are combined under the runner's PER-WORLD rule (see :func:`load_runs`).
 
 Descriptive only (Tier-0 / Tier-1): no decision rule, no gate.
 """
@@ -17,39 +21,188 @@ import json
 import math
 import statistics as st
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Sequence
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from research.kill_robust_20261003 import kill_census as kc  # noqa: E402
-from research.runpod_fanout import jobspec  # noqa: E402
+from research.runpod_fanout import jobspec, platform_rule  # noqa: E402
+from research.runpod_fanout.runner import spec_sha256  # noqa: E402
+from research.runpod_fanout.wrappers import WRAPPERS  # noqa: E402
 
 MIXES = ("scripted", "frozen", "mixed")
 CONF = 0.90
+PER_WORLD_RULE = (
+    "per-world: each (wrapper, mix, world_seed) unit is taken whole from ONE run on ONE "
+    "platform (the run with most of its records, ties to the later run dir); duplicate keys "
+    "must agree deterministically; units missing an arm are excluded"
+)
+
+
+def read_run(d: Path, wrappers: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+    """key -> record of ``wrappers`` in one run dir (``<d>/records`` or ``<d>`` itself)."""
+    root = Path(d) / "records" if (Path(d) / "records").is_dir() else Path(d)
+    if not root.is_dir():
+        raise SystemExit(f"{d}: not a run dir or records tree")
+    out: Dict[str, Dict[str, Any]] = {}
+    for p in sorted(root.rglob("*.json")):
+        if p.name.startswith("."):
+            continue
+        e = json.loads(p.read_text())
+        if (e.get("fanout") or {}).get("wrapper") in wrappers:
+            out[str(p.relative_to(root))] = e
+    return out
+
+
+def expected_units(
+    keys: Iterable[str],
+    wrappers: Sequence[str],
+    job: Optional[Mapping[str, Any]],
+    all_arms: bool,
+) -> Dict[str, List[str]]:
+    """unit -> every key the unit must have: the job's episodes when given; else, with
+    ``all_arms`` (a design that plays every arm in every world), each seen unit with every
+    arm its wrapper registers; else the union of the unit's keys seen in any run."""
+    if job is not None:
+        eps = [jobspec.episode_key(ep) for ep in job["episodes"] if ep["wrapper"] in wrappers]
+        return platform_rule.group_units(eps)
+    if not all_arms:
+        return platform_rule.group_units(sorted(set(keys)))
+    out: Dict[str, List[str]] = {}
+    for key in keys:
+        unit = platform_rule.unit_of_key(key)
+        if unit in out:
+            continue
+        group, name = key.split("/", 1)
+        _arm, mix, seed = name[: -len(".json")].rsplit("-", 2)
+        arms = WRAPPERS[group.split("__h", 1)[0]]["arms"]
+        out[unit] = [f"{group}/{arm}-{mix}-{seed}.json" for arm in arms]
+    return out
+
+
+def load_runs(
+    run_dirs: Sequence[Path],
+    wrappers: Sequence[str],
+    job: Optional[Mapping[str, Any]] = None,
+    require_complete: bool = False,
+    all_arms: bool = False,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Records of complete world units from one or more runs, plus their provenance.
+
+    * a key present in several runs must agree deterministically (else refuse);
+    * each unit (all arms of one wrapper/mix/world_seed) comes from ONE run, chosen like
+      ``runner.py merge`` (most records of the unit, ties to the later run dir); its missing
+      keys may come from another run only on the same platform signature (so an old
+      partial world never mixes with a re-run on another worker);
+    * every used record needs a platform stamp and each unit one platform
+      (``platform_rule.check_per_world``), else refuse;
+    * units still missing an arm are EXCLUDED (paired gaps and per-arm means then use the
+      same worlds) and reported; with ``job``, records must be that job's episodes (key,
+      job id, spec hash) and units with no record are reported as missing;
+      ``require_complete`` refuses instead of excluding. Without a job, a unit must have
+      every arm its wrapper registers (``all_arms``, the robustness design) or else every
+      key any run has for it.
+    """
+    runs = [(str(d), read_run(Path(d), wrappers)) for d in run_dirs]
+    first: Dict[str, Dict[str, Any]] = {}
+    for _label, recs in runs:
+        for key, e in recs.items():
+            if key in first and jobspec.deterministic_bytes(
+                first[key]
+            ) != jobspec.deterministic_bytes(e):
+                raise SystemExit(f"{key} differs between run dirs")
+            first.setdefault(key, e)
+    if job is not None:
+        eps = {jobspec.episode_key(ep): ep for ep in job["episodes"]}
+        for key, e in first.items():
+            stamp = e.get("fanout") or {}
+            if key not in eps:
+                raise SystemExit(f"{key} is not an episode of job {job['job_id']}")
+            if stamp.get("job_id") != job["job_id"] or stamp.get("spec_sha256") != spec_sha256(
+                eps[key]
+            ):
+                raise SystemExit(f"{key} was not produced from job {job['job_id']}'s spec")
+    expected = expected_units(first, wrappers, job, all_arms)
+    source = platform_rule.choose_unit_sources(runs)
+    chosen: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+    for label, recs in runs:
+        for key, e in recs.items():
+            if source[platform_rule.unit_of_key(key)] == label:
+                chosen[key] = (label, e)
+    unit_sig = {
+        platform_rule.unit_of_key(k): platform_rule.platform_signature(e)
+        for k, (_lb, e) in chosen.items()
+    }
+    for label, recs in runs:  # fill a unit's gaps from another run: same platform only
+        for key, e in recs.items():
+            unit = platform_rule.unit_of_key(key)
+            if key not in chosen and platform_rule.platform_signature(e) == unit_sig[unit]:
+                chosen[key] = (label, e)
+    problems = platform_rule.check_per_world({k: e for k, (_lb, e) in chosen.items()})
+    if problems:
+        raise SystemExit("per-world rule violated: " + "; ".join(problems[:5]))
+    have = platform_rule.group_units(chosen)
+    incomplete = {
+        u: sorted(set(expected.get(u, [])) - set(keys))
+        for u, keys in have.items()
+        if not set(expected.get(u, [])) <= set(keys)
+    }
+    missing = sorted(set(expected) - set(have))
+    if require_complete and (incomplete or missing):
+        raise SystemExit(
+            f"--require-complete: {len(incomplete)} incomplete and {len(missing)} missing "
+            f"world units, e.g. {(sorted(incomplete) + missing)[:3]}"
+        )
+    if incomplete:
+        print(
+            f"WARNING: excluded {len(incomplete)} incomplete world units "
+            f"(missing arms): {sorted(incomplete)[:5]}",
+            file=sys.stderr,
+        )
+    used = {k: v for k, v in chosen.items() if platform_rule.unit_of_key(k) not in incomplete}
+    per_run = []
+    for label, _recs in runs:
+        mine = [k for k, (lb, _e) in used.items() if lb == label]
+        per_run.append(
+            {
+                "run": label,
+                "records_used": len(mine),
+                "units_used": len({platform_rule.unit_of_key(k) for k in mine}),
+            }
+        )
+    provenance = {
+        "rule": PER_WORLD_RULE,
+        "runs": per_run,
+        "records_used": len(used),
+        "units_used": len({platform_rule.unit_of_key(k) for k in used}),
+        "platform_ids": dict(
+            sorted(
+                Counter(
+                    (e.get("platform") or {}).get("platform_id") for _lb, e in used.values()
+                ).items()
+            )
+        ),
+        "repo_commits": sorted(
+            {str((e.get("fanout") or {}).get("repo_commit")) for _lb, e in used.values()}
+        ),
+        "job_ids": sorted({str((e.get("fanout") or {}).get("job_id")) for _lb, e in used.values()}),
+        "excluded_incomplete_units": {
+            u: [k.split("/", 1)[1] for k in ks] for u, ks in sorted(incomplete.items())
+        },
+        "job": None if job is None else job["job_id"],
+        "missing_units": missing if job is not None else None,
+        "units_expected": len(expected) if job is not None else None,
+    }
+    return [e for _key, (_lb, e) in sorted(used.items())], provenance
 
 
 def load(run_dirs: Iterable[Path], wrappers: Sequence[str]) -> List[Dict[str, Any]]:
-    out: Dict[str, Dict[str, Any]] = {}
-    for d in run_dirs:
-        root = Path(d) / "records" if (Path(d) / "records").is_dir() else Path(d)
-        for p in sorted(root.rglob("*.json")):
-            if p.name.startswith("."):
-                continue
-            e = json.loads(p.read_text())
-            wid = (e.get("fanout") or {}).get("wrapper")
-            if wid not in wrappers:
-                continue
-            key = str(p.relative_to(root))
-            if key in out and jobspec.deterministic_bytes(out[key]) != jobspec.deterministic_bytes(
-                e
-            ):
-                raise SystemExit(f"{key} differs between run dirs")
-            out[key] = e
-    return list(out.values())
+    """Back-compat: the records of :func:`load_runs` (complete units only)."""
+    return load_runs(list(run_dirs), wrappers)[0]
 
 
 def mean_ci(values: Sequence[float]) -> Dict[str, Any]:
@@ -344,13 +497,26 @@ def summarize_robust(entries: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("what", choices=("census", "robust"))
-    p.add_argument("runs", nargs="+", type=Path)
+    p.add_argument("runs", nargs="+", type=Path, help="run dirs / merged records trees")
     p.add_argument("--out", required=True, type=Path)
+    p.add_argument("--job", type=Path, default=None, help="job file: completeness + spec check")
+    p.add_argument(
+        "--require-complete",
+        action="store_true",
+        help="refuse unless every world unit (of --job, else of the records) is complete",
+    )
     a = p.parse_args(argv)
+    job = json.loads(a.job.read_text()) if a.job else None
+    wrappers = ["kill-census-v8-v1"] if a.what == "census" else list(CONFIGS)
+    # D plays CH/V7/V8 in every world; C plays K everywhere and V8 on a parity subset.
+    entries, provenance = load_runs(
+        a.runs, wrappers, job, a.require_complete, all_arms=a.what == "robust"
+    )
     if a.what == "census":
-        summary = summarize_census(load(a.runs, ["kill-census-v8-v1"]))
+        summary = summarize_census(entries)
     else:
-        summary = summarize_robust(load(a.runs, list(CONFIGS)))
+        summary = summarize_robust(entries)
+    summary["provenance"] = provenance
     with a.out.open("x") as fh:
         json.dump(summary, fh, indent=1, sort_keys=True, allow_nan=False)
         fh.write("\n")

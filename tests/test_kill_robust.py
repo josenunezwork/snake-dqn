@@ -322,3 +322,188 @@ def test_find_game_state_walks_frames():
         return kc.find_game_state(hero)
 
     assert inner() is gs
+
+
+# --------------------------------------------------------------------------- analyze: runs
+
+
+D_WRAP = "opp-robust-base-v1"
+OLD_POD = {  # old pod runner stamp: no ISA flags / numerics env / worker id
+    "platform_id": "linux-x86_64|py3.12.15|torch-2.9.1+cpu|cpu-AMD EPYC 9355 32-Core Processor",
+    "cpu_model": "AMD EPYC 9355 32-Core Processor",
+    "mkl_cbwr": None,
+    "provider": "runpod:cpu3c",
+    "torch_threads": 2,
+}
+NEW_SLS = {
+    "platform_id": "linux-x86_64|py3.12.15|torch-2.9.1+cpu|cpu-Intel Xeon Gold 6338",
+    "isa_flags": ["avx2"],
+    "mkl_cbwr": "COMPATIBLE",
+    "torch_threads": 2,
+    "numerics_env": {"MKL_CBWR": "COMPATIBLE", "ATEN_CPU_CAPABILITY": "avx2"},
+    "worker_id": "w1",
+    "backend": "serverless",
+}
+
+
+def d_ep(arm, mix, seed, wrapper=D_WRAP):
+    return {
+        "wrapper": wrapper,
+        "arm": arm,
+        "mix": mix,
+        "world_seed": seed,
+        "world_index": 0,
+        "horizon": 5000,
+        "engine": "live",
+        "roster_member_sha256s": ["0" * 64] * 5,
+    }
+
+
+def d_rec(arm, mix, seed, mass, platform, wrapper=D_WRAP):
+    from research.runpod_fanout.runner import spec_sha256
+
+    ep = d_ep(arm, mix, seed, wrapper)
+    return {
+        "arm": arm,
+        "mix": mix,
+        "world_seed": seed,
+        "world_index": 0,
+        "record": {
+            "mass_integral": mass,
+            "survival_fraction": 1.0,
+            "kills": 0,
+            "deaths": 0,
+            "max_mass": mass,
+        },
+        "platform": dict(platform),
+        "wall_seconds": 12.5,
+        "fanout": {
+            "wrapper": wrapper,
+            "job_id": "kr-robust-d",
+            "repo_commit": "a" * 40,
+            "horizon": 5000,
+            "episode_key": jobspec.episode_key(ep),
+            "spec_sha256": spec_sha256(ep),
+        },
+    }
+
+
+def write_run(root, entries):
+    for e in entries:
+        key = f"{e['fanout']['wrapper']}__h5000__live/{e['arm']}-{e['mix']}-{e['world_seed']}.json"
+        dest = root / "records" / key
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(e))
+    return root
+
+
+def world_recs(seed, platform, mass=10.0, arms=("CH", "V7", "V8"), mix="frozen"):
+    return [d_rec(a, mix, seed, mass + i, platform) for i, a in enumerate(arms)]
+
+
+def old_and_new(tmp_path):
+    """Old pod run: world 1 complete, world 2 partial (CH). Resume: worlds 2 and 3 whole."""
+    old = write_run(tmp_path / "old", world_recs(1, OLD_POD) + world_recs(2, OLD_POD)[:1])
+    new = write_run(tmp_path / "new", world_recs(2, NEW_SLS) + world_recs(3, NEW_SLS))
+    return old, new
+
+
+def test_analyze_takes_each_world_whole_from_one_run(tmp_path):
+    from research.kill_robust_20261003 import analyze
+
+    old, new = old_and_new(tmp_path)
+    for order in ([old, new], [new, old]):
+        entries, prov = analyze.load_runs(order, [D_WRAP], all_arms=True)
+        assert len(entries) == 9 and prov["units_used"] == 3
+        assert prov["excluded_incomplete_units"] == {}
+        by = {(e["world_seed"], e["arm"]): e for e in entries}
+        assert by[(1, "CH")]["platform"] == OLD_POD
+        assert {by[(2, a)]["platform"]["platform_id"] for a in ("CH", "V7", "V8")} == {
+            NEW_SLS["platform_id"]
+        }  # the old partial CH never joins world 2
+        used = {r["run"]: (r["records_used"], r["units_used"]) for r in prov["runs"]}
+        assert used == {str(old): (3, 1), str(new): (6, 2)}
+        assert sorted(prov["platform_ids"].values()) == [3, 6]
+
+
+def test_analyze_refuses_divergent_duplicates(tmp_path):
+    from research.kill_robust_20261003 import analyze
+
+    old = write_run(tmp_path / "old", world_recs(2, OLD_POD, mass=5.0)[:1])
+    new = write_run(tmp_path / "new", world_recs(2, NEW_SLS, mass=6.0))
+    with pytest.raises(SystemExit, match="differs between run dirs"):
+        analyze.load_runs([old, new], [D_WRAP], all_arms=True)
+
+
+def test_analyze_never_mixes_platforms_within_a_world(tmp_path):
+    from research.kill_robust_20261003 import analyze
+
+    recs = world_recs(4, OLD_POD)
+    old = write_run(tmp_path / "old", recs[:2] + world_recs(1, OLD_POD))
+    new = write_run(tmp_path / "new", [dict(recs[2], platform=dict(NEW_SLS))])
+    entries, prov = analyze.load_runs([old, new], [D_WRAP], all_arms=True)
+    assert {e["world_seed"] for e in entries} == {1}
+    assert prov["excluded_incomplete_units"] == {f"{D_WRAP}|frozen|4": ["V8-frozen-4.json"]}
+    with pytest.raises(SystemExit, match="incomplete"):
+        analyze.load_runs([old, new], [D_WRAP], require_complete=True, all_arms=True)
+    # a unit split across platforms INSIDE one run is refused outright
+    bad = write_run(tmp_path / "bad", recs[:2] + [dict(recs[2], platform=dict(NEW_SLS))])
+    with pytest.raises(SystemExit, match="per-world rule"):
+        analyze.load_runs([bad], [D_WRAP], all_arms=True)
+
+
+def test_analyze_job_reports_missing_worlds_and_checks_specs(tmp_path):
+    from research.kill_robust_20261003 import analyze
+
+    old, new = old_and_new(tmp_path)
+    job = {
+        "job_id": "kr-robust-d",
+        "episodes": [d_ep(a, "frozen", s) for s in (1, 2, 3, 5) for a in ("CH", "V7", "V8")],
+    }
+    entries, prov = analyze.load_runs([old, new], [D_WRAP], job)
+    assert len(entries) == 9 and prov["missing_units"] == [f"{D_WRAP}|frozen|5"]
+    assert prov["units_expected"] == 4
+    with pytest.raises(SystemExit, match="missing"):
+        analyze.load_runs([old, new], [D_WRAP], job, require_complete=True)
+    tampered = world_recs(3, NEW_SLS)
+    tampered[0]["fanout"]["spec_sha256"] = "f" * 64
+    other = write_run(tmp_path / "other", tampered)
+    with pytest.raises(SystemExit, match="spec"):
+        analyze.load_runs([old, other], [D_WRAP], job)
+
+
+def test_analyze_census_keeps_k_only_worlds(tmp_path):
+    from research.kill_robust_20261003 import analyze
+
+    w = "kill-census-v8-v1"
+    run = write_run(
+        tmp_path / "c",
+        [d_rec("K", "frozen", s, 3.0, NEW_SLS, wrapper=w) for s in (1, 2)]
+        + [d_rec("V8", "frozen", 1, 3.0, NEW_SLS, wrapper=w)],
+    )
+    entries, prov = analyze.load_runs([run], [w])  # V8 only on a parity subset
+    assert len(entries) == 3 and prov["excluded_incomplete_units"] == {}
+
+
+def test_analyze_robust_cli_over_several_runs(tmp_path):
+    from research.kill_robust_20261003 import analyze
+
+    old, new = old_and_new(tmp_path)
+    jpath = tmp_path / "job.json"
+    jpath.write_text(
+        json.dumps(
+            {
+                "job_id": "kr-robust-d",
+                "episodes": [d_ep(a, "frozen", s) for s in (1, 2, 3) for a in ("CH", "V7", "V8")],
+            }
+        )
+    )
+    out = tmp_path / "D.json"
+    args = ["robust", str(old), str(new), "--out", str(out), "--job", str(jpath)]
+    assert analyze.main(args + ["--require-complete"]) == 0
+    summary = json.loads(out.read_text())
+    assert summary["episodes"] == 9 and summary["provenance"]["units_used"] == 3
+    gap = summary["configs"]["base"]["gaps"]["V8-V7:mass_integral"]["per_mix"]["frozen"]
+    assert gap["n"] == 3 and gap["mean"] == pytest.approx(1.0)
+    with pytest.raises(FileExistsError):  # create-only
+        analyze.main(args)
