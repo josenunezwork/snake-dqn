@@ -1,0 +1,1353 @@
+#!/usr/bin/env python3
+"""TIER-0 DIAGNOSTIC: Stage 0 oracle-rescue ceiling probe (champion + released v8, SIMD).
+
+Not a screen and not gate evidence. Design, fidelity gate and the pre-registered decision
+rule: ``research/oracle_rescue_20261004/README.md``. Three subcommands:
+
+* ``plan``: read the v8 death census (read only), build the population (69 deaths, 13
+  non-fatal ``no_spacious`` runs) and its branch points, snapshot the pinned checkpoints,
+  assign episodes to shards; writes ``<root>/plan.json`` (create-only).
+* ``run --shard k``: one shard on one CPU slot (pool 3, 2 threads). Per episode: base
+  replay (F1, snapshots, features), keep-v8 forks (F2), every masked-legal alternative as a
+  joint-deepcopy fork, one replayed alternative (F3), recursive rescues (F4). Results are
+  written atomically and create-only; ``--resume`` skips finished episodes.
+* ``merge``: every shard's results -> ``merged/summary.json`` and ``merged/decision.json``.
+
+Usage (one tmux window per shard, under caffeinate; see the README for the full list)::
+
+  E="env SNAKE_DQN_DEVICE=cpu OMP_NUM_THREADS=2 MKL_NUM_THREADS=2"
+  $E ./venv/bin/python research/oracle_rescue_20261004/probe.py plan
+  caffeinate -dimsu $E ./venv/bin/python research/oracle_rescue_20261004/probe.py run --shard 1
+  ... run --shard 2 ; ... run --shard 3
+  $E ./venv/bin/python research/oracle_rescue_20261004/probe.py merge
+"""
+
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("SNAKE_DQN_DEVICE", "cpu")
+os.environ.setdefault("OMP_NUM_THREADS", "2")
+os.environ.setdefault("MKL_NUM_THREADS", "2")
+REQUIRED_ENV = {"SNAKE_DQN_DEVICE": "cpu", "OMP_NUM_THREADS": "2", "MKL_NUM_THREADS": "2"}
+
+import argparse  # noqa: E402
+import hashlib  # noqa: E402
+import json  # noqa: E402
+import math  # noqa: E402
+import resource  # noqa: E402
+import sys  # noqa: E402
+import time  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
+from pathlib import Path  # noqa: E402
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple  # noqa: E402
+
+import numpy as np  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[2]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from research.death_census_v8_20261003 import census  # noqa: E402
+from research.oracle_rescue_20261004 import analysis as an  # noqa: E402
+from research.oracle_rescue_20261004 import engine  # noqa: E402
+
+SCHEMA = "oracle-rescue-probe/v1"
+AUTHORITY = "tier-0 development diagnostic (not a screen, not gate evidence)"
+ARTIFACTS = Path("/Users/josenunez/Projects/ml/snake-dqn-artifacts")
+CENSUS_ROOT = ARTIFACTS / "death-census-v8-20261003" / "run-v1"
+DEFAULT_ROOT = ARTIFACTS / "oracle-rescue-20261004" / "run-v1"
+SLOT_ROOT = ARTIFACTS / "pqn-followup-20260909"
+SLOT_POOL = 3
+SHARDS = 3
+CENSUS_DOMAIN = "apex-veto-v8-census-v1"
+CENSUS_SCHEMA = "death-census-v8-simd/v1"
+EXPECTED_COUNTS = {"episodes": 180, "fatal": 69, "placebo": 13}
+HORIZON = an.HORIZON
+BRANCH_CPU_SECONDS = 300.0
+EPISODE_CPU_SECONDS = 7200.0
+NO_SPACIOUS = census.REASONS.index("no_spacious")
+README = Path(__file__).resolve().parent / "README.md"
+RULE_BEGIN, RULE_END = "<!-- DECISION-RULE-BEGIN -->", "<!-- DECISION-RULE-END -->"
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def decision_rule_text(readme: Path = README) -> str:
+    """The README's pre-registered decision-rule block (between the markers)."""
+    text = Path(readme).read_text(encoding="utf-8")
+    start, end = text.find(RULE_BEGIN), text.find(RULE_END)
+    if start < 0 or end < start:
+        raise ValueError("README decision-rule markers missing")
+    return text[start + len(RULE_BEGIN) : end].strip()
+
+
+def _json_default(value: Any) -> Any:
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    raise TypeError(f"not JSON serializable: {type(value).__name__}")
+
+
+def write_once_bytes(path: Path, data: bytes) -> None:
+    """Create-only, atomic: write a temp file, hard-link it into place, unlink the temp."""
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    with tmp.open("xb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    try:
+        os.link(tmp, path)  # FileExistsError when the target exists: never overwritten
+    finally:
+        tmp.unlink()
+
+
+def write_once_json(path: Path, value: Any) -> None:
+    text = json.dumps(value, sort_keys=True, indent=1, allow_nan=False, default=_json_default)
+    write_once_bytes(path, (text + "\n").encode("utf-8"))
+
+
+def write_once_npz(path: Path, arrays: Mapping[str, np.ndarray]) -> None:
+    import io
+
+    buffer = io.BytesIO()
+    np.savez_compressed(buffer, **arrays)
+    write_once_bytes(path, buffer.getvalue())
+
+
+class EventLog(census.EventLog):
+    pass
+
+
+def _git() -> Dict[str, Any]:
+    return census._git()
+
+
+def episode_key(spec: Mapping[str, Any]) -> str:
+    key = f"{spec['population']}-{spec['mix']}-{int(spec['world_seed'])}"
+    if spec["population"] == "placebo":
+        key += f"-s{int(spec['s'])}"
+    return key
+
+
+# ---------------------------------------------------------------------------
+# Plan (read-only on the census)
+# ---------------------------------------------------------------------------
+def load_census(root: Path) -> Dict[str, Any]:
+    """Shard intents and episode entries of the census run, with provenance checks."""
+    from research.apex_safety_20260926 import dev_screen as ds
+
+    shards = sorted(Path(root).glob("shard-*"))
+    if not shards:
+        raise FileNotFoundError(f"no census shards under {root}")
+    intents, episodes, problems = [], [], []
+    seeds_seen: List[List[int]] = []
+    for shard in shards:
+        intent = json.loads((shard / "intent.json").read_text())
+        intents.append({"shard": shard.name, "sha256": sha256_file(shard / "intent.json")})
+        if intent["schema_version"] != CENSUS_SCHEMA or intent["smoke"]:
+            problems.append(f"{shard.name}: not a real census shard")
+        if intent["worlds"]["domain"] != CENSUS_DOMAIN:
+            problems.append(f"{shard.name}: domain {intent['worlds']['domain']}")
+        if intent["config"]["sha256"] != ds.CONFIG_SHA256:
+            problems.append(f"{shard.name}: deployment config sha differs")
+        if intent["profile"]["digest"] != ds.PROFILE_DIGEST:
+            problems.append(f"{shard.name}: profile digest differs")
+        if intent["hero"]["sha256"] != ds.CHAMPION[1]:
+            problems.append(f"{shard.name}: hero is not the champion")
+        if intent["veto"]["variant"] != engine.VARIANT or intent["veto"]["lambda"] != engine.LAMBDA:
+            problems.append(f"{shard.name}: veto is not v8(8)")
+        if intent["engine"]["vector61_forward"] != engine.VECTOR61_FORWARD:
+            problems.append(f"{shard.name}: forward is not rowwise")
+        if set(intent["checkpoint_snapshots"]) != {sha for _, sha in ds.POOL}:
+            problems.append(f"{shard.name}: checkpoint pool differs")
+        if intent["git"]["dirty_paths"]:
+            problems.append(f"{shard.name}: census ran from a dirty tree")
+        for entry in json.loads((shard / "episodes.json").read_text()):
+            entry = dict(entry)
+            entry["_shard"] = shard.name
+            episodes.append(entry)
+        if seeds_seen and intent["worlds"]["seeds"] != seeds_seen[0]:
+            problems.append(f"{shard.name}: world seeds differ between shards")
+        seeds_seen.append(intent["worlds"]["seeds"])
+    seeds = seeds_seen[0]
+    commits = {json.loads((s / "intent.json").read_text())["git"]["commit"] for s in shards}
+    if len(commits) != 1:
+        problems.append(f"census shards ran from different commits {sorted(commits)}")
+    merged = Path(root) / "merged" / "summary.json"
+    return {
+        "root": str(root),
+        "intents": intents,
+        "episodes": episodes,
+        "seeds": [int(s) for s in seeds],
+        "commit": sorted(commits)[0],
+        "merged_summary_sha256": sha256_file(merged) if merged.is_file() else None,
+        "problems": problems,
+    }
+
+
+def census_arrays(root: Path, shard: str, mix: str, seed: int) -> Dict[str, np.ndarray]:
+    with np.load(Path(root) / shard / "trajectories" / f"{mix}-{seed}.npz") as data:
+        return {k: data[k] for k in data.files}
+
+
+def build_population(census_info: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """Fatal (every census death) and placebo (every non-fatal no_spacious run) episodes."""
+    root = Path(census_info["root"])
+    population: List[Dict[str, Any]] = []
+    for entry in sorted(census_info["episodes"], key=lambda e: (e["mix"], int(e["world_seed"]))):
+        mix, seed, shard = entry["mix"], int(entry["world_seed"]), entry["_shard"]
+        arrays = census_arrays(root, shard, mix, seed)
+        frames, reasons = arrays["dec_frame"], arrays["dec_reason"]
+        died = bool(entry["died"])
+        npz_sha = sha256_file(root / shard / "trajectories" / f"{mix}-{seed}.npz")
+        common = {
+            "mix": mix,
+            "world_seed": seed,
+            "census_shard": shard,
+            "census_npz_sha256": npz_sha,
+            "original_mi": float(entry["mass_integral"]),
+            "episode_died": died,
+            "episode_death_t": entry["trajectory"]["death_frame_index"],
+        }
+        if died:
+            d = int(entry["trajectory"]["death_frame_index"])
+            if int(frames[-1]) != d + 1:
+                raise ValueError(f"{mix}-{seed}: last decision {frames[-1]} != fatal frame {d + 1}")
+            s, length, censored = an.streak_start_from_reasons(frames, reasons, NO_SPACIOUS)
+            population.append(
+                {
+                    **common,
+                    "population": "fatal",
+                    "d": d,
+                    "F": d + 1,
+                    "s": s,
+                    "e": None,
+                    "streak_length": length,
+                    "streak_censored": censored,
+                    "W": min(d + an.REDEATH_WINDOW, HORIZON - 1),
+                    "cause": entry["death_cause"],
+                    "points": an.branch_points(s, d + 1),
+                }
+            )
+        for s, e in an.nonfatal_runs(frames, reasons, NO_SPACIOUS, died):
+            population.append(
+                {
+                    **common,
+                    "population": "placebo",
+                    "d": None,
+                    "F": None,
+                    "s": s,
+                    "e": e,
+                    "streak_length": e - s + 1,
+                    "streak_censored": False,
+                    "W": min(e - 1 + an.REDEATH_WINDOW, HORIZON - 1),
+                    "cause": None,
+                    "points": an.branch_points(s, e),
+                }
+            )
+    for spec in population:
+        spec["key"] = episode_key(spec)
+    return population
+
+
+def cost_proxy(spec: Mapping[str, Any]) -> float:
+    """Simulated-frame estimate used only to balance shards (deterministic)."""
+    alts = 4.0 * len(spec["points"])
+    if spec["population"] == "fatal":
+        tail = max(0, HORIZON - 1 - int(spec["W"]))
+        return int(spec["d"]) + alts * (350.0 + 0.4 * tail) + 0.25 * int(spec["d"])
+    return int(spec["W"]) + alts * 400.0
+
+
+def assign_shards(population: Sequence[Mapping[str, Any]], shards: int) -> Dict[str, int]:
+    """Longest-processing-time greedy assignment by :func:`cost_proxy` (deterministic)."""
+    loads = [0.0] * int(shards)
+    out: Dict[str, int] = {}
+    for spec in sorted(population, key=lambda s: (-cost_proxy(s), s["key"])):
+        k = min(range(int(shards)), key=lambda i: (loads[i], i))
+        loads[k] += cost_proxy(spec)
+        out[spec["key"]] = k + 1
+    return out
+
+
+def plan_main(args: argparse.Namespace) -> int:
+    from research.apex_safety_20260926 import dev_screen as ds
+
+    root = Path(args.root).resolve()
+    if (root / "plan.json").exists():
+        print(f"refusing: {root / 'plan.json'} exists (create-only)", file=sys.stderr)
+        return 2
+    info = load_census(Path(args.census_root))
+    population = build_population(info)
+    counts = {
+        "episodes": len(info["episodes"]),
+        "fatal": sum(p["population"] == "fatal" for p in population),
+        "placebo": sum(p["population"] == "placebo" for p in population),
+    }
+    if counts != EXPECTED_COUNTS and not args.smoke:
+        info["problems"].append(f"population counts {counts} != {EXPECTED_COUNTS}")
+    if info["problems"]:
+        print(f"refusing: census provenance {info['problems']}", file=sys.stderr)
+        return 2
+    rule = decision_rule_text()
+    root.mkdir(parents=True, exist_ok=True)
+    snapshots = ds.snapshot_checkpoints(ds.DEFAULT_CHECKPOINT_DIR, root)
+    plan = {
+        "schema_version": SCHEMA,
+        "authority": AUTHORITY,
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "git": _git(),
+        "smoke": bool(args.smoke),
+        "census": {k: v for k, v in info.items() if k != "episodes"},
+        "census_keys": sorted([[e["mix"], int(e["world_seed"])] for e in info["episodes"]]),
+        "counts": counts,
+        "shards": int(args.shards),
+        "assignment": assign_shards(population, int(args.shards)),
+        "population": population,
+        "checkpoint_snapshots": snapshots,
+        "decision_rule": rule,
+        "decision_rule_sha256": sha256_bytes(rule.encode("utf-8")),
+        "readme_sha256": sha256_file(README),
+        "design": design_constants(),
+    }
+    write_once_json(root / "plan.json", plan)
+    print(json.dumps({"plan": str(root / "plan.json"), "counts": counts}, indent=1))
+    return 0
+
+
+def design_constants() -> Dict[str, Any]:
+    return {
+        "deltas": list(an.DELTAS),
+        "streak_stride": an.STREAK_STRIDE,
+        "redeath_window": an.REDEATH_WINDOW,
+        "max_recursive_rescues": an.MAX_RECURSIVE_RESCUES,
+        "recursive_scopes": list(an.RECURSIVE_SCOPES),
+        "horizon": HORIZON,
+        "branch_cpu_seconds": BRANCH_CPU_SECONDS,
+        "episode_cpu_seconds": EPISODE_CPU_SECONDS,
+        "veto": {"variant": engine.VARIANT, "lambda": engine.LAMBDA},
+        "vector61_forward": engine.VECTOR61_FORWARD,
+        "features": list(an.FEATURE_NAMES),
+        "v9_vendored_git_blob": "88d9e438af83851ca136c782560c754ce021e572",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Worlds
+# ---------------------------------------------------------------------------
+def load_runtime(plan: Mapping[str, Any]) -> Dict[str, Any]:
+    """Initialize the deployment config and return the profile and the agent lookup."""
+    from research.apex_safety_20260926 import dev_screen as ds
+    from src.core.config_loader import load_and_initialize_config
+    from src.scripts.tournament_eval import evaluation_profile_for_name
+    from web.backend import safety_veto_serving as serving
+
+    if serving.VARIANT_RELEASED_DEFAULT != engine.VARIANT or float(serving.V8_LAMBDA) != (
+        engine.LAMBDA
+    ):
+        raise SystemExit("released Watch veto is not v8(lambda=8)")
+    if ds.sha256_file(ds.DEFAULT_CONFIG) != ds.CONFIG_SHA256:
+        raise SystemExit("deployment config bytes differ from dev_screen.CONFIG_SHA256")
+    load_and_initialize_config(str(ds.DEFAULT_CONFIG))
+    profile = evaluation_profile_for_name(ds.PROFILE_NAME, ds.HORIZON)
+    if profile.digest != ds.PROFILE_DIGEST:
+        raise SystemExit("resolved profile digest differs from dev_screen.PROFILE_DIGEST")
+    snapshots = dict(plan["checkpoint_snapshots"])
+    for sha, path in snapshots.items():
+        if ds.sha256_file(Path(path)) != sha:
+            raise SystemExit(f"checkpoint snapshot {path} changed")
+    lookup = ds.agent_lookup(snapshots)
+    rows = ds._design_rows(plan["census"]["seeds"])
+    return {"profile": profile, "lookup": lookup, "rows": rows, "hero": lookup[ds.CHAMPION[1]]}
+
+
+def world_for(spec: Mapping[str, Any], runtime: Mapping[str, Any]) -> engine.WorldSpec:
+    from src.evaluation.strict_promotion import _expected_world_identity
+
+    rows = [
+        r
+        for r in runtime["rows"]
+        if r["mix"] == spec["mix"] and int(r["world_seed"]) == int(spec["world_seed"])
+    ]
+    if len(rows) != 1:
+        raise ValueError(f"no unique design row for {spec['key']}")
+    row = rows[0]
+    roster = tuple(runtime["lookup"][s["member_sha256"]] for s in row["slots"])
+    return engine.WorldSpec(
+        mix=spec["mix"],
+        seed=int(spec["world_seed"]),
+        hero=runtime["hero"],
+        roster=roster,
+        profile=runtime["profile"],
+        horizon=HORIZON,
+        identity=_expected_world_identity(row),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Episode
+# ---------------------------------------------------------------------------
+class Path_:
+    """One lineage: the original or a branch (override chain) with its full MA array."""
+
+    def __init__(
+        self,
+        overrides: Mapping[int, int],
+        ma: np.ndarray,
+        death_t: Optional[int],
+        log: Mapping[str, Sequence[int]],
+        exact: bool,
+    ) -> None:
+        self.overrides = dict(sorted((int(k), int(v)) for k, v in overrides.items()))
+        self.ma = ma
+        self.death_t = death_t
+        self.log = log
+        self.exact = exact
+
+    @property
+    def key(self) -> Tuple[Tuple[int, int], ...]:
+        return tuple(self.overrides.items())
+
+    @property
+    def mi(self) -> float:
+        return float(self.ma.sum()) / float(HORIZON)
+
+
+def _span_mismatch(
+    a: engine.RunContext, b: engine.RunContext, t0: int, t1: int, digests: bool = True
+) -> Optional[str]:
+    """First difference between two runs over loop indices ``[t0, t1]`` (None = identical)."""
+    for t in range(int(t0), int(t1) + 1):
+        ia, ib = t - a.t_start, t - b.t_start
+        if not (0 <= ia < len(a.alive) and 0 <= ib < len(b.alive)):
+            return f"t={t} not covered"
+        if a.alive[ia] != b.alive[ib] or a.mass[ia] != b.mass[ib] or a.head[ia] != b.head[ib]:
+            return f"t={t} trajectory"
+        if digests and a.digests[ia] != b.digests[ib]:
+            return f"t={t} world digest"
+    da = _decisions_between(a, t0 + 1, t1 + 1)
+    db = _decisions_between(b, t0 + 1, t1 + 1)
+    if da != db:
+        return "decision series"
+    return None
+
+
+def _decisions_between(ctx: engine.RunContext, f0: int, f1: int) -> List[Tuple[int, ...]]:
+    d = ctx.decisions
+    return [
+        (f, r, bs, fi, ap)
+        for f, r, bs, fi, ap in zip(d["frame"], d["reason"], d["base"], d["final"], d["applied"])
+        if f0 <= f <= f1
+    ]
+
+
+def legal_alternatives(record: Mapping[str, Any]) -> List[int]:
+    return [a for a in range(6) if record["mask"][a] and a != int(record["final"])]
+
+
+class EpisodeRunner:
+    """Runs one population episode (README sections 2-4)."""
+
+    def __init__(
+        self,
+        spec: Mapping[str, Any],
+        world: engine.WorldSpec,
+        arrays: Mapping[str, np.ndarray],
+        *,
+        monitor: Any = None,
+        log: Any = None,
+        branch_cpu: float = BRANCH_CPU_SECONDS,
+        episode_cpu: float = EPISODE_CPU_SECONDS,
+        continuation_cap: Optional[int] = None,
+        max_recursive: int = an.MAX_RECURSIVE_RESCUES,
+        feature_fn: Any = None,
+    ) -> None:
+        self.spec, self.world, self.arrays = spec, world, arrays
+        self.monitor, self.log = monitor, (log or (lambda event: None))
+        self.branch_cpu, self.episode_cpu = float(branch_cpu), float(episode_cpu)
+        self.continuation_cap = continuation_cap
+        self.max_recursive = int(max_recursive)
+        self.feature_fn = feature_fn
+        self.fatal = spec["population"] == "fatal"
+        self.cpu0 = time.process_time()
+        self.wall0 = time.perf_counter()
+        self.frames = 0
+        self.episode_capped = False
+        self.continuation_capped = 0
+        self.branch_arrays: Dict[str, np.ndarray] = {}
+        self.cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        self.paths: Dict[Tuple[Any, ...], Path_] = {}
+        self.f4: List[Dict[str, Any]] = []
+        alive = np.asarray(arrays["alive_post"], dtype=bool)
+        mass = np.asarray(arrays["mass_post"], dtype=np.int64)
+        self.orig_ma = np.where(alive, mass, 0).astype(np.int64)
+
+    # -- helpers ------------------------------------------------------------
+    def _ctx(self, **kwargs: Any) -> engine.RunContext:
+        return engine.RunContext(monitor=self.monitor, **kwargs)
+
+    def _budget_left(self) -> bool:
+        if time.process_time() - self.cpu0 > self.episode_cpu:
+            self.episode_capped = True
+        return not self.episode_capped
+
+    def _stop_for_alternative(self, window_end: int) -> int:
+        if not self.fatal:
+            return int(window_end)
+        if self.continuation_cap is None:
+            return HORIZON - 1
+        return min(HORIZON - 1, int(window_end) + int(self.continuation_cap))
+
+    def _branch(
+        self,
+        snapshot: engine.Snapshot,
+        frame: int,
+        overrides: Mapping[int, int],
+        parent: Path_,
+        d: Optional[int],
+        window_end: int,
+        stop_t: int,
+        digest: bool = False,
+        level: int = 1,
+    ) -> Tuple[Dict[str, Any], engine.RunContext, Path_]:
+        ctx = self._ctx(
+            t_start=int(frame) - 1,
+            stop_t=int(stop_t),
+            overrides=overrides,
+            digest=digest,
+            cpu_cap=self.branch_cpu,
+        )
+        engine.fork(snapshot, int(frame), ctx)
+        if ctx.forced_applied.get(int(frame)) != int(overrides[int(frame)]):
+            raise engine.FidelityError(f"override at {frame} was not applied")
+        self.frames += len(ctx.alive)
+        traj = ctx.trajectory()
+        t0 = int(frame) - 1
+        ma = parent.ma.copy()
+        ma[t0:] = 0
+        ma[t0 : t0 + len(traj["mass"])] = np.where(traj["alive"], traj["mass"], 0)
+        exact = ctx.stop_reason == "death" or ctx.t_stop >= HORIZON - 1
+        if self.fatal and ctx.stop_reason == "window" and ctx.t_stop < HORIZON - 1:
+            self.continuation_capped += 1
+        flags = an.classify(ctx.death_t, ctx.t_stop, d, window_end)
+        if self.fatal:
+            delta = (float(ma.sum()) - float(parent.ma.sum())) / float(HORIZON)
+        elif ctx.death_t is not None:
+            delta = (float(ma[t0:].sum()) - float(self.orig_ma[t0:].sum())) / float(HORIZON)
+        else:  # placebo survivor: window-truncated delta
+            t1 = ctx.t_stop
+            delta = (float(ma[t0 : t1 + 1].sum()) - float(self.orig_ma[t0 : t1 + 1].sum())) / (
+                float(HORIZON)
+            )
+        placebo_exact = (not self.fatal) and ctx.death_t is not None
+        log = {k: list(v) for k, v in ctx.decisions.items() if k in ("frame", "reason")}
+        path = Path_(dict(overrides), ma, ctx.death_t, log, exact)
+        row = {
+            "action": int(overrides[int(frame)]),
+            "level": int(level),
+            "t_start": t0,
+            "t_stop": int(ctx.t_stop),
+            "stop_reason": ctx.stop_reason,
+            "death_t": ctx.death_t,
+            "death_cause": _cause_label(ctx.death_cause),
+            "rescued": bool(flags["rescued"]),
+            "avoid": flags["avoid"],
+            "redeath": flags["redeath"],
+            "mi": path.mi,
+            "exact": bool(exact if self.fatal else placebo_exact),
+            "delta_mi": delta,
+            "frames": len(ctx.alive),
+            "cpu_seconds": ctx.cpu_seconds(),
+        }
+        tag = f"L{level}_b{frame}_a{overrides[int(frame)]}_p{len(overrides)}"
+        self.branch_arrays[f"{tag}_mass"] = traj["mass"].astype(np.int32)
+        self.branch_arrays[f"{tag}_alive"] = traj["alive"]
+        return row, ctx, path
+
+    # -- the episode ----------------------------------------------------------
+    def run(self) -> Dict[str, Any]:
+        spec = self.spec
+        frames = [int(p["frame"]) for p in spec["points"]]
+        stop_base = int(spec["d"]) if self.fatal else int(spec["W"])
+        base = self._ctx(
+            t_start=0,
+            stop_t=stop_base,
+            snapshot_frames=frames,
+            feature_frames=frames,
+            feature_fn=self.feature_fn,
+            digest=True,
+        )
+        engine.replay(self.world, base)
+        self.frames += len(base.alive)
+        f1 = self.check_f1(base)
+        result: Dict[str, Any] = {
+            "schema_version": SCHEMA,
+            "key": spec["key"],
+            "population": spec["population"],
+            "mix": spec["mix"],
+            "world_seed": int(spec["world_seed"]),
+            "anchor": {k: spec[k] for k in ("d", "F", "s", "e", "W", "streak_length", "cause")},
+            "original_mi": float(spec["original_mi"]),
+            "fidelity": {"F1": f1},
+            "points": [],
+        }
+        if not f1["ok"]:
+            return self._finish(result, ok=False)
+        original = Path_({}, self.orig_ma, spec["d"], {}, True)
+        self.paths[()] = original
+        jobs = [
+            (p, a)
+            for p in spec["points"]
+            if int(p["frame"]) in base.points
+            for a in legal_alternatives(base.points[int(p["frame"])])
+        ]
+        f3_i = an.f3_index(spec["population"], spec["mix"], int(spec["world_seed"]), len(jobs))
+        f3_job = None if f3_i is None else (int(jobs[f3_i][0]["frame"]), int(jobs[f3_i][1]))
+        f2_fail: List[Dict[str, Any]] = []
+        f3_ctx: Optional[engine.RunContext] = None
+        window_end = int(spec["W"])
+        d = spec["d"]
+        for point in spec["points"]:
+            b = int(point["frame"])
+            record = base.points.get(b)
+            if record is None or b not in base.snapshots:
+                raise engine.FidelityError(f"base run has no decision/snapshot at {b}")
+            snap = base.snapshots[b]
+            row = {**point, "decision": record, "branches": []}
+            # F2: keep v8's own final action.
+            keep_ctx = self._ctx(
+                t_start=b - 1,
+                stop_t=window_end,
+                overrides={b: int(record["final"])},
+                digest=True,
+                cpu_cap=self.branch_cpu,
+            )
+            engine.fork(snap, b, keep_ctx)
+            self.frames += len(keep_ctx.alive)
+            span_end = min(keep_ctx.t_stop, base.t_stop)
+            mismatch = (
+                _span_mismatch(keep_ctx, base, b - 1, span_end)
+                if keep_ctx.t_stop == base.t_stop and keep_ctx.stop_reason == base.stop_reason
+                else f"stop {keep_ctx.t_stop}/{keep_ctx.stop_reason} vs "
+                f"{base.t_stop}/{base.stop_reason}"
+            )
+            row["keep"] = {"t_stop": keep_ctx.t_stop, "identical": mismatch is None}
+            if mismatch is not None:
+                f2_fail.append({"frame": b, "mismatch": mismatch})
+            for action in legal_alternatives(record):
+                if not self._budget_left():
+                    break
+                is_f3 = f3_job == (b, action)
+                branch, ctx, path = self._branch(
+                    snap,
+                    b,
+                    {b: action},
+                    original,
+                    d,
+                    window_end,
+                    self._stop_for_alternative(window_end),
+                    digest=is_f3,
+                )
+                branch["q"] = float(record["q"][action])
+                row["branches"].append(branch)
+                self.cache[((), b, action)] = branch
+                self.paths[path.key] = path
+                if is_f3:
+                    f3_ctx = ctx
+            result["points"].append(row)
+            if f2_fail:
+                break  # fail fast: the fork is not faithful
+        result["fidelity"]["F2"] = {
+            "checked": len(result["points"]),
+            "failures": f2_fail,
+            "ok": not f2_fail,
+        }
+        if f2_fail:
+            return self._finish(result, ok=False)
+        result["fidelity"]["F3"] = self.check_f3(base, f3_job, f3_ctx)
+        if not result["fidelity"]["F3"]["ok"]:
+            return self._finish(result, ok=False)
+        if self.fatal:
+            result["recursion"] = {
+                scope: self.recursive_oracle(scope, result["points"], base)
+                for scope in an.RECURSIVE_SCOPES
+            }
+            result["recursion_branches"] = [
+                {"parent": [list(x) for x in key[0]], "frame": key[1], **row}
+                for key, row in self.cache.items()
+                if key[0]
+            ]
+        result["fidelity"]["F4"] = {
+            "checked": len(self.f4),
+            "failures": [x for x in self.f4 if not x["identical"]],
+            "ok": all(x["identical"] for x in self.f4),
+        }
+        return self._finish(result, ok=result["fidelity"]["F4"]["ok"])
+
+    def _finish(self, result: Dict[str, Any], ok: bool) -> Dict[str, Any]:
+        result["fidelity"]["ok"] = bool(ok) and all(
+            v.get("ok", False) for k, v in result["fidelity"].items() if k != "ok"
+        )
+        level1 = [b for p in result["points"] for b in p["branches"] if b["level"] == 1]
+        result["flags"] = {
+            "episode_cpu_capped": self.episode_capped,
+            "cpu_capped_branches": sum(b["stop_reason"] == "cpu_cap" for b in level1),
+            "continuation_capped_branches": self.continuation_capped,
+            "level1_branches": len(level1),
+        }
+        result["timing"] = {
+            "cpu_seconds": time.process_time() - self.cpu0,
+            "wall_seconds": time.perf_counter() - self.wall0,
+            "frames_simulated": int(self.frames),
+            "feature_seconds": float(
+                sum(p["decision"].get("features", {}).get("seconds", 0.0) for p in result["points"])
+            ),
+            "max_rss_bytes": int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss),
+        }
+        return result
+
+    # -- fidelity -------------------------------------------------------------
+    def check_f1(self, base: engine.RunContext) -> Dict[str, Any]:
+        """The base replay reproduces the census trajectory, decisions and death exactly."""
+        a = self.arrays
+        t1 = base.t_stop
+        problems: List[str] = []
+        traj = base.trajectory()
+        if not np.array_equal(traj["alive"], np.asarray(a["alive_post"][: t1 + 1], bool)):
+            problems.append("alive trajectory")
+        if not np.array_equal(traj["mass"], np.asarray(a["mass_post"][: t1 + 1], np.int64)):
+            problems.append("mass trajectory")
+        cf, cr = np.asarray(a["dec_frame"]), np.asarray(a["dec_reason"])
+        keep = cf <= t1 + 1
+        if base.decisions["frame"] != cf[keep].tolist():
+            problems.append("decision frames")
+        elif base.decisions["reason"] != cr[keep].tolist():
+            problems.append("decision reasons")
+        spec = self.spec
+        out: Dict[str, Any] = {"t_stop": t1, "stop_reason": base.stop_reason}
+        if self.fatal:
+            mi = float(np.where(traj["alive"], traj["mass"], 0).sum()) / float(HORIZON)
+            out.update(
+                {
+                    "death_t": base.death_t,
+                    "cause": _cause_label(base.death_cause),
+                    "mass_integral": mi,
+                    "census_mass_integral": float(spec["original_mi"]),
+                }
+            )
+            if base.death_t != int(spec["d"]):
+                problems.append(f"death frame {base.death_t} != {spec['d']}")
+            if out["cause"] != spec["cause"]:
+                problems.append(f"cause {out['cause']} != {spec['cause']}")
+            if abs(mi - float(spec["original_mi"])) > 1e-9:
+                problems.append(f"mass integral {mi} != {spec['original_mi']}")
+            census_mi = float(self.orig_ma.sum()) / float(HORIZON)
+            if abs(census_mi - float(spec["original_mi"])) > 1e-9:
+                problems.append("census trajectory and record disagree")
+        else:
+            expected = spec["episode_death_t"]
+            if expected is not None and int(expected) <= t1:
+                if base.death_t != int(expected):
+                    problems.append("placebo episode death frame")
+            elif base.stop_reason != "window":
+                problems.append(f"placebo base stopped by {base.stop_reason}")
+        out["problems"] = problems
+        out["ok"] = not problems
+        return out
+
+    def check_f3(
+        self,
+        base: engine.RunContext,
+        job: Optional[Tuple[int, int]],
+        fork_ctx: Optional[engine.RunContext],
+    ) -> Dict[str, Any]:
+        """Replay the sampled alternative from frame 0; it must equal the fork bit for bit."""
+        if job is None:
+            return {"checked": 0, "ok": True, "note": "no alternative branch in this episode"}
+        if fork_ctx is None:
+            if self.episode_capped:  # the episode is INCOMPLETE through its cap flag
+                return {"checked": 0, "ok": True, "note": "sampled fork not run (episode cap)"}
+            return {"checked": 0, "ok": False, "note": "the sampled fork was not run"}
+        b, action = job
+        ctx = self._ctx(t_start=0, stop_t=fork_ctx.t_stop, overrides={b: action}, digest=True)
+        engine.replay(self.world, ctx)
+        self.frames += len(ctx.alive)
+        problems = []
+        prefix = _span_mismatch(ctx, base, 0, b - 2) if b >= 2 else None
+        if prefix is not None:
+            problems.append(f"replay prefix vs base: {prefix}")
+        span = _span_mismatch(fork_ctx, ctx, b - 1, fork_ctx.t_stop)
+        if span is not None:
+            problems.append(f"fork vs replay: {span}")
+        if (ctx.t_stop, ctx.stop_reason, ctx.death_t) != (
+            fork_ctx.t_stop,
+            fork_ctx.stop_reason,
+            fork_ctx.death_t,
+        ) and fork_ctx.stop_reason != "cpu_cap":
+            problems.append("outcome")
+        if fork_ctx.stop_reason != "cpu_cap" and ctx.final_state_digest != (
+            fork_ctx.final_state_digest
+        ):
+            problems.append("final state digest")
+        return {
+            "checked": 1,
+            "frame": b,
+            "action": action,
+            "t_stop": ctx.t_stop,
+            "problems": problems,
+            "ok": not problems,
+        }
+
+    # -- recursion ------------------------------------------------------------
+    def recursive_oracle(
+        self, scope: str, points: Sequence[Mapping[str, Any]], base: engine.RunContext
+    ) -> Dict[str, Any]:
+        """Greedy best-by-mass oracle in ``scope``: level 1 plus up to ``max_recursive``
+        rescues of the selected path after it dies again (README section 4)."""
+        original = self.paths[()]
+        found = an.best_branch(points, scope)
+        chain: List[Dict[str, Any]] = []
+        if found is None or float(found[1]["mi"]) <= original.mi:
+            return {"chain": chain, "final_mi": original.mi, "gain": 0.0, "stopped": "no_gain"}
+        point, branch = found
+        path = self.paths[((int(point["frame"]), int(branch["action"])),)]
+        chain.append(
+            {
+                "level": 1,
+                "frame": int(point["frame"]),
+                "action": int(branch["action"]),
+                "mi": path.mi,
+                "death_t": path.death_t,
+            }
+        )
+        stopped = "survived"
+        for level in range(2, 2 + self.max_recursive):
+            if path.death_t is None:
+                stopped = "survived" if path.exact else "censored"
+                break
+            if not self._budget_left():
+                stopped = "episode_cpu_cap"
+                break
+            nxt = self._recurse_once(path, scope, level, base)
+            if nxt is None:
+                stopped = "no_gain"
+                break
+            path, frame, action = nxt
+            chain.append(
+                {
+                    "level": level,
+                    "frame": frame,
+                    "action": action,
+                    "mi": path.mi,
+                    "death_t": path.death_t,
+                }
+            )
+        else:
+            stopped = "max_recursion" if path.death_t is not None else "survived"
+        return {
+            "chain": chain,
+            "final_mi": path.mi,
+            "gain": max(0.0, path.mi - original.mi),
+            "stopped": stopped,
+            "exact": path.exact,
+        }
+
+    def _recurse_once(
+        self, path: Path_, scope: str, level: int, base: engine.RunContext
+    ) -> Optional[Tuple[Path_, int, int]]:
+        d2 = int(path.death_t)
+        frames, reasons = path.log["frame"], path.log["reason"]
+        if not frames or frames[-1] != d2 + 1:
+            raise engine.FidelityError("a path's decision log does not end at its death")
+        s2, _length, _censored = an.streak_start_from_reasons(frames, reasons, NO_SPACIOUS)
+        last = max(path.overrides)
+        all_points = [p for p in an.branch_points(s2, d2 + 1) if int(p["frame"]) > last]
+        points = [p for p in all_points if an.in_scope(p, scope)]
+        if not points:
+            return None
+        rerun = self._rerun(path, all_points, base)
+        window_end = min(d2 + an.REDEATH_WINDOW, HORIZON - 1)
+        best: Optional[Tuple[Path_, int, int]] = None
+        for point in points:
+            b = int(point["frame"])
+            record = rerun.points.get(b)
+            if record is None or b not in rerun.snapshots:
+                raise engine.FidelityError(f"re-run has no decision/snapshot at {b}")
+            for action in legal_alternatives(record):
+                key = (path.key, b, action)
+                if key not in self.cache:
+                    if not self._budget_left():
+                        continue
+                    overrides = {**path.overrides, b: action}
+                    row, _ctx, child = self._branch(
+                        rerun.snapshots[b],
+                        b,
+                        overrides,
+                        path,
+                        d2,
+                        window_end,
+                        self._stop_for_alternative(window_end),
+                        level=level,
+                    )
+                    self.cache[key] = row
+                    self.paths[child.key] = child
+                child = self.paths[tuple(sorted({**path.overrides, b: action}.items()))]
+                if best is None or child.mi > best[0].mi:
+                    best = (child, b, action)
+        if best is None or best[0].mi <= path.mi:
+            return None
+        return best
+
+    def _rerun(
+        self, path: Path_, points: Sequence[Mapping[str, Any]], base: engine.RunContext
+    ) -> engine.RunContext:
+        """Re-play ``path`` from its first override's snapshot, snapshotting the new points
+        (F4: the re-run must reproduce the path's stored trajectory)."""
+        cached = getattr(self, "_reruns", {}).get(path.key)
+        if cached is not None:
+            return cached
+        first = min(path.overrides)
+        frames = [int(p["frame"]) for p in points]
+        ctx = self._ctx(
+            t_start=first - 1,
+            stop_t=max(frames) - 1,
+            overrides=path.overrides,
+            snapshot_frames=frames,
+            feature_frames=frames,
+        )
+        engine.fork(base.snapshots[first], first, ctx)
+        self.frames += len(ctx.alive)
+        traj = ctx.trajectory()
+        stored = path.ma[first - 1 : first - 1 + len(traj["mass"])]
+        identical = bool(np.array_equal(np.where(traj["alive"], traj["mass"], 0), stored))
+        self.f4.append({"path": [list(x) for x in path.key], "identical": identical})
+        if not identical:
+            raise engine.FidelityError("F4: a re-run diverged from its stored path")
+        self.__dict__.setdefault("_reruns", {})[path.key] = ctx
+        return ctx
+
+
+def _cause_label(code: Optional[int]) -> Optional[str]:
+    if code is None:
+        return None
+    from src.simd_env.eval_engine import _DEATH_CAUSE_LABEL
+
+    return _DEATH_CAUSE_LABEL.get(int(code))
+
+
+# ---------------------------------------------------------------------------
+# Run (one shard per CPU slot)
+# ---------------------------------------------------------------------------
+def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    plan = sub.add_parser("plan", help="build plan.json from the census (read only)")
+    plan.add_argument("--root", type=Path, default=DEFAULT_ROOT)
+    plan.add_argument("--census-root", type=Path, default=CENSUS_ROOT)
+    plan.add_argument("--shards", type=int, default=SHARDS)
+    plan.add_argument("--smoke", action="store_true")
+    run = sub.add_parser("run", help="run one shard")
+    run.add_argument("--root", type=Path, default=DEFAULT_ROOT)
+    run.add_argument("--shard", type=int, required=True)
+    run.add_argument("--resume", action="store_true")
+    run.add_argument("--smoke", action="store_true")
+    run.add_argument("--only", default=None, help="smoke only: comma-separated episode keys")
+    run.add_argument("--continuation-cap", type=int, default=None, help="smoke only")
+    run.add_argument("--max-recursive", type=int, default=an.MAX_RECURSIVE_RESCUES)
+    run.add_argument("--branch-cpu-seconds", type=float, default=BRANCH_CPU_SECONDS)
+    run.add_argument("--episode-cpu-seconds", type=float, default=EPISODE_CPU_SECONDS)
+    run.add_argument("--slot-timeout", type=float, default=600.0)
+    run.add_argument("--max-pause-seconds", type=float, default=3600.0)
+    run.add_argument("--thermal-backoff-seconds", type=float, default=60.0)
+    run.add_argument("--thermal-max-backoffs", type=int, default=5)
+    merge = sub.add_parser("merge", help="merge shard results into merged/")
+    merge.add_argument("--root", type=Path, default=DEFAULT_ROOT)
+    merge.add_argument("--smoke", action="store_true")
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.command == "plan":
+        return plan_main(args)
+    if args.command == "merge":
+        return merge_main(args)
+    return run_main(args, argv)
+
+
+def load_plan(root: Path) -> Dict[str, Any]:
+    return json.loads((Path(root) / "plan.json").read_text())
+
+
+def run_refusal(args: argparse.Namespace, plan: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """Pre-flight refusals (no side effects)."""
+    if plan is None:
+        return f"no plan.json under {args.root} (run `plan` first)"
+    if bool(plan["smoke"]) != bool(args.smoke):
+        return "smoke flag differs from the plan's"
+    if not 1 <= int(args.shard) <= int(plan["shards"]):
+        return f"--shard must be in 1..{plan['shards']}"
+    if not args.smoke:
+        if (
+            args.only is not None
+            or args.continuation_cap is not None
+            or args.max_recursive != an.MAX_RECURSIVE_RESCUES
+            or args.branch_cpu_seconds != BRANCH_CPU_SECONDS
+            or args.episode_cpu_seconds != EPISODE_CPU_SECONDS
+        ):
+            return (
+                "--only/--continuation-cap/--max-recursive/--branch-cpu-seconds/"
+                "--episode-cpu-seconds overrides are smoke-only"
+            )
+        if _git()["dirty_paths"]:
+            return "working tree is dirty (real shards run from a clean commit)"
+        if plan["git"]["commit"] != _git()["commit"]:
+            return "HEAD differs from the commit that wrote plan.json"
+    if sha256_bytes(decision_rule_text().encode("utf-8")) != plan["decision_rule_sha256"]:
+        return "the README decision rule changed after the plan was written"
+    wrong = {k: os.environ.get(k) for k, v in REQUIRED_ENV.items() if os.environ.get(k) != v}
+    if wrong:
+        return f"environment must have {REQUIRED_ENV}, got {wrong}"
+    if not census.on_ac_power():
+        return "`pmset -g batt` does not show 'AC Power'"
+    if not census.lid_open():
+        return "lid is closed (or AppleClamshellState unreadable)"
+    return None
+
+
+def shard_specs(plan: Mapping[str, Any], args: argparse.Namespace) -> List[Dict[str, Any]]:
+    specs = [p for p in plan["population"] if plan["assignment"][p["key"]] == int(args.shard)]
+    if args.only:
+        wanted = [k for k in str(args.only).split(",") if k]
+        by_key = {p["key"]: p for p in plan["population"]}
+        missing = [k for k in wanted if k not in by_key]
+        if missing:
+            raise SystemExit(f"unknown episode keys {missing}")
+        specs = [by_key[k] for k in wanted]
+    # Cheapest first: the fidelity gate (F1-F3) is exercised within minutes of launch.
+    return sorted(specs, key=lambda p: (cost_proxy(p), p["key"]))
+
+
+def intent_fields(args: argparse.Namespace, plan: Mapping[str, Any]) -> Dict[str, Any]:
+    return {
+        "plan_sha256": sha256_file(Path(args.root) / "plan.json"),
+        "git_commit": _git()["commit"],
+        "shard": int(args.shard),
+        "shards": int(plan["shards"]),
+        "smoke": bool(args.smoke),
+        "only": args.only,
+        "continuation_cap": args.continuation_cap,
+        "max_recursive": int(args.max_recursive),
+        "branch_cpu_seconds": float(args.branch_cpu_seconds),
+        "episode_cpu_seconds": float(args.episode_cpu_seconds),
+    }
+
+
+def run_main(args: argparse.Namespace, argv: Sequence[str] | None) -> int:
+    root = Path(args.root).resolve()
+    args.root = root
+    plan = load_plan(root) if (root / "plan.json").is_file() else None
+    refusal = run_refusal(args, plan)
+    if refusal:
+        print(f"refusing: {refusal}", file=sys.stderr)
+        return 2
+    assert plan is not None
+    out = root / f"shard-{int(args.shard)}"
+    fields = intent_fields(args, plan)
+    if out.exists():
+        if not args.resume:
+            print(f"refusing: {out} exists (create-only; pass --resume)", file=sys.stderr)
+            return 2
+        first = json.loads((out / "intent.json").read_text())
+        if {k: first[k] for k in fields} != fields:
+            print("refusing: --resume with different plan/commit/parameters", file=sys.stderr)
+            return 2
+    elif args.resume:
+        print(f"refusing: --resume but {out} does not exist", file=sys.stderr)
+        return 2
+    from research.apex_safety_20260926 import dev_screen as ds
+
+    try:
+        slots = ds.acquire_cpu_slots(SLOT_ROOT, 1, float(args.slot_timeout), pool=SLOT_POOL)
+    except (FileNotFoundError, TimeoutError) as exc:
+        print(f"refusing: {exc}", file=sys.stderr)
+        return 2
+    try:
+        return _run_shard(args, plan, out, fields, Path(slots[0].name).name, argv)
+    finally:
+        ds.release_cpu_slots(slots)
+
+
+def _run_shard(
+    args: argparse.Namespace,
+    plan: Mapping[str, Any],
+    out: Path,
+    fields: Mapping[str, Any],
+    slot: str,
+    argv: Sequence[str] | None,
+) -> int:
+    import torch
+
+    from research.compute.thermal_guard import ThermalGuard, admit_next_episode
+    from research.oracle_rescue_20261004 import features
+
+    torch.set_num_threads(2)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass
+    resumed = out.exists()
+    (out / "episodes").mkdir(parents=True, exist_ok=True)
+    log = EventLog(out / "events.jsonl")
+    monitor = census.SafetyMonitor(max_pause=float(args.max_pause_seconds), log=log).start()
+    guard = ThermalGuard(ac_reader=census.on_ac_power)
+    intent = {
+        **fields,
+        "schema_version": SCHEMA,
+        "authority": AUTHORITY,
+        "argv": list(sys.argv if argv is None else argv),
+        "started_utc": datetime.now(timezone.utc).isoformat(),
+        "git": _git(),
+        "compute": {
+            "slot": slot,
+            "slot_pool": SLOT_POOL,
+            "env": {k: os.environ.get(k) for k in REQUIRED_ENV},
+            "torch_intraop": torch.get_num_threads(),
+            "torch_interop": torch.get_num_interop_threads(),
+            "thermal_guard": guard.config(),
+            "monitor_poll_seconds": census.MONITOR_POLL_SECONDS,
+            "max_pause_seconds": float(args.max_pause_seconds),
+        },
+    }
+    if resumed:
+        n = len(list(out.glob("intent-resume-*.json"))) + 1
+        write_once_json(out / f"intent-resume-{n}.json", intent)
+    else:
+        write_once_json(out / "intent.json", intent)
+    log({"event": "start", "slot": slot, "resumed": resumed, **monitor.state})
+
+    def admit(stage: str) -> None:
+        monitor.wait_if_unsafe()
+        ok, reason, _counts = admit_next_episode(
+            guard,
+            backoff_seconds=float(args.thermal_backoff_seconds),
+            max_backoffs=int(args.thermal_max_backoffs),
+            seconds_left=lambda: math.inf,
+            budget_seconds=0.0,
+            log=log,
+            sleep=time.sleep,
+        )
+        if not ok:
+            log({"event": "stop", "stage": stage, "reason": reason})
+            raise RuntimeError(f"{stage}: {reason}")
+
+    runtime = load_runtime(plan)
+    specs = shard_specs(plan, args)
+    code = 0
+    try:
+        with engine.hooks_installed():
+            for spec in specs:
+                target = out / "episodes" / f"{spec['key']}.json"
+                if target.exists():
+                    log({"event": "skip_done", "key": spec["key"]})
+                    continue
+                orphan = target.with_suffix(".npz")
+                if orphan.exists():  # killed between the two writes: keep it, never overwrite
+                    (out / "orphans").mkdir(exist_ok=True)
+                    os.rename(orphan, out / "orphans" / f"{orphan.stem}.{int(time.time())}.npz")
+                    log({"event": "orphan_moved", "key": spec["key"]})
+                admit(spec["key"])
+                arrays = census_arrays(
+                    Path(plan["census"]["root"]),
+                    spec["census_shard"],
+                    spec["mix"],
+                    int(spec["world_seed"]),
+                )
+                if (
+                    sha256_file(
+                        Path(plan["census"]["root"])
+                        / spec["census_shard"]
+                        / "trajectories"
+                        / f"{spec['mix']}-{int(spec['world_seed'])}.npz"
+                    )
+                    != spec["census_npz_sha256"]
+                ):
+                    raise SystemExit(f"census trajectory of {spec['key']} changed")
+                runner = EpisodeRunner(
+                    spec,
+                    world_for(spec, runtime),
+                    arrays,
+                    monitor=monitor,
+                    log=log,
+                    branch_cpu=float(args.branch_cpu_seconds),
+                    episode_cpu=float(args.episode_cpu_seconds),
+                    continuation_cap=args.continuation_cap,
+                    max_recursive=int(args.max_recursive),
+                    feature_fn=features.decision_features,
+                )
+                try:
+                    result = runner.run()
+                except engine.FidelityError as exc:
+                    result = runner._finish(
+                        {
+                            "schema_version": SCHEMA,
+                            "key": spec["key"],
+                            "population": spec["population"],
+                            "mix": spec["mix"],
+                            "world_seed": int(spec["world_seed"]),
+                            "points": [],
+                            "fidelity": {"engine_error": {"ok": False, "error": str(exc)}},
+                        },
+                        ok=False,
+                    )
+                frames_k = max(1.0, result["timing"]["frames_simulated"] / 1000.0)
+                guard.record_episode(
+                    spec["population"], result["timing"]["wall_seconds"] / frames_k
+                )
+                write_once_npz(out / "episodes" / f"{spec['key']}.npz", runner.branch_arrays)
+                write_once_json(target, result)
+                summary_line = {
+                    "key": spec["key"],
+                    "fidelity_ok": result["fidelity"]["ok"],
+                    "branches": result["flags"]["level1_branches"],
+                    "frames": result["timing"]["frames_simulated"],
+                    "wall": round(result["timing"]["wall_seconds"], 1),
+                }
+                log({"event": "episode_done", **summary_line})
+                print(json.dumps(summary_line), flush=True)
+                if not result["fidelity"]["ok"]:
+                    log({"event": "fidelity_failure", "key": spec["key"]})
+                    print(f"FIDELITY FAILURE in {spec['key']}: run is INVALID", file=sys.stderr)
+                    code = 3
+                    break
+    finally:
+        monitor.stop()
+    if code == 0:
+        done = sorted(p.stem for p in (out / "episodes").glob("*.json"))
+        summary_path = out / "summary.json"
+        if not summary_path.exists():
+            write_once_json(
+                summary_path,
+                {
+                    "schema_version": SCHEMA,
+                    "finished_utc": datetime.now(timezone.utc).isoformat(),
+                    "episodes_done": done,
+                    "expected": sorted(s["key"] for s in specs),
+                    "safety_pauses": monitor.pauses,
+                    "safety_paused_seconds": monitor.paused_seconds,
+                },
+            )
+        log({"event": "done"})
+    return code
+
+
+# ---------------------------------------------------------------------------
+# Merge
+# ---------------------------------------------------------------------------
+def merge_main(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    if not (root / "plan.json").is_file():
+        print(f"refusing: no plan.json under {root}", file=sys.stderr)
+        return 2
+    plan = load_plan(root)
+    if bool(plan["smoke"]) != bool(args.smoke):
+        print("refusing: smoke flag differs from the plan's", file=sys.stderr)
+        return 2
+    out = root / "merged"
+    if out.exists():
+        print(f"refusing: {out} exists (create-only)", file=sys.stderr)
+        return 2
+    plan_sha = sha256_file(root / "plan.json")
+    intents, results = [], {}
+    problems: List[str] = []
+    for shard in sorted(root.glob("shard-*")):
+        intent = json.loads((shard / "intent.json").read_text())
+        intents.append(intent)
+        if intent["plan_sha256"] != plan_sha:
+            problems.append(f"{shard.name}: plan sha differs")
+        for path in sorted((shard / "episodes").glob("*.json")):
+            result = json.loads(path.read_text())
+            if result["key"] in results:
+                problems.append(f"duplicate result {result['key']}")
+            results[result["key"]] = result
+    commits = {i["git_commit"] for i in intents}
+    if len(commits) > 1:
+        problems.append(f"shards ran from different commits {sorted(commits)}")
+    if not args.smoke and any(i["git"]["dirty_paths"] for i in intents):
+        problems.append("a shard ran from a dirty tree")
+    if any(bool(i["smoke"]) != bool(args.smoke) for i in intents):
+        problems.append("smoke flag mismatch in a shard intent")
+    if problems and not args.smoke:
+        print(f"refusing: {problems}", file=sys.stderr)
+        return 2
+    expected = [p["key"] for p in plan["population"]]
+    missing = [k for k in expected if k not in results]
+    fatal = [results[k] for k in expected if k in results and k.startswith("fatal-")]
+    placebo = [results[k] for k in expected if k in results and k.startswith("placebo-")]
+    fidelity_ok = all(r["fidelity"]["ok"] for r in results.values())
+    usable_fatal = [r for r in fatal if r["fidelity"]["ok"]]
+    usable_placebo = [r for r in placebo if r["fidelity"]["ok"]]
+    keys = [(m, int(s)) for m, s in plan["census_keys"]]
+    summary = an.summarize(
+        usable_fatal,
+        usable_placebo,
+        keys,
+        fidelity_ok=fidelity_ok,
+        provenance_ok=not plan["census"]["problems"] and not problems,
+        missing_episodes=len(missing),
+    )
+    fidelity = {
+        name: {
+            "episodes": sum(name in r["fidelity"] for r in results.values()),
+            "failed": sorted(
+                r["key"]
+                for r in results.values()
+                if name in r["fidelity"] and not r["fidelity"][name]["ok"]
+            ),
+        }
+        for name in ("F1", "F2", "F3", "F4", "engine_error")
+    }
+    timing = {
+        "cpu_seconds": sum(r["timing"]["cpu_seconds"] for r in results.values()),
+        "wall_seconds": sum(r["timing"]["wall_seconds"] for r in results.values()),
+        "frames_simulated": sum(r["timing"]["frames_simulated"] for r in results.values()),
+    }
+    summary.update(
+        {
+            "schema_version": SCHEMA,
+            "authority": AUTHORITY,
+            "finished_utc": datetime.now(timezone.utc).isoformat(),
+            "smoke": bool(args.smoke),
+            "plan_sha256": plan_sha,
+            "git_commits": sorted(commits),
+            "missing": missing,
+            "merge_problems": problems,
+            "fidelity": fidelity,
+            "timing": timing,
+        }
+    )
+    out.mkdir()
+    write_once_json(out / "summary.json", summary)
+    write_once_json(out / "decision.json", summary["decision"])
+    print(json.dumps(summary["decision"], indent=1, default=_json_default))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
