@@ -2,8 +2,10 @@
 
 Every function here reads episode result dicts (``probe.run_episode`` output) and never
 plays a frame. The decision rule is the README's pre-registered rule (section 6, as
-amended by A1 and A2 before any population run); the constants below are its numbers and a
-test keeps them in sync with the README text. :func:`decide_original` and
+amended by A1 and A2 before any population run, with its terminal stage 2); the constants
+below are its numbers and a test keeps them in sync with the README text.
+:func:`pool_namespaces` builds the stage-2 input (two census namespaces pooled).
+:func:`decide_original` and
 :func:`decide_a1` evaluate the superseded rules and are reported for transparency only.
 :func:`open_entry_summary` reports the descriptive ``open_entry`` scope (A2), which the
 decision rule never reads.
@@ -40,7 +42,16 @@ STOP_IN_STREAK_UPPER = 10.0
 STOP_DELTA32_UPPER = 25.0
 STOP_RATIO_UPPER = GO_A_MDE_MULTIPLE  # A2 (5c): upper95(Ratio[m]) < 2 ...
 STOP_MIXES_REQUIRED = GO_A_MIXES_REQUIRED  # ... in at least 2 of 3 mixes
-STOP_GRADIENT_IN_UPPER = 0.0  # A2 (5d): upper95(Gamma_in) <= 0
+STOP_GRADIENT_IN_UPPER = 0.0  # A2 (5d): upper95(Gamma_in) <= 0 ...
+STOP_GO_B_CLOSED_GRADIENT_UPPER = 0.0  # ... AND (G_delta_le_32 < 50 OR upper95(Gamma) <= 0)
+# A2 (terminal stage 2): the RERUN residue is resolved on the pooled point estimates.
+TERMINAL_GRADIENT_POINT = 0.0  # Gamma_in > 0 (GO-A), Gamma > 0 (GO-B)
+STAGES = (1, 2)
+# A2: the in-streak near set of Gamma_in is the first three in-streak points (offsets 0, 4, 8).
+GAMMA_IN_OFFSETS = (0, 4, 8)
+# Stage 2 pools two census namespaces; a world's cluster id there is
+# namespace_index * 2**32 + world_seed (namespace 0 = stage 1, ids unchanged).
+POOL_ID_STRIDE = 1 << 32
 REDEATH_LIMIT = 0.50
 MAX_CAPPED_SHARE = 0.01
 # A2: the pre-registered bootstrap of Ratio[m] = G_in_streak[m] / MDE_gate[m] (per mix, over
@@ -400,14 +411,33 @@ def near_far_contrast(ep: Mapping[str, Any]) -> Optional[float]:
     return None if detail is None else float(detail["value"])
 
 
-def in_streak_far_detail(ep: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
-    """GO-A chaos guard unit (A2, matched-k): near = every in-streak point ``s + 4j``,
-    far = the ``Delta = 128`` point. None without a far or an in-streak point."""
+def in_streak_far_detail(
+    ep: Mapping[str, Any], offsets: Optional[Sequence[int]] = GAMMA_IN_OFFSETS
+) -> Optional[Dict[str, Any]]:
+    """GO-A chaos guard unit (A2, matched-k): near = the first three in-streak points
+    ``s + 4j`` (offsets 0, 4, 8; fewer when the streak is shorter), far = the
+    ``Delta = 128`` point. ``offsets=None`` uses every in-streak point (the first A2 text,
+    reported as an annotation: late points past the point of no return dilute it).
+    None without a far or a near point."""
     far = _far_point(ep)
-    near = [p for p in ep["points"] if p["kind"] == "streak"]
+    near = [
+        p
+        for p in ep["points"]
+        if p["kind"] == "streak" and (offsets is None or int(p["offset"]) in offsets)
+    ]
     if far is None or not near:
         return None
     return matched_contrast(ep, near, far)
+
+
+def in_streak_far_detail_all_points(ep: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """Annotation: Gamma_in over every in-streak point (the diluted first A2 definition)."""
+    return in_streak_far_detail(ep, offsets=None)
+
+
+def in_streak_far_detail_start(ep: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """Annotation: Gamma_in at the streak start alone (``Delta = 0``)."""
+    return in_streak_far_detail(ep, offsets=(0,))
 
 
 def in_streak_far_contrast(ep: Mapping[str, Any]) -> Optional[float]:
@@ -845,8 +875,20 @@ def decide(
     gradient_in_lower95: Optional[float],
     gradient_in_upper95: Optional[float],
     r300: Optional[float],
+    gradient_upper95: Optional[float] = None,
+    gradient_point: Optional[float] = None,
+    gradient_in_point: Optional[float] = None,
+    stage: int = 1,
 ) -> Dict[str, Any]:
-    """The pre-registered rule as amended by A1 and A2 (README section 6), in order."""
+    """The pre-registered rule as amended by A1 and A2 (README section 6), in order.
+
+    ``stage`` 1 is the census namespace; stage 2 (only after a stage-1 RERUN) is both
+    namespaces pooled, and its outcome is final: where outcome 6 would be RERUN it is
+    resolved on the pooled point estimates (GO-A, else GO-B, else STOP), so a second RERUN
+    cannot occur.
+    """
+    if int(stage) not in STAGES:
+        raise ValueError(f"stage must be one of {STAGES}")
     mixes_passing = sorted(
         m
         for m in mde_gate_by_mix
@@ -860,6 +902,10 @@ def decide(
     )
     go_b_gain = g_delta_le_32 >= GO_B_MIN_GAIN
     go_b_guard = gradient_lower95 is not None and gradient_lower95 > GO_B_GRADIENT_LOWER
+    # 5d's "GO-B is closed": its gain clause fails, or its chaos guard's whole CI is <= 0.
+    go_b_closed = not go_b_gain or (
+        gradient_upper95 is not None and gradient_upper95 <= STOP_GO_B_CLOSED_GRADIENT_UPPER
+    )
     checks = {
         "go_a_gain": g_in_streak >= GO_A_MIN_GAIN,
         "go_a_mde_mixes": len(mixes_passing) >= GO_A_MIXES_REQUIRED,
@@ -874,7 +920,9 @@ def decide(
         "stop_undetectable": len(mixes_undetectable) >= STOP_MIXES_REQUIRED
         and not (go_b_gain and go_b_guard),
         "stop_chaos": gradient_in_upper95 is not None
-        and gradient_in_upper95 <= STOP_GRADIENT_IN_UPPER,
+        and gradient_in_upper95 <= STOP_GRADIENT_IN_UPPER
+        and go_b_closed,
+        "go_b_closed": go_b_closed,
     }
     stop_keys = ("stop_ceiling", "stop_redeath", "stop_undetectable", "stop_chaos")
     if not (fidelity_ok and provenance_ok):
@@ -894,12 +942,28 @@ def decide(
         outcome = "STOP"
     else:
         outcome = "RERUN"
+    terminal: Optional[Dict[str, bool]] = None
+    if outcome == "RERUN" and int(stage) == 2:
+        terminal = {
+            "go_a": checks["go_a_gain"]
+            and checks["go_a_mde_mixes"]
+            and checks["go_a_redeath"]
+            and gradient_in_point is not None
+            and gradient_in_point > TERMINAL_GRADIENT_POINT,
+            "go_b": go_b_gain
+            and gradient_point is not None
+            and gradient_point > TERMINAL_GRADIENT_POINT,
+        }
+        outcome = "GO-A" if terminal["go_a"] else ("GO-B" if terminal["go_b"] else "STOP")
     return {
         "outcome": outcome,
+        "stage": int(stage),
         "checks": checks,
         "go_a_mixes_passing": mixes_passing,
         "stop_undetectable_mixes": mixes_undetectable,
         "stop_clauses_holding": [k for k in stop_keys if checks[k]],
+        # stage 2 only: outcome 6 resolved on the pooled point estimates (never RERUN)
+        "terminal_resolution": terminal,
     }
 
 
@@ -993,10 +1057,21 @@ def speed_mode(action: int) -> str:
     return "boost" if int(action) >= NUM_DIRECTIONS else "normal"
 
 
+def _open_entry_usable(oe: Optional[Mapping[str, Any]]) -> bool:
+    """A branched open_entry point: not censored, and its replayed decision reproduced the
+    frozen record (a point that did not reproduce is excluded and reported, README 2-3)."""
+    return bool(
+        oe
+        and oe.get("class") not in (None, "censored")
+        and oe.get("frame") is not None
+        and oe.get("reproduced", True) is not False
+    )
+
+
 def open_entry_death(ep: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
-    """Per-death open_entry metrics (None when the episode has no open_entry point)."""
+    """Per-death open_entry metrics (None when the episode has no usable open_entry point)."""
     oe = ep.get("open_entry")
-    if not oe or oe.get("class") in (None, "censored") or oe.get("frame") is None:
+    if not _open_entry_usable(oe):
         return None
     base = float(ep["original_mi"])
     branches = list(oe.get("branches", []))
@@ -1057,6 +1132,16 @@ def open_entry_summary(
     """
     deaths = [d for d in (open_entry_death(ep) for ep in fatal) if d is not None]
     censored = sum(1 for ep in fatal if (ep.get("open_entry") or {}).get("class") == "censored")
+    not_reproduced = [
+        {
+            "key": ep.get("key"),
+            "class": ep["open_entry"].get("class"),
+            "frame": ep["open_entry"].get("frame"),
+            "problems": (ep["open_entry"].get("anchor") or {}).get("problems"),
+        }
+        for ep in fatal
+        if (ep.get("open_entry") or {}).get("reproduced") is False
+    ]
     metrics = (
         "rescue_open",
         "rescue_all",
@@ -1088,7 +1173,7 @@ def open_entry_summary(
     other_mode, same_mode = [], []
     for ep in fatal:
         oe = ep.get("open_entry") or {}
-        if oe.get("class") != "decisive":
+        if oe.get("class") != "decisive" or not _open_entry_usable(oe):
             continue
         final = int(oe["frozen"]["decision"]["final"])
         moves = []
@@ -1122,7 +1207,7 @@ def open_entry_summary(
     for ep in fatal:
         oe = ep.get("open_entry") or {}
         feats = (oe.get("decision") or {}).get("features")
-        if not feats or "frozen" not in oe:
+        if not feats or "frozen" not in oe or not _open_entry_usable(oe):
             continue
         frozen, cap = oe["frozen"], int(oe["frozen"]["cap"])
         for action in range(6):
@@ -1137,6 +1222,7 @@ def open_entry_summary(
     return {
         "deaths_with_point": len(deaths),
         "censored": censored,
+        "not_reproduced": not_reproduced,
         "by_class": by_class,
         "decisive_minus_control": gaps,
         "decisive_speed_modes": {
@@ -1202,8 +1288,13 @@ def summarize(
     provenance_ok: bool,
     missing_episodes: int,
     boundary: Optional[float] = None,
+    stage: int = 1,
 ) -> Dict[str, Any]:
-    """Everything README section 5 lists, plus the decision."""
+    """Everything README section 5 lists, plus the decision.
+
+    ``stage`` 2 is the terminal pooled decision (README section 6): pass the output of
+    :func:`pool_namespaces` (both namespaces' episodes and census keys, pooled world ids).
+    """
     keys = [(str(m), int(s)) for m, s in census_keys]
     n = len(keys)
     mixes = sorted({m for m, _ in keys})
@@ -1264,6 +1355,11 @@ def summarize(
 
     gradient = gradient_summary(fatal, near_far_detail, list(NEAR_LABELS))
     gradient_in = gradient_summary(fatal, in_streak_far_detail, ["in_streak"])
+    gradient_in["in_streak_offsets"] = list(GAMMA_IN_OFFSETS)
+    gradient_in_all = gradient_summary(fatal, in_streak_far_detail_all_points, ["in_streak"])
+    gradient_in_all["note"] = "every in-streak point (the first A2 text; diluted); not binding"
+    gradient_in_start = gradient_summary(fatal, in_streak_far_detail_start, ["in_streak"])
+    gradient_in_start["note"] = "the streak start alone (Delta = 0); not binding"
     unmatched = {
         (ep["mix"], int(ep["world_seed"])): near_far_contrast_unmatched(ep) for ep in fatal
     }
@@ -1304,8 +1400,12 @@ def summarize(
         **common,
         ratio_upper95_by_mix={m: ratio_by_mix[m]["upper95"] for m in mixes},
         gradient_lower95=gradient["lower95"] if gradient["n"] else None,
+        gradient_upper95=gradient["upper95"] if gradient["n"] else None,
+        gradient_point=gradient["mean"] if gradient["n"] else None,
         gradient_in_lower95=gradient_in["lower95"] if gradient_in["n"] else None,
         gradient_in_upper95=gradient_in["upper95"] if gradient_in["n"] else None,
+        gradient_in_point=gradient_in["mean"] if gradient_in["n"] else None,
+        stage=stage,
     )
     decision["inputs"] = {
         "G_in_streak": in_streak["best_rec"]["pooled"],
@@ -1318,6 +1418,8 @@ def summarize(
         "G_delta_le_32": d32["best_rec"]["pooled"],
         "near_far_gradient": gradient,
         "near_far_gradient_in_streak": gradient_in,
+        "stage": int(stage),
+        "census_episodes": n,
         "R300_hero": in_streak["r300"],
         "R300_hero_episodes": in_streak["r300_episodes"],
         "c_final": c,
@@ -1359,6 +1461,8 @@ def summarize(
             **common, gradient_lower95=gradient_a1["lower95"] if unmatched_keys else None
         )["outcome"],
         "near_far_gradient_a1_unmatched": gradient_a1,
+        "near_far_gradient_in_streak_all_points": gradient_in_all,
+        "near_far_gradient_in_streak_start_only": gradient_in_start,
     }
     features = {
         scope: {name: feature_auc(fatal, scope, name) for name in FEATURE_NAMES}
@@ -1373,6 +1477,9 @@ def summarize(
         "G": g_table,
         "near_far_gradient": gradient,
         "near_far_gradient_in_streak": gradient_in,
+        "near_far_gradient_in_streak_all_points": gradient_in_all,
+        "near_far_gradient_in_streak_start_only": gradient_in_start,
+        "stage": int(stage),
         "rates_by_label": label_rates(fatal),
         "open_entry": open_entry_summary(fatal),
         "placebo": placebo_harm(placebo, n),
@@ -1383,6 +1490,51 @@ def summarize(
         },
         "decision": decision,
     }
+
+
+def pooled_world_id(namespace_index: int, world_seed: int) -> int:
+    """Stage 2's cluster id of a world: ``namespace_index * 2**32 + world_seed``."""
+    seed, index = int(world_seed), int(namespace_index)
+    if not 0 <= seed < POOL_ID_STRIDE or index < 0:
+        raise ValueError(f"world seed {seed} / namespace {index} out of range")
+    return index * POOL_ID_STRIDE + seed
+
+
+def pool_namespaces(
+    namespaces: Sequence[
+        Tuple[
+            Sequence[Mapping[str, Any]],
+            Sequence[Mapping[str, Any]],
+            Sequence[Tuple[str, int]],
+        ]
+    ],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Tuple[str, int]]]:
+    """Stage 2's input (README section 6): ``(fatal, placebo, census_keys)`` per namespace,
+    stage 1 first, pooled with world ids :func:`pooled_world_id` so that the cluster
+    bootstrap resamples (namespace, world seed) clusters. Episodes are shallow-copied with
+    ``world_seed`` replaced and ``namespace_index``/``namespace_world_seed`` added."""
+    if len(namespaces) != 2:
+        raise ValueError("stage 2 pools exactly two namespaces (stage 1 and its rerun)")
+    fatal: List[Dict[str, Any]] = []
+    placebo: List[Dict[str, Any]] = []
+    keys: List[Tuple[str, int]] = []
+
+    def remap(ep: Mapping[str, Any], index: int) -> Dict[str, Any]:
+        seed = int(ep["world_seed"])
+        return {
+            **ep,
+            "world_seed": pooled_world_id(index, seed),
+            "namespace_index": index,
+            "namespace_world_seed": seed,
+        }
+
+    for index, (f_eps, p_eps, ns_keys) in enumerate(namespaces):
+        fatal += [remap(ep, index) for ep in f_eps]
+        placebo += [remap(ep, index) for ep in p_eps]
+        keys += [(str(m), pooled_world_id(index, s)) for m, s in ns_keys]
+    if len(set(keys)) != len(keys):
+        raise ValueError("duplicate census keys after pooling")
+    return fatal, placebo, keys
 
 
 def keys_of(rows: Iterable[Mapping[str, Any]]) -> List[Tuple[str, int]]:

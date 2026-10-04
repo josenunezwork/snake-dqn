@@ -11,7 +11,8 @@ rule: ``research/oracle_rescue_20261004/README.md``. Three subcommands:
 * ``run --shard k``: one shard on one CPU slot (pool 3, 2 threads). Per episode: base
   replay (F1, snapshots, features), one sampled alternative forked and replayed first (F3),
   keep-v8 forks (F2), every masked-legal alternative as a joint-deepcopy fork, recursive
-  rescues (F4), then the descriptive ``open_entry`` branches (A2; anchor checked in F1).
+  rescues (F4), then the descriptive ``open_entry`` branches (A2; a point whose replayed
+  decision differs from its frozen record is excluded and reported, not branched).
   Results are written atomically and create-only; ``--resume`` skips finished
   episodes; ``--retry-incomplete`` re-runs capped/incomplete episodes as new attempts. A
   fidelity failure writes ``<root>/INVALID.json``, which stops every shard. Exit codes:
@@ -19,6 +20,9 @@ rule: ``research/oracle_rescue_20261004/README.md``. Three subcommands:
 * ``merge``: every shard's results -> ``merged/summary.json`` and ``merged/decision.json``
   (refused until the run is finished and no episode needs a retry, unless ``--partial`` ->
   ``merged-partial-<n>/``).
+* ``pool``: stage 2 of the decision rule (only after a stage-1 RERUN): the stage-1 run and
+  its rerun on a fresh census namespace, each merged, pooled into the final decision
+  ``<root>/merged-stage2/`` (README section 6).
 
 Usage: README section 11 (one tmux session per shard, under caffeinate).
 """
@@ -379,6 +383,10 @@ def attach_open_entry(
         series = boe.census_series(census_root, spec["census_shard"], ident)
         window = boe.census_window(census_root, spec["census_shard"], ident)
         problems += [f"{spec['key']}: {p}" for p in boe.check_against_census(row, series, window)]
+        if bool(row["in_census_window"]) != (int(row["frame"]) in window):
+            problems.append(
+                f"{spec['key']}: in_census_window flag disagrees with the census window"
+            )
         cls = boe.classify(
             row["areas"], int(row["decision"]["final"]), int(row["cap"]), int(row["fatal_length"])
         )["class"]
@@ -482,7 +490,7 @@ def design_constants() -> Dict[str, Any]:
         "vector61_forward": engine.VECTOR61_FORWARD,
         "features": list(an.FEATURE_NAMES),
         "v9_vendored_git_blob": "88d9e438af83851ca136c782560c754ce021e572",
-        "decision_rule_amendment": "A2",
+        "decision_rule_amendment": "A2 (revised before plan: terminal stage 2)",
         "sd_strict_by_mix": dict(an.SD_STRICT_BY_MIX),
         "go_a_mixes_required": an.GO_A_MIXES_REQUIRED,
         "go_a_in_streak_guard_lower": an.GO_A_GRADIENT_LOWER,
@@ -492,6 +500,15 @@ def design_constants() -> Dict[str, Any]:
         "stop_ratio_upper": an.STOP_RATIO_UPPER,
         "stop_mixes_required": an.STOP_MIXES_REQUIRED,
         "stop_gradient_in_upper": an.STOP_GRADIENT_IN_UPPER,
+        "stop_5d_go_b_closed": "G_delta_le_32 < 50 or upper95(Gamma) <= 0",
+        "gamma_in_offsets": list(an.GAMMA_IN_OFFSETS),
+        "terminal_stage": {
+            "stages": list(an.STAGES),
+            "rerun_at_most_once": True,
+            "stage2": "both namespaces pooled; outcome 6 resolved on the pooled point "
+            "estimates: GO-A, else GO-B, else STOP",
+            "pool_id_stride": an.POOL_ID_STRIDE,
+        },
         "ratio_bootstrap": {"b": an.RATIO_BOOTSTRAP_B, "seed": an.RATIO_BOOTSTRAP_SEED},
         "cluster_bootstrap_resampled_sizes": True,
         "placebo_branches_to_horizon": True,
@@ -503,6 +520,8 @@ def design_constants() -> Dict[str, Any]:
                 "seed": an.OPEN_ENTRY_BOOTSTRAP_SEED,
             },
             "read_by_decision_rule": False,
+            "anchor_mismatch": "excluded from the scope and reported (not a fidelity failure)",
+            "keep_fork_part_of_F2": True,
         },
     }
 
@@ -659,8 +678,9 @@ def legal_alternatives(record: Mapping[str, Any]) -> List[int]:
 def open_entry_anchor_problems(
     record: Optional[Mapping[str, Any]], frozen: Mapping[str, Any]
 ) -> List[str]:
-    """F1 (A2): the replayed decision at an open_entry frame must equal the frozen census
-    record (base and final action, mask, length, v2 counts, masked Q as float32)."""
+    """A2: the replayed decision at an open_entry frame against its frozen record (base and
+    final action, mask, length, v2 counts, masked Q as float32). A mismatch excludes that
+    death from the descriptive scope (reported); it is not a fidelity failure."""
     if record is None:
         return ["no replayed decision at the frame"]
     problems = []
@@ -833,18 +853,15 @@ class EpisodeRunner:
         engine.replay(self.world, base)
         self.frames += len(base.alive)
         f1 = self.check_f1(base)
+        oe_anchor: Optional[Dict[str, Any]] = None
         if oe_frame is not None:
+            # A2 (descriptive): checked against the frozen record, never part of F1.
             anchor = open_entry_anchor_problems(
                 base.points.get(oe_frame), spec["open_entry"]["decision"]
             )
             if oe_frame not in base.snapshots:
                 anchor.append("no snapshot at the frame")
-            f1["open_entry_anchor"] = {"frame": oe_frame, "problems": anchor}
-            if anchor:
-                f1["problems"] = list(f1["problems"]) + [
-                    f"open_entry anchor at {oe_frame}: {p}" for p in anchor
-                ]
-                f1["ok"] = False
+            oe_anchor = {"frame": oe_frame, "problems": anchor, "reproduced": not anchor}
         result: Dict[str, Any] = {
             "schema_version": SCHEMA,
             "key": spec["key"],
@@ -934,6 +951,7 @@ class EpisodeRunner:
                 break  # fail fast: the fork is not faithful
         result["fidelity"]["F2"] = {
             "checked": len(result["points"]),
+            "open_entry_checked": 0,
             "failures": f2_fail,
             "ok": not f2_fail,
         }
@@ -951,11 +969,28 @@ class EpisodeRunner:
             ]
             oe = spec.get("open_entry")
             if oe is not None:
-                if oe_frame is None:
+                if oe_frame is None or oe_anchor is None:
                     result["open_entry"] = {"class": oe.get("class"), "frame": None}
+                elif not oe_anchor["reproduced"]:
+                    # Excluded and reported (README sections 2-3): no branch, no keep fork.
+                    result["open_entry"] = {
+                        "class": oe["class"],
+                        "frame": oe_frame,
+                        "before_death": oe.get("before_death"),
+                        "frozen": dict(oe),
+                        "replayed_decision": base.points.get(oe_frame),
+                        "anchor": oe_anchor,
+                        "reproduced": False,
+                        "keep": None,
+                        "branches": [],
+                        "complete": True,
+                    }
                 else:
                     block, f2_oe = self.run_open_entry(base, result["points"])
+                    block["anchor"] = oe_anchor
+                    block["reproduced"] = True
                     result["open_entry"] = block
+                    result["fidelity"]["F2"]["open_entry_checked"] = int(block["keep"] is not None)
                     if f2_oe is not None:
                         result["fidelity"]["F2"]["failures"].append(f2_oe)
                         result["fidelity"]["F2"]["ok"] = False
@@ -1058,6 +1093,7 @@ class EpisodeRunner:
             "open_entry_incomplete": bool(oe_block)
             and oe_block.get("frame") is not None
             and not oe_block.get("complete", True),
+            "open_entry_not_reproduced": oe_block.get("reproduced") is False,
         }
         result["timing"] = {
             "cpu_seconds": time.process_time() - self.cpu0,
@@ -1415,6 +1451,12 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         action="store_true",
         help="merge an unfinished/incomplete run into merged-partial-<n>/ (never merged/)",
     )
+    pool = sub.add_parser(
+        "pool", help="stage 2: pool a stage-1 RERUN run and its rerun into merged-stage2/"
+    )
+    pool.add_argument("--root", type=Path, required=True, help="the rerun (stage-2) run root")
+    pool.add_argument("--stage1-root", type=Path, default=DEFAULT_ROOT)
+    pool.add_argument("--smoke", action="store_true")
     return parser.parse_args(argv)
 
 
@@ -1424,6 +1466,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return plan_main(args)
     if args.command == "merge":
         return merge_main(args)
+    if args.command == "pool":
+        return pool_main(args)
     return run_main(args, argv)
 
 
@@ -2060,8 +2104,14 @@ def merge_main(args: argparse.Namespace) -> int:
         }
         for name in ("F1", "F2", "F3", "F4", "engine_error")
     }
+    fidelity["F2"]["open_entry_keep_forks_checked"] = sum(
+        int(r["fidelity"].get("F2", {}).get("open_entry_checked", 0)) for r in results.values()
+    )
     fidelity["failed_attempts"] = collected["failed_attempts"]
     fidelity["invalid_sentinel"] = sentinel
+    open_entry_not_reproduced = sorted(
+        k for k, r in results.items() if r.get("flags", {}).get("open_entry_not_reproduced")
+    )
     timing = {
         "cpu_seconds": sum(r["timing"]["cpu_seconds"] for r in results.values()),
         "wall_seconds": sum(r["timing"]["wall_seconds"] for r in results.values()),
@@ -2081,10 +2131,124 @@ def merge_main(args: argparse.Namespace) -> int:
             "incomplete_episodes": incomplete,
             "episodes_needing_retry": {k: capped_counts(results[k]) for k in retry},
             "open_entry_file_sha256": (plan.get("open_entry") or {}).get("sha256"),
+            "open_entry_not_reproduced": open_entry_not_reproduced,
             "attempts_used": {k: n for k, n in collected["attempts_used"].items() if n > 1},
             "merge_problems": problems,
             "fidelity": fidelity,
             "timing": timing,
+        }
+    )
+    if int(plan.get("stage", 1)) == 2:
+        # The rerun namespace alone: its stage-1-style outcome is not binding; `pool` decides.
+        summary["decision"]["binding"] = False
+        summary["decision"][
+            "note"
+        ] = "stage-2 namespace alone; the binding decision is `pool`'s merged-stage2/"
+    out.mkdir()
+    write_once_json(out / "summary.json", summary)
+    write_once_json(out / "decision.json", summary["decision"])
+    print(json.dumps({"merged": str(out), **summary["decision"]}, indent=1, default=_json_default))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Pool (stage 2 of the decision rule; README section 6)
+# ---------------------------------------------------------------------------
+def pool_refusal(
+    stage1: Path, stage2: Path, plans: Sequence[Mapping[str, Any]], smoke: bool
+) -> Optional[str]:
+    """Pre-flight refusals of ``pool`` (no side effects)."""
+    if stage1 == stage2:
+        return "--root and --stage1-root are the same run"
+    if any(bool(plan["smoke"]) != bool(smoke) for plan in plans):
+        return "smoke flag differs from a plan's"
+    first = json.loads((stage1 / "merged" / "decision.json").read_text())
+    if first.get("outcome") != "RERUN" or int(first.get("stage", 1)) != 1:
+        return (
+            f"stage 2 exists only after a stage-1 RERUN; {stage1}/merged says "
+            f"{first.get('outcome')} (stage {first.get('stage', 1)})"
+        )
+    rule_sha = sha256_bytes(decision_rule_text().encode("utf-8"))
+    if {plan["decision_rule_sha256"] for plan in plans} != {rule_sha}:
+        return "the decision rule differs between the stages or from the README"
+    census_roots = {str(plan["census"]["root"]) for plan in plans}
+    seeds = [sorted(int(x) for x in plan["census"]["seeds"]) for plan in plans]
+    if len(census_roots) != 2 or seeds[0] == seeds[1]:
+        return "stage 2 needs the rerun on a fresh census namespace (other root and seeds)"
+    return None
+
+
+def pool_main(args: argparse.Namespace) -> int:
+    stage1, stage2 = Path(args.stage1_root).resolve(), Path(args.root).resolve()
+    for root in (stage1, stage2):
+        if not (root / "plan.json").is_file():
+            print(f"refusing: no plan.json under {root}", file=sys.stderr)
+            return 2
+        if not (root / "merged" / "decision.json").is_file():
+            print(f"refusing: {root} has no merged/ (run `merge` there first)", file=sys.stderr)
+            return 2
+    plans = [load_plan(stage1), load_plan(stage2)]
+    refusal = pool_refusal(stage1, stage2, plans, bool(args.smoke))
+    if refusal:
+        print(f"refusing: {refusal}", file=sys.stderr)
+        return 2
+    out = stage2 / "merged-stage2"
+    if out.exists():
+        print(f"refusing: {out} exists (create-only)", file=sys.stderr)
+        return 2
+    namespaces = []
+    invalid, missing, problems = False, 0, []
+    per_namespace: List[Dict[str, Any]] = []
+    for root, plan in ((stage1, plans[0]), (stage2, plans[1])):
+        collected = collect_results(root)
+        results = collected["results"]
+        bad = sentinel_path(root).exists() or bool(collected["failed_attempts"])
+        invalid = invalid or bad
+        problems += collected["problems"] + list(plan["census"]["problems"])
+        expected = [spec["key"] for spec in plan["population"]]
+        lost = [k for k in expected if k not in results]
+        missing += len(lost)
+        usable = [results[k] for k in expected if k in results and results[k]["fidelity"]["ok"]]
+        namespaces.append(
+            (
+                [r for r in usable if r["key"].startswith("fatal-")],
+                [r for r in usable if r["key"].startswith("placebo-")],
+                [(m, int(seed)) for m, seed in plan["census_keys"]],
+            )
+        )
+        per_namespace.append(
+            {
+                "root": str(root),
+                "plan_sha256": sha256_file(root / "plan.json"),
+                "census_root": plan["census"]["root"],
+                "census_episodes": len(plan["census_keys"]),
+                "invalid": bad,
+                "missing": lost,
+                "merged_decision": json.loads((root / "merged" / "decision.json").read_text())[
+                    "outcome"
+                ],
+            }
+        )
+    fatal, placebo, keys = an.pool_namespaces(namespaces)
+    summary = an.summarize(
+        fatal,
+        placebo,
+        keys,
+        fidelity_ok=not invalid,
+        provenance_ok=not problems,
+        missing_episodes=missing,
+        stage=2,
+    )
+    summary["decision"]["binding"] = True
+    summary.update(
+        {
+            "schema_version": SCHEMA,
+            "authority": AUTHORITY,
+            "finished_utc": datetime.now(timezone.utc).isoformat(),
+            "smoke": bool(args.smoke),
+            "stage": 2,
+            "namespaces": per_namespace,
+            "merge_problems": problems,
         }
     )
     out.mkdir()
