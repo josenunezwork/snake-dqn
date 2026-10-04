@@ -423,10 +423,12 @@ def test_load_profile_pins_both_digests(setup_config):
 def test_calibration_worlds_are_fresh_and_disjoint_from_every_earlier_bank():
     from research.longh_screen import preflight
 
+    # The calibration's own run root is skipped: after the run it holds these seeds.
     report = preflight.build_report(
         jobs.CALIBRATION_DOMAIN,
         jobs.CALIBRATION_WORLDS_PER_MIX,
         own_domains=[jobs.CALIBRATION_DOMAIN],
+        own_output=jobs.CALIBRATION_ROOT,
     )
     assert report["disjoint"], report["overlaps"]
     assert report["seeds"] == jobs.calibration_job(COMMIT)["seeds"]
@@ -795,6 +797,7 @@ def test_entry_validation_and_platform(cal_job):
         "job_id": cal_job["job_id"],
         "repo_commit": cal_job["repo_commit"],
         "arm": "T",
+        "arm_spec": dict(arms_mod.T_ARM),
         "hero_sha256": arms_mod.CHAMPION_SHA256,
         "safety_veto_method": "free-space-veto/v8-space-and-head(lambda=8.0)",
         "horizon": 10000,
@@ -807,6 +810,7 @@ def test_entry_validation_and_platform(cal_job):
     }
     assert an.entry_problems(cal_job, good) == []
     assert an.entry_problems(cal_job, dict(good, safety_veto_method="x"))
+    assert an.entry_problems(cal_job, dict(good, arm_spec=dict(arms_mod.V7_ARM)))
     assert an.entry_problems(cal_job, dict(good, pre_post_mass_mismatch=2))
     assert an.entry_problems(cal_job, dict(good, record={"evaluation_profile_digest": "x"}))
     assert an.platform_report([{"platform": {"platform_id": "a"}}] * 2)["single_platform"]

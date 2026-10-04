@@ -1,4 +1,4 @@
-"""The shared calibration's report: LH-1 on its two controls, kill rules K1-K6 and G1-G4.
+"""The shared calibration's report: LH-1 on its two controls, kill rules K1-K6 and G1-G5.
 
 Pre-registered in ``protocol.md`` (section "Shared calibration"), from decision memo B:
 gate-1's K1-K6 (they decide whether template v3 is built, and in which mode) plus gate-2's
@@ -52,7 +52,7 @@ def k_rules(
         "simd_controls_identical": f"{prefix['identical']}/{prefix['planned']}",
         "live_prefixes_identical": live_prefix_ok,
         "action": (
-            "drop the nested design: no template v3; LH-1 keeps the separate H5000 " "check"
+            "drop the nested design: no template v3; LH-1 keeps the separate H5000 check"
             if k1
             else None
         ),

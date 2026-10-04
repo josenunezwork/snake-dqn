@@ -54,6 +54,8 @@ def entry_problems(job: Mapping[str, Any], entry: Mapping[str, Any]) -> List[str
     arm = job["arms"].get(entry.get("arm"))
     if arm is None:
         return out + [f"{key}: unknown arm"]
+    if entry.get("arm_spec") != dict(arm):
+        out.append(f"{key}: arm spec differs from the job's")
     if entry.get("hero_sha256") != arms_mod.checkpoint_sha256(arm):
         out.append(f"{key}: hero checkpoint")
     if entry.get("safety_veto_method") != arms_mod.arm_method(arm):

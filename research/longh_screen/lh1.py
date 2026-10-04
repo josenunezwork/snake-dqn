@@ -596,7 +596,9 @@ def analyze_main(a: argparse.Namespace) -> int:
 def preflight_main(a: argparse.Namespace) -> int:
     from research.longh_screen import preflight
 
-    report = preflight.build_report(a.domain, a.worlds, own_domains=[a.domain])
+    report = preflight.build_report(
+        a.domain, a.worlds, own_domains=[a.domain], own_output=a.own_output
+    )
     if a.out:
         write_new_json(Path(a.out), report)
     print(
@@ -622,6 +624,7 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     pf.add_argument("--domain", required=True)
     pf.add_argument("--worlds", type=int, required=True)
     pf.add_argument("--out", type=Path, default=None)
+    pf.add_argument("--own-output", type=Path, default=None, help="this bank's run root")
     mk = sub.add_parser("make-job")
     mk.add_argument("--kind", choices=jobs.KINDS, required=True)
     mk.add_argument("--out", type=Path, required=True)
