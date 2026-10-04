@@ -137,6 +137,9 @@ def analyze(job: Mapping[str, Any], root: Path, *, allow_missing: bool = False) 
         for contrast in job["contrasts"]
     ]
     out["outcomes"] = {r["name"]: r["decision"]["outcome"] for r in out["contrasts"]}
+    # One candidate: its outcome; several declared together: each has its own (see outcomes).
+    values = list(out["outcomes"].values())
+    out["outcome"] = values[0] if len(values) == 1 else "PER_CANDIDATE"
     return out
 
 

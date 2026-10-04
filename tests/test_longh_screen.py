@@ -969,3 +969,104 @@ def test_tiny_episodes_match_plain_runs_growth_t_and_live(setup_config):
         assert not any(decide.live_parity(live, inc).values())
     finally:
         ds.release_cpu_slots(slots)
+
+
+# ---------------------------------------------------------------------------
+# analyze() end to end on synthetic episode files
+# ---------------------------------------------------------------------------
+def synthetic_entry(job, ep):
+    arm = job["arms"][ep["arm"]]
+    h, p = int(ep["horizon"]), int(job["prefix_frames"])
+    bump = {"I": 0.0, "V7": -5.0, "T": -40.0}[ep["arm"]] + (int(ep["world_seed"]) % 7)
+    acc = {
+        "mass_integral": 100.0 + bump,
+        "max_mass": 600.0,
+        "mean_mass_alive": 200.0,
+        "survival_fraction": 0.5,
+        "kills": 0,
+        "deaths": 1,
+        "probes": {"food_eaten": 9, "death_cause": "self"},
+        "probe_unavailable_reasons": {},
+        "denominators": {"scored_frames": p},
+    }
+    tab = table(exposure=100, died=True, window="pre")
+    traj = {"death_frame": 150, "frames": [50, 100], "final": {"food": 9, "mass_lost": 1}}
+    traj.update({k: [1, 2] for k in decide.TRAJECTORY_SERIES})
+    veto = {"method": arms_mod.arm_method(arm), "counters": {"decisions": 150}}
+    entry = {
+        "schema_version": jobs.ENTRY_SCHEMA,
+        "authority": jobs.AUTHORITY[job["kind"]],
+        "study": job["study"],
+        "job_id": job["job_id"],
+        "repo_commit": job["repo_commit"],
+        "arm": ep["arm"],
+        "arm_spec": dict(arm),
+        "role": ep["role"],
+        "engine": ep["engine"],
+        "mix": ep["mix"],
+        "world_seed": ep["world_seed"],
+        "world_index": ep["world_index"],
+        "horizon": h,
+        "hero_sha256": arms_mod.checkpoint_sha256(arm),
+        "safety_veto_method": arms_mod.arm_method(arm),
+        "episode_key": jobs.episode_key(ep),
+        "spec_sha256": jobs.spec_sha256(ep),
+        "platform": {"platform_id": "mac"},
+        "pre_post_mass_mismatch": 0,
+        "wall_seconds": 2.0 if ep["engine"] == "live" else 1.0,
+        "hazard": tab,
+        "trajectory": traj,
+        "prefix_observer": {
+            "food": 9,
+            "mass_lost": 1,
+            "hazard": tab,
+            "hooks": {"safety_veto": veto},
+        },
+    }
+    record = {**copy.deepcopy(acc), "seed": ep["world_seed"], "evaluation_profile_digest": "x"}
+    record["probes"]["safety_veto"] = veto
+    if ep["role"] == "prefix_control":
+        entry.update(record=record, prefix=None)
+    else:
+        record["mass_integral"] = 90.0 + 2 * bump
+        entry.update(record=record, prefix={"record": acc, "wall_seconds_at_prefix": 1.0})
+    if ep["engine"] == "live":
+        entry["veto_diagnostics"] = None
+    return entry
+
+
+def test_analyze_end_to_end_on_synthetic_files(tmp_path):
+    job = jobs.calibration_job(
+        COMMIT,
+        smoke=True,
+        horizon=400,
+        prefix_frames=200,
+        worlds_per_mix=3,
+        prefix_control_worlds={"I": 1},
+        live_parity_worlds={"I": 1},
+    )
+    for ep in job["episodes"]:
+        lh1.write_entry(tmp_path / "episodes", jobs.episode_key(ep), synthetic_entry(job, ep))
+    out = an.analyze(job, tmp_path)
+    assert out["problems"] == [] and out["missing"] == []
+    cal = out["calibration"]
+    assert cal["prefix_controls"]["verified"] and cal["live_parity"]["all_identical"]
+    assert cal["live_parity"]["live_h_over_prefix_cost_ratio"] == pytest.approx(2.0)
+    assert set(cal["contrasts"]) == {"negative_control", "positive_control"}
+    assert cal["verdicts"]["lh1"] in ("ADOPTABLE", "KILLED")
+    assert set(out["descriptives"]) == {"I", "V7", "T"}
+    assert out["counts"]["episodes"] == len(job["episodes"])
+    written = an.write_summary(tmp_path, "summary.json", out)
+    again = an.write_summary(tmp_path, "summary.json", out)
+    assert written.name == "summary.json" and again != written
+    # A tampered file is reported, and a missing one refuses without --allow-missing.
+    key = jobs.episode_key(job["episodes"][-1])
+    (tmp_path / "episodes" / key).unlink()
+    with pytest.raises(SystemExit):
+        an.analyze(job, tmp_path)
+    partial = an.analyze(job, tmp_path, allow_missing=True)
+    assert partial["missing"] == [key]
+    bad = synthetic_entry(job, job["episodes"][-1])
+    bad["spec_sha256"] = "0" * 64
+    lh1.write_entry(tmp_path / "episodes", key, bad)
+    assert an.analyze(job, tmp_path)["outcome"] == "INVALID"
