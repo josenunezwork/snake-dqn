@@ -494,6 +494,8 @@ class EpisodeRunner:
         self.cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         self.paths: Dict[Tuple[Any, ...], Path_] = {}
         self.f4: List[Dict[str, Any]] = []
+        self._reruns: Dict[Tuple[Any, ...], engine.RunContext] = {}
+        self._recurse_stop = "no_gain"
         alive = np.asarray(arrays["alive_post"], dtype=bool)
         mass = np.asarray(arrays["mass_post"], dtype=np.int64)
         self.orig_ma = np.where(alive, mass, 0).astype(np.int64)
@@ -846,7 +848,7 @@ class EpisodeRunner:
                 break
             nxt = self._recurse_once(path, scope, level, base)
             if nxt is None:
-                stopped = "no_gain"
+                stopped = self._recurse_stop
                 break
             path, frame, action = nxt
             chain.append(
@@ -880,6 +882,7 @@ class EpisodeRunner:
         all_points = [p for p in an.branch_points(s2, d2 + 1) if int(p["frame"]) > last]
         points = [p for p in all_points if an.in_scope(p, scope)]
         if not points:
+            self._recurse_stop = "no_points_after_last_override"
             return None
         rerun = self._rerun(path, all_points, base)
         window_end = min(d2 + an.REDEATH_WINDOW, HORIZON - 1)
@@ -911,6 +914,7 @@ class EpisodeRunner:
                 if best is None or child.mi > best[0].mi:
                     best = (child, b, action)
         if best is None or best[0].mi <= path.mi:
+            self._recurse_stop = "no_gain"
             return None
         return best
 
@@ -919,7 +923,7 @@ class EpisodeRunner:
     ) -> engine.RunContext:
         """Re-play ``path`` from its first override's snapshot, snapshotting the new points
         (F4: the re-run must reproduce the path's stored trajectory)."""
-        cached = getattr(self, "_reruns", {}).get(path.key)
+        cached = self._reruns.get(path.key)
         if cached is not None:
             return cached
         first = min(path.overrides)
@@ -939,7 +943,7 @@ class EpisodeRunner:
         self.f4.append({"path": [list(x) for x in path.key], "identical": identical})
         if not identical:
             raise engine.FidelityError("F4: a re-run diverged from its stored path")
-        self.__dict__.setdefault("_reruns", {})[path.key] = ctx
+        self._reruns[path.key] = ctx
         return ctx
 
 

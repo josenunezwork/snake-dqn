@@ -201,3 +201,77 @@ Outcome, evaluated in this order (the first that holds):
   world seeds.
 - Door slack and the v9 forecast features are cheap decision-time models (static opponent
   bodies, pessimistic opponent heads); their AUCs describe those models only.
+
+## 9. Files, tests and the smoke (added after the pre-registration commit; rule unchanged)
+
+- `probe.py` (CLI: `plan`, `run`, `merge`), `engine.py` (hook, replay, fork, digests),
+  `features.py`, `analysis.py` (selection rules, statistics, the decision),
+  `vendored_safety_veto_v9.py` (byte-identical to `veto-v9:src/evaluation/safety_veto_v9.py`,
+  git blob `88d9e438af83851ca136c782560c754ce021e572`; its v2-v8 imports are identical on
+  `main`). `plan.json` records the decision-rule text and its sha256; `run` refuses if the
+  README rule block changed after the plan.
+- `tests/test_oracle_rescue_probe.py`: unit tests with every episode runner fatal, plus one
+  opt-in tiny-world integration test (`SNAKE_ORACLE_TINY_ROLLOUT=1`) that checks F1-F4 and
+  fork == replay on real (tiny) episodes.
+- **Smoke** (2026-10-04, scratch root, one slot, `--smoke --only` two deaths, full protocol,
+  no caps): `fatal-frozen-3540219289` (death 4896, streak 73, 25 points, 74 alternatives) and
+  `fatal-scripted-304421070` (death 207, streak 3, 7 points, 30 alternatives). F1, F2, F3 and
+  F4 passed in both; 118,264 simulated frames in 449 s (3.8 ms per frame), peak RSS 0.49 GB.
+  The numbers it produced are not evidence (2 of 69 deaths).
+
+## 10. Compute estimate
+
+From the smoke speed (3.8 ms per simulated frame, one slot) and the plan's 888 fatal and
+108 placebo points (about 3.5 alternatives per point): base replays plus F3 replays plus
+keep-v8 forks plus alternatives cost about 1.4 / 2.0 / 2.9 / 4.1 slot-hours if 5 / 15 / 30 /
+50% of alternatives are rescued (each rescued branch runs to H5000), plus roughly 0.3-0.8
+slot-hours of recursion. Late deaths (the majority) rescue few alternatives (3 of 74 in the
+smoke) and early deaths many (25 of 30), so **about 2-3.5 slot-hours is expected** (bounds
+1.6-5), i.e. **about 0.8-1.7 h wall on 3 slots**. The shard assignment balances an a-priori
+frame proxy, so shards can finish up to ~30 min apart.
+
+## 11. Commands (local Mac, $0; zsh-safe, no command held in a variable)
+
+```bash
+cd /Users/josenunez/.codex/worktrees/oracle-rescue/snake-dqn
+PY=/Users/josenunez/Projects/ml/snake-dqn/venv/bin/python
+R=/Users/josenunez/Projects/ml/snake-dqn-artifacts/oracle-rescue-20261004
+
+# 0. Tests (single process; the tiny integration test is opt-in)
+env OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 SNAKE_DQN_DEVICE=cpu \
+  $PY -m pytest -q -p no:cacheprovider tests/test_oracle_rescue_probe.py
+env SNAKE_ORACLE_TINY_ROLLOUT=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 SNAKE_DQN_DEVICE=cpu \
+  $PY -m pytest -q -p no:cacheprovider tests/test_oracle_rescue_probe.py -k tiny
+
+# 1. Plan (clean tree at the commit the shards will run from; reads the census only)
+env SNAKE_DQN_DEVICE=cpu OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+  $PY research/oracle_rescue_20261004/probe.py plan
+
+# 2. Three shards, one tmux session each (AC power, lid open; each takes one slot lock)
+for k in 1 2 3; do
+  tmux new-session -d -s oracle-rescue-$k "cd $PWD && caffeinate -dimsu env SNAKE_DQN_DEVICE=cpu \
+OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 $PY research/oracle_rescue_20261004/probe.py run --shard $k \
+> $R/run-v1-shard$k.console.log 2>&1; echo exit=\$? >> $R/run-v1-shard$k.console.log"
+done
+#    progress: tail -f $R/run-v1/shard-*/events.jsonl ; results: $R/run-v1/shard-*/episodes/
+#    after a stop (power, lid, thermal, crash): the same run command plus --resume
+#    exit=3 in a console log = a fidelity failure (run INVALID; that shard stops at once)
+
+# 3. Merge and decide (after all three shards wrote shard-k/summary.json)
+env SNAKE_DQN_DEVICE=cpu OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+  $PY research/oracle_rescue_20261004/probe.py merge
+cat $R/run-v1/merged/decision.json
+```
+
+Smoke (the commands that were run, with a scratch root `S`):
+
+```bash
+S=<scratch dir>
+env SNAKE_DQN_DEVICE=cpu OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+  $PY research/oracle_rescue_20261004/probe.py plan --root $S --smoke --shards 1
+caffeinate -dimsu env SNAKE_DQN_DEVICE=cpu OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+  $PY research/oracle_rescue_20261004/probe.py run --root $S --shard 1 --smoke \
+  --only fatal-scripted-304421070,fatal-frozen-3540219289
+env SNAKE_DQN_DEVICE=cpu OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+  $PY research/oracle_rescue_20261004/probe.py merge --root $S --smoke
+```

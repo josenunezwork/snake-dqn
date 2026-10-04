@@ -874,6 +874,42 @@ def test_tiny_world_fork_equals_replay(setup_config, tmp_path):
             assert fid["ok"], json.dumps(fid, default=str)
             assert fid["F3"]["checked"] == 1 and fid["F2"]["checked"] == len(points)
             assert result["flags"]["level1_branches"] > 0
+            # A placebo-style window on the same world (its 300-frame window may cross the
+            # hero's death, which exercises the placebo F1 death branch too).
+            s_p = max(20, d // 2)
+            placebo_spec = {
+                **spec,
+                "key": f"placebo-tiny-{seed}-s{s_p}",
+                "population": "placebo",
+                "d": None,
+                "F": None,
+                "s": s_p,
+                "e": s_p + 4,
+                "W": min(s_p + 3 + 300, frames - 1),
+                "cause": None,
+                "points": an.branch_points(s_p, s_p + 4, deltas=(8,)),
+            }
+            probe.HORIZON = frames
+            try:
+                placebo = probe.EpisodeRunner(
+                    placebo_spec, world, arrays, feature_fn=features.decision_features
+                ).run()
+            finally:
+                probe.HORIZON = old_h
+            assert placebo["fidelity"]["ok"], json.dumps(placebo["fidelity"], default=str)
+            assert "recursion" not in placebo
+            for point in placebo["points"]:
+                for branch in point["branches"]:
+                    assert branch["exact"] == (branch["death_t"] is not None)
+            summary = an.summarize(
+                [json.loads(json.dumps(result))],
+                [json.loads(json.dumps(placebo))],
+                [("tiny", seed)],
+                fidelity_ok=True,
+                provenance_ok=True,
+                missing_episodes=0,
+            )
+            json.dumps(summary, allow_nan=False)
             checked += 1
             if checked >= 2:
                 break
