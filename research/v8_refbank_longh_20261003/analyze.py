@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """Analysis of the v8 reference bank and v8 long-horizon RunPod records (Tier-1, diagnostic).
 
-Reads fan-out run directories (``<run>/records/<wrapper>__h<H>__simd/<arm>-<mix>-<seed>.json``)
-or a merged tree; duplicates across directories must be deterministic-equal
-(:func:`research.runpod_fanout.jobspec.deterministic_bytes`). Pure, numpy only; no game.
+Reads fan-out run directories (``<run>/records/<wrapper>__h<H>__simd/<arm>-<mix>-<seed>.json``):
+resume bases of old pod runs, remainder / resumed serverless runs, or a ``runner.py merge``
+tree. Each world unit is taken whole from one directory and platform, duplicates across
+directories must be deterministic-equal (:mod:`research.runpod_fanout.intake`), and the
+record set must be EXACTLY the pre-registered job's episodes (``--job``; keys, spec hashes,
+repo commit) unless ``--allow-incomplete`` (flagged in the stats file). Pure, numpy only.
 
 Usage::
 
     ./venv/bin/python -m research.v8_refbank_longh_20261003.analyze refbank RUN_DIR... \\
-        --out DIR [--reps 100000]
-    ./venv/bin/python -m research.v8_refbank_longh_20261003.analyze longh RUN_DIR... --out DIR
+        --job ORIGINAL_JOB.json --out DIR [--reps 100000]
+    ./venv/bin/python -m research.v8_refbank_longh_20261003.analyze longh RUN_DIR... \\
+        --job ORIGINAL_JOB.json --out DIR
+    ./venv/bin/python -m research.v8_refbank_longh_20261003.analyze longh SLS_RUN_DIR \\
+        --job SLS_RUN_DIR/job.json --canary [--min-units N]   # check a (live) run, no output
 
 ``refbank`` writes ``refbank_stats.json`` and ``deltas_<mix>.json`` (v8 - v7 paired mass
 deltas, the input of ``research/sequential_gate_validation_20261002/skew_probe.py --part
@@ -33,7 +39,7 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from research.runpod_fanout import jobspec, platform_rule  # noqa: E402
+from research.runpod_fanout import intake, platform_rule  # noqa: E402
 
 MIXES = ("frozen", "scripted", "mixed")
 REFBANK_WRAPPER = "apex-veto-v8-refbank-v1"
@@ -53,66 +59,116 @@ _N = NormalDist()
 def load_entries(run_dirs: Sequence[Path], wrapper: str) -> Dict[str, Dict[str, Any]]:
     """key -> entry for one wrapper over several run dirs, under the PER-WORLD rule.
 
-    Directories may mix runs, runner eras and backends (old pod runs, resume bases,
+    Directories may mix runs, runner eras and backends (resume bases of old pod runs,
     serverless runs, merged trees). A key present in several directories must be
     deterministic-equal; each world unit (wrapper, mix, world_seed: every arm and horizon of
     one world) is taken whole from ONE directory (the one with most of its records, ties to
     the later one, as ``runner.py merge``); a unit whose records would span platform
-    signatures is refused. Different worlds may come from different platforms.
+    signatures is refused. Different worlds may come from different platforms. See
+    :mod:`research.runpod_fanout.intake`.
     """
-    runs: List[Tuple[str, Dict[str, Dict[str, Any]]]] = []
-    first: Dict[str, Dict[str, Any]] = {}
-    for d in run_dirs:
-        root = Path(d) / "records"
-        if not root.is_dir():
-            raise SystemExit(f"{d}: no records/ directory")
-        recs: Dict[str, Dict[str, Any]] = {}
-        for p in sorted(root.glob(f"{wrapper}__h*__simd/*.json")):
-            if p.name.startswith("."):
-                continue
-            entry = json.loads(p.read_text(encoding="utf-8"))
-            key = str(p.relative_to(root))
-            if key in first and jobspec.deterministic_bytes(
-                first[key]
-            ) != jobspec.deterministic_bytes(entry):
-                raise SystemExit(f"duplicate {key} differs between run directories")
-            first.setdefault(key, entry)
-            recs[key] = entry
-        runs.append((f"{len(runs)}:{d}", recs))
-    if not first:
-        raise SystemExit(f"no {wrapper} records found")
-    source = platform_rule.choose_unit_sources(runs)
-    out: Dict[str, Dict[str, Any]] = {}
-    for label, recs in runs:
-        for key, entry in recs.items():
-            if source[platform_rule.unit_of_key(key)] == label:
-                out[key] = entry
-    for _label, recs in runs:  # keys of a unit only another dir has (checked just below)
-        for key, entry in recs.items():
-            out.setdefault(key, entry)
-    problems = platform_rule.check_per_world(out)
-    if problems:
+    try:
+        return intake.load(run_dirs, wrapper)
+    except intake.IntakeError as exc:
+        raise SystemExit(str(exc)) from None
+
+
+def check_coverage(
+    entries: Mapping[str, Mapping[str, Any]],
+    wrapper: str,
+    job: Mapping[str, Any] | None,
+    allow_incomplete: bool,
+) -> Dict[str, Any]:
+    """The analysed records must be EXACTLY the pre-registered job's episodes of ``wrapper``
+    (keys, spec hashes, repo commit). A record that is not the job's is always refused;
+    missing episodes only with ``allow_incomplete`` (an exploratory partial report, flagged
+    in the stats file)."""
+    if job is None:
+        if not allow_incomplete:
+            raise SystemExit(
+                "analysis needs the pre-registered job (--job ORIGINAL_JOB.json, e.g. the "
+                "resume base's job.json) to check that the records are exactly its episodes; "
+                "--allow-incomplete for an exploratory partial report"
+            )
+        return {"checked": False, "exact": None, "allow_incomplete": True}
+    try:
+        cov = intake.job_coverage(job, entries, [wrapper])
+    except intake.IntakeError as exc:
+        raise SystemExit(str(exc)) from None
+    if cov["extra_count"] or cov["foreign_count"]:
         raise SystemExit(
-            "per-world platform rule: "
-            + "; ".join(problems[:5])
-            + " (pass resume bases / complete runs, or a runner.py merge tree)"
+            f"records that are not job {cov['job_id']}'s episodes: "
+            + "; ".join((cov["extra"] + cov["foreign"])[:5])
         )
-    return dict(sorted(out.items()))
+    if not cov["exact"] and not allow_incomplete:
+        raise SystemExit(
+            f"coverage: {cov['found']} of {cov['job_episodes']} episodes of job "
+            f"{cov['job_id']} ({cov['missing_units']} of {cov['job_units']} world units missing "
+            f"or partial, e.g. {cov['missing_examples'][:2]}); pass every run dir (resume "
+            "bases + remainder runs, or their merge tree), or --allow-incomplete for an "
+            "exploratory partial report"
+        )
+    return {"checked": True, "allow_incomplete": allow_incomplete, **cov}
+
+
+def platform_label(entry: Mapping[str, Any]) -> str:
+    """CPU model + backend + numerics of a record (old pod-runner records: no backend)."""
+    p = entry.get("platform") or {}
+    cpu = p.get("cpu_model") or p.get("platform_id")
+    return f"{cpu} [{p.get('backend') or 'old pod runner'}, MKL_CBWR={p.get('mkl_cbwr')}]"
+
+
+def _horizon_of_key(key: str) -> int:
+    return int(key.split("/", 1)[0].split("__h", 1)[1].split("__", 1)[0])
 
 
 def per_world_summary(entries: Mapping[str, Mapping[str, Any]]) -> Dict[str, Any]:
-    """World units per platform id (each unit is on exactly one, see load_entries)."""
+    """Platform composition: world units per platform, per mix, records per mix x horizon,
+    and how often the cross-mix statistics pair one world seed across platforms."""
     units: Dict[str, str] = {}
+    labels: Dict[str, str] = {}
+    by_group: Dict[str, Dict[str, int]] = {}
     for key, e in entries.items():
-        units[platform_rule.unit_of_key(key)] = (e.get("platform") or {}).get("platform_id")
+        unit = platform_rule.unit_of_key(key)
+        units[unit] = str((e.get("platform") or {}).get("platform_id"))
+        labels[unit] = platform_label(e)
+        group = f"{e['mix']}|H{_horizon_of_key(key)}"
+        row = by_group.setdefault(group, {})
+        row[labels[unit]] = row.get(labels[unit], 0) + 1
     by: Dict[str, int] = {}
-    for pid in units.values():
-        by[str(pid)] = by.get(str(pid), 0) + 1
+    by_mix: Dict[str, Dict[str, int]] = {}
+    seed_label: Dict[str, Dict[int, str]] = {}
+    for unit, pid in units.items():
+        by[pid] = by.get(pid, 0) + 1
+        _w, mix, seed = unit.rsplit("|", 2)
+        row = by_mix.setdefault(mix, {})
+        row[labels[unit]] = row.get(labels[unit], 0) + 1
+        seed_label.setdefault(mix, {})[int(seed)] = labels[unit]
+    pairs = {}
+    mixes = [m for m in MIXES if m in seed_label]
+    for i, m1 in enumerate(mixes):
+        for m2 in mixes[i + 1 :]:
+            common = set(seed_label[m1]) & set(seed_label[m2])
+            cross = sum(1 for s in common if seed_label[m1][s] != seed_label[m2][s])
+            pairs[f"{m1}|{m2}"] = {
+                "shared_seeds": len(common),
+                "same_platform": len(common) - cross,
+                "cross_platform": cross,
+            }
     return {
         "rule": "one platform signature per world unit (wrapper, mix, world_seed); "
         "different worlds may run on different CPU models",
         "units": len(units),
         "units_by_platform_id": dict(sorted(by.items())),
+        "units_by_mix_platform": {m: dict(sorted(r.items())) for m, r in sorted(by_mix.items())},
+        "records_by_mix_horizon_platform": {
+            g: dict(sorted(r.items())) for g, r in sorted(by_group.items())
+        },
+        "cross_mix_seed_pairs": pairs,
+        "note": "paired comparisons (arms, prefix horizons) are within one world unit, hence "
+        "one platform; statistics ACROSS mixes (cross-mix correlations, pooled delta "
+        "covariance, pooled survival) also pair worlds that ran on different platforms "
+        "(cross_platform above) and may confound platform with mix",
     }
 
 
@@ -300,8 +356,15 @@ def sequential_planning(
 # ---------------------------------------------------------------- reference bank
 
 
-def refbank(run_dirs: Sequence[Path], out_dir: Path, reps: int) -> Dict[str, Any]:
+def refbank(
+    run_dirs: Sequence[Path],
+    out_dir: Path,
+    reps: int,
+    job: Mapping[str, Any] | None = None,
+    allow_incomplete: bool = False,
+) -> Dict[str, Any]:
     entries = load_entries(run_dirs, REFBANK_WRAPPER)
+    coverage = check_coverage(entries, REFBANK_WRAPPER, job, allow_incomplete)
     horizons = {horizon_of(e) for e in entries.values()}
     if horizons != {5000}:
         raise SystemExit(f"reference bank must be H5000 only, found {sorted(horizons)}")
@@ -317,10 +380,13 @@ def refbank(run_dirs: Sequence[Path], out_dir: Path, reps: int) -> Dict[str, Any
     report: Dict[str, Any] = {
         "wrapper": REFBANK_WRAPPER,
         "records": len(entries),
+        "coverage": coverage,
         "platform_ids": platforms(entries.values()),
         "per_world": per_world_summary(entries),
         "note": "RunPod x86 records: fine for planning; strict gates still run on one "
-        "declared platform.",
+        "declared platform. Paired v8-v7 deltas are within one world (one platform); "
+        "cross_mix_correlation and pooled_delta pair worlds across platforms "
+        "(per_world.cross_mix_seed_pairs).",
         "arms": {V8_ARM: "v8 lambda 8 (released)", V7_ARM: "v7 lambda 4"},
         "per_arm": {},
         "paired_v8_minus_v7": {},
@@ -467,8 +533,14 @@ def _traj_value(tr: Mapping[str, Any], key: str, frame: int) -> float | None:
     return float(tr[key][i])
 
 
-def longh(run_dirs: Sequence[Path], out_dir: Path) -> Dict[str, Any]:  # noqa: ARG001
+def longh(
+    run_dirs: Sequence[Path],
+    out_dir: Path,  # noqa: ARG001
+    job: Mapping[str, Any] | None = None,
+    allow_incomplete: bool = False,
+) -> Dict[str, Any]:
     entries = load_entries(run_dirs, LONGH_WRAPPER)
+    coverage = check_coverage(entries, LONGH_WRAPPER, job, allow_incomplete)
     by_h: Dict[int, Dict[Tuple[str, int], Mapping[str, Any]]] = {}
     for e in entries.values():
         by_h.setdefault(horizon_of(e), {})[(e["mix"], int(e["world_seed"]))] = e
@@ -476,6 +548,7 @@ def longh(run_dirs: Sequence[Path], out_dir: Path) -> Dict[str, Any]:  # noqa: A
         "wrapper": LONGH_WRAPPER,
         "records": len(entries),
         "horizons": {str(h): len(v) for h, v in sorted(by_h.items())},
+        "coverage": coverage,
         "platform_ids": platforms(entries.values()),
         "per_world": per_world_summary(entries),
         "note": "RunPod x86 records (Tier-1 diagnostic). Beyond frame 5000 the observation "
@@ -646,18 +719,79 @@ def record_checks(entries: Iterable[Mapping[str, Any]]) -> Dict[str, Any]:
     return {"checked": n, "mismatches": bad, "unexplained_gain_frames": unexplained}
 
 
+def canary(
+    which: str, run_dirs: Sequence[Path], job: Mapping[str, Any], min_units: int
+) -> Dict[str, Any]:
+    """Checks for a (possibly still live) serverless run of this study before the next run is
+    launched: a subset of ``job``, at least ``min_units`` whole world units, current-runner
+    stamps (worker CPU model / ISA flags / id, backend serverless, the episode ran with
+    MKL_CBWR and threads as the policy) and the study's own record checks."""
+    from research.runpod_fanout import jobspec
+
+    wrapper = REFBANK_WRAPPER if which == "refbank" else LONGH_WRAPPER
+    try:
+        report, entries = intake.canary(
+            job, run_dirs, jobspec.load_policy(), wrapper, min_units, "serverless"
+        )
+    except intake.IntakeError as exc:
+        return {"canary": True, "ok": False, "problems": [str(exc)], "problem_count": 1}
+    problems: List[str] = []
+    want_h = {5000} if which == "refbank" else {10000, 20000}
+    for key, e in entries.items():
+        rec = e.get("record") or {}
+        h = (rec.get("evaluation_profile") or {}).get("scored_horizon")
+        if h not in want_h:
+            problems.append(f"{key}: scored_horizon {h} not in {sorted(want_h)}")
+        for name in ("mass_integral", "max_mass", "survival_fraction"):
+            if not isinstance(rec.get(name), (int, float)):
+                problems.append(f"{key}: record.{name} missing")
+        if which == "longh" and not (e.get("trajectory") or {}).get("frames"):
+            problems.append(f"{key}: no trajectory")
+    if which == "longh" and not problems:
+        checks = record_checks(entries.values())
+        report["record_checks"] = checks
+        problems += [f"record_checks mismatch {m}" for m in checks["mismatches"]]
+    report["problems"] = (report["problems"] + problems)[:30]
+    report["problem_count"] += len(problems)
+    report["ok"] = report["ok"] and not problems
+    return report
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("which", choices=("refbank", "longh"))
     p.add_argument("runs", nargs="+", type=Path)
-    p.add_argument("--out", required=True, type=Path)
+    p.add_argument(
+        "--job",
+        type=Path,
+        default=None,
+        help="the pre-registered job (the resume base's job.json); the records must be "
+        "exactly its episodes (--canary: the run's own job.json, a subset is fine)",
+    )
+    p.add_argument("--out", type=Path, default=None)
     p.add_argument("--reps", type=int, default=100_000)
+    p.add_argument(
+        "--allow-incomplete",
+        action="store_true",
+        help="exploratory partial report: missing episodes allowed (flagged in coverage)",
+    )
+    p.add_argument("--canary", action="store_true", help="check a serverless run, write nothing")
+    p.add_argument("--min-units", type=int, default=1, help="--canary: whole units required")
     a = p.parse_args(argv)
+    job = json.loads(a.job.read_text()) if a.job else None
+    if a.canary:
+        if job is None:
+            p.error("--canary needs --job (the run's job.json)")
+        report = canary(a.which, a.runs, job, a.min_units)
+        print(json.dumps(report, indent=1, sort_keys=True))
+        return 0 if report["ok"] else 1
+    if a.out is None:
+        p.error("--out is required")
     a.out.mkdir(parents=True, exist_ok=True)
     if a.which == "refbank":
-        report = refbank(a.runs, a.out, a.reps)
+        report = refbank(a.runs, a.out, a.reps, job, a.allow_incomplete)
     else:
-        report = longh(a.runs, a.out)
+        report = longh(a.runs, a.out, job, a.allow_incomplete)
     dest = a.out / f"{a.which}_stats.json"
     with dest.open("x") as fh:
         json.dump(report, fh, indent=1, sort_keys=True, default=float)

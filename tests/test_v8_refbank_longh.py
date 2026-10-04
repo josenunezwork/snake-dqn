@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from research.runpod_fanout import episode as episode_mod
-from research.runpod_fanout import jobgen, jobspec
+from research.runpod_fanout import jobgen, jobspec, runner
 from research.runpod_fanout.wrappers import (
     HERO_SHA256,
     LONGH_DOMAIN,
@@ -330,6 +330,40 @@ def _rec(h, mass, surv, cause=None, food=0, boost=0):
     }
 
 
+ROSTER = [HERO_SHA256, GREEDY, RANDOM, GREEDY, RANDOM]
+
+
+def _stamp_job(dirs, job_id="v8-unit-job", commit="5" * 40):
+    """Give every synthetic record the fanout stamp of a job episode; return that job."""
+    eps = {}
+    for d in dirs:
+        for p in sorted((Path(d) / "records").glob("*/*.json")):
+            e = json.loads(p.read_text())
+            wrapper, rest = p.parent.name.split("__h", 1)
+            ep_ = {
+                "wrapper": wrapper,
+                "arm": e["arm"],
+                "mix": e["mix"],
+                "world_seed": e["world_seed"],
+                "world_index": e["world_index"],
+                "horizon": int(rest.split("__")[0]),
+                "engine": "simd",
+                "roster_member_sha256s": ROSTER,
+            }
+            key = jobspec.episode_key(ep_)
+            assert key == str(p.relative_to(Path(d) / "records"))
+            e["roster_member_sha256s"] = ROSTER
+            e["fanout"] = {
+                "episode_key": key,
+                "spec_sha256": runner.spec_sha256(ep_),
+                "repo_commit": commit,
+                "job_id": job_id,
+            }
+            p.write_text(json.dumps(e))
+            eps[key] = ep_
+    return {"job_id": job_id, "repo_commit": commit, "episodes": list(eps.values())}
+
+
 def test_refbank_analysis_on_synthetic_records(tmp_path):
     rng = np.random.default_rng(0)
     run = tmp_path / "run"
@@ -345,7 +379,9 @@ def test_refbank_analysis_on_synthetic_records(tmp_path):
             _write(run, analyze.REFBANK_WRAPPER, 5000, "B", mix, seed, i, _rec(5000, b, 1.0))
     out = tmp_path / "out"
     out.mkdir()
-    rep = analyze.refbank([run], out, reps=300)
+    job = _stamp_job([run])
+    rep = analyze.refbank([run], out, reps=300, job=job)
+    assert rep["coverage"]["exact"] and rep["coverage"]["found"] == 180
     d = rep["paired_v8_minus_v7"]["frozen"]["mass_integral_delta"]
     assert d["n"] == 30 and 0 < d["mean"] < 25 and 10 < d["sd"] < 35
     assert rep["survival"]["B"]["mixed"]["survived_h5000"] == 30
@@ -425,7 +461,8 @@ def test_longh_analysis_on_synthetic_records(tmp_path):
         _rec(10000, 100.0, 0.7, "head_on"),
         _traj(10000, 50, 7000),
     )
-    rep = analyze.longh([run], tmp_path)
+    rep = analyze.longh([run], tmp_path, job=_stamp_job([run]))
+    assert rep["coverage"]["exact"] and rep["coverage"]["job_units"] == 4
     assert rep["prefix_consistency"]["pairs"] == 3 and not rep["prefix_consistency"]["mismatches"]
     assert rep["record_checks"]["checked"] == 7
     curve = rep["survival_curve"]["frozen"]
@@ -461,8 +498,9 @@ def test_longh_prefix_mismatch_detected(tmp_path):
         _rec(20000, 1, 1),
         _traj(20000, 50, growth=0.3),
     )
-    rep = analyze.longh([run], tmp_path)
+    rep = analyze.longh([run], tmp_path, allow_incomplete=True)
     assert rep["prefix_consistency"]["mismatches"]
+    assert rep["coverage"] == {"checked": False, "exact": None, "allow_incomplete": True}
 
 
 def test_load_entries_takes_each_world_whole_from_one_dir_across_platforms(tmp_path):
@@ -516,10 +554,28 @@ def test_refbank_report_over_mixed_platform_dirs(tmp_path):
             _write(run, w, 5000, "B", mix, 50 + i, i, _rec(5000, b, 1), pid=pid)
     out = tmp_path / "out"
     out.mkdir()
-    rep = analyze.refbank([tmp_path / "old", tmp_path / "sls"], out, reps=200)
+    job = _stamp_job([tmp_path / "old", tmp_path / "sls"])
+    rep = analyze.refbank([tmp_path / "old", tmp_path / "sls"], out, reps=200, job=job)
     assert rep["records"] == 144 and rep["platform_ids"] == ["old", "sls0", "sls1"]
-    assert rep["per_world"]["units"] == 72
-    assert rep["per_world"]["units_by_platform_id"] == {"old": 15, "sls0": 27, "sls1": 30}
+    assert rep["coverage"]["exact"]
+    pw = rep["per_world"]
+    assert pw["units"] == 72
+    assert pw["units_by_platform_id"] == {"old": 15, "sls0": 27, "sls1": 30}
+    assert pw["units_by_mix_platform"]["frozen"] == {
+        "old [old pod runner, MKL_CBWR=None]": 5,
+        "sls0 [old pod runner, MKL_CBWR=None]": 9,
+        "sls1 [old pod runner, MKL_CBWR=None]": 10,
+    }
+    assert (
+        pw["records_by_mix_horizon_platform"]["mixed|H5000"]["old [old pod runner, MKL_CBWR=None]"]
+        == 10
+    )
+    # every world ran all three mixes on one platform here: no cross-platform mix pairs
+    assert pw["cross_mix_seed_pairs"]["frozen|scripted"] == {
+        "shared_seeds": 24,
+        "same_platform": 24,
+        "cross_platform": 0,
+    }
     assert rep["paired_v8_minus_v7"]["frozen"]["mass_integral_delta"]["n"] == 24
 
 
@@ -528,4 +584,117 @@ def test_refbank_refuses_an_arm_mix_without_records(tmp_path):
     for arm in "AB":
         _write(run, analyze.REFBANK_WRAPPER, 5000, arm, "frozen", 1, 0, _rec(5000, 1.0, 1.0))
     with pytest.raises(SystemExit, match="every arm x mix"):
-        analyze.refbank([run], tmp_path, reps=10)
+        analyze.refbank([run], tmp_path, reps=10, allow_incomplete=True)
+
+
+def _serverless_stamp(run, cpu="AMD EPYC 7352 24-Core Processor", cbwr="COMPATIBLE"):
+    """Rewrite each record's platform stamp as the current runner + a serverless worker."""
+    for p in sorted((run / "records").glob("*/*.json")):
+        e = json.loads(p.read_text())
+        e["platform"] = {
+            "platform_id": f"linux-x86_64|py3.12.15|torch-2.9.1+cpu|numpy-1.26.4|isa_cap-none|"
+            f"cpu-{cpu}",
+            "cpu_model": cpu,
+            "backend": "serverless",
+            "worker_id": "w1",
+            "isa_flags": ["sse4_2", "avx", "avx2", "fma", "f16c"],
+            "mkl_cbwr": cbwr,
+            "torch_threads": 2,
+            "numerics_env": runner.numerics_env(policy()),
+        }
+        p.write_text(json.dumps(e))
+
+
+def _longh_world(run, seed, index, mix="frozen", death=None):
+    for h in (10000, 20000):
+        d = death if (death is None or death <= h) else None
+        _write(
+            run,
+            analyze.LONGH_WRAPPER,
+            h,
+            "B",
+            mix,
+            seed,
+            index,
+            _rec(h, 100.0, (d / h) if d else 1.0, "self" if d else None),
+            _traj(h, 50, d),
+        )
+
+
+def test_analysis_needs_the_job_and_exact_coverage(tmp_path):
+    """The reviewer's case: a remainder run that ended early must not silently shrink the
+    analysed set; records that are not the job's are refused even for a partial report."""
+    full, part = tmp_path / "full", tmp_path / "part"
+    for i in range(3):
+        _longh_world(full, 70 + i, i)
+    job = _stamp_job([full])
+    for i in range(2):  # the same worlds, one missing (a run that hit its wall cap)
+        _longh_world(part, 70 + i, i)
+    _stamp_job([part])
+    with pytest.raises(SystemExit, match="needs the pre-registered job"):
+        analyze.longh([part], tmp_path)
+    with pytest.raises(SystemExit, match=r"coverage: 4 of 6 episodes .*\(1 of 3 world units"):
+        analyze.longh([part], tmp_path, job=job)
+    rep = analyze.longh([part], tmp_path, job=job, allow_incomplete=True)
+    cov = rep["coverage"]
+    assert cov["checked"] and not cov["exact"] and cov["allow_incomplete"]
+    assert (cov["found"], cov["missing"], cov["units_complete"]) == (4, 2, 2)
+    assert analyze.longh([full], tmp_path, job=job)["coverage"]["exact"]
+    # a record of another spec (e.g. another commit's job) is refused even when partial
+    other = dict(job, repo_commit="6" * 40)
+    with pytest.raises(SystemExit, match="not job .* episodes.*repo_commit"):
+        analyze.longh([part], tmp_path, job=other, allow_incomplete=True)
+    # a record outside the job is refused too
+    _longh_world(part, 99, 9)
+    _stamp_job([part])
+    with pytest.raises(SystemExit, match="not job"):
+        analyze.longh([part], tmp_path, job=job, allow_incomplete=True)
+
+
+def test_cli_job_out_and_canary(tmp_path, capsys):
+    run = tmp_path / "sls-run1"
+    for i in range(2):
+        _longh_world(run, 80 + i, i, death=12000 if i else None)
+    job = _stamp_job([run], job_id="v8longh-b-r1")
+    jpath = tmp_path / "job.json"
+    jpath.write_text(json.dumps(job))
+    # an old-runner record set fails the canary (no worker / numerics stamps)
+    assert analyze.main(["longh", str(run), "--job", str(jpath), "--canary"]) == 1
+    rep = json.loads(capsys.readouterr().out)
+    assert not rep["ok"] and "episode ran with MKL_CBWR=None" in rep["problems"][0]
+    _serverless_stamp(run)
+    assert analyze.main(["longh", str(run), "--job", str(jpath), "--canary"]) == 0
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["ok"] and rep["units_complete"] == 2 and not rep["record_checks"]["mismatches"]
+    assert analyze.main(["longh", str(run), "--job", str(jpath), "--canary", "--min-units", "3"])
+    assert "--min-units 3" in json.loads(capsys.readouterr().out)["problems"][-1]
+    # a canary with the ORIGINAL job (a superset) passes too: a subset is fine
+    big = tmp_path / "big"
+    for i in range(3):
+        _longh_world(big, 80 + i, i, death=12000 if i == 1 else None)
+    bigjob = tmp_path / "orig.json"
+    bigjob.write_text(json.dumps(_stamp_job([big], job_id="v8longh-b")))
+    assert analyze.main(["longh", str(run), "--job", str(bigjob), "--canary"]) == 0
+    capsys.readouterr()
+    # an episode that ran WITHOUT the numerics env fails even if the runner stamped it
+    _serverless_stamp(run, cbwr=None)
+    assert analyze.main(["longh", str(run), "--job", str(jpath), "--canary"]) == 1
+    capsys.readouterr()
+    _serverless_stamp(run)
+    # the full analysis: --out required, coverage exact, create-only stats file
+    with pytest.raises(SystemExit):
+        analyze.main(["longh", str(run), "--job", str(jpath)])
+    with pytest.raises(SystemExit):
+        analyze.main(["longh", str(run), "--canary"])  # canary needs --job
+    capsys.readouterr()
+    out = tmp_path / "out"
+    assert analyze.main(["longh", str(run), "--job", str(jpath), "--out", str(out)]) == 0
+    stats = json.loads((out / "longh_stats.json").read_text())
+    assert stats["coverage"]["exact"] and stats["coverage"]["job_id"] == "v8longh-b-r1"
+    assert stats["per_world"]["units_by_mix_platform"] == {
+        "frozen": {"AMD EPYC 7352 24-Core Processor [serverless, MKL_CBWR=COMPATIBLE]": 2}
+    }
+    with pytest.raises(SystemExit):  # missing worlds of the original job: refused
+        analyze.main(["longh", str(run), "--job", str(bigjob), "--out", str(tmp_path / "o2")])
+    with pytest.raises(FileExistsError):
+        analyze.main(["longh", str(run), "--job", str(jpath), "--out", str(out)])
