@@ -970,3 +970,111 @@ def test_real_tiny_units_through_the_handler_equal_frp_v3s_per_unit_path(tmp_pat
             assert cmp["ok"], cmp
             compared += 1
     assert compared == 2
+
+
+# ----------------------------------------------------------------- plan / run gates (fake RunPod)
+def _ns(**over):
+    from types import SimpleNamespace
+
+    base = dict(
+        budget=15.0,
+        workers=10,
+        vcpu_per_worker=32,
+        flavor="cpu3c",
+        units_per_job="auto",
+        max_wall_minutes=None,
+        resume_from=[],
+        force_below_5x=False,
+        spend_cap_usd=10.0,
+        confirm=True,
+        run_dir=None,
+    )
+    base.update(over)
+    return SimpleNamespace(**base)
+
+
+def test_plan_applies_the_5x_rule_to_the_runner_plan(tmp_path, monkeypatch):
+    job_path, job, side = _smoke_job(tmp_path, monkeypatch)
+    fp = dict(jobspec.load_policy(), artifacts_root=str(tmp_path))  # registry + ledger in tmp
+    cand = side["heroes"][f"{spec.CELL_PRIMARY}|s10"]["sha256"]
+    allow = dict(jobspec.load_allowlist())
+    allow[cand] = {"path": "cand.pth", "root": "artifacts_root", "sha256": cand}
+    res = cli.plan_and_speed(_ns(), job, allow, rp=tsl.FakeSls(), fp=fp)
+    assert res["choice_ok"] and res["runner_plan"]["commit_problems"] == []
+    assert res["runner_plan"]["seeding"]["ready"] is False  # nothing seeded in this registry
+    speed = res["speed"]
+    # a tiny smoke plan: the cold start dominates, so RunPod is not 5x faster than the Mac
+    assert speed["cloud_seeding_minutes"] == 8.0 and not speed["ok"]
+    assert "runpod-5x-rule" in cli.verdict(res, force=False)
+    assert cli.verdict(res, force=True) is None
+
+
+def test_run_refuses_without_confirm_spend_cap_or_5x(tmp_path, monkeypatch):
+    job_path, job, side = _smoke_job(tmp_path, monkeypatch)
+    assert cli.cmd_run(_ns(job=job_path, confirm=False)) == 2
+    assert cli.cmd_run(_ns(job=job_path, spend_cap_usd=0)) == 2
+    monkeypatch.setattr(cli, "load_checked_job", lambda path: (job, side, jobspec.load_allowlist()))
+    monkeypatch.setattr(
+        jobs,
+        "checkout_state",
+        lambda repo=None: {"commit": job["repo_commit"], "clean": True, "dirty_paths": []},
+    )
+    slow = {
+        "choice_ok": True,
+        "choice": {"workers": 10},
+        "runner_plan": {"commit_problems": []},
+        "speed": {"ok": False, "speed_up": 3.1},
+    }
+    monkeypatch.setattr(cli, "plan_and_speed", lambda a, j, allow: slow)
+    called = []
+    from research.runpod_fanout import serverless as sls
+
+    monkeypatch.setattr(
+        sls, "run_serverless", lambda ns, j, fp, allow, run_dir: called.append((ns, run_dir)) or 0
+    )
+    assert cli.cmd_run(_ns(job=job_path)) == 2 and not called
+    assert cli.cmd_run(_ns(job=job_path, force_below_5x=True, run_dir=tmp_path / "rd")) == 0
+    ns, run_dir = called[0]
+    assert ns.spend_cap_usd == 10.0 and ns.workers == 10 and ns.vcpu_per_worker == 32
+    assert ns.flavor == "cpu3c" and run_dir == tmp_path / "rd"
+    monkeypatch.setattr(
+        jobs,
+        "checkout_state",
+        lambda repo=None: {"commit": "e" * 40, "clean": True, "dirty_paths": []},
+    )
+    assert cli.cmd_run(_ns(job=job_path, force_below_5x=True)) == 2  # HEAD is not the job commit
+
+
+class CleanupRp:
+    def __init__(self, endpoints=(), pods=()):
+        self.endpoints, self.pods = list(endpoints), list(pods)
+
+    def list_endpoints(self):
+        return self.endpoints
+
+    def list_pods(self):
+        return self.pods
+
+    def balance(self):
+        return 20.0
+
+
+def test_verify_cleanup(tmp_path, monkeypatch):
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "receipt.json").write_text(
+        json.dumps({"final_endpoints_runner_owned": [], "exit_code": 0})
+    )
+    (run / "watchdog.done").write_text("")
+    real = jobspec.load_policy()
+    monkeypatch.setattr(jobspec, "load_policy", lambda: dict(real, artifacts_root=str(tmp_path)))
+    other = {"id": "x", "name": "rpf-sls-someone-else--sls-1", "workersMax": 2}
+    out = cli.verify_cleanup("frp3-phaser-t1", [run], rp=CleanupRp([other]))
+    assert out["clean"], out["problems"]
+    mine = {"id": "y", "name": "rpf-sls-frp3-phaser-t1--sls-20261005T000000Z-1", "workersMax": 10}
+    out = cli.verify_cleanup(
+        "frp3-phaser-t1", [run], rp=CleanupRp([mine], [{"id": "p", "name": "rpf-seed-x--1"}])
+    )
+    assert not out["clean"] and len(out["problems"]) == 2
+    (run / "watchdog.done").unlink()
+    assert not cli.verify_cleanup("frp3-phaser-t1", [run], rp=CleanupRp())["clean"]
