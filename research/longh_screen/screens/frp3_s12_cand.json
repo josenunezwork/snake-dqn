@@ -1,0 +1,5 @@
+{"kind": "vector61",
+ "description": "FRP-v3 arm M3, seed 12, 60k updates (Phase R GO_R pre-declared candidate), + v8 (lambda 8)",
+ "checkpoint_sha256": "eec144bf92509a42664e2d650b8741f7d7774b86d7b6601d012bdd9425dd3723",
+ "checkpoint_path": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v3-20261005/train/arm-M3/seed-12/checkpoints/apex_mark_u60000.pth",
+ "veto": {"variant": "v8", "lambda": 8.0, "reference_lambda": 4.0}}
