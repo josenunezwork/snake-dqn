@@ -126,14 +126,22 @@ episodes; 330 episodes, about 55-60 min on 3 slots.
   strict at H10000 needs 12/12 live parity and an extension of the SIMD-strict amendment;
   L: live, needs K2 and K4 not to fire). They do not affect LH-1.
 
-Measured values (filled in from `lh1-calibration-20261004/run-v1/summary.json` at
-ratification): adopted rule set (C2 ______, C3 ______ at mass >= ___); paired SD at H5000 /
-H10000 per mix ______; C2 deficit blocked with 80% power at N = 48 ______; informative
-deaths per arm ______; prefix identity ___/30; live parity ___/12; live cost ratio ______;
-OC re-run (if K6 fired) ______.
+Measured values (from `lh1-calibration-20261004/run-v1/summary.json`, commit a777944):
+adopted rule set: **C2 descriptive** (G3 fired: positive-control paired SD at H10000 above 400 in
+frozen and mixed), **C3 binding at mass >= 300** (bands 300-500 / 500-1000 / 1000-1500 / 1500+),
+C1 from the H5000 prefix; paired SD at H5000 (negative control v7 / positive control T) frozen
+123 / 223, mixed 105 / 197, scripted 175 / 235; at H10000 frozen 258 / 449, mixed 265 / 435,
+scripted 298 / 329; C2 deficit blocked with 80% power at N = 48: 57 (v7) / 85 (T) (descriptive
+only); informative deaths per arm 58 (v7) / 40 (T); prefix identity 30/30; live parity 12/12;
+live H10000 cost over prefix ratio 1.81 (median 1.66); G1 (v7 CLEAR) holds; G2 (T BLOCKed, by C3:
+death-rate ratio CI [1.22, 2.45]) holds; K6 note: OC re-run NOT_REQUIRED for LH-1 (template v3
+stop rule stays pending its own OC with the measured inputs).
 
 ## Ratification
 
-- Calibration summary sha256: ______
-- Ratified by: ______ (research loop owner, under the user's standing delegation)
-- Ratification date (effective date; studies registered after it are bound): ______
+- Calibration summary sha256: 9dd39a32c0b3abdba74e0f52a73a54f7d63e1d396632f5be1eb2023398333564
+- Ratified by: research loop owner, under the user's standing delegation
+  ("u make final decision", 2026-10-04); calibration verdict: LH-1 ADOPTABLE, template v3 BUILD.
+- Ratification date (effective date; studies registered after it are bound): 2026-10-05
+- Scope reminder: prospective only. The adopted rule set (C2 descriptive, C3 binding at mass >= 300)
+  supersedes the registered text where they differ; nothing earlier is re-opened.
