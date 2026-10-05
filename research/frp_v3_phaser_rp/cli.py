@@ -287,18 +287,27 @@ def time_box_refusal() -> Optional[str]:
     return common.time_box_refusal()
 
 
-def plan_and_speed(a, job: Mapping[str, Any], allow) -> Dict[str, Any]:
+def plan_and_speed(
+    a,
+    job: Mapping[str, Any],
+    allow,
+    rp: Any = None,
+    fp: Optional[Mapping[str, Any]] = None,
+    sp: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
     """The runner's serverless dry-run plan (read-only API: balance, endpoint listing) for the
     requested size, and the 5x rule on the units it would run."""
     from research.runpod_fanout import serverless
 
-    fp, sp = jobspec.load_policy(), serverless.load_sls_policy()
+    fp = fp or jobspec.load_policy()
+    sp = sp or serverless.load_sls_policy()
     out = serverless.plan_serverless(
         job,
         fp,
         sp,
         allow,
         float(a.budget),
+        rp=rp,
         flavor=a.flavor,
         workers=a.workers,
         vcpu=a.vcpu_per_worker,
