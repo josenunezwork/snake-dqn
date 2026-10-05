@@ -121,5 +121,21 @@ owner's decision of 2026-10-05 and is recorded in every intent; the decision rul
 runner's local backend (git archive of HEAD, `episode.py` subprocess with the runner's numerics
 env, one shared slot of pool 3, waiting for it), unpack with the intake and compare file by
 file with the reference (frp-v3's own CLI for smoke units; `_run_shard_body`'s per-unit path for
-real incumbent units, which exist before training). Results:
-`/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v3-20261005/phaseR-rp-build/`.
+real incumbent units, which exist before training). Results (2026-10-05, Mac, commit
+`62d9d18`; `/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v3-20261005/phaseR-rp-build/`):
+
+* `smoke-proof-f300-v2/proof.json`: 15 smoke units (H600 nested with the H300 prefix + direct
+  H300 controls; incumbent, M3@60000 and M3@30000 cells with FRP-v2's M@60000 seed 0 as the
+  smoke candidate; frozen, mixed and scripted mixes; seeds 10 and 11) against frp-v3's own
+  `evaluate run --smoke-frames 300` shards 0-2 of 6 (`smoke-ref-f300/`): **24/24 records equal
+  up to timing keys**, the reference bytes reproduced exactly after transplanting the timing
+  values.
+* `real-proof-v2/proof.json`: the real tier-1 units `incumbent|s10|frozen|0` (8 worlds, nested
+  H10000 with the exact H5000 prefix, champion_a5 + v8(8)) and `control|incumbent|s10|frozen`
+  (direct H5000) against `real-ref-v1` (frp-v3 41a1608's per-unit shard path): **9/9 records
+  equal up to timing keys**, bytes reproduced after the transplant.
+* The only differing keys were wall timings: `unit_wall_seconds` and the veto's own
+  `veto_diagnostics.*seconds*` counters (the runner's `deterministic_bytes` rule drops them).
+* `tests/test_frp_v3_phaser_rp.py::test_real_tiny_units_through_the_handler...`
+  (`FRP_V3_RP_REAL=1`): the same through the serverless handler in-process (git archive on a
+  fake volume, `clean_env` + the runner's numerics env, `PYTHONHASHSEED=0`).
