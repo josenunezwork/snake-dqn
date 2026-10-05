@@ -15,18 +15,16 @@ import os
 import subprocess
 import sys
 import time
-from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict
 
 import pytest
 
 from research.frp_v3_20261005 import analysis, common, evaluate, ratify, spec
 from research.frp_v3_phaser_rp import cli, intake, jobs, pin, proof, unit_episode
 from research.runpod_fanout import jobspec, platform_rule, runner, serverless, sls_handler
-from research.runpod_fanout.wrappers import FRP_V3_PHASE_R, HERO_SHA256, SCRIPTED_SHA256, WRAPPERS
+from research.runpod_fanout.wrappers import FRP_V3_PHASE_R, HERO_SHA256, WRAPPERS
 from tests import test_runpod_serverless as tsl
 from tests import test_runpod_sls_batch as tsb
-from tests.test_runpod_fanout import Clock
 
 no_network = tsl.no_network  # autouse: real RunPod calls / non-loopback sockets are fatal
 world = tsl.world  # fake volume + registry + handler wiring (fixture)
@@ -653,7 +651,6 @@ def _smoke_job(tmp_path, monkeypatch):
     cand = tmp_path / "cand.pth"
     cand.write_bytes(b"smoke candidate")
     sha = common.sha256_file(cand)
-    policy = jobspec.load_policy()
     allow = dict(jobspec.load_allowlist())
     allow[sha] = {"path": "cand.pth", "sha256": sha}
     job_path = tmp_path / "job.json"
@@ -702,7 +699,8 @@ def test_intake_smoke_end_to_end_writes_frp_v3_records_and_merges(tmp_path, monk
         intent["plan_digest"] == side["plan_digest"]
         and intent["git"]["commit"] == job["repo_commit"]
     )
-    assert intent["runpod"]["platform"]["world_units_by_cpu_model"] == {"plat-A": 30}
+    # 2 seeds x 3 mixes x one 2-world batch = 6 world units (30 unit episodes)
+    assert intent["runpod"]["platform"]["world_units_by_cpu_model"] == {"plat-A": 6}
     assert len(intent["runpod"]["platform"]["by_world"]) == 2 * 3 * 2
 
 
@@ -862,9 +860,10 @@ def test_proof_comparison_accepts_only_timing_differences():
     b = copy.deepcopy(a)
     b["unit_wall_seconds"] = 9.0
     b["record"]["veto"]["apply_seconds_total"] = 2.0
-    dump = lambda d: (
-        json.dumps(d, sort_keys=True, indent=2, allow_nan=False) + "\n"
-    ).encode()  # noqa: E731
+
+    def dump(d):
+        return (json.dumps(d, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
+
     ok = proof.compare_record_bytes(dump(a), dump(b))
     assert ok["ok"] and ok["timing_only"] and not ok["identical_bytes"]
     assert ok["differing_paths"] == ["/record/veto/apply_seconds_total", "/unit_wall_seconds"]
