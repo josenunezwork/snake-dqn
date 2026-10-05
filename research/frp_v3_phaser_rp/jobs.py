@@ -211,6 +211,7 @@ def order_units(units: Iterable[Any], rows_by_seed: Mapping[int, Mapping]) -> Li
     M3@60000, M3@30000."""
     analysis, _, _, spec = frp()
     heroes = (analysis.INCUMBENT, spec.CELL_PRIMARY, spec.CELL_DESCRIPTIVE)
+    units = list(units)
     seeds = sorted({int(u.seed) for u in units})
 
     def key(u):
