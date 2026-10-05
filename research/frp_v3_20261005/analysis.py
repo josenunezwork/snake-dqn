@@ -152,6 +152,8 @@ def cell_summary(
     effects, variances = [], []
     survival: Dict[str, List[float]] = {}
     all_mass: Dict[str, List[float]] = {}
+    mix_effects: Dict[str, List[float]] = {}
+    mix_variances: Dict[str, List[float]] = {}
     for seed in sorted(hero_by_seed):
         hero = hero_by_seed[seed]
         by_mix = {
@@ -174,10 +176,15 @@ def cell_summary(
         for mix, worlds in worlds_by_seed[seed].items():
             survival.setdefault(mix, []).extend(paired_deltas(index, hero, seed, mix, worlds, surv))
             all_mass.setdefault(mix, []).extend(by_mix[mix])
+            mix_effects.setdefault(mix, []).append(_mean(by_mix[mix]))
+            mix_variances.setdefault(mix, []).append(_var(by_mix[mix]) / len(by_mix[mix]))
     return {
         "metric": mi,
         "per_seed": per_seed,
         "pooled": pool_effects(effects, variances),
+        "pooled_by_mix": {
+            mix: pool_effects(mix_effects[mix], mix_variances[mix]) for mix in sorted(mix_effects)
+        },
         "positive_seeds": sum(1 for row in per_seed if row["effect"] > 0.0),
         "survival_by_mix": {m: _mean(v) for m, v in survival.items()},
         "paired_sd_by_mix": {m: math.sqrt(_var(v)) for m, v in all_mass.items() if len(v) > 1},

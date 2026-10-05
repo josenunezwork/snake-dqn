@@ -510,6 +510,7 @@ def test_summaries_carry_by_mix_only_for_mixed_actors(monkeypatch):
 def test_tiny_real_mixed_roster_episode(tmp_path, mix):
     """60 real frames per mix: ScriptedSnake in exactly the strict slots (no learning hook),
     the actor sends exactly the hero's rows, and rewards follow the June formula."""
+    from research.frp_v3_20261005 import spec as v3spec
     from research.frp_v3_20261005.fidelity import (
         compare_rows,
         expected_rows,
@@ -517,8 +518,6 @@ def test_tiny_real_mixed_roster_episode(tmp_path, mix):
         reward_problems,
     )
     from research.frp_v3_20261005.step0 import load_step0
-
-    from research.frp_v3_20261005 import spec as v3spec
 
     step0 = load_step0()["checkpoint"]["path"]
     gate = gw.GateWorldSpec(

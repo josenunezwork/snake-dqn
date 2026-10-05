@@ -224,3 +224,85 @@ Time box (operational, not a verdict): no ratification, check, run or shard star
 * The incumbent is champion_a5 + v8(8) on the same engine; FRP-v2's M@60000 is not re-evaluated here.
 * A GO-R licenses a strict sequential gate on one pre-declared checkpoint and serving qualification
   afterwards. A tier-1 screen cannot promote.
+
+---
+
+# Operator's runbook (added after the build; the pre-registration above is unchanged)
+
+Run everything from the worktree `/Users/josenunez/.codex/worktrees/frp-v3/snake-dqn` (branch `frp-v3`,
+clean checkout: a ratification binds to the HEAD commit, so commit nothing after it is written) with
+`P=/Users/josenunez/Projects/ml/snake-dqn/venv/bin/python` and
+`SNAKE_DQN_DEVICE=cpu OMP_NUM_THREADS=2 MKL_NUM_THREADS=2`. AC power, lid open. Never kill by pid pattern.
+
+**Loop-owner steps (nobody else runs these):**
+
+1. `$P -m research.frp_v3_20261005.namespaces --register-campaign` -- adds the `training_bet_frp_v3`
+   entry (its five domains) to the campaign ledger; only that key, formatting kept, atomic.
+2. `$P -m research.frp_v3_20261005.ratify write --by "research loop owner" --exploration-filter route
+   --ack effective_exploration --ack optimizer_scale --ack guard_stop_rule --ack scripted_opponents`
+   for the final commit (`ratify show` prints the texts, `ratify check` verifies).
+
+**Ordered commands (each is create-only under `snake-dqn-artifacts/frp-v3-20261005/`):**
+
+```
+# 0. disjointness preflight (needs step 1; ~5 min, 1 slot)
+$P -m research.frp_v3_20261005.namespaces
+# 1. fidelity (needs step 2; ~1 h in total)
+$P -m research.frp_v3_20261005.fidelity f2
+$P -m research.frp_v3_20261005.fidelity f6
+$P -m research.frp_v3_20261005.fidelity f4
+$P -m research.frp_v3_20261005.fidelity f5
+$P -m research.frp_v3_20261005.fidelity f3
+$P -m research.frp_v3_20261005.fidelity f1
+$P -m research.frp_v3_20261005.fidelity hazard        # 3 slots, ~12 min
+$P -m research.frp_v3_20261005.fidelity verdict       # exit 0 iff every check passed
+# 2. training: seeds 10-14, one run at a time, 3 slots each (~3.5 h; reruns guard stops itself)
+$P -m research.frp_v3_20261005.train_driver run-all
+$P -m research.frp_v3_20261005.train_driver status
+# 3. Phase R: three shards in parallel (1 slot each), then merge
+R=/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v3-20261005/phaseR/run-v1
+for K in 0 1 2; do   # (three tmux sessions)
+  $P -m research.frp_v3_20261005.evaluate run --shard $K --out $R/shard-$K --deadline-utc <ISO, +5 h>
+done
+$P -m research.frp_v3_20261005.evaluate merge --shard-dirs $R/shard-0 $R/shard-1 $R/shard-2 --out $R/merged
+```
+
+A failed fidelity check or run gets one mechanical retry (`... fidelity <check> --recovery`,
+`train_driver run --seed K --recovery`); a guard stop needs no flag (rerun the same command). An
+interrupted shard continues with `evaluate run ... --resume`. `evaluate plan` prints the plan (201 units,
+1461 episodes: tier 1 = 960 + 18 controls, tier 2 = 480 + 3 controls) and its digest. Shards run tier 1
+first: stopping them after tier 1 completes still lets `merge` decide (tier 2 is then reported as
+incomplete); the decision, the candidate selection and every number are in
+`$R/merged/summary.json` (`decision`, `analysis.candidate_selection`, `analysis.cells`,
+`training_exploration`, `prefix_identity`).
+
+**Reading the result.** `decision.status` is `GO_R`, `KILL_V3` or `PARTIAL` (with `failed_clauses`), or
+`INCOMPLETE` / `INVALID_ANALYSIS` (not scientific outcomes); `decision.clauses` carries every clause's
+numbers; `decision.status_qualifier` is set when a prefix control failed. After GO-R the next step is
+the strict sequential gate on `analysis.candidate_selection` (not decided here).
+
+# Implementation notes
+
+* Commit order (all local, none pushed): the README with the decision rule (`7a64ad3`, before any code);
+  the opt-in `src/` seam (`eb415d6`: `GateWorldSpec.roster_mode`, `src/training/gate_roster.py`,
+  per-mix stats in `ApexActor` / `apex_train`); this package and its tests; then this runbook.
+* Default behavior is unchanged: `roster_mode` defaults to `frozen`, the default spec JSON does not even
+  carry the key, default gate stats have no `mix` block, and FRP-v2's tests pass unmodified.
+* Differences from FRP-v2's package: one arm and no extension; marks 0 / 30000 / 60000; step 0 is
+  FRP-v2's file verified in place (`step0.py`, no rescale); `route` is the only filter; F3-F5 run on the
+  mixed-roster world (F4 and F5 per mix, F5's opponent respawn exercised on every slot, scripted slots
+  included, through the engine's own death path); new F6; Phase R replaces Phase 1/2 (per-seed own
+  worlds, nested H10000, tiers, MH big-body hazard at mass >= 300 and >= 500); the namespace preflight
+  also excludes FRP-v2's banks, streams, smoke banks and written exclusion file; `--register-campaign`
+  creates the ledger entry.
+* Tests: `tests/test_frp_v3_gate_roster.py` (src seams), `tests/test_frp_v3.py` (package),
+  `tests/test_frp_v3_governance.py` (governance). Opt-in tiny real episodes: `FRP_TINY_ROLLOUT=1`.
+* Build verification (scratch outputs, a fake ratification, not evidence for the study): tiny real
+  episodes in each mix (`FRP_TINY_ROLLOUT=1`: `ScriptedSnake` in exactly the strict slots, rows equal the
+  hero's, nested H60 prefix == direct H30 in all three mixes); fidelity F2, F4 (all 9 world x mix cells,
+  actor v8 decisions identical to the eval harness), F5, F6 passed, F1 on 1 world per mix and a relaxed
+  F3 passed; a real `apex_train` run (1 actor, 30 updates, marks 0 / 15 / 30) saved its marks with u0
+  identical to step 0, played all three mixes and kept the replay ratio under 16; an `evaluate` smoke
+  (20 frames, 30 units, 48 records, prefix identity 12 / 12) merged to `SMOKE_NO_DECISION`; the
+  namespace preflight on a scratch copy of the ledger (after `--register-campaign` on the copy) found
+  all 7 banks disjoint from 472 exclusion sets (585,895 seeds, FRP-v2 and LH-1 included) in 261 s.

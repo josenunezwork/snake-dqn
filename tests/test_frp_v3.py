@@ -467,6 +467,10 @@ def test_metric_selection_and_cell_summary():
     assert summary["survival_by_mix"]["frozen"] == pytest.approx(-0.01)
     assert summary["positive_seeds"] == 2 and summary["pooled"]["available"]
     assert summary["mean_delta_by_mix"]["scripted"] == pytest.approx(11.5)
+    by_mix = summary["pooled_by_mix"]
+    assert set(by_mix) == set(spec.MIXES) and by_mix["frozen"]["available"]
+    assert by_mix["frozen"]["effects"] == pytest.approx([11.0, 12.0])  # per-seed per-mix means
+    assert by_mix["frozen"]["lb90"] < by_mix["frozen"]["mu"] < by_mix["frozen"]["ub90"]
     assert all("lb90" in r["own_world_bound"] for r in summary["per_seed"])
     with pytest.raises(ValueError):
         analysis.index_entries(entries + entries[:1])
@@ -1303,6 +1307,16 @@ def test_episode_capture_snapshots_types_and_restores(monkeypatch):
     assert built["mix"] == "scripted" and built["mix_index"] == 2
     capture.restore()
     assert runner.new_episode == original
+
+
+def test_episode_mix_reads_the_counter_that_moved():
+    actor = SimpleNamespace(
+        gate_stats={"mix": {"episodes": {"frozen": 3, "scripted": 5, "mixed": 2}}}
+    )
+    before = {"frozen": 3, "scripted": 4, "mixed": 2}
+    assert fidelity._episode_mix(actor, before) == "scripted"
+    assert fidelity._episode_mix(actor, {"frozen": 3, "scripted": 5, "mixed": 2}) is None
+    assert fidelity._episode_mix(actor, {"frozen": 2, "scripted": 4, "mixed": 2}) is None
 
 
 def test_verdict_reads_the_latest_attempts(tmp_path):
