@@ -222,8 +222,9 @@ def episode_checkpoints(ep: Mapping[str, Any]) -> set:
     used = {s for s in ep["roster_member_sha256s"] if s not in SCRIPTED_SHA256}
     unit = ep.get("unit")
     if isinstance(unit, Mapping):
-        used.add(unit["hero_sha256"])
-        for roster in unit["rosters"]:
+        if isinstance(unit.get("hero_sha256"), str):
+            used.add(unit["hero_sha256"])
+        for roster in unit.get("rosters") or []:
             used.update(s for s in roster if s not in SCRIPTED_SHA256)
     return used
 

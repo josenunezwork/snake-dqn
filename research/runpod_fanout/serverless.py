@@ -1008,10 +1008,10 @@ class ServerlessRunner(rmod.Runner):
         spend_cap_usd: Optional[float] = None,
         **kw: Any,
     ):
-        super().__init__(job, policy, allowlist, run_dir, **kw)
-        self.sp = sls_policy
         if spend_cap_usd is not None and not float(spend_cap_usd) > 0:
             raise jobspec.JobError("--spend-cap-usd must be > 0")
+        super().__init__(job, policy, allowlist, run_dir, **kw)
+        self.sp = sls_policy
         self.spend_cap_usd = None if spend_cap_usd is None else float(spend_cap_usd)
         self.last_spend_check = 0.0
         self.spend_read_failures = 0

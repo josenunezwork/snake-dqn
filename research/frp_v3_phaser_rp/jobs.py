@@ -18,6 +18,8 @@ export, code identity against the ratified commit, and the Mac-vs-cloud 5x speed
 
 from __future__ import annotations
 
+import copy
+import functools
 import hashlib
 import json
 import subprocess
@@ -107,24 +109,34 @@ def frp():
     return analysis, common, evaluate, spec
 
 
-def plan_units(smoke_frames: Optional[int] = None) -> List[Any]:
+@functools.lru_cache(maxsize=8)
+def _plan(smoke_frames: Optional[int]) -> Tuple[Tuple[Any, ...], str]:
     _, _, evaluate, _ = frp()
-    return evaluate.build_units(smoke_frames)
+    units = tuple(evaluate.build_units(smoke_frames))
+    return units, evaluate.plan_digest(list(units))
+
+
+def plan_units(smoke_frames: Optional[int] = None) -> List[Any]:
+    """frp-v3's full Phase R plan (``evaluate.build_units``; units are frozen dataclasses)."""
+    return list(_plan(smoke_frames)[0])
 
 
 def plan_digest(smoke_frames: Optional[int] = None) -> str:
-    _, _, evaluate, _ = frp()
-    return evaluate.plan_digest(plan_units(smoke_frames))
+    return _plan(smoke_frames)[1]
+
+
+@functools.lru_cache(maxsize=32)
+def _rows(seed: int, smoke: bool) -> List[Dict[str, Any]]:
+    _, common, evaluate, _ = frp()
+    return common.design_rows(evaluate.seed_bank(int(seed), smoke))
 
 
 def unit_rows(seed: int, smoke_frames: Optional[int]) -> Dict[Tuple[str, int], Dict[str, Any]]:
     """``(mix, world_seed) -> strict roster row`` of a seed's bank, exactly as a frp-v3 shard
-    builds it (``common.design_rows(evaluate.seed_bank(seed, smoke))``)."""
-    _, common, evaluate, _ = frp()
-    return {
-        (r["mix"], int(r["world_seed"])): r
-        for r in common.design_rows(evaluate.seed_bank(int(seed), smoke_frames is not None))
-    }
+    builds it (``common.design_rows(evaluate.seed_bank(seed, smoke))``; a deep copy, so no
+    caller can change the cached rows)."""
+    rows = copy.deepcopy(_rows(int(seed), smoke_frames is not None))
+    return {(r["mix"], int(r["world_seed"])): r for r in rows}
 
 
 def episode_for_unit(
