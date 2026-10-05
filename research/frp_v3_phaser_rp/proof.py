@@ -145,11 +145,12 @@ def prove(
     out = Path(out)
     if out.exists():
         raise FileExistsError(f"{out} exists (create-only)")
+    # The episodes run HEAD's git archive (run_local); this process builds the job and
+    # compares, so only uncommitted edits of the code it imports would be a problem.
     state = jobs.checkout_state(repo)
-    if not state["clean"]:
-        raise ValueError(
-            f"the checkout is not clean (the proof runs HEAD's archive): {state['dirty_paths'][:5]}"
-        )
+    tracked = jobs._git(repo, "diff", "--name-only", "HEAD", "--", *jobs.PROOF_CODE_PATHS)
+    if tracked.returncode != 0 or tracked.stdout.strip():
+        raise ValueError(f"uncommitted changes in the proof's code: {tracked.stdout.split()[:5]}")
     smoke, unit_ids, heroes, ref_dirs = references(smoke_dirs, real_dir)
     units = jobs.select_units((1, 2), smoke, unit_ids)
     kind = "real" if real_dir else "smoke"

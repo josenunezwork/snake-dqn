@@ -54,6 +54,14 @@ ALLOWED_CHANGE_PREFIXES = (
     "tests/",
     "docs/",
 )
+# Code a proof process imports (tracked changes there must be committed before a proof).
+PROOF_CODE_PATHS = (
+    "research/runpod_fanout",
+    "research/frp_v3_phaser_rp",
+    PACKAGE_DIR,
+    "research/apex_safety_20260926",
+    "src",
+)
 SIDECAR_SCHEMA = "frp-v3-phaser-rp/job-sidecar/v1"
 BUNDLE_SCHEMA = "frp-v3-phaser-rp/unit-bundle/v1"
 ENGINE = "simd"
