@@ -1,0 +1,545 @@
+{
+  "amendment_sha256": "85c3b851df162586610da4ae043f719aa00d3512bcc57f27b782924a4bd5e2fe",
+  "arms": {
+    "C1": {
+      "checkpoint_sha256": "eec144bf92509a42664e2d650b8741f7d7774b86d7b6601d012bdd9425dd3723",
+      "checkpoint_source": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v3-20261005/train/arm-M3/seed-12/checkpoints/apex_mark_u60000.pth",
+      "spec": {
+        "checkpoint_path": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v3-20261005/train/arm-M3/seed-12/checkpoints/apex_mark_u60000.pth",
+        "checkpoint_sha256": "eec144bf92509a42664e2d650b8741f7d7774b86d7b6601d012bdd9425dd3723",
+        "description": "FRP-v3 arm M3, seed 12, 60k updates (Phase R GO_R pre-declared candidate), + v8 (lambda 8)",
+        "kind": "vector61",
+        "veto": {
+          "lambda": 8.0,
+          "reference_lambda": 4.0,
+          "variant": "v8"
+        }
+      },
+      "veto_method": "free-space-veto/v8-space-and-head(lambda=8.0)"
+    },
+    "I": {
+      "checkpoint_sha256": "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+      "checkpoint_source": "/Users/josenunez/Projects/ml/snake-dqn/saved_snakes/champion_a5_freespace_20260621.pth",
+      "spec": {
+        "checkpoint_path": null,
+        "checkpoint_sha256": "43d4e2c53919dd59416c145cf0ba7c4faf1c7f298eebbb1723146807d747ac93",
+        "description": "released incumbent: champion A5 + v8 space-and-head veto (lambda 8), diagnostic reference v7 (lambda 4)",
+        "kind": "vector61",
+        "veto": {
+          "lambda": 8.0,
+          "reference_lambda": 4.0,
+          "variant": "v8"
+        }
+      },
+      "veto_method": "free-space-veto/v8-space-and-head(lambda=8.0)"
+    }
+  },
+  "authority": "screen (Tier-1, non-authoritative): LH-1 long-horizon screen",
+  "calibration_kill_rules": null,
+  "compute_cap": {
+    "episodes": {
+      "main/simd-h10000": 288,
+      "prefix_control/simd-h5000": 18,
+      "total": 306
+    },
+    "max_wall_minutes_per_shard": 120.0,
+    "runpod": false,
+    "slots": "<= 3 slots x 2 threads (pool 3), thermal guard, AC + lid"
+  },
+  "contrasts": [
+    {
+      "candidate": "C1",
+      "name": "C1",
+      "reference": "I"
+    }
+  ],
+  "created_utc": "2026-10-05T22:38:22.933642+00:00",
+  "decision_informs": "CLEAR/REASON_REQUIRED: the candidate may enter Tier-2 preparation (record this receipt's sha256 in the strict intent's screen_binding; size N_max from its paired H5000 SD); BLOCK: stop or redesign",
+  "decision_rule": "C1: stratified_mean_of_means of paired mass_integral@H5000 (exact prefixes of the nested H10000 episodes, valid only if every prefix control matched) at 90%: pooled upper < 0 BLOCK, a mix's upper < 0 REASON_REQUIRED. C2: the same on paired mass_integral@H10000: pooled upper < 0 BLOCK, a mix's upper < 0 REASON_REQUIRED. C3: Mantel-Haenszel all-cause death-rate ratio (candidate/reference) at mass >= 500, strata world x mass band (500-1k, 1k-1.5k, >=1.5k) x window (frames <=5000, >5000), Greenland-Robins 95% CI: lower > 1 BLOCK when C2's pooled point <= 0, else REASON_REQUIRED; not estimable REASON_REQUIRED. Outcome BLOCK > INCOMPLETE > REASON_REQUIRED > CLEAR; label 'screen (non-authoritative)'. Outputs the candidate's paired SDs at H5000 and H10000. Rule set (job 'rules'): C2/C3 binding or descriptive and C3's bands, as the calibration's G3/G4 froze them; a descriptive rule is reported (verdict DROPPED) and never blocks or flags; a descriptive C2's pooled point still gates C3.",
+  "dirty_tree": false,
+  "engine": "SIMD (vector61 rowwise bit-exact); live only for the calibration parity",
+  "estimator": "stratified mean of mix means, 90% Welch-Satterthwaite CI (screen_stats.stratified_mean_of_means); C3 screen_stats.mh_rate_ratio",
+  "evaluation_profile": {
+    "digests": {
+      "10000": "c882e07fb7179c01feed5380aeae228113975442bb10ab8840bc58a0011f5b15",
+      "5000": "d396d3ed93e3a264d050674887eb47e59de67d3c6696c2c41fa5f8b145ea0e8b"
+    },
+    "horizon": 10000,
+    "name": "promotion-v2-watch-rect",
+    "observation_progress_horizon": 5000,
+    "prefix_frames": 5000
+  },
+  "hypothesis": "each candidate is not a clear long-horizon or big-body loser vs the released champion+v8(8) (LH-1 C1-C3)",
+  "job_path": "research/longh_screen/screens/frp3_s12.json",
+  "job_sha256": "6a52cee470c7736b15f09963211f0a92c81913de76816640fb9ec2898c0be9ff",
+  "mixes": [
+    "frozen",
+    "scripted",
+    "mixed"
+  ],
+  "owner": "research loop owner (Apex lane), under the user's standing delegation",
+  "platform": "this Mac only, one declared platform (checked from every episode's stamp)",
+  "primary_metric": "paired mass_integral@H10000 (C2); C1 on the exact H5000 prefixes",
+  "protocol_sha256": "a31c6b711b6bbc70633981874bf4c3c39dddcf4d5d70deebd32d619fb38077ca",
+  "repo_commit": "bc48efa66f24fbee835c4803d32be6dbceaff19f",
+  "rules": {
+    "rules": {
+      "c2": "descriptive",
+      "c3": "binding",
+      "c3_bands": [
+        "300-500",
+        "500-1000",
+        "1000-1500",
+        "1500+"
+      ]
+    },
+    "source": "calibration-summary:9dd39a32c0b3abdba74e0f52a73a54f7d63e1d396632f5be1eb2023398333564"
+  },
+  "schema": "lh1-intent/v1",
+  "screen_id": "lh1-frp3-s12",
+  "smoke": false,
+  "worlds": {
+    "disjointness": {
+      "branch_domain_literals": [
+        "apex-frp-v2-extension-v1",
+        "apex-frp-v2-fidelity-v1",
+        "apex-frp-v2-hazard-v1",
+        "apex-frp-v2-phase1-v1",
+        "apex-frp-v2-phase2-v1",
+        "apex-frp-v2-smoke-v1",
+        "apex-frp-v2-train-v1",
+        "apex-frp-v3-eval-v1",
+        "apex-frp-v3-fidelity-v1",
+        "apex-frp-v3-hazard-v1",
+        "apex-frp-v3-smoke-v1",
+        "apex-frp-v3-train-v1",
+        "apex-growth-ceiling-smoke-v1",
+        "apex-growth-ceiling-v1",
+        "apex-lh1-calibration-smoke-v1",
+        "apex-lh1-calibration-v1",
+        "apex-safety-screen-v1",
+        "apex-v8-long-horizon-20261003",
+        "apex-v8-reference-bank-20261003",
+        "apex-veto-strict-smoke-v1",
+        "apex-veto-v3-screen-smoke-v1",
+        "apex-veto-v4-screen-smoke-v1",
+        "apex-veto-v5-screen-smoke-v1",
+        "apex-veto-v5-screen-v1",
+        "apex-veto-v5-strict-smoke-v1",
+        "apex-veto-v5-web-serving-smoke-v1",
+        "apex-veto-v5-web-serving-v1",
+        "apex-veto-v6-screen-smoke-v1",
+        "apex-veto-v7-dev-smoke-v1",
+        "apex-veto-v7-screen-smoke-v1",
+        "apex-veto-v7-screen-v1",
+        "apex-veto-v7-strict-smoke-v1",
+        "apex-veto-v7-web-serving-smoke-v1",
+        "apex-veto-v7-web-serving-v1",
+        "apex-veto-v8-census-smoke-v1",
+        "apex-veto-v8-census-v1",
+        "apex-veto-v8-dev-smoke-v1",
+        "apex-veto-v8-screen-smoke-v1",
+        "apex-veto-v8-web-serving-smoke-v1",
+        "apex-veto-v8-web-serving-v1",
+        "apex-veto-v9-dev-smoke-v1",
+        "apex-veto-web-serving-smoke-v1",
+        "apex-veto-web-serving-v1",
+        "kill-opportunity-census-20261003-v1",
+        "opponent-robustness-20261003-v1",
+        "task-aligned-challenger-20260924/original6102/v1",
+        "trap-horizon-dev-smoke-v1",
+        "trap-horizon-dev-v1",
+        "trap-horizon-v5-dev-smoke-v1",
+        "trap-horizon-v5-dev-v1"
+      ],
+      "count": 48,
+      "disjoint": true,
+      "distinct": 48,
+      "domain": "apex-lh1-screen-frp3-s12-v1",
+      "domains_checked": [
+        "apex-frp-v2-extension-v1",
+        "apex-frp-v2-fidelity-v1",
+        "apex-frp-v2-hazard-v1",
+        "apex-frp-v2-phase1-v1",
+        "apex-frp-v2-phase2-v1",
+        "apex-frp-v2-smoke-v1",
+        "apex-frp-v2-train-v1",
+        "apex-frp-v3-eval-v1",
+        "apex-frp-v3-fidelity-v1",
+        "apex-frp-v3-hazard-v1",
+        "apex-frp-v3-smoke-v1",
+        "apex-frp-v3-train-v1",
+        "apex-growth-ceiling-smoke-v1",
+        "apex-growth-ceiling-v1",
+        "apex-lh1-calibration-smoke-v1",
+        "apex-lh1-calibration-v1",
+        "apex-safety-screen-v1",
+        "apex-v8-long-horizon-20261003",
+        "apex-v8-reference-bank-20261003",
+        "apex-veto-strict-smoke-v1",
+        "apex-veto-v3-screen-smoke-v1",
+        "apex-veto-v4-screen-smoke-v1",
+        "apex-veto-v5-screen-smoke-v1",
+        "apex-veto-v5-screen-v1",
+        "apex-veto-v5-strict-smoke-v1",
+        "apex-veto-v5-web-serving-smoke-v1",
+        "apex-veto-v5-web-serving-v1",
+        "apex-veto-v6-screen-smoke-v1",
+        "apex-veto-v7-dev-smoke-v1",
+        "apex-veto-v7-screen-smoke-v1",
+        "apex-veto-v7-screen-v1",
+        "apex-veto-v7-strict-smoke-v1",
+        "apex-veto-v7-web-serving-smoke-v1",
+        "apex-veto-v7-web-serving-v1",
+        "apex-veto-v8-census-smoke-v1",
+        "apex-veto-v8-census-v1",
+        "apex-veto-v8-dev-smoke-v1",
+        "apex-veto-v8-screen-smoke-v1",
+        "apex-veto-v8-strict-dev-v1",
+        "apex-veto-v8-strict-final-v1",
+        "apex-veto-v8-strict-smoke-v1",
+        "apex-veto-v8-web-serving-smoke-v1",
+        "apex-veto-v8-web-serving-v1",
+        "apex-veto-v9-dev-smoke-v1",
+        "apex-veto-v9-dev-v1",
+        "apex-veto-v9-screen-smoke-v1",
+        "apex-veto-v9-screen-v1",
+        "apex-veto-web-serving-smoke-v1",
+        "apex-veto-web-serving-v1",
+        "kill-opportunity-census-20261003-v1",
+        "opponent-robustness-20261003-v1",
+        "task-aligned-challenger-20260924/original6102/v1",
+        "trap-horizon-dev-smoke-v1",
+        "trap-horizon-dev-v1",
+        "trap-horizon-v5-dev-smoke-v1",
+        "trap-horizon-v5-dev-v1"
+      ],
+      "excluded_seed_total": 202970,
+      "exclusion_sets_checked": 263,
+      "lh1_domains_checked": [
+        "apex-lh1-calibration-smoke-v1",
+        "apex-lh1-calibration-v1"
+      ],
+      "namespace": "worlds",
+      "overlaps": {},
+      "own_output_skipped": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/lh1-screen-frp3-s12/run-v1",
+      "recipe": "dev_screen.screen_seeds(count, domain, 'worlds') (uint32 sha256 prefix)",
+      "scan": {
+        "apex-safety-screen-20260926": {
+          "files": 317,
+          "seeds": 40,
+          "skipped": 0
+        },
+        "apex-veto-serving-20261001": {
+          "files": 56,
+          "seeds": 52,
+          "skipped": 0
+        },
+        "apex-veto-strict-20260927": {
+          "files": 1978,
+          "seeds": 1099,
+          "skipped": 0
+        },
+        "apex-veto-v3-screen-20261001": {
+          "files": 528,
+          "seeds": 80,
+          "skipped": 0
+        },
+        "apex-veto-v4-screen-20261001": {
+          "files": 279,
+          "seeds": 40,
+          "skipped": 0
+        },
+        "apex-veto-v5-screen-20261001": {
+          "files": 279,
+          "seeds": 40,
+          "skipped": 0
+        },
+        "apex-veto-v5-serving-20261002": {
+          "files": 56,
+          "seeds": 52,
+          "skipped": 0
+        },
+        "apex-veto-v5-strict-20261001": {
+          "files": 1746,
+          "seeds": 366,
+          "skipped": 0
+        },
+        "apex-veto-v6-screen-20261002": {
+          "files": 279,
+          "seeds": 40,
+          "skipped": 0
+        },
+        "apex-veto-v7-lambda-sweep-20261002": {
+          "files": 101,
+          "seeds": 8,
+          "skipped": 0
+        },
+        "apex-veto-v7-screen-20261002": {
+          "files": 279,
+          "seeds": 40,
+          "skipped": 0
+        },
+        "apex-veto-v7-serving-20261002": {
+          "files": 56,
+          "seeds": 52,
+          "skipped": 0
+        },
+        "apex-veto-v7-strict-20261002": {
+          "files": 1590,
+          "seeds": 366,
+          "skipped": 0
+        },
+        "apex-veto-v8-lambda-sweep-20261002": {
+          "files": 109,
+          "seeds": 8,
+          "skipped": 0
+        },
+        "apex-veto-v8-screen-20261002": {
+          "files": 382,
+          "seeds": 60,
+          "skipped": 0
+        },
+        "apex-veto-v8-serving-20261003": {
+          "files": 56,
+          "seeds": 52,
+          "skipped": 0
+        },
+        "apex-veto-v8-strict-20261003": {
+          "files": 1226,
+          "seeds": 265,
+          "skipped": 0
+        },
+        "apex-veto-v9-dev-sweep-20261003": {
+          "files": 132,
+          "seeds": 8,
+          "skipped": 0
+        },
+        "apex-veto-v9-screen-20261003": {
+          "files": 594,
+          "seeds": 60,
+          "skipped": 0
+        },
+        "apex-veto-v9-softk-sweep-20261003": {
+          "files": 3,
+          "seeds": 8,
+          "skipped": 0
+        },
+        "death-census-v8-20261003": {
+          "files": 333,
+          "seeds": 60,
+          "skipped": 0
+        },
+        "decision-phase-20260912": {
+          "files": 23,
+          "seeds": 2,
+          "skipped": 0
+        },
+        "four-hour-20260913": {
+          "files": 243,
+          "seeds": 31,
+          "skipped": 0
+        },
+        "frp-v2-20261004": {
+          "files": 2760,
+          "seeds": 274,
+          "skipped": 0
+        },
+        "frp-v3-20261005": {
+          "files": 1298,
+          "seeds": 202,
+          "skipped": 0
+        },
+        "growth-ceiling-20261003": {
+          "files": 241,
+          "seeds": 20,
+          "skipped": 0
+        },
+        "lh1-calibration-20261004": {
+          "files": 331,
+          "seeds": 33,
+          "skipped": 0
+        },
+        "mass-objective-20260913": {
+          "files": 41,
+          "seeds": 6,
+          "skipped": 0
+        },
+        "observation-value-20260912": {
+          "files": 30,
+          "seeds": 243,
+          "skipped": 0
+        },
+        "oracle-rescue-20261004": {
+          "files": 91,
+          "seeds": 62,
+          "skipped": 0
+        },
+        "pqn-followup-20260909": {
+          "files": 91,
+          "seeds": 42,
+          "skipped": 0
+        },
+        "research-portfolio-20260912": {
+          "files": 42,
+          "seeds": 4,
+          "skipped": 0
+        },
+        "rl-repair-20260908": {
+          "files": 274,
+          "seeds": 14,
+          "skipped": 0
+        },
+        "runpod-fanout": {
+          "files": 3903,
+          "seeds": 327,
+          "skipped": 0
+        },
+        "runpod-xcheck-20261003": {
+          "files": 62,
+          "seeds": 17,
+          "skipped": 0
+        },
+        "simd-h5000-parity-20261001": {
+          "files": 50,
+          "seeds": 8,
+          "skipped": 0
+        },
+        "simd-v5-parity-20261002": {
+          "files": 1,
+          "seeds": 4,
+          "skipped": 0
+        },
+        "simd-v7v8-parity-20261003": {
+          "files": 26,
+          "seeds": 8,
+          "skipped": 0
+        },
+        "trap-horizon-20261001": {
+          "files": 92,
+          "seeds": 16,
+          "skipped": 0
+        },
+        "trap-horizon-v5-20261002": {
+          "files": 136,
+          "seeds": 16,
+          "skipped": 0
+        },
+        "vision-check-20261004": {
+          "files": 8,
+          "seeds": 0,
+          "skipped": 0
+        }
+      },
+      "scan_skip_roots": [
+        "ongoing-research-20260913"
+      ],
+      "scan_skipped_files": [],
+      "seeds": [
+        3838845647,
+        348755624,
+        672973929,
+        3717428201,
+        1388616081,
+        4260845620,
+        3510986653,
+        1803570212,
+        1101255106,
+        3296447104,
+        2376428705,
+        3086749930,
+        4117559891,
+        2859464687,
+        2078897999,
+        494422652,
+        3699291843,
+        2062263877,
+        1101848987,
+        1635935831,
+        1514941372,
+        523914422,
+        2576107315,
+        1475938605,
+        889206962,
+        4189121287,
+        3457125502,
+        2549843589,
+        376962465,
+        2236649184,
+        3615263909,
+        1125901705,
+        3700774896,
+        3464044402,
+        2570351932,
+        1043820685,
+        567205794,
+        3986095725,
+        3486572080,
+        2008868202,
+        3520067317,
+        572385012,
+        316166926,
+        3447638546,
+        3394692018,
+        686276309,
+        2248918703,
+        3798072765
+      ]
+    },
+    "domain": "apex-lh1-screen-frp3-s12-v1",
+    "namespace": "worlds",
+    "recipe": "uint32 big-endian prefix of sha256('<domain>|<namespace>|<i>')",
+    "rosters": "dev_screen._design_rows (strict balanced), shared by mixes and arms",
+    "seeds": [
+      3838845647,
+      348755624,
+      672973929,
+      3717428201,
+      1388616081,
+      4260845620,
+      3510986653,
+      1803570212,
+      1101255106,
+      3296447104,
+      2376428705,
+      3086749930,
+      4117559891,
+      2859464687,
+      2078897999,
+      494422652,
+      3699291843,
+      2062263877,
+      1101848987,
+      1635935831,
+      1514941372,
+      523914422,
+      2576107315,
+      1475938605,
+      889206962,
+      4189121287,
+      3457125502,
+      2549843589,
+      376962465,
+      2236649184,
+      3615263909,
+      1125901705,
+      3700774896,
+      3464044402,
+      2570351932,
+      1043820685,
+      567205794,
+      3986095725,
+      3486572080,
+      2008868202,
+      3520067317,
+      572385012,
+      316166926,
+      3447638546,
+      3394692018,
+      686276309,
+      2248918703,
+      3798072765
+    ],
+    "worlds_per_mix": 48
+  }
+}
