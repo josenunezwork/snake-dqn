@@ -1,6 +1,6 @@
 {
   "schema": "runpod-fanout-checkpoint-allowlist/v1",
-  "note": "Only these checkpoints may be uploaded to RunPod. Paths are relative to the policy's checkpoint_root. Add entries only after the user approves the upload in chat.",
+  "note": "Only these checkpoints may be uploaded to RunPod. Paths are relative to the policy's checkpoint_root, or to the root an entry names (\"root\": \"artifacts_root\" for a study's trained checkpoint, pinned by research.frp_v3_phaser_rp.pin from verified training). Add entries only after the user approves the upload in chat.",
   "checkpoints": [
     {
       "path": "saved_snakes/champion_a5_freespace_20260621.pth",
@@ -25,6 +25,76 @@
       "sha256": "fd96cd00e1000d44e6adfa28c733c4cd86e39caf38bfb5afee16051f4764da6e",
       "role": "opponent pool (frozen/mixed mixes)",
       "approved": "user chat 2026-10-03 (relayed by coordinator)"
+    },
+    {
+      "path": "frp-v3-20261005/train/arm-M3/seed-10/checkpoints/apex_mark_u60000.pth",
+      "root": "artifacts_root",
+      "sha256": "d58a8c30cc7c7ccf74110d7da5440661bccb419b9cea4309918934d7df5eb8b0",
+      "role": "FRP-v3 M3@60000 seed 10 (Phase R candidate hero)",
+      "approved": "user decision 2026-10-05 (FRP-v3: train on the Mac, Phase R on RunPod serverless; upload the FRP-v3 M@60000 checkpoints to the private volume, pinned by sha256)",
+      "pinned_from": {
+        "train_result": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v3-20261005/train/arm-M3/seed-10/result.json",
+        "result_sha256": "3b316720aaa7bf519c7a20d65abd14af682751eb0840cea94ad968742251a106",
+        "train_commit": "41a160840231ff059965a6ba47e24f2382a46fc4",
+        "train_ratification_sha256": "7fa9a505aa9aeba1ca5bd58f359a9de84bcea533f9d20cb0741e903ed24891ec",
+        "verify_run_ok": true
+      }
+    },
+    {
+      "path": "frp-v3-20261005/train/arm-M3/seed-11/checkpoints/apex_mark_u60000.pth",
+      "root": "artifacts_root",
+      "sha256": "1d417b816351e208eb844e1d2493815ec413f02e000a6e8d947506117638ab19",
+      "role": "FRP-v3 M3@60000 seed 11 (Phase R candidate hero)",
+      "approved": "user decision 2026-10-05 (FRP-v3: train on the Mac, Phase R on RunPod serverless; upload the FRP-v3 M@60000 checkpoints to the private volume, pinned by sha256)",
+      "pinned_from": {
+        "train_result": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v3-20261005/train/arm-M3/seed-11/result.json",
+        "result_sha256": "ce556ef7dc06c51d62169f04876884a6da2ec9a1ae16ec31af76d4ae6eb7ddd7",
+        "train_commit": "41a160840231ff059965a6ba47e24f2382a46fc4",
+        "train_ratification_sha256": "7fa9a505aa9aeba1ca5bd58f359a9de84bcea533f9d20cb0741e903ed24891ec",
+        "verify_run_ok": true
+      }
+    },
+    {
+      "path": "frp-v3-20261005/train/arm-M3/seed-12/checkpoints/apex_mark_u60000.pth",
+      "root": "artifacts_root",
+      "sha256": "eec144bf92509a42664e2d650b8741f7d7774b86d7b6601d012bdd9425dd3723",
+      "role": "FRP-v3 M3@60000 seed 12 (Phase R candidate hero)",
+      "approved": "user decision 2026-10-05 (FRP-v3: train on the Mac, Phase R on RunPod serverless; upload the FRP-v3 M@60000 checkpoints to the private volume, pinned by sha256)",
+      "pinned_from": {
+        "train_result": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v3-20261005/train/arm-M3/seed-12/result.json",
+        "result_sha256": "5b33ce80267fb4d2c29ba52570be8515577201e19767e4f4b4907dec5887e119",
+        "train_commit": "41a160840231ff059965a6ba47e24f2382a46fc4",
+        "train_ratification_sha256": "7fa9a505aa9aeba1ca5bd58f359a9de84bcea533f9d20cb0741e903ed24891ec",
+        "verify_run_ok": true
+      }
+    },
+    {
+      "path": "frp-v3-20261005/train/arm-M3/seed-13/checkpoints/apex_mark_u60000.pth",
+      "root": "artifacts_root",
+      "sha256": "e26ac5d992b6291c8717d64f474d8e7800e390debb08618b137877677cc4e70e",
+      "role": "FRP-v3 M3@60000 seed 13 (Phase R candidate hero)",
+      "approved": "user decision 2026-10-05 (FRP-v3: train on the Mac, Phase R on RunPod serverless; upload the FRP-v3 M@60000 checkpoints to the private volume, pinned by sha256)",
+      "pinned_from": {
+        "train_result": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v3-20261005/train/arm-M3/seed-13/result.json",
+        "result_sha256": "8740476b51a702f0df640f2a960d2b71f346929e1e436148e9251d79359a7bf0",
+        "train_commit": "41a160840231ff059965a6ba47e24f2382a46fc4",
+        "train_ratification_sha256": "7fa9a505aa9aeba1ca5bd58f359a9de84bcea533f9d20cb0741e903ed24891ec",
+        "verify_run_ok": true
+      }
+    },
+    {
+      "path": "frp-v3-20261005/train/arm-M3/seed-14/checkpoints/apex_mark_u60000.pth",
+      "root": "artifacts_root",
+      "sha256": "34e05dd65e6300e0189af59f170b6d4140c9105cf3a5c7ff5a320c50e79276e5",
+      "role": "FRP-v3 M3@60000 seed 14 (Phase R candidate hero)",
+      "approved": "user decision 2026-10-05 (FRP-v3: train on the Mac, Phase R on RunPod serverless; upload the FRP-v3 M@60000 checkpoints to the private volume, pinned by sha256)",
+      "pinned_from": {
+        "train_result": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v3-20261005/train/arm-M3/seed-14/result.json",
+        "result_sha256": "e0eade269de7547724d0df495467d9a008690b05e7f510c272411a47eec42d0f",
+        "train_commit": "41a160840231ff059965a6ba47e24f2382a46fc4",
+        "train_ratification_sha256": "7fa9a505aa9aeba1ca5bd58f359a9de84bcea533f9d20cb0741e903ed24891ec",
+        "verify_run_ok": true
+      }
     }
   ]
 }
