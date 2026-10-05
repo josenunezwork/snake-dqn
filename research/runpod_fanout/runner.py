@@ -170,6 +170,18 @@ def pod_prefix(policy: Mapping[str, Any], job_id: str) -> str:
 
 
 def episode_seconds(policy: Mapping[str, Any], ep: Mapping[str, Any]) -> float:
+    """Pod-equivalent seconds of one episode: the policy's per-engine model, or the wrapper's
+    ``seconds_model`` (``fixed + per_world_frame x horizon x worlds``; a ``kind: unit``
+    episode plays every world of its ``unit``)."""
+    from research.runpod_fanout.wrappers import WRAPPERS
+
+    model = (WRAPPERS.get(ep.get("wrapper")) or {}).get("seconds_model")
+    if model:
+        unit = ep.get("unit")
+        worlds = len(unit["worlds"]) if isinstance(unit, Mapping) else 1
+        return float(model["fixed"]) + float(model["per_world_frame"]) * int(ep["horizon"]) * int(
+            worlds
+        )
     t = policy["pod_seconds_per_episode"]
     eng = ep["engine"]
     return float(t[f"{eng}_fixed"]) + float(t[f"{eng}_per_frame"]) * int(ep["horizon"])
@@ -2278,6 +2290,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     r.add_argument("--run-dir", type=Path, default=None)
     r.add_argument("--slot-timeout", type=float, default=3600.0)
     r.add_argument(
+        "--spend-cap-usd",
+        type=float,
+        default=None,
+        help="serverless: real-spend hard stop - abort the run (cancel, purge, scale to 0, "
+        "delete the endpoint) once the account balance has fallen by this many USD since "
+        "the run started (checked every minute); in addition to the ledger --budget",
+    )
+    r.add_argument(
         "--resume-from",
         type=Path,
         action="append",
@@ -2354,6 +2374,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif a.max_wall_minutes is not None or str(a.units_per_job) != "auto":
         print("--units-per-job / --max-wall-minutes: serverless backend only", file=sys.stderr)
         return 2
+    if getattr(a, "spend_cap_usd", None) is not None:
+        if backend != "serverless":
+            print("--spend-cap-usd: serverless backend only", file=sys.stderr)
+            return 2
+        if not a.spend_cap_usd > 0:
+            print("--spend-cap-usd must be > 0", file=sys.stderr)
+            return 2
     if a.cmd == "plan":
         if backend == "serverless":
             from research.runpod_fanout import serverless

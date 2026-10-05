@@ -54,6 +54,13 @@ Price: a worker is reserved at max(vCPU x usd_per_vcpu_hr, usd_per_worker_hr_min
 (live billing showed 2-vCPU workers at 7x their vCPU list price, see serverless_policy.json
 ``price_evidence``), and every few minutes the account balance must not fall faster than the
 ledger's reservations allow (``balance_guard_seconds``), else the run aborts.
+
+Real-spend hard stop (``runner.py run ... --spend-cap-usd USD``, optional): every
+``SPEND_CAP_CHECK_SECONDS`` the account balance is read; once it has fallen by >= USD since
+the run started (account-wide, so anything else spending counts too) the run aborts: jobs
+cancelled, queue purged, endpoint scaled to 0 and deleted, receipt written. Repeated balance
+read failures abort too (the cap cannot be enforced blind). This is in addition to the
+ledger's worst-case reservation (``--budget``), which bounds what the run may commit.
 """
 
 from __future__ import annotations
@@ -109,6 +116,8 @@ MAX_UNIT_EPISODES = MAX_JOB_EPISODES  # (old name) a unit must fit one job
 OUTPUT_OVERHEAD = 1.3  # a record travels as a JSON string inside the job output (escaping)
 OUTPUT_FIXED_BYTES = 65536  # worker info + per-result fields
 QUOTA_CREATE_RETRIES = 3  # a create refused for the worker quota (a race) re-checks the quota
+SPEND_CAP_CHECK_SECONDS = 60.0  # balance read interval of the real-spend hard stop
+SPEND_CAP_READ_FAILURES = 5  # consecutive unreadable balances that abort a capped run
 Abort = rmod.Abort
 
 
@@ -353,7 +362,7 @@ def seeder_pod_body(
         # sits idle; the seeder just copies files and builds venvs on the mounted volume.
         compute = {
             "computeType": "GPU",
-            "gpuTypeIds": [flavor[len(GPU_SEEDER_PREFIX):]],
+            "gpuTypeIds": [flavor[len(GPU_SEEDER_PREFIX) :]],
             "gpuCount": 1,
         }
     else:
@@ -996,10 +1005,18 @@ class ServerlessRunner(rmod.Runner):
         flavors: Sequence[str],
         registry: Optional[Registry] = None,
         max_wall_minutes: Optional[float] = None,
+        spend_cap_usd: Optional[float] = None,
         **kw: Any,
     ):
         super().__init__(job, policy, allowlist, run_dir, **kw)
         self.sp = sls_policy
+        if spend_cap_usd is not None and not float(spend_cap_usd) > 0:
+            raise jobspec.JobError("--spend-cap-usd must be > 0")
+        self.spend_cap_usd = None if spend_cap_usd is None else float(spend_cap_usd)
+        self.last_spend_check = 0.0
+        self.spend_read_failures = 0
+        self.spend_last: Dict[str, Any] = {}
+        self.spend_tripped = False
         self.wall_minutes = run_wall_minutes(job, max_wall_minutes)
         self.workers = int(sizing["workers"])
         self.vcpu = int(sizing["vcpu_per_worker"])
@@ -1690,6 +1707,58 @@ class ServerlessRunner(rmod.Runner):
                 "the runner is spending); re-price before another run"
             )
 
+    def spend_guard(self) -> None:
+        """Real-spend hard stop (``spend_cap_usd``): every ``SPEND_CAP_CHECK_SECONDS`` the
+        account balance must not have fallen by the cap since this run started; else Abort
+        (the run's exit path cancels jobs, purges the queue, scales the endpoint to 0 and
+        deletes it). Unlike :meth:`balance_guard` (rate vs the reservations) this is an
+        absolute dollar stop. ``SPEND_CAP_READ_FAILURES`` unreadable balances in a row abort
+        too: the cap cannot be enforced blind."""
+        if self.spend_cap_usd is None or self.balance_start is None:
+            return
+        now = self.clock()
+        if self.last_spend_check and now - self.last_spend_check < SPEND_CAP_CHECK_SECONDS:
+            return
+        self.last_spend_check = now
+        try:
+            bal = float(self.rp.balance())
+        except (RunPodError, ValueError, TypeError, KeyError) as exc:
+            self.spend_read_failures += 1
+            self.log("spend_check_failed", failures=self.spend_read_failures, detail=str(exc)[:120])
+            if self.spend_read_failures >= SPEND_CAP_READ_FAILURES:
+                self.spend_tripped = True
+                raise Abort(
+                    f"real-spend hard stop: the account balance was unreadable "
+                    f"{self.spend_read_failures} times in a row (the ${self.spend_cap_usd:.2f} "
+                    "cap cannot be enforced)"
+                ) from exc
+            return
+        self.spend_read_failures = 0
+        drop = float(self.balance_start) - bal
+        self.spend_last = {
+            "balance": round(bal, 4),
+            "drop": round(drop, 4),
+            "cap": self.spend_cap_usd,
+            "utc": rmod.utc_now(),
+        }
+        self.log("spend_check", **self.spend_last)
+        if drop >= self.spend_cap_usd - 1e-9:
+            self.spend_tripped = True
+            raise Abort(
+                f"real-spend hard stop: the account balance fell ${drop:.3f} since this run "
+                f"started (cap ${self.spend_cap_usd:.2f}); stopping and deleting the endpoint"
+            )
+
+    def spend_summary(self) -> Dict[str, Any]:
+        return {
+            "cap_usd": self.spend_cap_usd,
+            "tripped": self.spend_tripped,
+            "last_check": dict(self.spend_last),
+            "check_seconds": SPEND_CAP_CHECK_SECONDS,
+            "rule": "abort (cancel, purge, scale to 0, delete) once balance_start - balance "
+            ">= cap (account-wide), or after repeated unreadable balances",
+        }
+
     # ------------------------------------------------------------ main loop
     def loop(self) -> None:
         if not self.order:
@@ -1718,6 +1787,7 @@ class ServerlessRunner(rmod.Runner):
             self.poll()
             self.billing_guard(ep)
             self.balance_guard()
+            self.spend_guard()
             if not self.probe_ok:
                 probe = self.jobs.get(self.probe_job) if self.probe_job else None
                 if probe is None:
@@ -1882,6 +1952,7 @@ class ServerlessRunner(rmod.Runner):
                 "flavors": self.flavors,
                 "balance_start": self.balance_start,
                 "budget_usd_hard_cap": self.budget,
+                "spend_cap_usd": self.spend_cap_usd,
             }
             (self.run_dir / "plan.json").write_text(json.dumps(plan, indent=1, sort_keys=True))
             self.watchdog = self.spawn_watchdog(self)
@@ -1982,6 +2053,7 @@ class ServerlessRunner(rmod.Runner):
             "balance_start": self.balance_start,
             "balance_end": balance_end,
             "balance_guard": price_check,
+            "spend_cap": self.spend_summary(),
             "actual_cost_usd_balance_delta": (
                 None
                 if balance_end is None or self.balance_start is None
@@ -2540,6 +2612,7 @@ def run_serverless(
         "preflight_fn": lambda: rmod.preflight(SLS_PREFLIGHT_URLS),
         "resume_from": a.resume_from,
         "max_wall_minutes": wall,
+        "spend_cap_usd": getattr(a, "spend_cap_usd", None),
         "clock": clock,
         "sleep": sleep,
     }
