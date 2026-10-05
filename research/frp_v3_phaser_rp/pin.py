@@ -209,6 +209,13 @@ def commit_allowlist(repo: Path, path: Path, n: int) -> str:
     ).stdout.strip()
 
 
+def allowlist_uncommitted(repo: Path, path: Path) -> bool:
+    """True when the allow-list differs from HEAD's copy (e.g. an earlier ``pin --write``)."""
+    rel = str(Path(path).resolve().relative_to(Path(repo).resolve()))
+    out = subprocess.run(["git", "-C", str(repo), "diff", "--quiet", "HEAD", "--", rel])
+    return out.returncode != 0
+
+
 def add_arguments(p: argparse.ArgumentParser) -> None:
     """The pin options (shared by ``pin.py`` and ``cli.py pin``)."""
     p.add_argument("--tiers", default="1", help="1 (M3@60000, default) or 1,2 (+ M3@30000)")
@@ -251,9 +258,14 @@ def run(a: argparse.Namespace) -> int:
         return 0
     if added:
         write_allowlist(jobspec.ALLOWLIST_PATH, new)
-    if a.commit and added:
+    # nothing new but an earlier --write left the pins uncommitted: commit them now (export
+    # refuses a dirty checkout)
+    pending = a.commit and not added and allowlist_uncommitted(REPO, jobspec.ALLOWLIST_PATH)
+    if a.commit and not added and not pending:
+        print(json.dumps({"committed": None, "note": "allow-list already committed"}))
+    if a.commit and (added or pending):
         try:
-            head = commit_allowlist(REPO, jobspec.ALLOWLIST_PATH, added)
+            head = commit_allowlist(REPO, jobspec.ALLOWLIST_PATH, added or len(entries))
         except (PinRefused, subprocess.CalledProcessError) as exc:
             print(f"refusing to commit: {exc}", file=sys.stderr)
             return 2

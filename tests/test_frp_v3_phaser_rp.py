@@ -511,6 +511,52 @@ def test_pin_entries_resolve_through_the_artifacts_root(tmp_path, monkeypatch):
         pin.merged_allowlist(new, moved)
 
 
+def test_pin_commit_after_an_earlier_write_commits_the_pending_allowlist(
+    tmp_path, monkeypatch, capsys
+):
+    """pin --write then pin --commit: nothing new to add, but the written pins are committed
+    (export refuses a dirty checkout)."""
+    from types import SimpleNamespace
+
+    from research.frp_v3_20261005 import train_driver
+
+    monkeypatch.setattr(train_driver, "verify_run", lambda *a, **k: {"ok": True, "reasons": []})
+    root = _train_root(tmp_path)
+    repo = tmp_path / "repo"
+    rel = jobspec.ALLOWLIST_PATH.relative_to(REPO)
+    (repo / rel).parent.mkdir(parents=True)
+    (repo / rel).write_bytes(jobspec.ALLOWLIST_PATH.read_bytes())
+    for args in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "base"]):
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+            check=True,
+        )
+    monkeypatch.setattr(pin, "REPO", repo)
+    monkeypatch.setattr(jobspec, "ALLOWLIST_PATH", repo / rel)
+    real_entries = pin.training_entries
+    monkeypatch.setattr(
+        pin,
+        "training_entries",
+        lambda tiers, train_root, **kw: real_entries(
+            tiers, train_root, tmp_path / "artifacts", **kw
+        ),
+    )
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "t")
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "t@t")
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "t")
+    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "t@t")
+    ns = dict(tiers="1", train_root=root, tier2_approval=None)
+    assert pin.run(SimpleNamespace(write=True, commit=False, **ns)) == 0
+    assert pin.allowlist_uncommitted(repo, repo / rel)
+    capsys.readouterr()
+    assert pin.run(SimpleNamespace(write=False, commit=True, **ns)) == 0
+    assert '"committed": "' in capsys.readouterr().out
+    assert not pin.allowlist_uncommitted(repo, repo / rel)
+    # once committed, a further --commit is a clear no-op
+    assert pin.run(SimpleNamespace(write=False, commit=True, **ns)) == 0
+    assert "already committed" in capsys.readouterr().out
+
+
 def test_allowlist_root_is_restricted(tmp_path):
     raw = json.loads(jobspec.ALLOWLIST_PATH.read_text())
     raw["checkpoints"].append({"path": "x.pth", "sha256": "cd" * 32, "root": "slot_lock_root"})
@@ -726,7 +772,15 @@ def test_intake_smoke_end_to_end_writes_frp_v3_records_and_merges(tmp_path, monk
     )
     recs = _synthetic(job, {spec.CELL_PRIMARY: 30.0})
     _write_run(tmp_path / "run1", job, recs)
+    note = "user chat 2026-10-05: run tier 1 below 5x, $10 cap"
+    (tmp_path / "run1.frp-run.json").write_text(
+        json.dumps({"forced_below_5x": True, "force_below_5x_note": note, "speed": {}})
+    )
     report = intake.intake(job_path, [tmp_path / "run1"], tmp_path / "out")
+    over = report["run_overrides"]  # the below-5x exception travels into intake.json
+    assert over["forced_below_5x"] and over["force_below_5x_notes"] == [note]
+    on_disk = json.loads((tmp_path / "out" / "intake.json").read_text())
+    assert on_disk["run_overrides"]["forced_below_5x"]
     summary = common.read_json(tmp_path / "out" / "merged" / "summary.json")
     assert summary["decision"] == {"status": "SMOKE_NO_DECISION"}
     assert (
@@ -1053,6 +1107,7 @@ def _ns(**over):
         max_wall_minutes=None,
         resume_from=[],
         force_below_5x=False,
+        force_note="user chat 2026-10-05 (test): accept below 5x for tier 1",
         spend_cap_usd=10.0,
         confirm=True,
         run_dir=None,
@@ -1150,12 +1205,15 @@ def test_run_refuses_without_confirm_spend_cap_or_5x(tmp_path, monkeypatch):
         == 2
     )
     assert not called  # a run dir must be directly under <runpod root>/<job id>
+    no_note = _ns(job=job_path, include_tier2=True, force_below_5x=True, run_dir=rd, force_note="")
+    assert cli.cmd_run(no_note) == 2 and not called  # the exception must carry its decision
     assert cli.cmd_run(_ns(job=job_path, include_tier2=True, force_below_5x=True, run_dir=rd)) == 0
     ns, run_dir = called[0]
     assert ns.spend_cap_usd == 10.0 and ns.workers == 10 and ns.vcpu_per_worker == 32
     assert ns.flavor == "cpu3c" and run_dir == rd and ns.min_workers == 9
     side_run = json.loads((rd.parent / "sls-a.frp-run.json").read_text())
     assert side_run["forced_below_5x"] and side_run["spend_cap_usd_for_this_run"] == 10.0
+    assert side_run["force_below_5x_note"].startswith("user chat 2026-10-05")
     monkeypatch.setattr(
         jobs,
         "checkout_state",
@@ -1528,6 +1586,131 @@ def test_spend_cap_trips_on_the_reserved_rate_accrual_while_the_balance_lags(wor
     assert receipt["ledger_cost_usd_upper_bound"] <= 0.2 + 0.01  # deleted before the cap
 
 
+def _reserved_rate(world, workers=2, vcpu=8):
+    sp = world["sp"]
+    per = serverless.worker_rate(sp, ["cpu5c", "cpu3c"], vcpu)
+    return workers * per * float(sp["price_margin"])
+
+
+def test_capped_endpoint_horizon_lets_the_watchdog_hold_the_cap_without_the_runner(world):
+    """A hung (alive) runner never calls spend_guard: the endpoint's rpf_until_epoch is capped
+    so the watchdog's own per-endpoint horizon sweep deletes it before the accrual hits the
+    cap, long before the run's hard end."""
+    from research.runpod_fanout import watchdog
+
+    rate = _reserved_rate(world)
+    cap = rate * 0.3  # 18 min of the endpoint's reserved rate; the run wall is longer
+    fake = tsl.FakeSls()
+    r = tsb.make(world, tsb.eps12(), fake, spend_cap_usd=cap, budget=50.0)
+    r.start = r.clock()
+    r.deadline = r.start + 60.0 * r.wall_minutes
+    r.hard_end = r.deadline + float(r.policy["watchdog_grace_seconds"]) + 300.0
+    r.ledger.register_run(r.run_id, r.job["job_id"], r.run_id, r.budget, os.getpid())
+    r.run_dir.mkdir(parents=True)
+    r.events = (r.run_dir / "events.jsonl").open("x")
+    r.prepare_uploads(r.run_dir)  # volume + template from the (fake) registry
+    ep = r._open_endpoint(2)
+    assert ep.rate == pytest.approx(rate)
+    (resp,) = (r.run_dir / "endpoints").glob("*.response.json")
+    until = json.loads(resp.read_text())["rpf_until_epoch"]
+    assert until == ep.until < r.hard_end - 600
+    cap_time = ep.created + cap * 3600 / rate - 60  # upper_bound(t) == cap here
+    assert until == pytest.approx(cap_time - serverless.SPEND_CAP_HORIZON_MARGIN_SECONDS + 60)
+    assert any(e["event"] == "endpoint_horizon_capped" for e in tsb.events(r))
+
+    state = r.run_dir.parent / "wd_fake.json"
+    state.write_text(
+        json.dumps({"pods": [], "endpoints": [{"id": ep.id, "name": ep.name, "workersMax": 2}]})
+    )
+    t = [ep.created]
+    gone = []
+
+    class Done(Exception):
+        pass
+
+    class Rp(watchdog.FileFakeRp):
+        def delete_endpoint(self, endpoint_id, confirm):
+            gone.append(t[0])
+            return super().delete_endpoint(endpoint_id, confirm)
+
+    def sleep(s):
+        if gone:
+            raise Done
+        t[0] += s
+
+    with pytest.raises(Done):
+        watchdog.watch(
+            r.job["job_id"],
+            r.hard_end + 99999,  # the hard deadline never fires here
+            r.run_dir,
+            os.getpid(),
+            rp=Rp(str(state)),
+            sleep=sleep,
+            clock=lambda: t[0],
+            alive=lambda pid: True,  # alive but hung: never calls spend_guard
+            endpoint_prefix=r.endpoint_prefix(),
+            resweep_seconds=0,
+        )
+    assert len(gone) == 1 and until + 120 < gone[0] <= until + 120 + 30 + 1
+    assert ep.rate * (gone[0] - ep.created + 60) / 3600 <= cap  # deleted inside the cap
+    assert gone[0] < r.hard_end - 600
+
+
+def test_capped_horizon_counts_the_runs_other_endpoints_and_refuses_when_nothing_is_left(world):
+    rate = _reserved_rate(world)
+    fake = tsl.FakeSls()
+    r = tsb.make(world, tsb.eps12(), fake, spend_cap_usd=rate * 0.3, budget=50.0)
+    r.hard_end = r.clock() + 7200
+    now = r.clock()
+    alone = r.cap_until(now, rate)
+    old = serverless.Endpoint("x", "k", ["cpu3c"], 2, 8, rate, rate, now - 600, now, deleted=now)
+    r.endpoints["x"] = old
+    assert r.cap_until(now, rate) == pytest.approx(alone - (600 + 60))
+    r.spend_cap_usd = None
+    assert r.cap_until(now, rate) == r.hard_end
+
+
+class SlowSubmitSls(tsl.FakeSls):
+    """Every /run blocks ``block`` seconds of the run clock (an rp.py call near its timeout)."""
+
+    def __init__(self, clock, block=240.0, **kw):
+        super().__init__(**kw)
+        self.clock, self.block, self.at = clock, block, []
+        self.runner = None
+
+    def sls(self, eid, op, job_id=None, body=None, confirm=False):
+        if op == "run" and body["input"]["op"] == "episodes":
+            self.at.append(self.runner.accrued_upper(self.clock()))
+            self.clock.t += self.block
+        probe = op == "status" and self.jobs.get(job_id, {}).get("input", {}).get("op") == "probe"
+        held, self.running_polls = self.running_polls, (0 if probe else self.running_polls)
+        try:
+            return super().sls(eid, op, job_id, body, confirm)
+        finally:
+            self.running_polls = held
+
+
+def test_accrual_check_runs_before_every_submission(world):
+    """Blocking API calls inside one loop iteration must not carry the run past the cap:
+    no episode job is submitted once the reserved-rate accrual reached it."""
+    from tests.test_runpod_fanout import Clock
+
+    sp = dict(world["sp"], balance_guard_seconds=0)
+    clock = Clock()
+    fake = SlowSubmitSls(clock, running_polls=10**6)
+    rate = _reserved_rate(world, workers=6, vcpu=8)
+    cap = rate * 0.25  # 15 min; each submit blocks 4 min
+    r = tsb.make(
+        world, tsb.eps12(), fake, sp=sp, spend_cap_usd=cap, budget=50.0, workers=6, clock=clock
+    )
+    fake.runner = r
+    assert r.run() == 3
+    assert "reserved-rate accrual" in r.stop_reason
+    assert fake.at and all(a < cap for a in fake.at)
+    receipt = json.loads((r.run_dir / "receipt.json").read_text())
+    assert receipt["spend_cap"]["tripped"]
+
+
 class CappedSls(tsl.FakeSls):
     """Only ``capacity`` episode jobs ever run at once; the rest stay IN_QUEUE."""
 
@@ -1609,6 +1792,33 @@ def test_min_workers_for_tier1_on_ten_32_vcpu_workers():
         )
         == 10
     )
+    # the spend cap: the accrual counts all 10 workers, so a worker count whose tail-aware
+    # endpoint life outlasts what the cap buys is not enough either
+    money = cli.spend_plan(
+        10.0,
+        {"spent_usd": 0.0, "runs": [], "problems": [], "tripped": []},
+        plan["choice"],
+        {"endpoint_life_minutes_p90": 0.0},
+        fp,
+        sp,
+    )
+    cap_min = money["cap_buys_endpoint_minutes"]
+    life = {
+        k: jobs.speed_check(
+            ids,
+            sls.wall_estimate(sp, sls.plan_batches(fp, sp, job["episodes"], 16, k, None), 16, k)
+            / 60.0,
+            204,
+            None,
+            float(sp["cold_start_seconds_est"]),
+        )["endpoint_life_minutes_p90"]
+        for k in (9, 10)
+    }
+    assert life[9] <= cap_min  # tier 1 at 9 workers fits the $10 cap
+    args = (fp, sp, job["episodes"], plan["choice"], "auto", 45.0, ids, 204, None, True)
+    assert cli.min_workers_for(*args, cap_minutes=cap_min) == 9
+    # a cap that 9 running workers would outlast: no partial capacity is accepted (all 10)
+    assert cli.min_workers_for(*args, cap_minutes=life[9] - 0.1) == 10
 
 
 def test_time_box_fit():

@@ -70,7 +70,9 @@ is printed beside it. Tier 1, measured 3.4-min seeding:
 So Phase R tier 1 on RunPod is **below the 5x rule on the gated figure** (about 4.7x; the
 earlier ~9-10x and 7.5x figures counted neither seeding, the second cold start, teardown nor
 the one-wave tail). `plan` / `run` therefore exit 2 unless `--force-below-5x`, which is the
-owner's/user's decision (recorded in the run sidecar `<run dir>.frp-run.json`). The
+owner's/user's decision: `run` then also requires `--force-note "<the user's decision, with its
+date>"`; the flag and the note are recorded in the run sidecar `<run dir>.frp-run.json` and
+copied into `intake.json` (`run_overrides`), and `intake` prints them. The
 alternatives: run Phase R on the Mac (frp-v3's own `evaluate` shards, ~2.9 h on 3 slots), or
 allow cpu5c workers (EPYC 9254 ran 2.5x faster per world than EPYC 7352 in v8longh) by raising
 `max_endpoint_hourly_usd` to >= 17; the planner models every worker at cpu3c speed, so that
@@ -89,8 +91,8 @@ run alone; tier 1 only (the decision tier).
   lookahead, at serverless_policy.json's reserved rate: $14.4/hr for 10 x 32 cpu3c) is checked
   every loop and does not lag; the account balance (read every 60 s) lags serverless billing by
   about an hour (the policy's own evidence), so inside a run it is the accrual that trips. The
-  $10 therefore buys at most 37.7 endpoint minutes at 10 x 32 cpu3c (the tail-aware run needs
-  32.0) and holds **at the reserved rates**: if RunPod bills more than reserved (unverified at
+  $10 therefore buys at most 36.7 endpoint minutes at 10 x 32 cpu3c (the endpoint horizon
+  below; the tail-aware run needs 32.0) and holds **at the reserved rates**: if RunPod bills more than reserved (unverified at
   32 vCPU), real spend is up to $10 x billed/reserved, and it shows only later (the balance
   guard, the receipt's price check).
 * **A tripped spend stop or price check blocks further runs** (`run` refuses until the owner
@@ -99,12 +101,25 @@ run alone; tier 1 only (the decision tier).
   `--spend-cap-usd`).
 * `plan` / `run` refuse when the remaining cap cannot cover the tail-aware endpoint life.
 * **Partial capacity**: `run` passes the fewest running workers the plan needs (9 of 10 for
-  tier 1: one wave of 9 jobs); five minutes after the probe, if fewer workers run while jobs
+  tier 1: one wave of 9 jobs, inside the cap); five minutes after the probe, if fewer workers run while jobs
   wait queued, or the open units no longer fit the remaining wall, the run aborts instead of
   queueing to its deadline. An endpoint created with fewer workers than that aborts at once.
-* **If the runner process dies** the live spend stop dies with it: the watchdog deletes the
-  endpoint after `runner_dead_seconds` (600 s) or at the deadline + grace, up to ~$2.4 more at
-  the reserved $14.4/hr (`plan` prints `watchdog_overshoot_usd_max`).
+* **The cap does not depend on the runner staying healthy.** A capped run gives each endpoint a
+  horizon (`rpf_until_epoch`, which also bounds its executionTimeout and every job timeout):
+  the time its reserved-rate accrual, plus what the run's other endpoints can accrue, comes
+  within 5 min of the remaining cap (the accrual's +60 s, the 3-min lookahead, and 60 s for the
+  watchdog's grace and poll). The watchdog deletes an endpoint 120 s past its horizon whether the
+  runner is alive, hung (stuck in an API call) or dead, so the cap holds without the runner;
+  the runner's own accrual stop trips first (1 min after the horizon). The runner also checks
+  the API-free accrual between its API calls and before every job submission, so one slow loop
+  iteration cannot carry it past the cap. A delete that RunPod itself is slow to apply can add
+  roughly a minute at the reserved rate (~$0.25 at $14.4/hr).
+* `plan` / `run` pass the runner the fewest running workers (min_workers) for which the plan
+  fits the run wall AND its tail-aware endpoint life fits what the cap buys (the accrual counts
+  every worker of the endpoint, running or not): 9 of 10 for tier 1.
+* **Seeding is outside the $10 Phase R cap.** `serverless seed` runs on a pod capped by its own
+  `--budget` (its dry run prints budget_needed; well under $1). Total real spend for Phase R on
+  RunPod is therefore at most $10 (at the reserved rates) plus the seeding pod.
 * Ledger: `--budget` caps the run's worst-case reservation (workers x rate x margin to the hard
   end, $14.7 at 45 min): a separate, larger bound at the reserved rate. The ledger's
   `spent_usd` under-records real serverless cost (live billing exceeded its upper bounds);
@@ -148,7 +163,8 @@ $P -m research.frp_v3_phaser_rp.cli plan $J --budget 15 --workers 10 --vcpu-per-
 #    exit 2 "projected speed-up 4.7x (p90...)": DECISION (owner/user): Mac, or add --force-below-5x
 # 6. run (spends money), then intake EVERY run dir of the job and the frp-v3 merge
 $P -m research.frp_v3_phaser_rp.cli run $J --budget 15 --spend-cap-usd 10 --workers 10 \
-   --vcpu-per-worker 32 --flavor cpu3c --max-wall-minutes 45 [--force-below-5x] --confirm
+   --vcpu-per-worker 32 --flavor cpu3c --max-wall-minutes 45 \
+   [--force-below-5x --force-note "<the user's decision, with its date>"] --confirm
 $P -m research.frp_v3_phaser_rp.cli intake --job $J --all-runs --out $R/rp-v1
 # 7. nothing left billing (every run dir of the job by default)
 $P -m research.frp_v3_phaser_rp.cli verify-cleanup --job-id frp3-phaser-t1

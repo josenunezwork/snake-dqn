@@ -245,6 +245,36 @@ def select_records(
     }
 
 
+def run_overrides(run_dirs: Sequence[Path]) -> Dict[str, Any]:
+    """The owner/user overrides each run was started with, from its ``cli run`` sidecar
+    (``<run dir>.frp-run.json``): the below-5x exception and its decision note, and a spend
+    stop review note. Recorded in intake.json so the exception travels with the result."""
+    rows = []
+    for d in run_dirs:
+        path = Path(d).parent / f"{Path(d).name}.frp-run.json"
+        try:
+            side = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            rows.append({"run_dir": str(d), "sidecar": None})
+            continue
+        rows.append(
+            {
+                "run_dir": str(d),
+                "sidecar": str(path),
+                "forced_below_5x": bool(side.get("forced_below_5x")),
+                "force_below_5x_note": side.get("force_below_5x_note"),
+                "speed_up_p90": (side.get("speed") or {}).get("speed_up"),
+                "spend_stop_reviewed": side.get("spend_stop_reviewed"),
+            }
+        )
+    notes = [r["force_below_5x_note"] for r in rows if r.get("forced_below_5x")]
+    return {
+        "forced_below_5x": any(r.get("forced_below_5x") for r in rows),
+        "force_below_5x_notes": notes,
+        "runs": rows,
+    }
+
+
 def check_run_dirs(
     job_id: str, run_dirs: Sequence[Path], runs_root: Path, smoke: bool
 ) -> Dict[str, Any]:
@@ -607,6 +637,7 @@ def intake(
         "heroes": heroes,
         "ratification": ratification,
         "package": package,
+        "run_overrides": run_overrides(run_dirs),
         **provenance,
     }
     jobs.write_create_only(out / "intake.json", jobs.json_bytes(report))
@@ -636,7 +667,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
     keys = ("decision", "merged_summary", "bundles", "prefix_identity", "tier1_complete")
-    print(json.dumps({k: report[k] for k in keys}, indent=1))
+    shown = {k: report[k] for k in keys}
+    sel = report.get("selection") or {}
+    shown["world_units_missing"] = sel.get("world_units_missing")
+    # same key, different bytes on two CPU models: direct cross-CPU determinism evidence
+    shown["superseded_divergent"] = sel.get("superseded_divergent")
+    over = report.get("run_overrides") or {}
+    shown["forced_below_5x"] = over.get("forced_below_5x")
+    shown["force_below_5x_notes"] = over.get("force_below_5x_notes")
+    print(json.dumps(shown, indent=1))
     return 0
 
 

@@ -14,12 +14,15 @@ Speed (runpod-5x-rule, per step): ``plan`` and ``run`` refuse (exit 2) unless th
 END (measured seeding of the job commit, the run with both cold starts, settle/teardown,
 intake) is >= 5x faster than the Mac's 3-slot wall for the same units, GATED ON THE
 TAIL-AWARE (p90) figure (a one-wave run lasts as long as its slowest job); the median-unit
-figure is printed beside it. ``--force-below-5x`` overrides (an owner/user decision).
+figure is printed beside it. ``--force-below-5x`` overrides (an owner/user decision; ``run``
+then requires ``--force-note`` with the decision, recorded in the run sidecar and intake.json).
 
 Money: ``--spend-cap-usd`` (default $10) is ONE cap for all of FRP-v3 Phase R on RunPod (every
 run of every job under ``<PHASE_R_ROOT>/runpod``): ``run`` subtracts what earlier runs spent
 (per run max(balance delta, ledger upper bound)) and hands the runner the rest; the runner
-stops (cancel, purge, delete) once max(reserved-rate accrual, balance drop) reaches it. The
+stops (cancel, purge, delete) once max(reserved-rate accrual, balance drop) reaches it, and
+each endpoint's horizon is capped so the watchdog alone also deletes it inside the cap.
+Seeding (``serverless seed``, its own ``--budget``) is outside this cap. The
 balance lags serverless billing by ~1 h, so inside a run the accrual is what trips: the cap
 holds at serverless_policy.json's reserved rates (a higher real price p scales it by p /
 reserved). A run whose spend stop or price check tripped blocks further runs until the
@@ -334,9 +337,12 @@ def min_workers_for(
     seed_seconds: float,
     smoke: Optional[int],
     force: bool,
+    cap_minutes: Optional[float] = None,
 ) -> int:
-    """The fewest running workers for which the plan still fits the run wall and (unless
-    forced) still passes the 5x rule; the runner aborts below it (partial capacity)."""
+    """The fewest running workers for which the plan still fits the run wall, (with
+    ``cap_minutes``) its tail-aware endpoint life still fits what the spend cap buys (the
+    accrual counts every worker of the endpoint, running or not) and (unless forced) it still
+    passes the 5x rule; the runner aborts below it (partial capacity)."""
     from research.runpod_fanout import serverless
 
     vcpu, top = int(choice["vcpu_per_worker"]), int(choice["workers"])
@@ -349,12 +355,12 @@ def min_workers_for(
         wall_s = serverless.wall_estimate(sp, batches, slots, n)
         if not serverless.wall_fits(sp, wall_s, 60.0 * wall_minutes):
             continue
-        if force:
-            return n
         speed = jobs.speed_check(
             unit_ids, wall_s / 60.0, seed_seconds, smoke, float(sp["cold_start_seconds_est"])
         )
-        if speed["ok"]:
+        if cap_minutes is not None and speed["endpoint_life_minutes_p90"] > cap_minutes:
+            continue
+        if force or speed["ok"]:
             return n
     return top
 
@@ -396,10 +402,10 @@ def spend_plan(
 
     reserved_hr = float(choice.get("usd_per_hr") or 0.0) * float(sp["price_margin"])
     remaining = float(cap) - float(prior["spent_usd"])
-    look = serverless.SPEND_CAP_LOOKAHEAD_SECONDS
-    cap_min = (
-        max(0.0, remaining / reserved_hr * 60.0 - 1.0 - look / 60.0) if reserved_hr > 0 else 0.0
-    )
+    # = the capped endpoint horizon (rpf_until_epoch) the runner gives the endpoint, which the
+    # watchdog enforces without the runner; the runner's own accrual stop trips just after it
+    margin = serverless.SPEND_CAP_HORIZON_MARGIN_SECONDS
+    cap_min = max(0.0, remaining / reserved_hr * 60.0 - margin / 60.0) if reserved_hr > 0 else 0.0
     life = speed.get("endpoint_life_minutes_p90")
     fits = remaining > 0 and life is not None and float(life) <= cap_min
     return {
@@ -506,6 +512,15 @@ def plan_and_speed(
         seeding["source"],
     )
     wall = serverless.run_wall_minutes(job, a.max_wall_minutes)
+    prior = prior if prior is not None else jobs.prior_spend()
+    money = spend_plan(
+        float(getattr(a, "spend_cap_usd", None) or DEFAULT_SPEND_CAP_USD),
+        prior,
+        choice,
+        speed,
+        fp,
+        sp,
+    )
     min_workers = (
         min_workers_for(
             fp,
@@ -518,18 +533,10 @@ def plan_and_speed(
             seeding["seconds"],
             smoke,
             bool(a.force_below_5x),
+            money["cap_buys_endpoint_minutes"],
         )
         if ok
         else None
-    )
-    prior = prior if prior is not None else jobs.prior_spend()
-    money = spend_plan(
-        float(getattr(a, "spend_cap_usd", None) or DEFAULT_SPEND_CAP_USD),
-        prior,
-        choice,
-        speed,
-        fp,
-        sp,
     )
     return {
         "runner_plan": out,
@@ -589,6 +596,7 @@ def run_command(a, job_path: Path) -> str:
     parts += [f"--resume-from {d}" for d in a.resume_from]
     if getattr(a, "force_below_5x", False):
         parts.append("--force-below-5x")
+        parts.append('--force-note "<the user\'s decision, with its date>"')
     if getattr(a, "include_tier2", False):
         parts.append("--include-tier2")
     return " ".join(parts + ["--confirm"])
@@ -684,6 +692,11 @@ def cmd_run(a) -> int:
         return die("run spends money: it needs --confirm (dry run: plan)")
     if not a.spend_cap_usd or a.spend_cap_usd <= 0:
         return die("run needs a real-spend hard stop: --spend-cap-usd > 0")
+    if a.force_below_5x and not str(getattr(a, "force_note", None) or "").strip():
+        return die(
+            'run --force-below-5x needs --force-note "<the user\'s decision, with its date>" '
+            "(recorded in the run sidecar and carried into intake.json)"
+        )
     try:
         job, side, allow = load_checked_job(a.job)
     except (jobspec.JobError, intake_mod.IntakeError) as exc:
@@ -752,6 +765,7 @@ def cmd_run(a) -> int:
                 "created_utc": jobs.utc_now(),
                 "speed": res["speed"],
                 "forced_below_5x": bool(a.force_below_5x and not res["speed"]["ok"]),
+                "force_below_5x_note": getattr(a, "force_note", None) if a.force_below_5x else None,
                 "min_workers": res["min_workers"],
                 "money": res["money"],
                 "spend_cap_usd_for_this_run": remaining,
@@ -890,6 +904,12 @@ def parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
         q.add_argument("--max-wall-minutes", type=float, default=None)
         q.add_argument("--resume-from", type=Path, action="append", default=[])
         q.add_argument("--force-below-5x", action="store_true")
+        q.add_argument(
+            "--force-note",
+            default=None,
+            metavar="NOTE",
+            help="run: required with --force-below-5x (the user's decision text, with its date)",
+        )
         q.add_argument("--include-tier2", action="store_true")
         q.add_argument(
             "--spend-cap-usd",

@@ -65,8 +65,14 @@ API and does not lag), and (b) the account balance drop since the run started, r
 later, so inside a run (a) is what trips; (b) catches spend outside the runner and a price
 above the reserved one once it shows). Repeated balance read failures abort too. The cap
 holds at the reserved rates; a price above them shows only in the balance (the balance
-guard, the receipt's price check). In addition to the ledger's worst-case reservation
-(``--budget``), which bounds what the run may commit.
+guard, the receipt's price check). The API-free accrual check also runs before every job
+submission and between the loop's API calls, so one slow iteration cannot carry it past the
+cap. The cap does not rely on the runner alone: each endpoint of a capped run gets a horizon
+(``rpf_until_epoch``, which also bounds its executionTimeout and every job timeout) of at most
+the time its reserved-rate accrual, added to what the run's other endpoints can accrue, comes
+within ``SPEND_CAP_HORIZON_MARGIN_SECONDS`` of the cap; the watchdog deletes an endpoint past
+its horizon whether the runner is alive, hung or dead. In addition to the ledger's worst-case
+reservation (``--budget``), which bounds what the run may commit.
 
 Partial capacity (``min_workers``, optional; the capacity check runs either way): once,
 ``capacity_check_seconds`` after the probe came back, episode jobs that have waited a whole
@@ -134,6 +140,10 @@ QUOTA_CREATE_RETRIES = 3  # a create refused for the worker quota (a race) re-ch
 SPEND_CAP_CHECK_SECONDS = 60.0  # balance read interval of the real-spend hard stop
 SPEND_CAP_READ_FAILURES = 5  # consecutive unreadable balances that abort a capped run
 SPEND_CAP_LOOKAHEAD_SECONDS = 180.0  # accrual looks ahead: next loop + the teardown
+# A capped run's endpoint horizon (rpf_until_epoch) ends this long before the reserved-rate
+# accrual reaches the cap: Endpoint.upper_bound's +60 s, plus the lookahead, plus 60 s for the
+# watchdog's 120 s grace + 30 s poll to be absorbed (see ServerlessRunner.cap_until).
+SPEND_CAP_HORIZON_MARGIN_SECONDS = 60.0 + SPEND_CAP_LOOKAHEAD_SECONDS + 60.0
 Abort = rmod.Abort
 
 
@@ -1236,6 +1246,12 @@ class ServerlessRunner(rmod.Runner):
         workers = min(self.workers, int(want))
         while workers >= 1:
             rate = workers * per_worker * margin
+            until = self.cap_until(now, rate)
+            if until - now < 120:
+                raise Abort(
+                    f"the ${self.spend_cap_usd:.2f} spend cap leaves this endpoint "
+                    f"{max(0.0, until - now):.0f} s at its reserved rate (${rate:.3f}/hr)"
+                )
             worst = LEDGER_SAFETY * rate * (max(0.0, until - now) + 60) / 3600
             if worst > self.budget - self.committed_worst() + 1e-9:
                 why = f"job budget: worst {worst:.3f} > remaining budget"
@@ -1248,6 +1264,14 @@ class ServerlessRunner(rmod.Runner):
             workers -= 1
         if workers < 1:
             raise Abort(f"no serverless reservation fits: {why}")
+        if until < self.hard_end:
+            self.log(
+                "endpoint_horizon_capped",
+                until_epoch=round(until, 1),
+                minutes=round((until - now) / 60, 1),
+                hard_end_minutes=round((self.hard_end - now) / 60, 1),
+                cap_usd=self.spend_cap_usd,
+            )
         if workers != min(self.workers, int(want)):
             self.log(
                 "workers_reduced", wanted=min(self.workers, int(want)), got=workers, reason=why
@@ -1432,7 +1456,7 @@ class ServerlessRunner(rmod.Runner):
         units = list(units) if units else ([unit] if unit else [])
         keys = [k for u in units for k in self.unit_keys(u)]
         timeout = self.exec_timeout(keys) if keys else 600.0
-        timeout = min(timeout, self.hard_end - now - 60)
+        timeout = min(timeout, min(self.hard_end, ep.until) - now - 60)
         if timeout < 30 or any(not self.unit_keys(u) for u in units):
             return False
         per_episode = max(30.0, timeout - 60)  # inside RunPod's limit
@@ -1655,6 +1679,7 @@ class ServerlessRunner(rmod.Runner):
     def fill(self, ep: Endpoint) -> None:
         cap = max(1, math.ceil(ep.workers * float(self.sp["inflight_jobs_per_worker"])))
         while len([j for j in self.jobs.values() if j.op == "episodes"]) < cap:
+            self.accrual_guard()  # a submit can block; never submit past the cap
             batch = self.next_batch(ep)
             if not batch or not self.submit(ep, "episodes", units=batch):
                 return
@@ -1742,10 +1767,44 @@ class ServerlessRunner(rmod.Runner):
             e.upper_bound(now + SPEND_CAP_LOOKAHEAD_SECONDS) for e in self.endpoints.values()
         )
 
+    def cap_until(self, now: float, rate: float) -> float:
+        """Horizon of an endpoint created at ``now`` with reserved ``rate``: ``hard_end``, or
+        for a capped run the earlier time at which its reserved-rate accrual plus what the
+        run's other endpoints can accrue (to their delete, else their own horizon) comes
+        within ``SPEND_CAP_HORIZON_MARGIN_SECONDS`` of the cap. The watchdog deletes the
+        endpoint at that horizon (+ its grace) without the runner."""
+        if self.spend_cap_usd is None or rate <= 0:
+            return self.hard_end
+        others = sum(
+            e.upper_bound(e.deleted if e.deleted is not None else e.until)
+            for e in self.endpoints.values()
+        )
+        left = self.spend_cap_usd - others
+        horizon = now + left * 3600.0 / rate - SPEND_CAP_HORIZON_MARGIN_SECONDS
+        return min(self.hard_end, horizon)
+
     def _trip(self, why: str, cause: Optional[BaseException] = None) -> None:
         self.spend_tripped = True
         self.spend_trip_reason = why
         raise Abort(f"real-spend hard stop: {why}") from cause
+
+    def accrual_guard(self) -> float:
+        """The API-free half of :meth:`spend_guard`: trip once the reserved-rate accrual
+        (looking ``SPEND_CAP_LOOKAHEAD_SECONDS`` ahead) reaches the cap. Cheap, so it runs
+        between the loop's API calls and before every submission."""
+        if self.spend_cap_usd is None:
+            return 0.0
+        cap = self.spend_cap_usd
+        accrued = self.accrued_upper(self.clock())
+        self.spend_last["accrued_reserved_usd"] = round(accrued, 4)
+        if accrued >= cap - 1e-9:
+            self.log("spend_check", accrued_reserved_usd=round(accrued, 4), cap=cap)
+            self._trip(
+                f"the reserved-rate accrual of this run's endpoint(s) reached ${accrued:.3f} "
+                f"(every worker since create + {SPEND_CAP_LOOKAHEAD_SECONDS:.0f} s; cap "
+                f"${cap:.2f}); stopping and deleting the endpoint"
+            )
+        return accrued
 
     def spend_guard(self) -> None:
         """Real-spend hard stop (``spend_cap_usd``, see the module docstring): abort once the
@@ -1757,15 +1816,7 @@ class ServerlessRunner(rmod.Runner):
             return
         cap = self.spend_cap_usd
         now = self.clock()
-        accrued = self.accrued_upper(now)
-        self.spend_last["accrued_reserved_usd"] = round(accrued, 4)
-        if accrued >= cap - 1e-9:
-            self.log("spend_check", accrued_reserved_usd=round(accrued, 4), cap=cap)
-            self._trip(
-                f"the reserved-rate accrual of this run's endpoint(s) reached ${accrued:.3f} "
-                f"(every worker since create + {SPEND_CAP_LOOKAHEAD_SECONDS:.0f} s; cap "
-                f"${cap:.2f}); stopping and deleting the endpoint"
-            )
+        accrued = self.accrual_guard()
         if self.balance_start is None:
             return
         if self.last_spend_check and now - self.last_spend_check < SPEND_CAP_CHECK_SECONDS:
@@ -1886,6 +1937,7 @@ class ServerlessRunner(rmod.Runner):
             if now >= self.deadline:
                 self.stop_reason = "max wall time reached"
                 return
+            self.accrual_guard()
             self.check_watchdog()
             self.try_legacy_lock()
             if now - self.last_reconcile >= 300:
@@ -1896,8 +1948,11 @@ class ServerlessRunner(rmod.Runner):
                         self.log("ledger_reconciled", **out)
                 except (RunPodError, OSError, ValueError, KeyError) as exc:
                     self.log("ledger_reconcile_failed", detail=str(exc)[:160])
+            self.accrual_guard()
             self.poll()
+            self.accrual_guard()
             self.billing_guard(ep)
+            self.accrual_guard()
             self.balance_guard()
             self.spend_guard()
             if not self.probe_ok:
