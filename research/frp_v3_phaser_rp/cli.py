@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """FRP-v3 Phase R on RunPod serverless: owner commands (see ``README.md`` for the runbook).
 
-    cli.py projection [--tiers 1] [--workers 10 --vcpu-per-worker 32 --flavor cpu3c]
-                                         # before training: projected wall, cost, speed-up (offline)
+    cli.py projection [--tiers 1] [--seed-minutes M]   # before training: wall, cost, speed-up
     cli.py pin [--tiers 1] [--write|--commit]   # after training: allow-list the trained heroes
     cli.py export --tiers 1 --job-id ID --out JOB.json   # ratified, clean HEAD -> job + sidecar
     cli.py plan JOB.json --budget USD [...]     # runner dry-run plan + the 5x rule (read-only API)
@@ -11,11 +10,21 @@
     cli.py verify-cleanup --job-id ID [--run-dir RUN...]   # nothing left billing (read-only API)
     cli.py proof (--ref-smoke DIR | --ref-real DIR) --out DIR [...]  # Mac byte-identity proof
 
-``plan`` and ``run`` refuse (exit 2) when the projected cloud wall is not >= 5x faster than the
-Mac's 3-slot wall for the same units (runpod-5x-rule, per step) unless ``--force-below-5x``.
-``run`` always has a real-spend hard stop (``--spend-cap-usd``, default $10: the account
-balance falling that much since the run started aborts it and deletes the endpoint) on top
-of the ledger's worst-case reservation (``--budget``).
+Speed (runpod-5x-rule, per step): ``plan`` and ``run`` refuse (exit 2) unless the cloud END TO
+END (measured seeding of the job commit, the run with both cold starts, settle/teardown,
+intake) is >= 5x faster than the Mac's 3-slot wall for the same units, GATED ON THE
+TAIL-AWARE (p90) figure (a one-wave run lasts as long as its slowest job); the median-unit
+figure is printed beside it. ``--force-below-5x`` overrides (an owner/user decision).
+
+Money: ``--spend-cap-usd`` (default $10) is ONE cap for all of FRP-v3 Phase R on RunPod (every
+run of every job under ``<PHASE_R_ROOT>/runpod``): ``run`` subtracts what earlier runs spent
+(per run max(balance delta, ledger upper bound)) and hands the runner the rest; the runner
+stops (cancel, purge, delete) once max(reserved-rate accrual, balance drop) reaches it. The
+balance lags serverless billing by ~1 h, so inside a run the accrual is what trips: the cap
+holds at serverless_policy.json's reserved rates (a higher real price p scales it by p /
+reserved). A run whose spend stop or price check tripped blocks further runs until the
+owner re-prices and passes ``--spend-stop-reviewed NOTE``. ``--budget`` is the ledger's
+worst-case reservation, a separate (larger) bound.
 """
 
 from __future__ import annotations
@@ -23,6 +32,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -76,12 +86,13 @@ def projection(
     max_wall_minutes: float,
     headroom: Optional[float],
     configs: Sequence[Tuple[int, int, Sequence[str]]] = CONFIGS,
-    seeded: bool = False,
+    seed_seconds: float = jobs.SEED_SECONDS_EST,
 ) -> Dict[str, Any]:
     from research.runpod_fanout import serverless
 
     fp, sp = jobspec.load_policy(), serverless.load_sls_policy()
     job = placeholder_job(tiers, max_wall_minutes)
+    cold = float(sp["cold_start_seconds_est"])
     rows = []
     for workers, vcpu, flavors in configs:
         sizing = serverless.sizing_plan(
@@ -100,7 +111,12 @@ def projection(
         c = sizing["choice"] or {}
         ok = bool(sizing["choice_ok"])
         speed = jobs.speed_check(
-            jobs.job_unit_ids(job), c.get("wall_minutes") if ok else None, seeded
+            jobs.job_unit_ids(job),
+            c.get("wall_minutes") if ok else None,
+            seed_seconds,
+            None,
+            cold,
+            "given" if seed_seconds != jobs.SEED_SECONDS_EST else "estimate",
         )
         rows.append(
             {
@@ -132,9 +148,11 @@ def projection(
         "budget_usd": budget,
         "max_wall_minutes": max_wall_minutes,
         "account_headroom_usd": headroom,
+        "seed_minutes": round(seed_seconds / 60, 1),
         "configs": rows,
         "recommended": best,
-        "rule": f">= {jobs.SPEEDUP_RULE}x vs the Mac (3 slots), per step (runpod-5x-rule)",
+        "rule": f">= {jobs.SPEEDUP_RULE}x vs the Mac (3 slots), per step (runpod-5x-rule), "
+        "gated on the tail-aware (p90) end-to-end figure",
     }
 
 
@@ -145,7 +163,8 @@ def cmd_projection(a) -> int:
         from research.runpod_fanout.rp_client import RpClient
 
         headroom = serverless.account_headroom(RpClient(), jobspec.load_policy())["headroom_usd"]
-    out = projection(a.tiers, a.budget, a.max_wall_minutes, headroom)
+    seed_s = jobs.SEED_SECONDS_EST if a.seed_minutes is None else 60.0 * float(a.seed_minutes)
+    out = projection(a.tiers, a.budget, a.max_wall_minutes, headroom, seed_seconds=seed_s)
     print(json.dumps(out, indent=1, sort_keys=True))
     return 0 if out["recommended"] else 2
 
@@ -277,7 +296,7 @@ def load_checked_job(path: Path) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[s
     job, side = intake_mod.load_job(path)
     allow = jobspec.load_allowlist()
     job = jobspec.validate_job(job, jobspec.load_policy(), allow)
-    intake_mod.job_units(job)  # every episode is exactly its frp-v3 unit
+    intake_mod.job_units(job, side)  # every episode is exactly its frp-v3 unit (+ sidecar)
     return job, side, allow
 
 
@@ -287,6 +306,156 @@ def time_box_refusal() -> Optional[str]:
     return common.time_box_refusal()
 
 
+def time_box_fit(
+    wall_minutes: float, fp: Mapping[str, Any], now: Optional[datetime] = None
+) -> Optional[str]:
+    """A run must END inside the frp-v3 time box: now + run wall + watchdog grace (the Mac
+    shards cap their deadline at the box end the same way, ``evaluate.effective_deadline``)."""
+    from research.frp_v3_20261005 import spec
+
+    now = now or datetime.now(timezone.utc)
+    end = now + timedelta(minutes=float(wall_minutes), seconds=float(fp["watchdog_grace_seconds"]))
+    if end > spec.time_box_end():
+        return (
+            f"a {wall_minutes:g}-min run started now could end at {end.isoformat()}, after the "
+            f"FRP-v3 time box ({spec.time_box_end().isoformat()}); shorten --max-wall-minutes"
+        )
+    return None
+
+
+def min_workers_for(
+    fp: Mapping[str, Any],
+    sp: Mapping[str, Any],
+    episodes: Sequence[Mapping[str, Any]],
+    choice: Mapping[str, Any],
+    units_per_job: Any,
+    wall_minutes: float,
+    unit_ids: Sequence[str],
+    seed_seconds: float,
+    smoke: Optional[int],
+    force: bool,
+) -> int:
+    """The fewest running workers for which the plan still fits the run wall and (unless
+    forced) still passes the 5x rule; the runner aborts below it (partial capacity)."""
+    from research.runpod_fanout import serverless
+
+    vcpu, top = int(choice["vcpu_per_worker"]), int(choice["workers"])
+    slots = max(1, min(serverless.MAX_JOB_SLOTS, vcpu // int(fp["threads_per_episode"])))
+    fixed = serverless.parse_units_per_job(units_per_job)
+    batches = None
+    for n in range(1, top + 1):
+        if batches is None or fixed is not None:
+            batches = serverless.plan_batches(fp, sp, episodes, slots, n, fixed)
+        wall_s = serverless.wall_estimate(sp, batches, slots, n)
+        if not serverless.wall_fits(sp, wall_s, 60.0 * wall_minutes):
+            continue
+        if force:
+            return n
+        speed = jobs.speed_check(
+            unit_ids, wall_s / 60.0, seed_seconds, smoke, float(sp["cold_start_seconds_est"])
+        )
+        if speed["ok"]:
+            return n
+    return top
+
+
+def receipts_balance_deltas(fp: Mapping[str, Any]) -> Dict[str, Any]:
+    """Sum of the balance deltas every local runner receipt recorded (the ledger under-records
+    real serverless cost; these are themselves lagged lower bounds)."""
+    roots = [Path(fp["artifacts_root"]) / "runpod-fanout", jobs.runpod_root()]
+    total, n = 0.0, 0
+    seen = set()
+    for root in roots:
+        for path in root.glob("**/receipt.json") if root.is_dir() else []:
+            if path.resolve() in seen:
+                continue
+            seen.add(path.resolve())
+            try:
+                d = json.loads(path.read_text(encoding="utf-8")).get(
+                    "actual_cost_usd_balance_delta"
+                )
+            except (OSError, ValueError, AttributeError):
+                continue
+            if d is not None:
+                total, n = total + float(d), n + 1
+    return {"sum_usd": round(total, 3), "receipts": n}
+
+
+def spend_plan(
+    cap: float,
+    prior: Mapping[str, Any],
+    choice: Mapping[str, Any],
+    speed: Mapping[str, Any],
+    fp: Mapping[str, Any],
+    sp: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """The Phase-R-wide real-spend cap against this run: what earlier runs spent, what is left,
+    how many endpoint minutes the rest buys at the reserved rate (the runner's accrual stop),
+    and whether the tail-aware endpoint life fits."""
+    from research.runpod_fanout import serverless
+
+    reserved_hr = float(choice.get("usd_per_hr") or 0.0) * float(sp["price_margin"])
+    remaining = float(cap) - float(prior["spent_usd"])
+    look = serverless.SPEND_CAP_LOOKAHEAD_SECONDS
+    cap_min = (
+        max(0.0, remaining / reserved_hr * 60.0 - 1.0 - look / 60.0) if reserved_hr > 0 else 0.0
+    )
+    life = speed.get("endpoint_life_minutes_p90")
+    fits = remaining > 0 and life is not None and float(life) <= cap_min
+    return {
+        "spend_cap_usd_phase_r_total": float(cap),
+        "prior_phase_r_runs": prior["runs"],
+        "prior_phase_r_spend_usd": prior["spent_usd"],
+        "prior_problems": prior["problems"],
+        "prior_tripped": prior["tripped"],
+        "remaining_cap_usd": round(remaining, 3),
+        "reserved_usd_per_hr": round(reserved_hr, 3),
+        "cap_buys_endpoint_minutes": round(cap_min, 1),
+        "endpoint_life_minutes_p90": life,
+        "fits": bool(fits),
+        "expected_usd_list_price": choice.get("expected_usd"),
+        "ledger_worst_case_reserved_usd": choice.get("worst_case_usd"),
+        "watchdog_overshoot_usd_max": round(
+            reserved_hr * float(fp["runner_dead_seconds"]) / 3600.0, 2
+        ),
+        "guarantee": "the runner stops (cancel, purge, scale to 0, delete) once max(reserved-rate "
+        "accrual of every worker since endpoint create + lookahead, account balance drop) "
+        "reaches the remaining cap. The balance lags serverless billing by ~1 h, so inside a "
+        "run the accrual trips: real spend <= remaining cap x (billed price / reserved price); "
+        "the reserved price is unverified at 32 vCPU (the balance guard and the receipt's price "
+        "check flag a higher one, and it then blocks further runs). If the runner process "
+        "dies, the watchdog deletes the endpoint after runner_dead_seconds: up to "
+        "watchdog_overshoot_usd_max more. --budget is the ledger's separate worst-case "
+        "reservation at the reserved rate to the run's hard end",
+    }
+
+
+def stock_hint(
+    rp: Any, sp: Mapping[str, Any], choice: Mapping[str, Any], flavors: Sequence[str]
+) -> Dict[str, Any]:
+    """Read-only GraphQL ``cpuFlavors.specifics.stockStatus`` of the chosen size in the volume's
+    data center. It is POD instance stock: serverless CPU stock is not exposed by the API (and
+    differed from pod stock on 2026-10-03), so it is a hint only; the run's capacity check is
+    what guards a short-handed endpoint."""
+    if not hasattr(rp, "stock") or not choice.get("vcpu_per_worker"):
+        return {"available": False}
+    vcpu = int(choice["vcpu_per_worker"])
+    rows = {}
+    for flavor in flavors:
+        try:
+            rows[flavor] = rp.stock(flavor, vcpu, 2 * vcpu, sp["data_center"]).get("stockStatus")
+        except Exception as exc:  # noqa: BLE001 - a hint, never a reason to fail the plan
+            rows[flavor] = f"unreadable: {str(exc)[:80]}"
+    return {
+        "available": True,
+        "pod_instance_stock": rows,
+        "data_center": sp["data_center"],
+        "vcpu": vcpu,
+        "note": "pod stock, not serverless stock (not exposed); the run aborts on partial "
+        "capacity five minutes after its probe",
+    }
+
+
 def plan_and_speed(
     a,
     job: Mapping[str, Any],
@@ -294,13 +463,19 @@ def plan_and_speed(
     rp: Any = None,
     fp: Optional[Mapping[str, Any]] = None,
     sp: Optional[Mapping[str, Any]] = None,
+    prior: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """The runner's serverless dry-run plan (read-only API: balance, endpoint listing) for the
-    requested size, and the 5x rule on the units it would run."""
+    requested size, the 5x rule on the units it would run (end to end, tail-aware), the
+    fewest workers the plan needs, and the Phase-R-wide spend cap against it."""
     from research.runpod_fanout import serverless
 
     fp = fp or jobspec.load_policy()
     sp = sp or serverless.load_sls_policy()
+    if rp is None:
+        from research.runpod_fanout.rp_client import RpClient
+
+        rp = RpClient()
     out = serverless.plan_serverless(
         job,
         fp,
@@ -320,10 +495,53 @@ def plan_and_speed(
     smoke = job["episodes"][0]["unit"]["smoke_frames"]
     choice = out["sizing"]["choice"] or {}
     ok = bool(out["sizing"]["choice_ok"])
+    seeding = jobs.seeding_seconds(job["repo_commit"], fp)
+    cold = float(sp["cold_start_seconds_est"])
     speed = jobs.speed_check(
-        ids, choice.get("wall_minutes") if ok else None, bool(out["seeding"]["ready"]), smoke
+        ids,
+        choice.get("wall_minutes") if ok else None,
+        seeding["seconds"],
+        smoke,
+        cold,
+        seeding["source"],
     )
-    return {"runner_plan": out, "speed": speed, "choice": choice, "choice_ok": ok}
+    wall = serverless.run_wall_minutes(job, a.max_wall_minutes)
+    min_workers = (
+        min_workers_for(
+            fp,
+            sp,
+            episodes,
+            choice,
+            a.units_per_job,
+            wall,
+            ids,
+            seeding["seconds"],
+            smoke,
+            bool(a.force_below_5x),
+        )
+        if ok
+        else None
+    )
+    prior = prior if prior is not None else jobs.prior_spend()
+    money = spend_plan(
+        float(getattr(a, "spend_cap_usd", None) or DEFAULT_SPEND_CAP_USD),
+        prior,
+        choice,
+        speed,
+        fp,
+        sp,
+    )
+    return {
+        "runner_plan": out,
+        "speed": speed,
+        "choice": choice,
+        "choice_ok": ok,
+        "stock_hint": stock_hint(rp, sp, choice, out.get("flavors_in_order") or []),
+        "min_workers": min_workers,
+        "money": money,
+        "time_box": time_box_fit(wall, fp),
+        "run_wall_minutes": wall,
+    }
 
 
 def verdict(res: Mapping[str, Any], force: bool) -> Optional[str]:
@@ -331,11 +549,26 @@ def verdict(res: Mapping[str, Any], force: bool) -> Optional[str]:
         return f"no serverless size fits: {res['choice'].get('refused')}"
     if res["runner_plan"]["commit_problems"]:
         return f"commit problems: {res['runner_plan']['commit_problems']}"
-    if not res["speed"]["ok"] and not force:
+    if res.get("time_box"):
+        return str(res["time_box"])
+    money = res.get("money") or {}
+    if money.get("prior_problems"):
+        return f"earlier Phase R runs without a usable receipt: {money['prior_problems'][:3]}"
+    if money and not money.get("fits"):
         return (
-            f"projected speed-up {res['speed']['speed_up']}x < {jobs.SPEEDUP_RULE}x vs the Mac "
-            "(runpod-5x-rule): run it on the Mac (frp-v3 evaluate shards) or resize; "
-            "--force-below-5x overrides"
+            f"the real-spend cap: ${money.get('remaining_cap_usd')} left of "
+            f"${money.get('spend_cap_usd_phase_r_total')} buys "
+            f"{money.get('cap_buys_endpoint_minutes')} endpoint minutes at the reserved "
+            f"${money.get('reserved_usd_per_hr')}/hr; the tail-aware run needs "
+            f"{money.get('endpoint_life_minutes_p90')} (raising the cap is an owner/user decision)"
+        )
+    if not res["speed"]["ok"] and not force:
+        s = res["speed"]
+        return (
+            f"projected speed-up {s['speed_up']}x (p90, tail-aware; median-unit "
+            f"{s.get('speed_up_median')}x) < {jobs.SPEEDUP_RULE}x vs the Mac (runpod-5x-rule): "
+            "run it on the Mac (frp-v3 evaluate shards) or resize; --force-below-5x overrides "
+            "(an owner/user decision)"
         )
     return None
 
@@ -345,7 +578,7 @@ def run_command(a, job_path: Path) -> str:
         "./venv/bin/python -m research.frp_v3_phaser_rp.cli run",
         str(job_path),
         f"--budget {a.budget:g}",
-        f"--spend-cap-usd {getattr(a, 'spend_cap_usd', DEFAULT_SPEND_CAP_USD):g}",
+        f"--spend-cap-usd {getattr(a, 'spend_cap_usd', None) or DEFAULT_SPEND_CAP_USD:g}",
         f"--workers {a.workers}",
         f"--vcpu-per-worker {a.vcpu_per_worker}",
     ]
@@ -354,7 +587,48 @@ def run_command(a, job_path: Path) -> str:
     if a.max_wall_minutes:
         parts.append(f"--max-wall-minutes {a.max_wall_minutes:g}")
     parts += [f"--resume-from {d}" for d in a.resume_from]
+    if getattr(a, "force_below_5x", False):
+        parts.append("--force-below-5x")
+    if getattr(a, "include_tier2", False):
+        parts.append("--include-tier2")
     return " ".join(parts + ["--confirm"])
+
+
+def run_sidecar(run_dir: Path) -> Path:
+    """``<run dir>.frp-run.json``: the speed check, spend accounting and overrides of a run."""
+    return Path(run_dir).parent / f"{Path(run_dir).name}.frp-run.json"
+
+
+def fresh_run_dir(job_dir: Path) -> Path:
+    base = Path(job_dir) / f"sls-{jobs.stamp()}"
+    d, n = base, 1
+    while d.exists() or run_sidecar(d).exists():
+        n += 1
+        d = base.with_name(f"{base.name}-{n}")
+    return d
+
+
+def tier2_refusal(side: Mapping[str, Any], a) -> Optional[str]:
+    if list(side.get("tiers") or [1]) != [1] and not getattr(a, "include_tier2", False):
+        return (
+            "the job carries tier 2 (M3@30000) in the same world units: a world unit missing "
+            "one tier-2 record would be re-run whole; tier 1 alone is the decision tier "
+            "(--include-tier2 to run it anyway, after the user approved its uploads)"
+        )
+    return None
+
+
+def summary_line(job: Mapping[str, Any], res: Mapping[str, Any], why: Optional[str]) -> str:
+    s = res["speed"]
+    return (
+        f"PLAN {job['job_id']}: cloud end to end {s.get('cloud_end_to_end_minutes_median')} min "
+        f"median / {s.get('cloud_end_to_end_minutes_p90')} min p90 (seeding "
+        f"{s.get('cloud_seeding_minutes')} min, run {s.get('cloud_run_wall_minutes')} min "
+        f"planned) vs the Mac {s.get('mac_three_slot_hours')} h on 3 slots = "
+        f"{s.get('speed_up_median')}x median / {s.get('speed_up_p90')}x p90 (gated on p90); "
+        f"spend cap ${res['money'].get('remaining_cap_usd')} left -> "
+        f"{'OK' if not why else 'REFUSED: ' + why}"
+    )
 
 
 def cmd_plan(a) -> int:
@@ -366,18 +640,29 @@ def cmd_plan(a) -> int:
     except (jobspec.JobError, intake_mod.IntakeError) as exc:
         return die(f"refusing: {exc}")
     res = plan_and_speed(a, job, allow)
-    why = verdict(res, a.force_below_5x)
+    why = tier2_refusal(side, a) or verdict(res, a.force_below_5x)
+    acct = res["runner_plan"]["account"]
+    fp = jobspec.load_policy()
     print(
         json.dumps(
             {
                 "job": str(a.job),
                 "speed": res["speed"],
                 "choice": res["choice"],
+                "min_workers": res["min_workers"],
+                "stock_hint": res["stock_hint"],
+                "money": res["money"],
                 "seeding": res["runner_plan"]["seeding"],
-                "account": res["runner_plan"]["account"],
+                "account": {
+                    **acct,
+                    "receipts_balance_deltas": receipts_balance_deltas(fp),
+                    "note": "the ledger's spent_usd under-records real serverless cost (its "
+                    "upper bounds were exceeded by live billing); the binding limit is "
+                    "min(balance - floor, project cap - ledger), i.e. usually the balance",
+                },
                 "worker_quota": res["runner_plan"]["worker_quota"],
                 "endpoint_body_dry_run": res["runner_plan"]["endpoint_body_dry_run"],
-                "spend_cap_usd": DEFAULT_SPEND_CAP_USD,
+                "time_box": res["time_box"] or "ok",
                 "verdict": "REFUSED: " + why if why else "OK",
                 "run_command": None if why else run_command(a, a.job),
             },
@@ -385,18 +670,11 @@ def cmd_plan(a) -> int:
             sort_keys=True,
         )
     )
-    print(
-        f"PLAN {job['job_id']}: projected {res['speed'].get('cloud_end_to_end_minutes')} min "
-        f"end-to-end (run {res['speed'].get('cloud_run_wall_minutes')} min) vs the Mac "
-        f"{res['speed'].get('mac_three_slot_hours')} h on 3 slots = "
-        f"{res['speed'].get('speed_up')}x -> {'OK' if not why else 'REFUSED'}",
-        file=sys.stderr,
-    )
+    print(summary_line(job, res, why), file=sys.stderr)
     return 0 if not why else 2
 
 
 def cmd_run(a) -> int:
-    from research.frp_v3_20261005 import spec
     from research.runpod_fanout import serverless
 
     refusal = time_box_refusal()
@@ -410,6 +688,9 @@ def cmd_run(a) -> int:
         job, side, allow = load_checked_job(a.job)
     except (jobspec.JobError, intake_mod.IntakeError) as exc:
         return die(f"refusing: {exc}")
+    why = tier2_refusal(side, a)
+    if why:
+        return die(f"refusing: {why}")
     state = jobs.checkout_state(REPO)
     if state["commit"] != job["repo_commit"] or not state["clean"]:
         return die(
@@ -421,12 +702,65 @@ def cmd_run(a) -> int:
             intake_mod.ratification_at(job["repo_commit"])
         except intake_mod.IntakeError as exc:
             return die(f"refusing: {exc}")
-    res = plan_and_speed(a, job, allow)
+    fp = jobspec.load_policy()
+    if not 0 < float(a.budget) <= float(fp["project_cap_usd"]):
+        return die("--budget must be in (0, project cap]")
+    root = jobs.runpod_root()
+    job_dir = root / str(job["job_id"])
+    existing = {d.resolve() for d in jobs.job_run_dirs(str(job["job_id"]), root)}
+    resumed = {Path(d).resolve() for d in a.resume_from}
+    if existing - resumed:
+        return die(
+            f"refusing: job {job['job_id']} already has run dir(s) "
+            f"{sorted(str(d) for d in existing - resumed)[:3]}: continue it with --resume-from "
+            "each of them (a fresh run of a job that has runs is refused)"
+        )
+    run_dir = Path(a.run_dir) if a.run_dir else fresh_run_dir(job_dir)
+    if run_dir.resolve().parent != job_dir.resolve():
+        return die(f"refusing: the run dir must be directly under {job_dir}")
+    if run_dir.exists() or run_sidecar(run_dir).exists():
+        return die(f"refusing: {run_dir} (or its run sidecar) already exists")
+    prior = jobs.prior_spend(root)
+    if prior["tripped"] and not a.spend_stop_reviewed:
+        return die(
+            f"refusing: an earlier Phase R run tripped its spend stop or price check "
+            f"({prior['tripped'][:2]}): re-price serverless_policy.json, get the owner's "
+            'decision, then pass --spend-stop-reviewed "<note>"'
+        )
+    res = plan_and_speed(a, job, allow, prior=prior)
     why = verdict(res, a.force_below_5x)
-    print(json.dumps({"speed": res["speed"], "choice": res["choice"]}, indent=1, sort_keys=True))
+    print(
+        json.dumps(
+            {"speed": res["speed"], "choice": res["choice"], "money": res["money"]},
+            indent=1,
+            sort_keys=True,
+        )
+    )
+    print(summary_line(job, res, why), file=sys.stderr)
     if why:
         return die(f"refusing: {why}")
-    run_dir = a.run_dir or (spec.PHASE_R_ROOT / "runpod" / job["job_id"] / f"sls-{jobs.stamp()}")
+    remaining = float(res["money"]["remaining_cap_usd"])
+    job_dir.mkdir(parents=True, exist_ok=True)
+    jobs.write_create_only(
+        run_sidecar(run_dir),
+        jobs.json_bytes(
+            {
+                "schema": "frp-v3-phaser-rp/run-sidecar/v1",
+                "job": str(a.job),
+                "job_id": job["job_id"],
+                "run_dir": str(run_dir),
+                "created_utc": jobs.utc_now(),
+                "speed": res["speed"],
+                "forced_below_5x": bool(a.force_below_5x and not res["speed"]["ok"]),
+                "min_workers": res["min_workers"],
+                "money": res["money"],
+                "spend_cap_usd_for_this_run": remaining,
+                "spend_stop_reviewed": a.spend_stop_reviewed,
+                "resume_from": [str(d) for d in a.resume_from],
+                "argv": sys.argv,
+            }
+        ),
+    )
     ns = SimpleNamespace(
         flavor=a.flavor,
         budget=float(a.budget),
@@ -436,19 +770,17 @@ def cmd_run(a) -> int:
         units_per_job=a.units_per_job,
         max_wall_minutes=a.max_wall_minutes,
         resume_from=list(a.resume_from),
-        spend_cap_usd=float(a.spend_cap_usd),
+        spend_cap_usd=remaining,
+        min_workers=res["min_workers"],
     )
-    fp = jobspec.load_policy()
-    if not 0 < ns.budget <= float(fp["project_cap_usd"]):
-        return die("--budget must be in (0, project cap]")
-    code = serverless.run_serverless(ns, job, fp, allow, Path(run_dir))
+    code = serverless.run_serverless(ns, job, fp, allow, run_dir)
     print(
         json.dumps(
             {
                 "exit_code": code,
                 "run_dir": str(run_dir),
                 "next": "./venv/bin/python -m research.frp_v3_phaser_rp.cli intake "
-                f"--job {a.job} --runs {run_dir} --out <R>/rp-intake-v1",
+                f"--job {a.job} --all-runs --out <R>/rp-v1",
             },
             indent=1,
         )
@@ -518,7 +850,7 @@ def verify_cleanup(job_id: str, run_dirs: Sequence[Path], rp: Any = None) -> Dic
 
 
 def cmd_verify_cleanup(a) -> int:
-    out = verify_cleanup(a.job_id, a.run_dir)
+    out = verify_cleanup(a.job_id, a.run_dir or jobs.job_run_dirs(a.job_id))
     print(json.dumps(out, indent=1, sort_keys=True))
     return 0 if out["clean"] else 5
 
@@ -533,10 +865,14 @@ def parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
     pr.add_argument("--max-wall-minutes", type=float, default=45.0)
     pr.add_argument("--headroom", type=float, default=None, help="account headroom USD")
     pr.add_argument("--account", action="store_true", help="read the balance (read-only API)")
+    pr.add_argument(
+        "--seed-minutes", type=float, default=None, help="seeding wall (default: the estimate)"
+    )
     pn = sub.add_parser("pin", help="after training: allow-list the trained heroes")
-    pn.add_argument("rest", nargs=argparse.REMAINDER)
+    pin_mod.add_arguments(pn)
     ex = sub.add_parser("export", help="the runner job (+ sidecar) of the chosen tiers")
     ex.add_argument("--tiers", type=parse_tiers, default=[1])
+    ex.add_argument("--include-tier2", action="store_true", help="required for --tiers 1,2")
     ex.add_argument("--job-id", required=True)
     ex.add_argument("--out", type=Path, required=True)
     ex.add_argument("--max-wall-minutes", type=float, default=60.0)
@@ -554,18 +890,33 @@ def parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
         q.add_argument("--max-wall-minutes", type=float, default=None)
         q.add_argument("--resume-from", type=Path, action="append", default=[])
         q.add_argument("--force-below-5x", action="store_true")
+        q.add_argument("--include-tier2", action="store_true")
+        q.add_argument(
+            "--spend-cap-usd",
+            type=float,
+            default=DEFAULT_SPEND_CAP_USD,
+            help="real-spend hard stop for ALL of Phase R on RunPod (earlier runs subtract)",
+        )
         if name == "run":
-            q.add_argument("--spend-cap-usd", type=float, default=DEFAULT_SPEND_CAP_USD)
             q.add_argument("--run-dir", type=Path, default=None)
+            q.add_argument("--spend-stop-reviewed", default=None, metavar="NOTE")
             q.add_argument("--confirm", action="store_true")
     it = sub.add_parser("intake", help="runner run dirs -> frp-v3 shard -> evaluate merge")
     it.add_argument("--job", type=Path, required=True)
-    it.add_argument("--runs", type=Path, nargs="+", required=True)
+    ig = it.add_mutually_exclusive_group(required=True)
+    ig.add_argument("--runs", type=Path, nargs="+")
+    ig.add_argument("--all-runs", action="store_true", help="every run dir of the job")
     it.add_argument("--out", type=Path, required=True)
     it.add_argument("--train-root", type=Path, default=None)
     vc = sub.add_parser("verify-cleanup", help="nothing of the job left billing (read-only)")
     vc.add_argument("--job-id", required=True)
-    vc.add_argument("--run-dir", type=Path, action="append", default=[])
+    vc.add_argument(
+        "--run-dir",
+        type=Path,
+        action="append",
+        default=[],
+        help="default: every run dir of the job under the runpod root",
+    )
     pf = sub.add_parser("proof", help="Mac byte-identity proof of the wrapper (1 slot, waits)")
     pf.add_argument(
         "--ref-smoke",
@@ -585,16 +936,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if a.cmd == "projection":
         return cmd_projection(a)
     if a.cmd == "pin":
-        return pin_mod.main(a.rest)
+        return pin_mod.run(a)
     if a.cmd == "export":
+        if a.tiers != [1] and not a.include_tier2:
+            return die(f"refusing: {tier2_refusal({'tiers': a.tiers}, a)}")
         return cmd_export(a)
     if a.cmd == "plan":
         return cmd_plan(a)
     if a.cmd == "run":
         return cmd_run(a)
     if a.cmd == "intake":
+        runs = ["--all-runs"] if a.all_runs else ["--runs", *map(str, a.runs)]
         return intake_mod.main(
-            ["--job", str(a.job), "--out", str(a.out), "--runs", *map(str, a.runs)]
+            ["--job", str(a.job), "--out", str(a.out), *runs]
             + (["--train-root", str(a.train_root)] if a.train_root else [])
         )
     if a.cmd == "verify-cleanup":

@@ -3,19 +3,29 @@ then frp-v3's UNCHANGED ``evaluate merge`` writes ``merged/summary.json`` (the d
 
 Steps (all local, no network; create-only outputs under ``--out``):
 
+0. The decision code THIS process runs (the merge imports it from this checkout) must be
+   41a1608's: every pinned decision file as imported has 41a1608's git blob, it is imported
+   from this checkout, frp-v3's ``common.package_hashes()`` equals the ratified package, and
+   (real intake) the checkout is clean with ``code_identity(HEAD)`` ok
+   (``jobs.decision_code_state``). Recorded in ``intake.json`` either way.
 1. The job file and its sidecar (``<job>.frp.json``, written by ``cli export``) must match
-   (sha256), every episode must be exactly its frp-v3 unit (``jobs.resolve_episode_unit``),
-   and the plan digest must be frp-v3's.
+   (sha256), every episode must be exactly its frp-v3 unit (``jobs.resolve_episode_unit``)
+   with the sidecar's smoke setting and plan digest, the episodes must be the sidecar's
+   units, and the plan digest must be frp-v3's.
 2. Provenance (non-smoke): the job commit's ratification file (the loop owner's, in frp-v3's
    ratification dir) must be valid for that commit's bytes (README sha, pinned decision rule,
    package hashes computed from the commit's blobs), equal to the one recorded at export, and
    the commit must run the ratified training commit's code (``jobs.code_identity``: decision
    files and the episode's trees identical to 41a1608). The heroes are re-resolved from the
    training results and re-hashed.
-3. Records: every run dir must have run THIS job; per world unit the runner's per-world rule
+3. Records: ``--runs`` must be every run dir of the job under ``jobs.runpod_root()/<job id>``
+   (no picking among runs after seeing outcomes; a real intake only takes run dirs there),
+   every run dir must have run THIS job; per world unit the runner's per-world rule
    picks one complete copy (``platform_rule.reconcile_runs``; a key two copies disagree on is
-   refused), every record must carry this job's fanout stamp (commit, spec hash), a platform
-   stamp, and one platform signature per world unit (``platform_rule.check_per_world``).
+   refused; a copy missing only tier-2 keys still gives its tier-1 keys, so tier 2 never
+   blocks the tier-1 decision), every record must carry this job's fanout stamp (commit,
+   spec hash), a platform stamp, and one platform signature per world unit
+   (``platform_rule.check_per_world``).
 4. Each bundle is unpacked into frp-v3 entries (checked field by field against the unit) and
    written with frp-v3's ``common.write_new_json`` under ``<out>/shard-rp/records/`` with
    frp-v3's record names; ``<out>/shard-rp/intent.json`` carries what ``evaluate merge``
@@ -40,8 +50,23 @@ if str(REPO) not in sys.path:
 from research.frp_v3_phaser_rp import jobs  # noqa: E402
 from research.runpod_fanout import jobspec, platform_rule, runner  # noqa: E402
 
-INTAKE_SCHEMA = "frp-v3-phaser-rp/intake/v1"
+INTAKE_SCHEMA = "frp-v3-phaser-rp/intake/v2"
 SHARD_NAME = "shard-rp"
+# Looks at Phase R material before Phase R (disclosed in every intake report): the Mac
+# byte-identity proof played the incumbent on real seed-10 frozen evaluation worlds.
+EARLY_LOOKS = (
+    {
+        "what": "byte-identity proof of the RunPod wrapper (cli proof --ref-real)",
+        "when_utc": "2026-10-05",
+        "units": ["incumbent|s10|frozen|0", "control|incumbent|s10|frozen"],
+        "worlds": "the 8 seed-10 frozen evaluation worlds of batch 0 (+ the control's world)",
+        "heroes": "incumbent only (champion_a5 + v8(8)); no candidate existed or was played",
+        "outputs": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v3-20261005/"
+        "phaseR-rp-build/{real-ref-v1,real-proof-v2}",
+        "bias": "none expected: non-adaptive (the plan and the decision rule are digest-pinned "
+        "and nothing was chosen from it; only record equality modulo timing was compared)",
+    },
+)
 
 
 class IntakeError(ValueError):
@@ -65,15 +90,30 @@ def load_job(job_path: Path) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     return job, side
 
 
-def job_units(job: Mapping[str, Any]) -> Dict[str, Tuple[Mapping[str, Any], Any]]:
-    """episode key -> (episode, frp-v3 Unit); every episode must be exactly its unit."""
+def job_units(
+    job: Mapping[str, Any], side: Optional[Mapping[str, Any]] = None
+) -> Dict[str, Tuple[Mapping[str, Any], Any]]:
+    """episode key -> (episode, frp-v3 Unit); every episode must be exactly its unit and, given
+    the sidecar, use its smoke setting and plan digest, and the episodes must be exactly the
+    sidecar's units in order."""
     out: Dict[str, Tuple[Mapping[str, Any], Any]] = {}
     for ep in job["episodes"]:
         try:
             unit, _rows = jobs.resolve_episode_unit(ep)
         except jobs.EpisodeMismatch as exc:
             raise IntakeError(str(exc)) from exc
-        out[jobspec.episode_key(ep)] = (ep, unit)
+        if side is not None:
+            meta = ep["unit"]
+            if meta.get("smoke_frames") != side.get("smoke_frames"):
+                raise IntakeError(f"{unit.unit_id}: smoke setting differs from the sidecar's")
+            if meta.get("plan_digest") != side.get("plan_digest"):
+                raise IntakeError(f"{unit.unit_id}: plan digest differs from the sidecar's")
+        key = jobspec.episode_key(ep)
+        if key in out:
+            raise IntakeError(f"two episodes share the record key {key}")
+        out[key] = (ep, unit)
+    if side is not None and jobs.job_unit_ids(job) != list(side.get("job_units") or []):
+        raise IntakeError("the job's episodes are not the sidecar's units")
     return out
 
 
@@ -152,9 +192,13 @@ def read_runs(run_dirs: Sequence[Path], job: Mapping[str, Any]) -> List[Tuple[st
 def select_records(
     runs: Sequence[Tuple[str, Mapping[str, Mapping[str, Any]]]],
     keys: Sequence[str],
+    tier1_keys: Optional[Sequence[str]] = None,
 ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Any]]:
     """Per world unit one COMPLETE copy (the runner's per-world rule); missing units are
-    reported (frp-v3's merge then says INCOMPLETE if tier 1 lacks any)."""
+    reported (frp-v3's merge then says INCOMPLETE if tier 1 lacks any). Given ``tier1_keys``,
+    a world unit with no complete copy falls back to a copy complete on its TIER-1 keys (one
+    platform signature): only those are taken, so missing tier-2 records never block the
+    tier-1 decision (frp-v3's design)."""
     expected = platform_rule.group_units(keys)
     for label, recs in runs:
         unknown = sorted(set(recs) - set(keys))
@@ -169,18 +213,73 @@ def select_records(
         if labels:
             src = rec["source"].get(unit)
             chosen[unit] = src if src in labels else labels[-1]
+    tier1_only: Dict[str, str] = {}
+    if tier1_keys is not None:
+        t1 = set(tier1_keys)
+        exp1 = {u: [k for k in ks if k in t1] for u, ks in expected.items()}
+        runs1 = [(label, {k: v for k, v in recs.items() if k in t1}) for label, recs in runs]
+        rec1 = platform_rule.reconcile_runs(runs1, jobspec.deterministic_bytes, exp1)
+        for unit in expected:
+            if unit in chosen or not exp1.get(unit):
+                continue
+            labels = [label for label, _ in runs1 if (label, unit) in rec1["complete"]]
+            if labels:
+                src = rec1["source"].get(unit)
+                tier1_only[unit] = src if src in labels else labels[-1]
     selected: Dict[str, Dict[str, Any]] = {}
     for label, recs in runs:
         for key, entry in recs.items():
-            if chosen.get(platform_rule.unit_of_key(key)) == label:
+            unit = platform_rule.unit_of_key(key)
+            if chosen.get(unit) == label:
                 selected[key] = dict(entry)
-    missing = sorted(u for u in expected if u not in chosen)
+            elif tier1_only.get(unit) == label and key in set(tier1_keys or ()):
+                selected[key] = dict(entry)
+    missing = sorted(u for u in expected if u not in chosen and u not in tier1_only)
     return selected, {
         "world_units_expected": len(expected),
         "world_units_complete": len(chosen),
+        "world_units_tier1_only": sorted(tier1_only),
         "world_units_missing": missing,
-        "source_by_world_unit": chosen,
+        "source_by_world_unit": {**chosen, **tier1_only},
         "superseded_divergent": rec["superseded_divergent"],
+    }
+
+
+def check_run_dirs(
+    job_id: str, run_dirs: Sequence[Path], runs_root: Path, smoke: bool
+) -> Dict[str, Any]:
+    """``--runs`` must be EVERY run dir of the job under ``runs_root/<job id>`` (no choosing
+    among runs after seeing their outcomes); a real intake takes no run dir from elsewhere.
+    Other Phase R RunPod jobs under ``runs_root`` are listed (disclosure)."""
+    given = {Path(d).resolve() for d in run_dirs}
+    known = {d.resolve() for d in jobs.job_run_dirs(job_id, runs_root)}
+    left_out = sorted(str(d) for d in known - given)
+    if left_out:
+        raise IntakeError(
+            f"--runs leaves out run dir(s) of job {job_id}: {left_out[:3]} (pass every run of "
+            "the job; one complete copy per world unit is used)"
+        )
+    outside = sorted(str(d) for d in given - known)
+    if outside and not smoke:
+        raise IntakeError(
+            f"run dir(s) not under {Path(runs_root) / job_id}: {outside[:3]} (a real intake "
+            "takes only the job's own run dirs)"
+        )
+    others = []
+    if Path(runs_root).is_dir():
+        for d in sorted(p for p in Path(runs_root).iterdir() if p.is_dir()):
+            if d.name != job_id and jobs.job_run_dirs(d.name, runs_root):
+                others.append(
+                    {
+                        "job_id": d.name,
+                        "run_dirs": [str(x) for x in jobs.job_run_dirs(d.name, runs_root)],
+                    }
+                )
+    return {
+        "runs_root": str(runs_root),
+        "job_run_dirs": sorted(str(d) for d in known),
+        "given_outside_root": outside,
+        "other_phase_r_runpod_jobs": others,
     }
 
 
@@ -305,14 +404,31 @@ def write_shard(
     """frp-v3 record files under ``<out>/records`` (frp-v3's writer); returns the unit ids."""
     from research.frp_v3_20261005 import common
 
+    plan = shard_plan(selected, units)
     (out / "records").mkdir(parents=True)
-    done = []
+    for name, entry in plan["files"]:
+        common.write_new_json(out / "records" / name, entry)
+    return plan["unit_ids"]
+
+
+def shard_plan(
+    selected: Mapping[str, Mapping[str, Any]],
+    units: Mapping[str, Tuple[Mapping[str, Any], Any]],
+) -> Dict[str, Any]:
+    """Every frp-v3 record file the shard will hold, checked BEFORE anything is written (two
+    bundles naming the same frp-v3 record are refused)."""
+    files: List[Tuple[str, Dict[str, Any]]] = []
+    seen: Dict[str, str] = {}
+    unit_ids = []
     for key in sorted(selected):
         ep, unit = units[key]
         for name, entry in bundle_entries(selected[key], ep, unit):
-            common.write_new_json(out / "records" / name, entry)
-        done.append(unit.unit_id)
-    return done
+            if name in seen:
+                raise IntakeError(f"{key} and {seen[name]} both write the frp-v3 record {name}")
+            seen[name] = key
+            files.append((name, entry))
+        unit_ids.append(unit.unit_id)
+    return {"files": files, "unit_ids": unit_ids}
 
 
 def shard_intent(
@@ -362,6 +478,37 @@ def shard_intent(
     return intent
 
 
+def check_decision_code(repo: Path, smoke: bool) -> Dict[str, Any]:
+    """Step 0 (module docstring): the code that will compute ``merged/summary.json``."""
+    state = jobs.decision_code_state(repo)
+    problems = list(state["problems"])
+    if not smoke:
+        ck = state["checkout"]
+        if not ck["clean"]:
+            problems.append(f"the intake checkout is not clean: {ck['dirty_paths'][:5]}")
+        if not ck["code_identity_ok"]:
+            problems.append(f"HEAD does not run the ratified code: {ck['code_identity_problems']}")
+    if problems:
+        raise IntakeError(
+            "the decision code this intake would run is refused: " + "; ".join(problems)
+        )
+    return state
+
+
+def prefix_identity_view(summary: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+    """frp-v3's prefix-identity result (clause 5), for the cross-platform check after intake."""
+    if not summary:
+        return None
+    pi = summary.get("prefix_identity") or {}
+    rows = pi.get("rows") or []
+    return {
+        "pass": pi.get("pass"),
+        "compared": pi.get("compared"),
+        "identical": pi.get("identical"),
+        "differing": [r for r in rows if not r.get("identical")][:20],
+    }
+
+
 def intake(
     job_path: Path,
     run_dirs: Sequence[Path],
@@ -370,6 +517,7 @@ def intake(
     repo: Path = REPO,
     train_root: Optional[Path] = None,
     ratification_root: Optional[Path] = None,
+    runs_root: Optional[Path] = None,
     merge: bool = True,
 ) -> Dict[str, Any]:
     from research.frp_v3_20261005 import evaluate
@@ -379,9 +527,13 @@ def intake(
         raise IntakeError(f"{out} exists (create-only)")
     job, side = load_job(job_path)
     smoke = side.get("smoke_frames")
+    decision_code = check_decision_code(repo, smoke is not None)
     if side.get("plan_digest") != jobs.plan_digest(smoke):
         raise IntakeError("the sidecar's plan digest is not frp-v3's")
-    units = job_units(job)
+    units = job_units(job, side)
+    runs_check = check_run_dirs(
+        str(job["job_id"]), run_dirs, Path(runs_root or jobs.runpod_root()), smoke is not None
+    )
     commit = str(job["repo_commit"])
     identity = jobs.code_identity(commit, repo)
     package = jobs.package_hashes_at(commit, repo)
@@ -396,21 +548,26 @@ def intake(
             raise IntakeError("the ratification differs from the one recorded at export")
     heroes = verify_heroes(side, smoke is not None, train_root)
     runs = read_runs(run_dirs, job)
-    selected, selection = select_records(runs, list(units))
+    tier1 = [k for k, (_ep, u) in units.items() if int(u.tier) == 1]
+    selected, selection = select_records(runs, list(units), tier1)
     for key, entry in selected.items():
         check_stamps(key, entry, units[key][0], job)
     problems = platform_rule.check_per_world(selected)
     if problems:
         raise IntakeError("per-world platform rule: " + "; ".join(problems[:5]))
+    shard_plan(selected, units)  # every record checked and name-unique before anything is written
     platforms = platform_view(selected, units)
     provenance = {
         "job_id": job["job_id"],
         "job_sha256": side["job_sha256"],
         "run_dirs": [str(d) for d in run_dirs],
+        "run_dirs_check": runs_check,
         "selection": selection,
         "platform": platforms,
         "receipts": receipts(run_dirs),
         "code_identity": identity,
+        "intake_decision_code": decision_code,
+        "early_looks": list(EARLY_LOOKS),
         "owner_decision": "2026-10-05: train on the Mac, run Phase R on RunPod serverless "
         "(README 'Compute and safety' says Mac only; the decision rule is unchanged)",
     }
@@ -443,6 +600,10 @@ def intake(
         "tier2_complete": None if summary is None else summary.get("tier2_complete"),
         "records_written": sum(len(units[k][1].worlds) for k in selected),
         "bundles": len(selected),
+        "prefix_identity": prefix_identity_view(summary),
+        "prefix_identity_note": "clause 5 compares each nested unit's H5000 prefix with its "
+        "direct-H5000 control on the SAME worker (per-world rule); a failure only turns a GO "
+        "into PARTIAL. Check pass/mismatches here after a RunPod intake",
         "heroes": heroes,
         "ratification": ratification,
         "package": package,
@@ -455,16 +616,27 @@ def intake(
 def main(argv: Optional[Sequence[str]] = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--job", type=Path, required=True)
-    p.add_argument("--runs", type=Path, nargs="+", required=True)
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--runs", type=Path, nargs="+")
+    g.add_argument(
+        "--all-runs", action="store_true", help="every run dir of the job under the runpod root"
+    )
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--train-root", type=Path, default=None)
     a = p.parse_args(argv)
     try:
-        report = intake(a.job, a.runs, a.out, train_root=a.train_root)
+        runs = a.runs
+        if a.all_runs:
+            job_id = str(json.loads(Path(a.job).read_text(encoding="utf-8"))["job_id"])
+            runs = jobs.job_run_dirs(job_id)
+            if not runs:
+                raise IntakeError(f"no run dirs of {job_id} under {jobs.runpod_root()}")
+        report = intake(a.job, runs, a.out, train_root=a.train_root)
     except IntakeError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
-    print(json.dumps({k: report[k] for k in ("decision", "merged_summary", "bundles")}, indent=1))
+    keys = ("decision", "merged_summary", "bundles", "prefix_identity", "tier1_complete")
+    print(json.dumps({k: report[k] for k in keys}, indent=1))
     return 0
 
 

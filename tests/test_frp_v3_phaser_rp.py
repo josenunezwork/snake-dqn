@@ -15,13 +15,20 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Any, Dict
 
 import pytest
 
 from research.frp_v3_20261005 import analysis, common, evaluate, ratify, spec
 from research.frp_v3_phaser_rp import cli, intake, jobs, pin, proof, unit_episode
-from research.runpod_fanout import jobspec, platform_rule, runner, serverless, sls_handler
+from research.runpod_fanout import (
+    jobspec,
+    platform_rule,
+    runner,
+    serverless,
+    sls_handler,
+)
 from research.runpod_fanout.wrappers import FRP_V3_PHASE_R, HERO_SHA256, WRAPPERS
 from tests import test_runpod_serverless as tsl
 from tests import test_runpod_sls_batch as tsb
@@ -294,25 +301,60 @@ def test_unit_seconds_model_and_mac_baseline():
     ) == pytest.approx(255.5, abs=0.5)
 
 
-def test_speed_rule_needs_5x_end_to_end():
+def test_speed_rule_is_end_to_end_and_gated_on_the_tail():
+    """Seeding, both cold starts (probe, then the fill), settle/teardown and intake count; the
+    gate is the tail-aware figure (a one-wave run lasts as long as its slowest job)."""
     ids = jobs.job_unit_ids(placeholder((1,)))
-    ok = jobs.speed_check(ids, 21.9, seeded=True)
-    assert ok["ok"] and 7.0 < ok["speed_up"] < 8.0 and ok["threshold"] == 5.0
-    slow = jobs.speed_check(ids, 41.2, seeded=False)  # two waves (10 x 16 vCPU) + seeding
-    assert not slow["ok"] and slow["speed_up"] < 5.0
-    assert jobs.speed_check(ids, None, True)["ok"] is False
+    mac = jobs.mac_wall_seconds(ids) / 60
+    s = jobs.speed_check(ids, 21.9, 204.0, None, 150.0, "seed receipt x")
+    fixed = 204 / 60 + 2.5 + 2.0 + 1.0  # seeding + second cold start + settle/teardown + intake
+    assert s["cloud_end_to_end_minutes_median"] == pytest.approx(21.9 + fixed, abs=0.06)
+    assert s["cloud_end_to_end_minutes_p90"] == pytest.approx(
+        2.5 + 19.4 * jobs.TAIL_FACTOR + fixed, abs=0.06
+    )
+    assert s["speed_up_median"] == pytest.approx(mac / (21.9 + fixed), abs=0.01)
+    # 10 x 32 vCPU cpu3c tier 1: median-unit 5.6x, tail-aware 4.7x -> refused by the gate
+    assert 5.4 < s["speed_up_median"] < 5.8 and 4.5 < s["speed_up_p90"] < 4.9
+    assert s["speed_up"] == s["speed_up_p90"] and not s["ok"] and s["threshold"] == 5.0
+    assert s["cloud_seeding_source"] == "seed receipt x"
+    fast = jobs.speed_check(ids, 15.0, 204.0, None, 150.0)
+    assert fast["ok"] and fast["speed_up_p90"] >= 5.0
+    unseeded = jobs.speed_check(ids, 21.9, jobs.SEED_SECONDS_EST, None, 150.0)
+    assert unseeded["speed_up_median"] < 5.0  # the 8-min seeding estimate alone sinks it
+    assert jobs.speed_check(ids, None, 0.0)["ok"] is False
 
 
-def test_projection_recommends_ten_32_vcpu_cpu3c_workers_for_tier1():
-    out = cli.projection([1], 15.0, 45.0, None)
+def test_seeding_seconds_reads_the_commits_seed_receipt(tmp_path):
+    fp = dict(jobspec.load_policy(), artifacts_root=str(tmp_path))
+    assert jobs.seeding_seconds("a" * 40, fp)["seconds"] == jobs.SEED_SECONDS_EST
+    for name, commit, start, end, code in (
+        ("seed-20261005T100000Z", "a" * 40, "10:00:00", "10:03:30", 0),
+        ("seed-20261005T110000Z", "a" * 40, "11:00:00", "11:02:00", 0),
+        ("seed-20261005T120000Z", "a" * 40, "12:00:00", "12:01:00", 3),  # failed: ignored
+        ("seed-20261005T130000Z", "b" * 40, "13:00:00", "13:00:30", 0),  # another commit
+    ):
+        d = tmp_path / "runpod-fanout" / "seed-x" / name
+        d.mkdir(parents=True)
+        (d / "job.json").write_text(json.dumps({"repo_commit": commit}))
+        (d / "events.jsonl").write_text(json.dumps({"utc": f"2026-10-05T{start}+00:00"}) + "\n")
+        (d / "receipt.json").write_text(
+            json.dumps({"exit_code": code, "finished_utc": f"2026-10-05T{end}+00:00"})
+        )
+    got = jobs.seeding_seconds("a" * 40, fp)
+    assert got["seconds"] == 120.0 and "seed-20261005T110000Z" in got["source"]
+
+
+def test_projection_tier1_ten_32_vcpu_cpu3c_is_below_5x_on_the_tail():
+    out = cli.projection([1], 15.0, 45.0, None, seed_seconds=204.0)
     rows = {(r["workers"], r["vcpu_per_worker"], tuple(r["flavors"])): r for r in out["configs"]}
     both = rows[(10, 32, ("cpu5c", "cpu3c"))]
     assert "hourly cap" in both["refused"]  # 10 x 32 x $0.042 x 1.25 > $15/hr policy cap
     c3 = rows[(10, 32, ("cpu3c",))]
     assert c3["refused"] == [] and c3["jobs"] <= 10 and c3["parallel_episodes"] == 160
-    assert c3["speed"]["ok"] and c3["worst_case_reserved_usd"] <= 15.0
+    assert c3["worst_case_reserved_usd"] <= 15.0
+    assert c3["speed"]["speed_up_median"] > 5.0 and not c3["speed"]["ok"]  # p90 ~4.7x
     assert "max wall" in rows[(10, 16, ("cpu3c",))]["refused"]  # two waves
-    assert out["recommended"]["flavors"] == ["cpu3c"] and out["units"] == 138
+    assert out["recommended"] is None and out["units"] == 138
 
 
 # ----------------------------------------------------------------- spend cap (fake RunPod)
@@ -443,10 +485,20 @@ def test_pin_entries_resolve_through_the_artifacts_root(tmp_path, monkeypatch):
     entries = pin.training_entries([1], root, art)
     assert len(entries) == 5 and all(e["root"] == "artifacts_root" for e in entries)
     assert all("M3@60000" in e["role"] and e["approved"] == pin.APPROVAL for e in entries)
-    assert len(pin.training_entries([1, 2], root, art)) == 10
+    # tier 2 uploads need the user's approval as evidence (seed uploads every allow-listed sha)
+    for missing in (None, "", "yes", "tier 2 (M3@30000) pinned: confirm the user's approval"):
+        with pytest.raises(pin.PinRefused, match="tier2-approval"):
+            pin.training_entries([1, 2], root, art, tier2_approval=missing)
+    both = pin.training_entries([1, 2], root, art, tier2_approval="user chat 2026-10-06 'yes'")
+    assert len(both) == 10
+    m30 = [e for e in both if "M3@30000" in e["role"]]
+    assert len(m30) == 5 and all(
+        e["approved"] == pin.APPROVAL_TIER2_PREFIX + "user chat 2026-10-06 'yes'" for e in m30
+    )
     raw = json.loads(jobspec.ALLOWLIST_PATH.read_text())
     new = pin.merged_allowlist(raw, entries)
     assert pin.merged_allowlist(new, entries) == new  # idempotent
+    assert "artifacts_root" in new["note"]  # the note names the root key
     path = tmp_path / "allow.json"
     pin.write_allowlist(path, new)
     allow = jobspec.load_allowlist(path)
@@ -756,6 +808,13 @@ def test_intake_bundle_fields_are_checked_against_the_unit(tmp_path, monkeypatch
         intake.bundle_entries(bad, ep, unit)
 
 
+def _clean_checkout(monkeypatch, head):
+    """The intake checkout as a clean one at ``head`` (the tests run in a dev tree)."""
+    monkeypatch.setattr(
+        jobs, "checkout_state", lambda repo=None: {"commit": head, "clean": True, "dirty_paths": []}
+    )
+
+
 def _ratification_doc(commit):
     readme = jobs.blob_bytes(REPO, commit, f"{jobs.PACKAGE_DIR}/README.md")
     return {
@@ -813,18 +872,23 @@ def test_intake_real_plan_end_to_end_the_unchanged_merge_decides(tmp_path, monke
         "tiers": [1],
         "smoke_frames": None,
         "plan_digest": PLAN_DIGEST_41A1608,
+        "job_units": jobs.job_unit_ids(job),
         "heroes": {f"{h}|s{s}": {"path": p, "sha256": sha} for (h, s), (p, sha) in heroes.items()},
         "ratification": record,
     }
     jobs.write_create_only(jobs.sidecar_path(job_path), jobs.json_bytes(side))
+    _clean_checkout(monkeypatch, head)
+    runs_root = tmp_path / "runpod"
     recs = _synthetic(job, {spec.CELL_PRIMARY: 40.0})
-    _write_run(tmp_path / "run", job, recs)
+    run = runs_root / job["job_id"] / "sls-1"
+    _write_run(run, job, recs)
     report = intake.intake(
         job_path,
-        [tmp_path / "run"],
+        [run],
         tmp_path / "out",
         train_root=train,
         ratification_root=ratif_root,
+        runs_root=runs_root,
     )
     summary = common.read_json(tmp_path / "out" / "merged" / "summary.json")
     assert summary["provenance"]["ok"] and summary["provenance"]["commit"] == head
@@ -838,15 +902,19 @@ def test_intake_real_plan_end_to_end_the_unchanged_merge_decides(tmp_path, monke
     assert summary["analysis"]["candidate_selection"]["checkpoint"]["sha256"] in {
         row["sha256"] for row in side["heroes"].values()
     }
+    assert report["prefix_identity"]["pass"] and report["prefix_identity"]["differing"] == []
+    assert report["intake_decision_code"]["ok"] and report["early_looks"]
     # a KILL is decided just as literally (the rule is frp-v3's, unchanged)
     recs = _synthetic(job, {spec.CELL_PRIMARY: 2.0}, rng_seed=1)
-    _write_run(tmp_path / "run-k", job, recs)
+    runs_k = tmp_path / "runpod-k"
+    _write_run(runs_k / job["job_id"] / "sls-1", job, recs)
     intake.intake(
         job_path,
-        [tmp_path / "run-k"],
+        [runs_k / job["job_id"] / "sls-1"],
         tmp_path / "out-k",
         train_root=train,
         ratification_root=ratif_root,
+        runs_root=runs_k,
     )
     assert (
         common.read_json(tmp_path / "out-k" / "merged" / "summary.json")["decision"]["status"]
@@ -988,6 +1056,8 @@ def _ns(**over):
         spend_cap_usd=10.0,
         confirm=True,
         run_dir=None,
+        include_tier2=False,
+        spend_stop_reviewed=None,
     )
     base.update(over)
     return SimpleNamespace(**base)
@@ -999,18 +1069,56 @@ def test_plan_applies_the_5x_rule_to_the_runner_plan(tmp_path, monkeypatch):
     cand = side["heroes"][f"{spec.CELL_PRIMARY}|s10"]["sha256"]
     allow = dict(jobspec.load_allowlist())
     allow[cand] = {"path": "cand.pth", "root": "artifacts_root", "sha256": cand}
+    monkeypatch.setattr(jobs, "runpod_root", lambda: tmp_path / "runpod")
     res = cli.plan_and_speed(_ns(), job, allow, rp=tsl.FakeSls(), fp=fp)
     assert res["choice_ok"] and res["runner_plan"]["commit_problems"] == []
     assert res["runner_plan"]["seeding"]["ready"] is False  # nothing seeded in this registry
     speed = res["speed"]
     # a tiny smoke plan: the cold start dominates, so RunPod is not 5x faster than the Mac
     assert speed["cloud_seeding_minutes"] == 8.0 and not speed["ok"]
+    assert speed["cloud_seeding_source"].startswith("estimate")
     assert "runpod-5x-rule" in cli.verdict(res, force=False)
     assert cli.verdict(res, force=True) is None
+    money = res["money"]
+    assert money["prior_phase_r_spend_usd"] == 0 and money["remaining_cap_usd"] == 10.0
+    assert money["fits"] and money["cap_buys_endpoint_minutes"] > 0
+    assert res["min_workers"] >= 1 and res["time_box"] is None
+
+
+def _slow_plan(prior, cap=10.0, ok=False, life=8.0, reserved=14.4):
+    money = {
+        "remaining_cap_usd": round(cap - prior["spent_usd"], 3),
+        "spend_cap_usd_phase_r_total": cap,
+        "reserved_usd_per_hr": reserved,
+        "cap_buys_endpoint_minutes": round((cap - prior["spent_usd"]) / reserved * 60 - 4, 1),
+        "endpoint_life_minutes_p90": life,
+        "prior_problems": prior["problems"],
+    }
+    money["fits"] = money["remaining_cap_usd"] > 0 and life <= money["cap_buys_endpoint_minutes"]
+    return {
+        "choice_ok": True,
+        "choice": {"workers": 10},
+        "runner_plan": {"commit_problems": []},
+        "speed": {"ok": ok, "speed_up": 3.1, "speed_up_median": 3.5},
+        "money": money,
+        "min_workers": 9,
+        "time_box": None,
+    }
+
+
+def _receipt_run(root, job_id, name, receipt):
+    d = root / job_id / name
+    d.mkdir(parents=True)
+    (d / "job.json").write_text("{}")
+    if receipt is not None:
+        (d / "receipt.json").write_text(json.dumps(receipt))
+    return d
 
 
 def test_run_refuses_without_confirm_spend_cap_or_5x(tmp_path, monkeypatch):
     job_path, job, side = _smoke_job(tmp_path, monkeypatch)
+    root = tmp_path / "runpod"
+    monkeypatch.setattr(jobs, "runpod_root", lambda: root)
     assert cli.cmd_run(_ns(job=job_path, confirm=False)) == 2
     assert cli.cmd_run(_ns(job=job_path, spend_cap_usd=0)) == 2
     monkeypatch.setattr(cli, "load_checked_job", lambda path: (job, side, jobspec.load_allowlist()))
@@ -1019,30 +1127,141 @@ def test_run_refuses_without_confirm_spend_cap_or_5x(tmp_path, monkeypatch):
         "checkout_state",
         lambda repo=None: {"commit": job["repo_commit"], "clean": True, "dirty_paths": []},
     )
-    slow = {
-        "choice_ok": True,
-        "choice": {"workers": 10},
-        "runner_plan": {"commit_problems": []},
-        "speed": {"ok": False, "speed_up": 3.1},
-    }
-    monkeypatch.setattr(cli, "plan_and_speed", lambda a, j, allow: slow)
+    seen = {}
+
+    def fake_plan(a, j, allow, prior=None, **kw):
+        seen["prior"] = prior
+        return _slow_plan(prior)
+
+    monkeypatch.setattr(cli, "plan_and_speed", fake_plan)
     called = []
     from research.runpod_fanout import serverless as sls
 
     monkeypatch.setattr(
         sls, "run_serverless", lambda ns, j, fp, allow, run_dir: called.append((ns, run_dir)) or 0
     )
-    assert cli.cmd_run(_ns(job=job_path)) == 2 and not called
-    assert cli.cmd_run(_ns(job=job_path, force_below_5x=True, run_dir=tmp_path / "rd")) == 0
+    # the smoke job carries tier 2 in its world units: refused without --include-tier2
+    assert cli.cmd_run(_ns(job=job_path, force_below_5x=True)) == 2 and not called
+    assert cli.cmd_run(_ns(job=job_path, include_tier2=True)) == 2 and not called  # < 5x
+    rd = root / job["job_id"] / "sls-a"
+    outside = tmp_path / "rd"
+    assert (
+        cli.cmd_run(_ns(job=job_path, include_tier2=True, force_below_5x=True, run_dir=outside))
+        == 2
+    )
+    assert not called  # a run dir must be directly under <runpod root>/<job id>
+    assert cli.cmd_run(_ns(job=job_path, include_tier2=True, force_below_5x=True, run_dir=rd)) == 0
     ns, run_dir = called[0]
     assert ns.spend_cap_usd == 10.0 and ns.workers == 10 and ns.vcpu_per_worker == 32
-    assert ns.flavor == "cpu3c" and run_dir == tmp_path / "rd"
+    assert ns.flavor == "cpu3c" and run_dir == rd and ns.min_workers == 9
+    side_run = json.loads((rd.parent / "sls-a.frp-run.json").read_text())
+    assert side_run["forced_below_5x"] and side_run["spend_cap_usd_for_this_run"] == 10.0
     monkeypatch.setattr(
         jobs,
         "checkout_state",
         lambda repo=None: {"commit": "e" * 40, "clean": True, "dirty_paths": []},
     )
-    assert cli.cmd_run(_ns(job=job_path, force_below_5x=True)) == 2  # HEAD is not the job commit
+    flags = dict(include_tier2=True, force_below_5x=True)
+    assert cli.cmd_run(_ns(job=job_path, **flags)) == 2  # HEAD is not the job commit
+    assert len(called) == 1
+
+
+def test_run_spend_cap_is_phase_r_wide_and_a_trip_blocks(tmp_path, monkeypatch):
+    """Earlier runs (any job id) subtract from the one cap; a fresh run of a job with runs, a
+    run without a receipt, and (without a review note) a tripped spend stop are refused."""
+    job_path, job, side = _smoke_job(tmp_path, monkeypatch)
+    root = tmp_path / "runpod"
+    monkeypatch.setattr(jobs, "runpod_root", lambda: root)
+    monkeypatch.setattr(cli, "load_checked_job", lambda path: (job, side, jobspec.load_allowlist()))
+    monkeypatch.setattr(
+        jobs,
+        "checkout_state",
+        lambda repo=None: {"commit": job["repo_commit"], "clean": True, "dirty_paths": []},
+    )
+    monkeypatch.setattr(
+        cli,
+        "plan_and_speed",
+        lambda a, j, allow, prior=None, **kw: _slow_plan(prior, cap=a.spend_cap_usd),
+    )
+    called = []
+    from research.runpod_fanout import serverless as sls
+
+    monkeypatch.setattr(
+        sls, "run_serverless", lambda ns, j, fp, allow, run_dir: called.append(ns) or 0
+    )
+    flags = dict(include_tier2=True, force_below_5x=True)
+    # an earlier job (re-export) spent: balance delta 1.0 but upper bound 3.5 -> 3.5 counted
+    _receipt_run(
+        root,
+        "frp3-old",
+        "sls-1",
+        {
+            "actual_cost_usd_balance_delta": 1.0,
+            "ledger_cost_usd_upper_bound": 3.5,
+            "spend_cap": {"tripped": False},
+            "balance_guard": {"exceeded": False},
+        },
+    )
+    prior = jobs.prior_spend(root)
+    assert prior["spent_usd"] == 3.5 and prior["problems"] == [] and prior["tripped"] == []
+    assert cli.cmd_run(_ns(job=job_path, **flags)) == 0
+    assert called[-1].spend_cap_usd == pytest.approx(6.5)  # 10 - 3.5
+    # this job now has a run (its runner wrote job.json): a fresh run is refused, resume is not
+    first = _receipt_run(
+        root,
+        job["job_id"],
+        "sls-1",
+        {
+            "actual_cost_usd_balance_delta": 0.5,
+            "ledger_cost_usd_upper_bound": 2.0,
+            "spend_cap": {"tripped": False},
+        },
+    )
+    n = len(called)
+    assert cli.cmd_run(_ns(job=job_path, **flags)) == 2 and len(called) == n
+    assert cli.cmd_run(_ns(job=job_path, resume_from=[first], **flags)) == 0
+    assert called[-1].spend_cap_usd == pytest.approx(4.5)  # 10 - 3.5 - 2.0
+    # a run without a receipt (running or died): refused
+    _receipt_run(root, job["job_id"], "sls-2", None)
+    n = len(called)
+    assert (
+        cli.cmd_run(_ns(job=job_path, resume_from=[first, root / job["job_id"] / "sls-2"], **flags))
+        == 2
+    )
+    assert len(called) == n
+    (root / job["job_id"] / "sls-2" / "receipt.json").write_text(
+        json.dumps(
+            {
+                "actual_cost_usd_balance_delta": 0.2,
+                "ledger_cost_usd_upper_bound": 1.0,
+                "spend_cap": {"tripped": True},
+                "balance_guard": {"exceeded": False},
+            }
+        )
+    )
+    resume = [first, root / job["job_id"] / "sls-2"]
+    assert cli.cmd_run(_ns(job=job_path, resume_from=resume, **flags)) == 2  # tripped: blocked
+    assert len(called) == n
+    assert (
+        cli.cmd_run(_ns(job=job_path, resume_from=resume, spend_stop_reviewed="re-priced", **flags))
+        == 0
+    )
+    assert called[-1].spend_cap_usd == pytest.approx(3.5)  # 10 - 3.5 - 2.0 - 1.0
+    # the cap used up: refused (raising it is an owner/user decision)
+    n = len(called)
+    assert (
+        cli.cmd_run(
+            _ns(
+                job=job_path,
+                resume_from=resume,
+                spend_stop_reviewed="x",
+                spend_cap_usd=6.0,
+                **flags,
+            )
+        )
+        == 2
+    )
+    assert len(called) == n
 
 
 class CleanupRp:
@@ -1128,3 +1347,290 @@ def test_real_export_needs_ratification_allowlisted_heroes_and_writes_the_sideca
     assert not m30 & set(job["checkpoints"])  # tier 1 uploads no M3@30000 checkpoint
     loaded, loaded_side = intake.load_job(tmp_path / "c.json")
     assert loaded == job and loaded_side["heroes"] == side["heroes"]
+
+
+# ----------------------------------------------------------------- review round 2
+def test_cli_pin_forwards_every_option(tmp_path, monkeypatch):
+    """``cli pin --tiers 1`` / ``--commit`` / ``--tiers 1,2 --tier2-approval`` reach pin.run
+    (argparse REMAINDER dropped leading options before: the owner's commands exited 2)."""
+    allow_path = tmp_path / "allow.json"
+    allow_path.write_text(jobspec.ALLOWLIST_PATH.read_text())
+    monkeypatch.setattr(jobspec, "ALLOWLIST_PATH", allow_path)
+    seen = []
+
+    def entries(tiers, train_root=None, artifacts_root=None, verify=True, tier2_approval=None):
+        seen.append((list(tiers), train_root, tier2_approval))
+        if 2 in tiers:
+            pin.tier2_approval_text(tier2_approval)
+        return [
+            {
+                "path": f"frp-v3-20261005/train/s{s}/m.pth",
+                "root": "artifacts_root",
+                "sha256": f"{s:02d}" * 32,
+                "role": f"FRP-v3 M3@60000 seed {s} (Phase R candidate hero)",
+                "approved": pin.APPROVAL,
+                "pinned_from": {"train_commit": BASE},
+            }
+            for s in spec.SEEDS
+        ]
+
+    monkeypatch.setattr(pin, "training_entries", entries)
+    commits = []
+    monkeypatch.setattr(pin, "commit_allowlist", lambda repo, path, n: commits.append(n) or "c0")
+    assert cli.main(["pin", "--tiers", "1"]) == 0  # dry run
+    assert seen[-1] == ([1], None, None) and allow_path.read_text() == (
+        jobspec.ALLOWLIST_PATH.read_text()
+    )
+    assert json.loads(allow_path.read_text()) == json.loads(
+        (REPO / "research/runpod_fanout/checkpoint_allowlist.json").read_text()
+    )
+    assert cli.main(["pin", "--tiers", "1", "--train-root", str(tmp_path)]) == 0
+    assert seen[-1][1] == tmp_path
+    assert cli.main(["pin", "--tiers", "1,2"]) == 2  # no approval evidence
+    assert cli.main(["pin", "--tiers", "1", "--commit"]) == 0
+    assert commits == [5] and len(jobspec.load_allowlist(allow_path)) == 4 + 5
+    assert cli.main(["pin", "--tiers", "1,2", "--tier2-approval", "user chat 2026-10-06 yes"]) == 0
+    assert seen[-1] == ([1, 2], None, "user chat 2026-10-06 yes")
+    assert cli.main(["pin", "--tiers", "3"]) == 2
+
+
+def test_pin_refuses_a_run_trained_at_another_commit(tmp_path, monkeypatch):
+    from research.frp_v3_20261005 import train_driver
+
+    monkeypatch.setattr(train_driver, "verify_run", lambda *a, **k: {"ok": True, "reasons": []})
+    root = _train_root(tmp_path)
+    run = spec.train_dir(12, root)
+    intent = json.loads((run / "intent.json").read_text())
+    intent["git"]["commit"] = intent["ratification"]["commit"] = "c" * 40
+    (run / "intent.json").write_text(json.dumps(intent))
+    with pytest.raises(pin.PinRefused, match="not the ratified training commit"):
+        pin.training_entries([1], root, tmp_path / "artifacts")
+
+
+def test_intake_refuses_decision_code_that_is_not_41a1608s(tmp_path, monkeypatch):
+    """The merge imports analysis/evaluate/spec from the intake checkout: a modified file, an
+    import from another checkout, or (real intake) a dirty checkout is refused."""
+    state = jobs.decision_code_state(REPO)
+    assert state["ok"], state["problems"]
+    files = jobs.running_decision_files()
+    bad = tmp_path / "research" / "frp_v3_20261005"
+    bad.mkdir(parents=True)
+    for rel, path in files.items():
+        (bad / path.name).write_bytes(path.read_bytes())
+    (bad / "analysis.py").write_bytes(
+        files[f"{jobs.PACKAGE_DIR}/analysis.py"].read_bytes() + b"#\n"
+    )
+    moved = {rel: bad / Path(rel).name for rel in jobs.DECISION_FILES}
+    out = jobs.decision_code_state(REPO, moved)
+    assert not out["ok"]
+    assert any("analysis.py as imported" in p for p in out["problems"])
+    assert any("imported from" in p for p in out["problems"])
+    job_path, job, side = _smoke_job(tmp_path, monkeypatch)
+    monkeypatch.setattr(jobs, "running_decision_files", lambda: moved)
+    _write_run(tmp_path / "run1", job, _synthetic(job, {}))
+    with pytest.raises(intake.IntakeError, match="analysis.py as imported"):
+        intake.intake(job_path, [tmp_path / "run1"], tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+    monkeypatch.setattr(jobs, "running_decision_files", lambda: files)
+    monkeypatch.setattr(
+        jobs,
+        "checkout_state",
+        lambda repo=None: {"commit": BASE, "clean": False, "dirty_paths": [" M x.py"]},
+    )
+    with pytest.raises(intake.IntakeError, match="not clean"):
+        intake.check_decision_code(REPO, smoke=False)
+    intake.check_decision_code(REPO, smoke=True)  # a smoke intake records it only
+
+
+def test_job_units_must_match_the_sidecar(tmp_path, monkeypatch):
+    job_path, job, side = _smoke_job(tmp_path, monkeypatch)
+    assert len(intake.job_units(job, side)) == len(job["episodes"])
+    other = jobs.build_job(
+        jobs.select_units([1], 20)[:1], _smoke_heroes(side), "x", "1" * 40, 30, 20
+    )
+    extra = dict(job, episodes=job["episodes"] + other["episodes"])
+    with pytest.raises(intake.IntakeError, match="smoke setting"):
+        intake.job_units(extra, side)
+    with pytest.raises(intake.IntakeError, match="sidecar's units"):
+        intake.job_units(dict(job, episodes=job["episodes"][:-1]), side)
+
+
+def _smoke_heroes(side):
+    out = {}
+    for key, row in side["heroes"].items():
+        label, s = key.rsplit("|s", 1)
+        out[(label, int(s))] = (row["path"], row["sha256"])
+    return out
+
+
+def test_missing_tier2_records_never_block_tier1(tmp_path, monkeypatch):
+    job_path, job, side = _smoke_job(tmp_path, monkeypatch)
+    recs = _synthetic(job, {spec.CELL_PRIMARY: 30.0})
+    units = intake.job_units(job, side)
+    drop = next(k for k, (_e, u) in units.items() if u.tier == 2)
+    del recs[drop]
+    _write_run(tmp_path / "run1", job, recs)
+    report = intake.intake(job_path, [tmp_path / "run1"], tmp_path / "out")
+    sel = report["selection"]
+    assert sel["world_units_missing"] == [] and len(sel["world_units_tier1_only"]) == 1
+    summary = common.read_json(tmp_path / "out" / "merged" / "summary.json")
+    assert summary["tier1_complete"] and not summary["tier2_complete"]
+
+
+def test_intake_takes_every_run_dir_of_the_job(tmp_path, monkeypatch):
+    job_path, job, side = _smoke_job(tmp_path, monkeypatch)
+    recs = _synthetic(job, {})
+    root = tmp_path / "runpod"
+    a, b = root / job["job_id"] / "sls-1", root / job["job_id"] / "sls-2"
+    _write_run(a, job, recs)
+    _write_run(b, job, recs)
+    with pytest.raises(intake.IntakeError, match="leaves out"):
+        intake.intake(job_path, [a], tmp_path / "o1", runs_root=root)
+    other = root / "frp3-other" / "sls-1"
+    _write_run(other, job, recs)
+    report = intake.intake(job_path, [a, b], tmp_path / "o2", runs_root=root, merge=False)
+    check = report["run_dirs_check"]
+    assert check["other_phase_r_runpod_jobs"][0]["job_id"] == "frp3-other"
+    # a real intake takes no run dir from outside <runs root>/<job id>
+    with pytest.raises(intake.IntakeError, match="not under"):
+        intake.check_run_dirs(job["job_id"], [a, b, tmp_path / "elsewhere"], root, smoke=False)
+    # --all-runs enumerates them (the run sidecars beside the run dirs are not run dirs)
+    (root / job["job_id"] / "sls-1.frp-run.json").write_text("{}")
+    monkeypatch.setattr(jobs, "runpod_root", lambda: root)
+    out3 = tmp_path / "o3"
+    assert cli.main(["intake", "--job", str(job_path), "--all-runs", "--out", str(out3)]) == 0
+    assert json.loads((out3 / "intake.json").read_text())["run_dirs"] == [str(a), str(b)]
+
+
+def test_shard_plan_refuses_two_bundles_writing_one_record(tmp_path, monkeypatch):
+    job_path, job, side = _smoke_job(tmp_path, monkeypatch)
+    recs = _synthetic(job, {})
+    units = intake.job_units(job, side)
+    k1 = next(k for k, (_e, u) in units.items() if not u.control)
+    twin = dict(units, **{"dup/" + k1: units[k1]})
+    with pytest.raises(intake.IntakeError, match="both write"):
+        intake.shard_plan({k1: recs[k1], "dup/" + k1: recs[k1]}, twin)
+
+
+def test_spend_cap_trips_on_the_reserved_rate_accrual_while_the_balance_lags(world):
+    """Serverless billing reaches the balance ~1 h late: the cap must trip on the reserved-rate
+    accrual of the endpoint even though the balance never moves."""
+    sp = dict(world["sp"], balance_guard_seconds=0)
+    fake = DropSls(step=0.0, running_polls=10**6)
+    r = tsb.make(world, tsb.eps12(), fake, sp=sp, spend_cap_usd=0.2, budget=3.0)
+    assert r.run() == 3
+    assert "reserved-rate accrual" in r.stop_reason and "cap $0.20" in r.stop_reason
+    assert fake.deleted == ["ep1"] and fake.purged
+    receipt = json.loads((r.run_dir / "receipt.json").read_text())
+    cap = receipt["spend_cap"]
+    assert cap["tripped"] and "accrual" in cap["trip_reason"]
+    assert cap["last_check"]["accrued_reserved_usd"] >= 0.2
+    assert receipt["ledger_cost_usd_upper_bound"] <= 0.2 + 0.01  # deleted before the cap
+
+
+class CappedSls(tsl.FakeSls):
+    """Only ``capacity`` episode jobs ever run at once; the rest stay IN_QUEUE."""
+
+    def __init__(self, capacity=1, **kw):
+        super().__init__(**kw)
+        self.capacity = capacity
+        self.order = []
+
+    def sls(self, eid, op, job_id=None, body=None, confirm=False):
+        probe = op == "status" and self.jobs.get(job_id, {}).get("input", {}).get("op") == "probe"
+        held, self.running_polls = self.running_polls, (0 if probe else self.running_polls)
+        try:
+            out = super().sls(eid, op, job_id, body, confirm)
+        finally:
+            self.running_polls = held
+        if op == "run" and body["input"]["op"] == "episodes":
+            self.order.append(out["id"])
+        if op == "status" and job_id in self.order:
+            open_ = [j for j in self.order if self.jobs[j]["done"] is None]
+            if job_id in open_[self.capacity :] and out.get("status") == "IN_PROGRESS":
+                self.jobs[job_id]["polls"] -= 1
+                return {"id": job_id, "status": "IN_QUEUE"}
+        return out
+
+
+def test_partial_capacity_aborts_instead_of_queueing_to_the_deadline(world):
+    sp = dict(world["sp"], balance_guard_seconds=0)
+    fake = CappedSls(capacity=1, running_polls=10**6)
+    r = tsb.make(world, tsb.eps12(), fake, sp=sp, workers=3, vcpu=4, min_workers=3, budget=3.0)
+    assert r.run() == 3
+    assert "partial capacity" in r.stop_reason and "fewer than the 3" in r.stop_reason
+    assert fake.deleted == ["ep1"]
+    receipt = json.loads((r.run_dir / "receipt.json").read_text())
+    assert receipt["capacity_check"]["verdict"] == "abort"
+    assert receipt["capacity_check"]["running"] == 1
+    plan = json.loads((r.run_dir / "plan.json").read_text())
+    assert plan["min_workers"] == 3
+    # full capacity: the check passes and the run completes
+    ok = tsb.make(
+        world,
+        tsb.eps12(),
+        tsl.FakeSls(running_polls=40),
+        sp=sp,
+        workers=3,
+        vcpu=4,
+        min_workers=3,
+        name="b2",
+    )
+    assert ok.run() == 0
+    assert (
+        json.loads((ok.run_dir / "receipt.json").read_text())["capacity_check"]["verdict"] == "ok"
+    )
+
+
+def test_an_endpoint_with_fewer_workers_than_the_plan_needs_aborts_at_once(world):
+    fake = tsl.FakeSls()
+    fake.other = {"id": "otherep", "name": "someone-else", "workersMax": 8}  # 2 of 10 free
+    r = tsb.make(world, tsb.eps12(), fake, workers=3, vcpu=4, min_workers=3)
+    assert r.run() == 3 and "fewer than the 3" in r.stop_reason
+    assert not [j for j in fake.jobs.values() if j["input"]["op"] == "episodes"]
+
+
+def test_min_workers_for_tier1_on_ten_32_vcpu_workers():
+    from research.runpod_fanout import serverless as sls
+
+    job = placeholder((1,))
+    fp, sp = jobspec.load_policy(), sls.load_sls_policy()
+    plan = sls.sizing_plan(fp, sp, job["episodes"], 15.0, 45.0, ["cpu3c"], None, None, 10, 32)
+    ids = jobs.job_unit_ids(job)
+    # one wave of 9 jobs: fewer than 9 running workers means two rounds (wall no longer fits)
+    n = cli.min_workers_for(
+        fp, sp, job["episodes"], plan["choice"], "auto", 45.0, ids, 204, None, True
+    )
+    assert n == plan["choice"]["jobs"] == 9
+    # unforced, the 5x gate is never met on this size, so every worker is needed
+    assert (
+        cli.min_workers_for(
+            fp, sp, job["episodes"], plan["choice"], "auto", 45.0, ids, 204, None, False
+        )
+        == 10
+    )
+
+
+def test_time_box_fit():
+    from datetime import datetime, timedelta, timezone
+
+    fp = jobspec.load_policy()
+    end = spec.time_box_end()
+    assert cli.time_box_fit(45, fp, end - timedelta(hours=2)) is None
+    assert "time box" in cli.time_box_fit(45, fp, end - timedelta(minutes=40))
+    assert cli.time_box_fit(45, fp, datetime(2026, 10, 5, tzinfo=timezone.utc)) is None
+
+
+def test_reference_driver_is_the_one_that_wrote_real_ref_v1():
+    """research/frp_v3_phaser_rp/ref_units.py is byte-identical to the driver that wrote the
+    real-unit reference (real-ref-v1/reference.json: 'evaluate._run_shard_body per-unit path')."""
+    data = (REPO / "research" / "frp_v3_phaser_rp" / "ref_units.py").read_bytes()
+    assert hashlib.sha256(data).hexdigest() == (
+        "aa90e9c624ae9dee3f60af954a9c0ff5126c8655ca286d1b04ccc0499c62ecca"
+    )
+
+
+def test_export_of_tier2_needs_the_explicit_flag(tmp_path):
+    out = tmp_path / "j.json"
+    assert cli.main(["export", "--tiers", "1,2", "--job-id", "x", "--out", str(out)]) == 2
+    assert not out.exists()

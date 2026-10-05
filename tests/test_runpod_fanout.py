@@ -193,6 +193,12 @@ def test_allowlist_is_exactly_the_approved_four():
         assert row["root"] == "artifacts_root" and row["path"].startswith("frp-v3-20261005/train/")
         assert row["role"].startswith("FRP-v3 M3@") and row["approved"]
         assert row["pinned_from"]["train_commit"] == "41a160840231ff059965a6ba47e24f2382a46fc4"
+        # an approval is recorded evidence, never a reminder to get one (seed uploads them all)
+        assert "confirm the user's approval" not in row["approved"].lower()
+        if "M3@30000" in row["role"]:
+            assert row["approved"].startswith("user approval of the M3@30000 uploads: ")
+        else:
+            assert "M3@60000" in row["role"] and row["approved"].startswith("user decision ")
     from research.apex_safety_20260926 import dev_screen
 
     assert {sha for _, sha in dev_screen.POOL} == set(four)

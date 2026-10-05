@@ -13,7 +13,14 @@ export, code identity against the ratified commit, and the Mac-vs-cloud 5x speed
   the paired deltas. :func:`order_units` puts the short controls first inside each world unit.
 * **Mac baseline** (``runpod-5x-rule``): frp-v3's own 3-shard split (``evaluate.shard_units``,
   1 slot per shard, tier 1 first) with per-unit seconds fitted to FRP-v2 Phase 2's measured
-  unit walls (the same units on this Mac). The cloud side is the runner's serverless planner.
+  unit walls (the same units on this Mac). The cloud side is the runner's serverless planner
+  plus everything else the step takes end to end (:func:`speed_check`): the commit's measured
+  seeding wall, the probe -> fill second cold start, the billing settle and teardown, the
+  intake, and the one-wave tail (a run lasts as long as its slowest job). The 5x rule is
+  gated on that tail-aware ("p90") figure; the median-unit figure is reported beside it.
+* **Spend accounting** (:func:`prior_spend`): every RunPod run of FRP-v3 Phase R (any job id
+  under ``runpod_root()``) counts against ONE real-spend cap; a run's spend is the larger of
+  its balance delta and its ledger upper bound (reserved rate x workersMax x endpoint life).
 """
 
 from __future__ import annotations
@@ -83,8 +90,18 @@ MAC_BASIS = (
     "8-world H10000 units mean 255.5 s, direct H5000 controls 17.6 s; Mac wall = frp-v3's own "
     "3-shard split (evaluate.shard_units, tier 1 first), i.e. what the Mac-only plan would take"
 )
-SEED_SECONDS_EST = 480.0  # a commit not yet on the volume: seeder pod boot + archive + checkpoints
+SEED_SECONDS_EST = 480.0  # a commit with no seed receipt: seeder pod boot + archive + checkpoints
 INTAKE_SECONDS_EST = 60.0  # local intake + frp-v3 merge
+SETTLE_TEARDOWN_SECONDS = 120.0  # the runner's 60 s billing settle + cancel/purge/scale/delete
+# One-wave tail: a run lasts as long as its slowest job, i.e. its slowest unit, while the
+# planner gives every unit the model's (median-like) time. Measured: SIMD v8 H10000 episodes on
+# serverless EPYC 7352 (v8longh-b-r1 sls-run1b, n=47) median 146 s, p90 189 s (1.29x), max
+# 209 s (1.43x); the same nested units on this Mac (FRP-v2 Phase 2, n=120) max/mean 1.28.
+TAIL_FACTOR = 1.29
+TAIL_BASIS = (
+    "p90/median of SIMD v8 H10000 episodes on serverless EPYC 7352 (n=47: 189 s / 146 s); "
+    "FRP-v2 Phase 2 nested units on the Mac max/mean 326/255.5 = 1.28"
+)
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
@@ -411,11 +428,21 @@ def mac_wall_seconds(unit_ids: Iterable[str], smoke_frames: Optional[int] = None
 def speed_check(
     unit_ids: Sequence[str],
     cloud_run_wall_minutes: Optional[float],
-    seeded: bool,
+    seed_seconds: float,
     smoke_frames: Optional[int] = None,
+    cold_start_seconds: float = 150.0,
+    seed_source: str = "estimate",
 ) -> Dict[str, Any]:
-    """The runpod-5x-rule for this step: Mac 3-slot wall vs the projected cloud wall
-    (planner run wall + seeding when the commit is not on the volume yet + intake)."""
+    """The runpod-5x-rule for this step: the Mac's 3-slot wall vs the cloud END TO END:
+    seeding (the commit's measured seed wall, else :data:`SEED_SECONDS_EST`) + the planner's
+    run wall (one cold start + compute) + the second cold start (the runner fills only after
+    its probe job came back, so the other workers cold-start after the probe worker) + the
+    billing settle and teardown + the intake. Two figures:
+
+    * ``speed_up_median``: every unit takes the planner's model time;
+    * ``speed_up`` / ``speed_up_p90`` (GATED): the compute part x :data:`TAIL_FACTOR` (a
+      one-wave run lasts as long as its slowest job; conservative for multi-wave plans).
+    """
     unit_ids = list(unit_ids)
     mac = mac_wall_seconds(unit_ids, smoke_frames)
     if cloud_run_wall_minutes is None:
@@ -425,21 +452,202 @@ def speed_check(
             "mac_three_slot_hours": round(mac / 3600, 2),
             "reason": "no serverless size fits (see the sizing plan)",
         }
-    seed_s = 0.0 if seeded else SEED_SECONDS_EST
-    cloud = 60.0 * float(cloud_run_wall_minutes) + seed_s + INTAKE_SECONDS_EST
-    speed = mac / cloud
+    run = 60.0 * float(cloud_run_wall_minutes)
+    cold = float(cold_start_seconds)
+    compute = max(0.0, run - cold)
+    fixed = float(seed_seconds) + cold + SETTLE_TEARDOWN_SECONDS + INTAKE_SECONDS_EST
+    median = run + fixed
+    tail = cold + compute * TAIL_FACTOR + fixed
+    speed_median, speed_tail = mac / median, mac / tail
     return {
-        "ok": speed >= SPEEDUP_RULE,
-        "speed_up": round(speed, 2),
+        "ok": speed_tail >= SPEEDUP_RULE,
+        "gate": "p90 (tail-aware: a one-wave run lasts as long as its slowest job)",
+        "speed_up": round(speed_tail, 2),
+        "speed_up_p90": round(speed_tail, 2),
+        "speed_up_median": round(speed_median, 2),
         "threshold": SPEEDUP_RULE,
         "mac_three_slot_hours": round(mac / 3600, 2),
+        "mac_three_slot_minutes": round(mac / 60, 1),
         "mac_basis": MAC_BASIS,
-        "cloud_run_wall_minutes": round(float(cloud_run_wall_minutes), 1),
-        "cloud_seeding_minutes": round(seed_s / 60, 1),
+        "cloud_end_to_end_minutes": round(tail / 60, 1),
+        "cloud_end_to_end_minutes_p90": round(tail / 60, 1),
+        "cloud_end_to_end_minutes_median": round(median / 60, 1),
+        "cloud_run_wall_minutes": round(run / 60, 1),
+        "cloud_run_wall_minutes_p90": round((cold + compute * TAIL_FACTOR) / 60, 1),
+        "endpoint_life_minutes_p90": round(
+            (cold + compute * TAIL_FACTOR + cold + SETTLE_TEARDOWN_SECONDS) / 60, 1
+        ),
+        "cloud_seeding_minutes": round(float(seed_seconds) / 60, 1),
+        "cloud_seeding_source": seed_source,
+        "cloud_second_cold_start_minutes": round(cold / 60, 1),
+        "cloud_settle_teardown_minutes": round(SETTLE_TEARDOWN_SECONDS / 60, 1),
         "cloud_intake_minutes": round(INTAKE_SECONDS_EST / 60, 1),
-        "cloud_end_to_end_minutes": round(cloud / 60, 1),
+        "tail_factor": TAIL_FACTOR,
+        "tail_basis": TAIL_BASIS,
         "cloud_basis": "runner serverless planner: cold start + jobs of whole world units on "
         "the chosen workers x vCPU, unit seconds from the wrapper's seconds_model x "
         "episode_time_factor (4.5x the Mac per slot)",
         "units": len(unit_ids),
+    }
+
+
+def seeding_seconds(
+    commit: Optional[str], fp: Optional[Mapping[str, Any]] = None
+) -> Dict[str, Any]:
+    """The measured seeding wall of ``commit`` (its latest successful ``serverless seed`` run:
+    first event -> receipt), else :data:`SEED_SECONDS_EST`. Local files only."""
+    est = {"seconds": SEED_SECONDS_EST, "source": "estimate (no seed receipt for the commit)"}
+    if not commit:
+        return est
+    fp = fp or jobspec.load_policy()
+    best: Optional[Tuple[str, float, str]] = None
+    for d in sorted((Path(fp["artifacts_root"]) / "runpod-fanout").glob("seed-*/seed-*")):
+        try:
+            job = json.loads((d / "job.json").read_text(encoding="utf-8"))
+            receipt = json.loads((d / "receipt.json").read_text(encoding="utf-8"))
+            first = json.loads((d / "events.jsonl").read_text(encoding="utf-8").splitlines()[0])
+        except (OSError, ValueError, IndexError):
+            continue
+        if job.get("repo_commit") != commit or receipt.get("exit_code") != 0:
+            continue
+        try:
+            t0 = datetime.fromisoformat(str(first["utc"]))
+            t1 = datetime.fromisoformat(str(receipt["finished_utc"]))
+        except (KeyError, ValueError):
+            continue
+        wall = (t1 - t0).total_seconds()
+        if wall > 0 and (best is None or str(receipt["finished_utc"]) > best[0]):
+            best = (str(receipt["finished_utc"]), wall, str(d))
+    if best is None:
+        return est
+    return {"seconds": best[1], "source": f"seed receipt {best[2]}"}
+
+
+# ----------------------------------------------------------------- RunPod run dirs and spend
+def runpod_root() -> Path:
+    """Where every RunPod run of FRP-v3 Phase R lives: ``<PHASE_R_ROOT>/runpod/<job_id>/<run>``."""
+    _, _, _, spec = frp()
+    return Path(spec.PHASE_R_ROOT) / "runpod"
+
+
+def job_run_dirs(job_id: str, root: Optional[Path] = None) -> List[Path]:
+    """Run dirs of ``job_id`` under ``root`` (a dir holding the runner's ``job.json``)."""
+    base = Path(root or runpod_root()) / job_id
+    if not base.is_dir():
+        return []
+    return sorted(d for d in base.iterdir() if d.is_dir() and (d / "job.json").is_file())
+
+
+def prior_spend(root: Optional[Path] = None) -> Dict[str, Any]:
+    """Real spend of every RunPod run of FRP-v3 Phase R so far (any job id under ``root``): per
+    run max(balance delta, ledger upper bound) from its receipt (the balance lags billing by
+    ~1 h, the upper bound is every worker for the endpoint's whole life at the reserved rate).
+    A run dir without a receipt is a problem (still running, or died: verify-cleanup first);
+    a run whose spend stop or price check tripped is listed in ``tripped``."""
+    root = Path(root or runpod_root())
+    runs, problems, tripped = [], [], []
+    total = 0.0
+    if root.is_dir():
+        for job_dir in sorted(p for p in root.iterdir() if p.is_dir()):
+            for d in job_run_dirs(job_dir.name, root):
+                try:
+                    r = json.loads((d / "receipt.json").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    problems.append(f"{d}: no receipt.json (running, or the runner died)")
+                    continue
+                delta = r.get("actual_cost_usd_balance_delta")
+                upper = r.get("ledger_cost_usd_upper_bound")
+                spent = max(float(delta or 0.0), float(upper or 0.0))
+                if delta is None and upper is None:
+                    problems.append(f"{d}: receipt has neither a balance delta nor an upper bound")
+                cap = r.get("spend_cap") or {}
+                price = r.get("balance_guard") or {}
+                why = []
+                if cap.get("tripped"):
+                    why.append("spend cap tripped")
+                if price.get("exceeded"):
+                    why.append("price check exceeded (billed above the reserved rate)")
+                if why:
+                    tripped.append({"run_dir": str(d), "why": why})
+                total += spent
+                runs.append(
+                    {
+                        "run_dir": str(d),
+                        "job_id": job_dir.name,
+                        "exit_code": r.get("exit_code"),
+                        "stop_reason": r.get("stop_reason"),
+                        "balance_delta_usd": delta,
+                        "ledger_upper_bound_usd": upper,
+                        "counted_usd": round(spent, 4),
+                    }
+                )
+    return {
+        "root": str(root),
+        "runs": runs,
+        "spent_usd": round(total, 4),
+        "problems": problems,
+        "tripped": tripped,
+        "rule": "per run max(balance delta, ledger upper bound at the reserved rate)",
+    }
+
+
+# ----------------------------------------------------------------- the running decision code
+def git_blob_id(data: bytes) -> str:
+    """git's blob object id of ``data`` (= ``git hash-object``)."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def running_decision_files() -> Dict[str, Path]:
+    """The files of frp-v3's decision code THIS process imports (rel -> path on disk)."""
+    _, _, _, spec = frp()
+    here = Path(spec.HERE).resolve()
+    return {rel: here / Path(rel).name for rel in DECISION_FILES}
+
+
+def decision_code_state(
+    repo: Path = REPO,
+    files: Optional[Mapping[str, Path]] = None,
+    base: str = RATIFIED_TRAIN_COMMIT,
+) -> Dict[str, Any]:
+    """Whether the decision code this process runs is exactly ``base``'s: every pinned decision
+    file it imports has ``base``'s git blob id, it is imported from ``repo`` (not another
+    checkout on sys.path), and frp-v3's ``common.package_hashes()`` equals the package at
+    ``base``. Plus the checkout (HEAD, clean, ``code_identity(HEAD)``), recorded and, for a
+    real intake, required by the caller."""
+    _, common, _, _ = frp()
+    files = dict(files or running_decision_files())
+    problems: List[str] = []
+    rows: Dict[str, Any] = {}
+    for rel in DECISION_FILES:
+        path = Path(files[rel])
+        want = blob_id(repo, base, rel)
+        try:
+            got = git_blob_id(path.read_bytes())
+        except OSError as exc:
+            got = None
+            problems.append(f"{rel}: unreadable ({exc})")
+        rows[rel] = {"path": str(path), "blob": got, "base_blob": want, "identical": got == want}
+        if got != want:
+            problems.append(f"{rel} as imported ({path}) differs from {base[:12]}")
+    imported_from = Path(files[DECISION_FILES[0]]).resolve().parents[2]
+    if imported_from != Path(repo).resolve():
+        problems.append(f"frp-v3 is imported from {imported_from}, not this checkout {repo}")
+    package_ok = common.package_hashes() == package_hashes_at(base, repo)
+    if not package_ok:
+        problems.append("frp-v3 package files as imported differ from the ratified package")
+    state = checkout_state(repo)
+    identity = code_identity(state["commit"], repo, base) if state["commit"] else {"ok": False}
+    return {
+        "ok": not problems,
+        "problems": problems,
+        "decision_files": rows,
+        "package_identical": package_ok,
+        "imported_from": str(imported_from),
+        "checkout": {
+            "head": state["commit"],
+            "clean": state["clean"],
+            "dirty_paths": state["dirty_paths"],
+            "code_identity_ok": bool(identity.get("ok")),
+            "code_identity_problems": identity.get("problems"),
+        },
     }

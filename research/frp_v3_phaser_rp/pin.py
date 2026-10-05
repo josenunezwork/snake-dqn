@@ -9,14 +9,18 @@ refuses unless every run is complete and verified:
   ``ok``;
 * ``train_driver.verify_run`` passes again now (exit cause, every mark saved and hashing to its
   sidecar, u0 bit-identical to the step-0 checkpoint, replay ratio, mixed-roster realisation);
-* the run's intent binds the ratified training commit (its ratification file still hashes as
-  recorded) and each pinned mark re-hashes to the sha256 in ``result.json``.
+* the run's intent binds THE ratified training commit (``jobs.RATIFIED_TRAIN_COMMIT``,
+  41a1608; its ratification file still hashes as recorded) and each pinned mark re-hashes to
+  the sha256 in ``result.json``.
 
 Tier 1 pins the five M3@60000 checkpoints (the approved uploads, owner decision 2026-10-05);
-``--tiers 1,2`` also pins the five M3@30000 checkpoints (descriptive cell; record the user's
-approval for those uploads first). Entries use ``"root": "artifacts_root"`` (the checkpoints
-stay where training wrote them). Dry run by default; ``--write`` updates the allow-list,
-``--commit`` also commits exactly that file (the job commit must contain it before seeding).
+``--tiers 1,2`` also pins the five M3@30000 checkpoints (descriptive cell) and REQUIRES
+``--tier2-approval "<the user's approval, e.g. chat date + quote>"``: those uploads are not
+approved yet, and ``serverless seed`` uploads every allow-listed checkpoint, so the entry's
+``approved`` field must carry the evidence (refused without it). Entries use
+``"root": "artifacts_root"`` (the checkpoints stay where training wrote them). Dry run by
+default; ``--write`` updates the allow-list, ``--commit`` also commits exactly that file (the
+job commit must contain it before seeding).
 """
 
 from __future__ import annotations
@@ -33,13 +37,22 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from research.frp_v3_phaser_rp.jobs import RATIFIED_TRAIN_COMMIT  # noqa: E402
 from research.runpod_fanout import jobspec  # noqa: E402
 
 APPROVAL = (
     "user decision 2026-10-05 (FRP-v3: train on the Mac, Phase R on RunPod serverless; upload "
     "the FRP-v3 M@60000 checkpoints to the private volume, pinned by sha256)"
 )
-APPROVAL_TIER2 = "tier 2 (M3@30000) pinned with --tiers 1,2: confirm the user's approval"
+ALLOWLIST_NOTE = (
+    "Only these checkpoints may be uploaded to RunPod. Paths are relative to the policy's "
+    'checkpoint_root, or to the root an entry names ("root": "artifacts_root" for a '
+    "study's trained checkpoint, pinned by research.frp_v3_phaser_rp.pin from verified "
+    "training). Add entries only after the user approves the upload in chat."
+)
+MIN_APPROVAL_CHARS = 12  # a real reference (date + who/what), not a placeholder
+PLACEHOLDER = "confirm the user's approval"  # the reminder an earlier pin wrote; never evidence
+APPROVAL_TIER2_PREFIX = "user approval of the M3@30000 uploads: "
 
 
 class PinRefused(RuntimeError):
@@ -55,15 +68,29 @@ def marks_for(tiers: Sequence[int]) -> List[int]:
     return marks
 
 
+def tier2_approval_text(approval: Optional[str]) -> str:
+    """The user's approval of the M3@30000 uploads as recorded evidence, or refused."""
+    text = " ".join(str(approval or "").split())
+    if len(text) < MIN_APPROVAL_CHARS or PLACEHOLDER in text.lower():
+        raise PinRefused(
+            "--tiers 1,2 uploads the five M3@30000 checkpoints, which are not approved yet: "
+            'pass --tier2-approval "<the user\'s approval: chat date + quote>" (recorded as '
+            "the entries' 'approved' field)"
+        )
+    return APPROVAL_TIER2_PREFIX + text
+
+
 def training_entries(
     tiers: Sequence[int] = (1,),
     train_root: Optional[Path] = None,
     artifacts_root: Optional[Path] = None,
     verify: bool = True,
+    tier2_approval: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Allow-list entries for the trained marks, or :class:`PinRefused`."""
     from research.frp_v3_20261005 import common, spec, train_driver
 
+    approved_t2 = tier2_approval_text(tier2_approval) if 2 in {int(t) for t in tiers} else None
     art = Path(artifacts_root or jobspec.load_policy()["artifacts_root"]).resolve()
     step0 = spec.STEP0_DIR / spec.STEP0_NAME
     out: List[Dict[str, Any]] = []
@@ -84,6 +111,12 @@ def training_entries(
         commit = (intent.get("git") or {}).get("commit")
         if not commit or ratif.get("commit") != commit:
             problems.append(f"seed {seed}: training intent not bound to a ratified commit")
+            continue
+        if commit != RATIFIED_TRAIN_COMMIT:
+            problems.append(
+                f"seed {seed}: trained at {commit[:12]}, not the ratified training commit "
+                f"{RATIFIED_TRAIN_COMMIT[:12]}"
+            )
             continue
         if not Path(str(ratif.get("path"))).is_file() or common.sha256_file(
             ratif["path"]
@@ -116,7 +149,7 @@ def training_entries(
                     "root": "artifacts_root",
                     "sha256": row["sha256"],
                     "role": f"FRP-v3 {cell} seed {seed} (Phase R candidate hero)",
-                    "approved": APPROVAL if mark == spec.PRIMARY_MARK else APPROVAL_TIER2,
+                    "approved": APPROVAL if mark == spec.PRIMARY_MARK else approved_t2,
                     "pinned_from": {
                         "train_result": str(run / "result.json"),
                         "result_sha256": common.sha256_file(run / "result.json"),
@@ -143,7 +176,7 @@ def merged_allowlist(raw: Dict[str, Any], entries: Sequence[Dict[str, Any]]) -> 
             by_sha[e["sha256"]] = e
         elif old.get("path") != e["path"] or old.get("root", "checkpoint_root") != e["root"]:
             raise PinRefused(f"{e['sha256'][:12]} is already allow-listed at {old.get('path')}")
-    return {**raw, "checkpoints": rows}
+    return {**raw, "note": ALLOWLIST_NOTE, "checkpoints": rows}
 
 
 def write_allowlist(path: Path, raw: Dict[str, Any]) -> None:
@@ -176,19 +209,36 @@ def commit_allowlist(repo: Path, path: Path, n: int) -> str:
     ).stdout.strip()
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+def add_arguments(p: argparse.ArgumentParser) -> None:
+    """The pin options (shared by ``pin.py`` and ``cli.py pin``)."""
     p.add_argument("--tiers", default="1", help="1 (M3@60000, default) or 1,2 (+ M3@30000)")
     p.add_argument("--train-root", type=Path, default=None)
     p.add_argument("--write", action="store_true", help="update checkpoint_allowlist.json")
     p.add_argument("--commit", action="store_true", help="--write and commit that one file")
-    a = p.parse_args(argv)
-    tiers = sorted({int(t) for t in a.tiers.split(",") if t.strip()})
+    p.add_argument(
+        "--tier2-approval",
+        default=None,
+        help="--tiers 1,2 only: the user's approval of the five M3@30000 uploads (chat date + "
+        "quote), recorded in the entries",
+    )
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    add_arguments(p)
+    return run(p.parse_args(argv))
+
+
+def run(a: argparse.Namespace) -> int:
+    try:
+        tiers = sorted({int(t) for t in str(a.tiers).split(",") if t.strip()})
+    except ValueError:
+        tiers = []
     if tiers not in ([1], [1, 2]):
         print("--tiers must be 1 or 1,2", file=sys.stderr)
         return 2
     try:
-        entries = training_entries(tiers, a.train_root)
+        entries = training_entries(tiers, a.train_root, tier2_approval=a.tier2_approval)
         raw = json.loads(jobspec.ALLOWLIST_PATH.read_text(encoding="utf-8"))
         new = merged_allowlist(raw, entries)
     except PinRefused as exc:
