@@ -1078,3 +1078,53 @@ def test_verify_cleanup(tmp_path, monkeypatch):
     assert not out["clean"] and len(out["problems"]) == 2
     (run / "watchdog.done").unlink()
     assert not cli.verify_cleanup("frp3-phaser-t1", [run], rp=CleanupRp())["clean"]
+
+
+@needs_base
+def test_real_export_needs_ratification_allowlisted_heroes_and_writes_the_sidecar(
+    tmp_path, monkeypatch
+):
+    from research.frp_v3_20261005 import namespaces
+    from research.frp_v3_20261005 import ratify as ratify_mod
+
+    head = git("rev-parse", "HEAD")
+    train = _train_root(tmp_path)
+    monkeypatch.setattr(
+        jobs, "checkout_state", lambda repo=None: {"commit": head, "clean": True, "dirty_paths": []}
+    )
+
+    def no_ratification():
+        raise ratify_mod.RatificationError("no ratification for commit")
+
+    monkeypatch.setattr(ratify_mod, "load_ratification", no_ratification)
+    with pytest.raises(jobspec.JobError, match="no valid ratification"):
+        cli.export_job([1], "frp3-phaser-t1", tmp_path / "a.json", 60, train_root=train)
+    doc = {**_ratification_doc(head), "path": str(tmp_path / "r.json"), "sha256": "ab" * 32}
+    monkeypatch.setattr(ratify_mod, "load_ratification", lambda: doc)
+    banks = {f"eval/seed{s}": evaluate.seed_bank(s, False) for s in spec.SEEDS}
+    monkeypatch.setattr(namespaces, "load_namespace_report", lambda: {"banks": banks})
+    # the trained heroes are not on the allow-list yet: export says to pin first
+    with pytest.raises(jobspec.JobError, match="cli pin --commit"):
+        cli.export_job([1], "frp3-phaser-t1", tmp_path / "b.json", 60, train_root=train)
+    assert not (tmp_path / "b.json").exists()
+    heroes = evaluate.resolve_heroes(spec.SEEDS, None, train)
+    allow = dict(jobspec.load_allowlist())
+    for (label, _seed), (path, sha) in heroes.items():
+        if label != analysis.INCUMBENT:
+            allow[sha] = {"path": path.lstrip("/"), "root": "artifacts_root", "sha256": sha}
+    job, side = cli.export_job(
+        [1], "frp3-phaser-t1", tmp_path / "c.json", 60, train_root=train, allow=allow
+    )
+    assert len(job["episodes"]) == 138 and job["repo_commit"] == head
+    assert side["ratification"]["commit"] == head and side["code_identity"]["ok"]
+    assert side["plan_digest"] == PLAN_DIGEST_41A1608 and side["tiers"] == [1]
+    assert side["job_sha256"] == jobs.file_sha256(tmp_path / "c.json")
+    assert len(side["heroes"]) == 15  # incumbent + both cells x 5 seeds, as a shard intent
+    m60 = {row["sha256"] for k, row in side["heroes"].items() if k.startswith(spec.CELL_PRIMARY)}
+    assert m60 <= set(job["checkpoints"])
+    m30 = {
+        row["sha256"] for k, row in side["heroes"].items() if k.startswith(spec.CELL_DESCRIPTIVE)
+    }
+    assert not m30 & set(job["checkpoints"])  # tier 1 uploads no M3@30000 checkpoint
+    loaded, loaded_side = intake.load_job(tmp_path / "c.json")
+    assert loaded == job and loaded_side["heroes"] == side["heroes"]
