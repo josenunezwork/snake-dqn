@@ -503,7 +503,9 @@ class ApexActor(mp.Process):
             from src.training.gate_world import GateWorldSpec, empty_gate_stats
 
             self.gate_world_spec = GateWorldSpec.from_mapping(gate_world)
-            self.gate_stats: Dict[str, Any] = empty_gate_stats()
+            self.gate_stats: Dict[str, Any] = empty_gate_stats(
+                mix_sampled=self.gate_world_spec.roster_mode == "mix_sampled"
+            )
         self._gate_runner = None
         self._gate_hero_policy = None
 
@@ -1052,29 +1054,53 @@ class ApexActor(mp.Process):
                 self.gate_stats["veto"][key] += int(counters.get(key, 0))
         self.gate_stats["seed_skips"] = int(self._gate_runner.seeds.skipped)
 
+    def _gate_world_mix_counts(
+        self, episode: Any, hero_frames: int, hero_died: bool, ended: str
+    ) -> None:
+        """Fold one finished mixed-roster episode into ``gate_stats["mix"]`` (no-op otherwise)."""
+        mix = getattr(episode, "mix", None)
+        if mix is None:
+            return
+        from src.training.gate_roster import empty_mix_stats
+
+        block = self.gate_stats.setdefault("mix", empty_mix_stats())
+        block["episodes"][mix] += 1
+        block["hero_frames"][mix] += int(hero_frames)
+        block["hero_deaths"][mix] += int(bool(hero_died))
+        block["truncations"][mix] += int(ended == "truncated")
+        kinds = list(getattr(episode, "opponent_kinds", None) or [])
+        block["opponent_slots"] += len(kinds)
+        block["scripted_opponent_slots"] += sum(kind == "scripted" for kind in kinds)
+
     def _run_gate_world_episode(
         self,
         stream_to_buffer: bool = False,
         total_steps_before_episode: int = 0,
         world_seed: Optional[int] = None,
         on_transition: Optional[Callable[[Dict[str, Any]], None]] = None,
+        gate_mix: Optional[str] = None,
     ) -> Tuple[float, int, List[Experience]]:
         """Play one gate-world episode; only the hero's transitions become replay rows.
 
         The hero's death is terminal and ends the episode (no n-step row spans it);
         reaching the spec horizon truncates the episode and its tail rows bootstrap
         (non-terminal). ``world_seed`` (fidelity checks only) overrides the seed stream;
-        ``on_transition`` (fidelity checks only) sees every collected hero transition.
+        ``on_transition`` (fidelity checks only) sees every collected hero transition;
+        ``gate_mix`` (fidelity checks only, ``roster_mode="mix_sampled"``) forces the mix.
+        Scripted opponents (mixed-roster mode) push nothing: only ``hero`` is read.
         """
         from src.training.gate_world import mass_band, release_gate_episode_world, step_gate_episode
 
         spec = self.gate_world_spec
-        episode = self._gate_runner.new_episode(
-            epsilon=self.epsilon,
-            boost_exploration_rate=self.boost_exploration_rate,
-            danger_exploration_rate=self.danger_exploration_rate,
-            world_seed=world_seed,
-        )
+        episode_kwargs: Dict[str, Any] = {
+            "epsilon": self.epsilon,
+            "boost_exploration_rate": self.boost_exploration_rate,
+            "danger_exploration_rate": self.danger_exploration_rate,
+            "world_seed": world_seed,
+        }
+        if gate_mix is not None:
+            episode_kwargs["mix"] = gate_mix
+        episode = self._gate_runner.new_episode(**episode_kwargs)
         self.env = episode.game_state
         hero = episode.hero
         gs = episode.game_state
@@ -1084,6 +1110,8 @@ class ApexActor(mp.Process):
         n_step_buffer: deque = deque(maxlen=self.n_step)
         episode_reward = 0.0
         episode_steps = 0
+        episode_hero_frames = 0
+        hero_died = False
         ended = "interrupted"
 
         def collect_experience(experience: Optional[Experience]) -> None:
@@ -1132,6 +1160,7 @@ class ApexActor(mp.Process):
                 }
                 band = mass_band(pre_mass)
                 stats["hero_frames"] += 1
+                episode_hero_frames += 1
                 stats["frames_by_mass_band"][band] += 1
                 stats["max_mass"] = max(stats["max_mass"], pre_mass)
                 if on_transition is not None:
@@ -1159,6 +1188,7 @@ class ApexActor(mp.Process):
                         n_step_buffer.popleft()
                     cause = gs.frame_death_causes.get(hero.id) or "unknown"
                     stats["hero_deaths"] += 1
+                    hero_died = True
                     stats["deaths_by_cause"][cause] = stats["deaths_by_cause"].get(cause, 0) + 1
                     stats["deaths_by_mass_band"][band] += 1
                     ended = "dead"
@@ -1182,6 +1212,7 @@ class ApexActor(mp.Process):
                 collect_experience(self._compute_n_step_experience(n_step_buffer))
                 n_step_buffer.popleft()
             self._gate_world_episode_counts(episode)
+            self._gate_world_mix_counts(episode, episode_hero_frames, hero_died, ended)
         finally:
             release_gate_episode_world(gs)
             self.env = None

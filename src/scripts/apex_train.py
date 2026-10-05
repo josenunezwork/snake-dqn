@@ -297,7 +297,7 @@ def summarize_gate_world_actor_stats(actor_stats: Sequence[dict]) -> Dict[str, A
         if isinstance(stats.get("gate_world"), dict)
     ]
     merged = merge_gate_stats([row[2] for row in rows])
-    return {
+    out = {
         "actors": len(rows),
         "merged": merged,
         "hazard": hazard_summary(merged),
@@ -313,6 +313,16 @@ def summarize_gate_world_actor_stats(actor_stats: Sequence[dict]) -> Dict[str, A
             for actor_id, epsilon, row in sorted(rows, key=lambda r: (r[0] is None, r[0]))
         ],
     }
+    if "mix" in merged:  # mixed-roster actors only (FRP-v3): per-mix exposure and hazard
+        from src.training.gate_roster import mix_summary
+
+        out["by_mix"] = mix_summary(merged)
+        for row_out, (_, _, row) in zip(
+            out["per_actor"], sorted(rows, key=lambda r: (r[0] is None, r[0]))
+        ):
+            if "mix" in row:
+                row_out["by_mix"] = mix_summary(row)
+    return out
 
 
 def write_run_summary(path: str, summary: Dict[str, Any]) -> None:
