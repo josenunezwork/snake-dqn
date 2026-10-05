@@ -88,7 +88,8 @@ NEWER_DOMAINS: Dict[str, Sequence[str]] = {
     "apex-lh1-calibration-v1": _W,
     "apex-lh1-calibration-smoke-v1": _W,
 }
-CAMPAIGN_ENTRY = "training_bet_frp_v3"
+CAMPAIGN_ENTRY = "training_bet_frp_v3"  # created when the ledger has neither entry below
+COORDINATOR_ENTRY = "frp_v3"  # the coordinator's own progress entry (if present, it is used)
 SLOT_TIMEOUT_SECONDS = 600.0
 # A JSON key names seeds when it contains "seed" (the census lane's observed-seed rule; a
 # superset of the rp-bank-long scan keys). Over-exclusion is the safe direction here.
@@ -196,8 +197,18 @@ def branch_domain_literals(repo: Path = REPO) -> List[str]:
     return sorted(found - set(spec.FRP_DOMAINS))
 
 
+def campaign_entry_name(ledger: Mapping[str, Any]) -> str:
+    """The ledger key FRP-v3's namespaces live under: ``training_bet_frp_v3`` if the ledger has
+    it, else the coordinator's own ``frp_v3`` entry if it has that (so the ledger does not end
+    up with two FRP-v3 records), else ``training_bet_frp_v3`` (created)."""
+    for name in (CAMPAIGN_ENTRY, COORDINATOR_ENTRY):
+        if name in ledger:
+            return name
+    return CAMPAIGN_ENTRY
+
+
 def campaign_fragment() -> Dict[str, Any]:
-    """What the campaign ledger's ``training_bet_frp_v3`` entry must carry (its namespaces)."""
+    """What the campaign ledger's FRP-v3 entry must carry (its namespaces)."""
     return {
         "namespaces": {
             "recipe": "uint32 big-endian prefix of sha256('<domain>|<purpose>|<index>')",
@@ -227,23 +238,24 @@ def campaign_entry_skeleton() -> Dict[str, Any]:
 def campaign_registration(path: Path = spec.CAMPAIGN_PATH) -> Dict[str, Any]:
     """The ledger entry's registration of every FRP domain (read-only; raises if missing)."""
     ledger = common.read_json(path)
-    entry = ledger.get(CAMPAIGN_ENTRY)
+    name = campaign_entry_name(ledger)
+    entry = ledger.get(name)
     if not isinstance(entry, Mapping):
         raise ValueError(
-            f"{path} has no {CAMPAIGN_ENTRY!r} entry; the loop owner runs "
+            f"{path} has no {name!r} entry; the loop owner runs "
             "'python -m research.frp_v3_20261005.namespaces --register-campaign' first"
         )
     text = json.dumps(entry)
     missing = [d for d in spec.FRP_DOMAINS if d not in text]
     if missing:
         raise ValueError(
-            f"{path} entry {CAMPAIGN_ENTRY!r} does not register {missing}; the loop owner adds "
+            f"{path} entry {name!r} does not register {missing}; the loop owner adds "
             f"{json.dumps(campaign_fragment())} to it before this preflight"
         )
     return {
         "path": str(path),
         "sha256": common.sha256_file(path),
-        "entry": CAMPAIGN_ENTRY,
+        "entry": name,
         "status": entry.get("status"),
         "domains_registered": list(spec.FRP_DOMAINS),
     }
@@ -252,8 +264,10 @@ def campaign_registration(path: Path = spec.CAMPAIGN_PATH) -> Dict[str, Any]:
 def register_campaign(path: Path = spec.CAMPAIGN_PATH) -> Dict[str, Any]:
     """The loop owner's opt-in step: register FRP-v3's namespaces in the campaign ledger.
 
-    Adds the ``training_bet_frp_v3`` entry (:func:`campaign_entry_skeleton`) when the ledger has
-    none, else only its ``namespaces`` key (refuses if the entry already has a different one).
+    Adds only the ``namespaces`` key to the ledger's FRP-v3 entry (:func:`campaign_entry_name`:
+    ``training_bet_frp_v3``, else the coordinator's ``frp_v3``; refuses if it already has a
+    different one), and creates ``training_bet_frp_v3`` (:func:`campaign_entry_skeleton`) only
+    when the ledger has neither.
     Every other entry and the ledger's formatting (2-space indent, key order, trailing newline
     or not) are kept, the file is replaced atomically, and the edit is refused if the file
     changed while it was being made. A ledger that already registers every domain is left
@@ -267,15 +281,16 @@ def register_campaign(path: Path = spec.CAMPAIGN_PATH) -> Dict[str, Any]:
     raw = path.read_bytes()
     before = hashlib.sha256(raw).hexdigest()
     ledger = json.loads(raw.decode("utf-8"))
-    entry = ledger.get(CAMPAIGN_ENTRY)
+    name = campaign_entry_name(ledger)
+    entry = ledger.get(name)
     fragment = campaign_fragment()
-    if entry is None:
-        ledger[CAMPAIGN_ENTRY] = campaign_entry_skeleton()
+    if entry is None and name not in ledger:
+        ledger[name] = campaign_entry_skeleton()
     elif not isinstance(entry, dict):
-        raise ValueError(f"{path} entry {CAMPAIGN_ENTRY!r} is not an object")
+        raise ValueError(f"{path} entry {name!r} is not an object")
     elif "namespaces" in entry:
         if entry["namespaces"] != fragment["namespaces"]:
-            raise ValueError(f"{CAMPAIGN_ENTRY}.namespaces exists and differs; edit it by hand")
+            raise ValueError(f"{name}.namespaces exists and differs; edit it by hand")
         return {"changed": False, **campaign_registration(path)}
     else:
         entry["namespaces"] = fragment["namespaces"]
@@ -629,7 +644,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
     if args.print_campaign_fragment:
-        print(json.dumps({CAMPAIGN_ENTRY: campaign_fragment()}, indent=1))
+        try:
+            name = campaign_entry_name(common.read_json(args.campaign))
+        except (OSError, ValueError):
+            name = CAMPAIGN_ENTRY
+        print(json.dumps({name: campaign_fragment()}, indent=1))
         return 0
     if args.register_campaign:
         try:

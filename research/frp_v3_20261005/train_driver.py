@@ -28,15 +28,18 @@ stop); ``caffeinate`` keeps the Mac awake. Outputs are create-only under
 
 Before a run starts (``preflight``): a ratification for this clean checkout (``ratify.py``; it
 also enforces the time box), the step-0 checkpoint and namespace report re-verified, and the
-fidelity verdict PASS (F1-F6 and the hazard check, read in-process and matched to these inputs,
-the ratified filter and the mixed-roster mode); the hazard check's wall-time projection must
-fit the wall cap.
+fidelity verdict PASS (F1-F6 and the hazard check, read in-process and matched to these inputs:
+the ratified commit and ratification file, the ratified filter and the mixed-roster mode); the
+hazard check's wall-time projection must fit the wall cap.
 
 After the child exits the driver verifies: exit code 0, exit cause ``learner_update_budget``,
 every mark saved and hashing to its sidecar, the u0 weights bit-identical to the step-0
-checkpoint, the replay ratio <= 16, and that the mixed roster was realised (every mix played,
-scripted opponent slots seen). ``result.json`` records ``status`` ``ok``, ``guard_stopped`` (the
-compute guard stopped it: rerun fresh, not a failure) or ``failed`` with the reasons, each
+checkpoint, the replay ratio <= 16, and that the mixed roster was realised
+(``roster_realisation_problems``: every mix played, the finished episodes' mix shares within 5
+sigma of 1/3, exactly 5 opponent slots per episode with 0 / 5 / 2 scripted per frozen / scripted /
+mixed episode, the mean scripted slots within 5 sigma of 7/3). ``result.json`` records
+``status`` ``ok``, ``guard_stopped`` (the compute guard stopped it: rerun fresh, not a failure) or
+``failed`` with the reasons, each
 actor's effective exploration and the per-mix exposure and hazard. Guard stops rerun
 automatically; at most one attempt may fail for any other reason (``run --recovery``); a second
 such failure is a KILL (no science). ``run-all`` stops at the first failure.
@@ -209,18 +212,53 @@ def verify_u0(u0_path: Path, step0_path: Path) -> Dict[str, Any]:
 def roster_realisation_problems(summary: Mapping[str, Any]) -> List[str]:
     """Why a run's ``gate_world.by_mix`` block does not show the mixed roster (empty = realised).
 
-    Every mix must have been played and scripted opponent slots seen; the counters come from the
-    worlds the actors actually built (not from the sampler's formula)."""
+    The counters come from the worlds the actors actually built (not from the sampler's
+    formula). A run must show
+
+    * every mix played and a scripted opponent slot seen;
+    * the finished episodes' mix shares within ``spec.RUN_ROSTER_SIGMA`` binomial sigmas of 1/3
+      (the draw is iid per episode with equal probability; hero-frame shares are not gated, they
+      depend on how long each mix's episodes survive);
+    * the slot accounting exact: every episode built ``spec.ROSTER_WIDTH`` opponent slots and
+      ``spec.SCRIPTED_SLOTS_PER_EPISODE[mix]`` of them scripted (0 / 5 / 2 per frozen / scripted /
+      mixed episode), so a roster that is not the strict one, or scripted opponents missing from
+      the world, cannot pass;
+    * the mean scripted slots per episode within the same sigmas of 7/3 (a scripted-slot share of
+      7/15).
+    """
     by_mix = (summary.get("gate_world") or {}).get("by_mix")
     if not by_mix:
         return ["run summary has no per-mix block (not a mixed-roster run)"]
     problems = []
-    episodes = by_mix.get("episodes") or {}
+    episodes = {m: int((by_mix.get("episodes") or {}).get(m, 0)) for m in spec.MIXES}
     for mix in spec.MIXES:
-        if int(episodes.get(mix, 0)) < 1:
+        if episodes[mix] < 1:
             problems.append(f"mix {mix!r} was never played")
-    if int(by_mix.get("scripted_opponent_slots", 0)) < 1:
+    scripted = int(by_mix.get("scripted_opponent_slots", 0))
+    if scripted < 1:
         problems.append("no scripted opponent slot was ever built")
+    total = sum(episodes.values())
+    if total < 1:
+        return problems
+    problems += [
+        f"episode shares: {p}" for p in common.share_problems(episodes, spec.RUN_ROSTER_SIGMA)
+    ]
+    slots = int(by_mix.get("opponent_slots", 0))
+    if slots != spec.ROSTER_WIDTH * total:
+        problems.append(
+            f"{slots} opponent slots for {total} episodes, expected {spec.ROSTER_WIDTH} per "
+            f"episode ({spec.ROSTER_WIDTH * total})"
+        )
+    expected_scripted = sum(episodes[m] * spec.SCRIPTED_SLOTS_PER_EPISODE[m] for m in spec.MIXES)
+    if scripted != expected_scripted:
+        problems.append(
+            f"{scripted} scripted opponent slots for episodes {episodes}, expected "
+            f"{expected_scripted} ({dict(spec.SCRIPTED_SLOTS_PER_EPISODE)} per episode)"
+        )
+    problems += [
+        f"scripted slots: {p}"
+        for p in common.scripted_slot_problems(scripted / total, total, spec.RUN_ROSTER_SIGMA)
+    ]
     return problems
 
 

@@ -85,7 +85,8 @@ Only the training opponent roster. Everything else is arm M of FRP-v2, byte for 
 * **Fresh SHA-prefix domains** (`uint32(sha256("<domain>|<purpose>|<i>"))`): `apex-frp-v3-train-v1`,
   `apex-frp-v3-hazard-v1`, `apex-frp-v3-fidelity-v1`, `apex-frp-v3-eval-v1`, `apex-frp-v3-smoke-v1`.
   `namespaces.py` (the FRP-v2 preflight pattern) requires the five domains to be registered in the
-  campaign ledger (entry `training_bet_frp_v3`; the loop owner runs `--register-campaign`), checks every
+  campaign ledger (the coordinator's `frp_v3` entry, else `training_bet_frp_v3`; the loop owner runs
+  `--register-campaign`), checks every
   evaluation bank fail-closed against every earlier bank (the v8 death census `disjointness`, the v8
   strict package exclusions, every `*DOMAIN*` / `*_ID` literal under `research/` in this checkout and on
   every local branch, the not-yet-merged studies' domains, every seed integer in every artifact JSON,
@@ -124,9 +125,17 @@ Only the training opponent roster. Everything else is arm M of FRP-v2, byte for 
      PASS iff hero hazard <= 0.15 deaths per 1k hero frames; reported: hazard and mix shares by mix,
      L >= 400 share, effective exploration per actor, training wall-time projection (the 2 h cap).
    Any check failing twice for non-guard reasons (one mechanical recovery) is a **KILL-v3 (no science)**.
+   A check's PASS counts only for the code that trains: its intent must record the ratified commit and
+   the ratification file (a ratification binds one clean commit, so any later commit, even a docs one
+   that is re-ratified, needs F1-F6 and the hazard check rerun before training starts).
 2. **Training (~3-3.5 h).** 5 runs (seeds 10-14, `train_driver run-all`). A run passes iff exit cause
    `learner_update_budget`, every mark saved and hashing to its sidecar, u0 identical to step 0, replay
-   ratio <= 16. Attempt rule as in FRP-v2 (a guard stop reruns fresh; at most one other failure per run).
+   ratio <= 16, **and the mixed roster was realised**: every mix played; the finished episodes' mix
+   shares within 5 binomial sigma of 1/3; exactly 5 opponent slots per episode with 0 / 5 / 2 of them
+   scripted in a frozen / scripted / mixed episode (so scripted opponents are provably in the worlds,
+   at the expected 7/15 slot share); the mean scripted slots per episode within 5 sigma of 7/3. Hero-frame
+   shares are reported, not gated (they depend on how long each mix's episodes survive). Attempt rule
+   as in FRP-v2 (a guard stop reruns fresh; at most one other failure per run).
 3. **Phase R (replication-style, fresh worlds, SIMD).** Described next. 3 shards x 1 slot, merge.
 
 ## Phase R design
@@ -200,13 +209,15 @@ Operational definitions (fixed here, before any code; they do not change the rul
 
 ## Compute and safety
 
-Mac only, no RunPod, no GPU. Training and the hazard check hold the 3 shared slot locks (pool 3) for the
-child's lifetime and run 5 actors + learner + buffer at 1 thread each (<= 3 slots x 2 threads); fidelity
-checks and each evaluation shard hold 1 slot at <= 2 threads. AC power, lid open (`ioreg`) and pmset
-thermal state are read fail-closed before every start and polled every 15 s during training and the
-hazard check (power or lid failing stops the child at once through its stop file; thermal not-ok for
-> 5 min does the same; the attempt is `guard_stopped`, rerun fresh, not a failure); shards check before
-every unit. `caffeinate` keeps the Mac awake. All outputs are create-only under
+Mac only, no RunPod, no GPU. Training and the hazard check hold the 3 shared slot locks (pool 3, 6
+threads) for the child's lifetime and run 7 single-thread processes (5 actors, the learner and the
+replay-buffer process, which is mostly idle); fidelity checks and each evaluation shard hold 1 slot at
+<= 2 threads. AC power, lid open (`ioreg`) and pmset thermal state are read fail-closed before every
+start and polled every 15 s during training and the hazard check (power or lid failing stops the child
+at once through its stop file; thermal not-ok for > 5 min does the same; the attempt is
+`guard_stopped`, rerun fresh, not a failure); shards check before every unit (4-5 min each), fidelity
+checks before they start. Training runs under `caffeinate`; wrap fidelity checks and shards in
+`caffeinate -dimsu` yourself (the runbook below does). All outputs are create-only under
 `/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v3-20261005/`; FRP-v2's artifacts are read-only
 inputs. Time estimates (FRP-v2 measured: arm M training 41 min per run, nested H10000 about 32 slot-seconds
 per episode): fidelity ~1 h, training 5 x 35-45 min, Phase R tier 1 ~3 h on 3 shards, tier 2 another ~1.4 h.
@@ -236,25 +247,29 @@ clean checkout: a ratification binds to the HEAD commit, so commit nothing after
 
 **Loop-owner steps (nobody else runs these):**
 
-1. `$P -m research.frp_v3_20261005.namespaces --register-campaign` -- adds the `training_bet_frp_v3`
-   entry (its five domains) to the campaign ledger; only that key, formatting kept, atomic.
+1. `$P -m research.frp_v3_20261005.namespaces --register-campaign` -- adds the `namespaces` key (the
+   five domains) to the ledger's FRP-v3 entry: the coordinator's own `frp_v3` entry if the ledger has
+   one (it does: status BUILDING), else `training_bet_frp_v3` (created); only that key is added,
+   formatting kept, atomic. Note that the `frp_v3` entry also says "Phase R: RunPod serverless"; this
+   package has no RunPod adapter (Mac only) -- decide the platform before the shards start.
 2. `$P -m research.frp_v3_20261005.ratify write --by "research loop owner" --exploration-filter route
    --ack effective_exploration --ack optimizer_scale --ack guard_stop_rule --ack scripted_opponents`
-   for the final commit (`ratify show` prints the texts, `ratify check` verifies).
+   for the final commit (`ratify show` prints the texts, `ratify check` verifies). **Commit nothing after
+   it**: a later commit needs a new ratification and a rerun of every fidelity check.
 
 **Ordered commands (each is create-only under `snake-dqn-artifacts/frp-v3-20261005/`):**
 
 ```
 # 0. disjointness preflight (needs step 1; ~5 min, 1 slot)
 $P -m research.frp_v3_20261005.namespaces
-# 1. fidelity (needs step 2; ~1 h in total)
-$P -m research.frp_v3_20261005.fidelity f2
-$P -m research.frp_v3_20261005.fidelity f6
-$P -m research.frp_v3_20261005.fidelity f4
-$P -m research.frp_v3_20261005.fidelity f5
-$P -m research.frp_v3_20261005.fidelity f3
-$P -m research.frp_v3_20261005.fidelity f1
-$P -m research.frp_v3_20261005.fidelity hazard        # 3 slots, ~12 min
+# 1. fidelity (needs step 2; ~1 h in total; caffeinate keeps the Mac awake)
+caffeinate -dimsu $P -m research.frp_v3_20261005.fidelity f2
+caffeinate -dimsu $P -m research.frp_v3_20261005.fidelity f6
+caffeinate -dimsu $P -m research.frp_v3_20261005.fidelity f4
+caffeinate -dimsu $P -m research.frp_v3_20261005.fidelity f5
+caffeinate -dimsu $P -m research.frp_v3_20261005.fidelity f3
+caffeinate -dimsu $P -m research.frp_v3_20261005.fidelity f1
+caffeinate -dimsu $P -m research.frp_v3_20261005.fidelity hazard   # 3 slots, ~12 min
 $P -m research.frp_v3_20261005.fidelity verdict       # exit 0 iff every check passed
 # 2. training: seeds 10-14, one run at a time, 3 slots each (~3.5 h; reruns guard stops itself)
 $P -m research.frp_v3_20261005.train_driver run-all
@@ -262,7 +277,8 @@ $P -m research.frp_v3_20261005.train_driver status
 # 3. Phase R: three shards in parallel (1 slot each), then merge
 R=/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v3-20261005/phaseR/run-v1
 for K in 0 1 2; do   # (three tmux sessions)
-  $P -m research.frp_v3_20261005.evaluate run --shard $K --out $R/shard-$K --deadline-utc <ISO, +5 h>
+  caffeinate -dimsu $P -m research.frp_v3_20261005.evaluate run --shard $K --out $R/shard-$K \
+      --deadline-utc <ISO with offset, +5 h>
 done
 $P -m research.frp_v3_20261005.evaluate merge --shard-dirs $R/shard-0 $R/shard-1 $R/shard-2 --out $R/merged
 ```
@@ -272,7 +288,12 @@ A failed fidelity check or run gets one mechanical retry (`... fidelity <check> 
 interrupted shard continues with `evaluate run ... --resume`. `evaluate plan` prints the plan (201 units,
 1461 episodes: tier 1 = 960 + 18 controls, tier 2 = 480 + 3 controls) and its digest. Shards run tier 1
 first: stopping them after tier 1 completes still lets `merge` decide (tier 2 is then reported as
-incomplete); the decision, the candidate selection and every number are in
+incomplete). There is no stop file and nothing is ever killed: the soft stop is `--deadline-utc` (each
+shard stops cleanly before a unit it could not finish). Tier 1 costs about 2.9 h on 3 shards (FRP-v2
+Phase 2 measured 2.85 h for the same unit mix), tier 2 about 1.4 h more: start with a deadline of about
++3.3 h for a tier-1-only run (the shard summaries say `tier1_complete`), or +5 h for both tiers; a
+shard stopped by its deadline continues with `--resume` and a fresh deadline. The decision, the
+candidate selection and every number are in
 `$R/merged/summary.json` (`decision`, `analysis.candidate_selection`, `analysis.cells`,
 `training_exploration`, `prefix_identity`).
 
@@ -306,3 +327,29 @@ the strict sequential gate on `analysis.candidate_selection` (not decided here).
   (20 frames, 30 units, 48 records, prefix identity 12 / 12) merged to `SMOKE_NO_DECISION`; the
   namespace preflight on a scratch copy of the ledger (after `--register-campaign` on the copy) found
   all 7 banks disjoint from 472 exclusion sets (585,895 seeds, FRP-v2 and LH-1 included) in 261 s.
+
+# Review round 1 (after the build; the decision rule is untouched, its sha256 pin still holds)
+
+* **Fidelity PASS bound to the ratified commit.** `fidelity_problems` now also requires every passing
+  check's intent to carry the ratified commit and the ratification file's sha256; `train_driver`
+  preflight (its only caller) refuses otherwise. `evaluate merge` requires every shard's intent to carry
+  the same git commit, ratification file, ratified commit (equal to the git commit), package hashes and
+  the pinned decision-rule hash; otherwise `decision.status` is `INVALID_ANALYSIS` (no analysis is
+  computed from mixed code), and `evaluate run --resume` refuses when the checkout's commit, package
+  hashes or ratification differ from the shard's intent. The summary also records the training runs'
+  commits (`training_exploration.train_commits`).
+* **Run-level roster gate** (see Stage gates, 2): realised episode shares, exact slot accounting and the
+  scripted-slot mean, from the counters of the worlds the actors built; the per-episode slot counts
+  (0 / 5 / 2) are tied to the real strict roster plan by F6 (sampler check and real episodes) and by a
+  test.
+* **Operational definitions fixed at review** (they do not change the rule): clause (5)'s "prefix
+  controls" are the decision heroes' (incumbent and M3@60000, tier 1) so that a tier-1-only merge and a
+  full merge give the same decision; the descriptive M3@30000 control is reported as
+  `prefix_identity_descriptive` (with a `descriptive_qualifier` if it fails) and cannot change the
+  status. The survival floors compare `delta >= -0.03 - 1e-9` (a delta exactly at -0.03 can land a few
+  ulps below the decimal). `analysis.metric` raises instead of reading a record without a prefix block at
+  H10000 as an H5000 metric.
+* F5's opponent-respawn pass condition gives an opponent that died in the last 5 frames (natural deaths
+  are frequent in the scripted mix) its respawn window instead of judging its state at the end; a
+  snake dead beyond the window still fails. The fidelity CLI refuses without a ratification with a
+  one-line message instead of a traceback.

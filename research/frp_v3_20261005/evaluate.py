@@ -81,6 +81,9 @@ GUARD_BACKOFF_SECONDS = 60.0
 GUARD_MAX_BACKOFFS = 5
 SLOT_TIMEOUT_SECONDS = 600.0
 MIN_UNIT_BUDGET_SECONDS = {spec.H5000: 240.0, spec.H10000: 480.0}
+# The decision's heroes (tier 1): clause (5)'s prefix controls are theirs; the descriptive
+# M3@30000 control is reported on its own.
+DECISION_HEROES = (analysis.INCUMBENT, spec.CELL_PRIMARY)
 PREFIX_KEYS = (
     "mass_integral",
     "max_mass",
@@ -596,6 +599,14 @@ def _run_shard_body(
         previous = common.read_json(out / "intent.json")
         if previous.get("plan_digest") != digest or previous.get("my_units") != intent["my_units"]:
             return common.die("--resume: the plan differs from the shard's intent")
+        drift = resume_provenance_problems(
+            previous,
+            common.git_state()["commit"],
+            (phase_inputs.get("ratification") or {}).get("sha256"),
+            args.smoke_frames is not None,
+        )
+        if drift:
+            return common.die(f"--resume: the code differs from the shard's intent: {drift}")
     else:
         out.mkdir(parents=True)
         (out / "records").mkdir()
@@ -718,15 +729,86 @@ def load_entries(shard_dirs: Sequence[Path]) -> List[Dict[str, Any]]:
     return entries
 
 
-def prefix_identity(entries: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
-    """Each control (direct H5000) vs the nested episode's ``prefix_h5000`` block."""
+def resume_provenance_problems(
+    previous: Mapping[str, Any],
+    commit: Optional[str],
+    ratification_sha256: Optional[str],
+    smoke: bool,
+) -> List[str]:
+    """Why a shard's ``--resume`` would mix code: its intent's commit, package hashes and
+    ratification (non-smoke) must be this checkout's (empty = the same code)."""
+    problems = []
+    if (previous.get("git") or {}).get("commit") != commit:
+        problems.append(
+            f"commit {(previous.get('git') or {}).get('commit')!r} in the intent, {commit!r} now"
+        )
+    if previous.get("package") != common.package_hashes():
+        problems.append("package files differ from the intent's")
+    if not smoke and (previous.get("ratification") or {}).get("sha256") != ratification_sha256:
+        problems.append("another ratification file than the intent's")
+    return problems
+
+
+def shard_provenance(intents: Sequence[Mapping[str, Any]], smoke: bool) -> Dict[str, Any]:
+    """Whether every shard ran the same code under the same ratification.
+
+    The merged records are one experiment only if every shard's intent carries the same git
+    commit, ratification file, ratified commit (equal to the git commit), package hashes and
+    decision-rule hash (the pinned one). A smoke merge only needs the shards to agree.
+    """
+    rows = []
+    for intent in intents:
+        ratification = intent.get("ratification") or {}
+        rows.append(
+            {
+                "commit": (intent.get("git") or {}).get("commit"),
+                "ratification_sha256": ratification.get("sha256"),
+                "ratified_commit": ratification.get("commit"),
+                "package": intent.get("package"),
+                "decision_rule_sha256": intent.get("decision_rule_sha256"),
+            }
+        )
+    problems: List[str] = []
+    if rows:
+        for key in rows[0]:
+            if len({common.canonical(row[key]) for row in rows}) > 1:
+                problems.append(f"the shards differ in {key}")
+    if not smoke:
+        for index, row in enumerate(rows):
+            if not row["commit"]:
+                problems.append(f"shard {index}: no git commit recorded")
+            if not row["ratification_sha256"]:
+                problems.append(f"shard {index}: no ratification recorded")
+            elif row["ratified_commit"] != row["commit"]:
+                problems.append(f"shard {index}: ratified commit differs from its git commit")
+            if row["decision_rule_sha256"] != spec.DECISION_RULE_SHA256:
+                problems.append(f"shard {index}: not the pinned decision rule")
+    first = rows[0] if rows else {}
+    return {
+        "ok": not problems,
+        "problems": problems,
+        "commit": first.get("commit"),
+        "ratification_sha256": first.get("ratification_sha256"),
+        "shards": len(rows),
+    }
+
+
+def prefix_identity(
+    entries: Sequence[Mapping[str, Any]], heroes: Optional[Sequence[str]] = None
+) -> Dict[str, Any]:
+    """Each control (direct H5000) vs the nested episode's ``prefix_h5000`` block.
+
+    ``heroes`` limits the controls compared (the decision's own: the incumbent and M3@60000,
+    tier 1; the descriptive M3@30000 control is reported separately)."""
     nested = {
         (e["hero"], e["seed"], e["mix"], e["world_seed"]): e
         for e in entries
         if not e.get("control") and e.get("prefix_h5000") is not None
     }
     rows = []
-    for control in (e for e in entries if e.get("control")):
+    for control in (
+        e for e in entries if e.get("control") and (heroes is None or e["hero"] in heroes)
+    ):
         key = (control["hero"], control["seed"], control["mix"], control["world_seed"])
         partner = nested.get(key)
         direct = control["record"]
@@ -767,7 +849,7 @@ def analyze(
 
     index = analysis.index_entries(e for e in entries if not e.get("control"))
     worlds = worlds_by_seed(seeds, smoke)
-    prefix = prefix if prefix is not None else prefix_identity(entries)
+    prefix = prefix if prefix is not None else prefix_identity(entries, DECISION_HEROES)
 
     def cell(label: str) -> Dict[str, Any]:
         hero_by_seed = {s: label for s in seeds}
@@ -831,8 +913,14 @@ def training_exploration(train_root: Optional[Path] = None) -> Dict[str, Any]:
             runs[f"seed{seed}"] = {"available": False, "reason": repr(exc)}
             continue
         actors = result.get("exploration_by_actor") or []
+        try:
+            intent = common.read_json(completed_run_dir(seed, train_root) / "intent.json")
+        except (OSError, ValueError):
+            intent = {}
         runs[f"seed{seed}"] = {
             "available": True,
+            "train_commit": (intent.get("git") or {}).get("commit"),
+            "train_ratification_sha256": (intent.get("ratification") or {}).get("sha256"),
             "exploration_filter": result.get("exploration_filter"),
             "roster_mode": result.get("roster_mode"),
             "nominal_epsilon": [r.get("nominal_epsilon") for r in actors],
@@ -841,7 +929,14 @@ def training_exploration(train_root: Optional[Path] = None) -> Dict[str, Any]:
             "by_mix": result.get("gate_world_by_mix"),
             "hazard": result.get("gate_world_hazard"),
         }
-    return {"role": "descriptive (decision scope)", "runs": runs}
+    commits = sorted(
+        {
+            r.get("train_commit")
+            for r in runs.values()
+            if r.get("available") and r.get("train_commit")
+        }
+    )
+    return {"role": "descriptive (decision scope)", "train_commits": commits, "runs": runs}
 
 
 def merge(args: argparse.Namespace) -> int:
@@ -872,7 +967,9 @@ def merge(args: argparse.Namespace) -> int:
             sha_problems.append(f"{record_name(entry)}: hero sha differs from the intents")
     tier1_complete = not missing[1] and not duplicates and not problems and not sha_problems
     tier2_complete = tier1_complete and not missing[2]
-    prefix = prefix_identity(entries)
+    provenance = shard_provenance(intents, smoke)
+    prefix = prefix_identity(entries, DECISION_HEROES)
+    prefix_descriptive = prefix_identity(entries, (spec.CELL_DESCRIPTIVE,))
     summary: Dict[str, Any] = {
         "schema": SCHEMA,
         "authority": spec.AUTHORITY,
@@ -893,6 +990,8 @@ def merge(args: argparse.Namespace) -> int:
         "tier1_complete": tier1_complete,
         "tier2_complete": tier2_complete,
         "prefix_identity": prefix,
+        "prefix_identity_descriptive": prefix_descriptive,
+        "provenance": provenance,
         "rules": spec.summary_rules(),
         "decision_rule_sha256": spec.DECISION_RULE_SHA256,
         "decision_rule_sha256_readme": spec.decision_rule_sha256(),
@@ -900,7 +999,12 @@ def merge(args: argparse.Namespace) -> int:
     }
     if not smoke:
         summary["training_exploration"] = training_exploration(args.train_root)
-    if tier1_complete:
+    if prefix_descriptive["compared"] and not prefix_descriptive["pass"]:
+        summary["descriptive_qualifier"] = (
+            "DESCRIPTIVE_PREFIX_CONTROL_FAILED: the M3@30000 H5000 numbers rest on an unverified "
+            "prefix (the decision's controls are the incumbent's and M3@60000's)"
+        )
+    if tier1_complete and (provenance["ok"] or smoke):
         try:
             summary["analysis"] = analyze(
                 entries, settings["seeds"], smoke, tier2_complete, prefix=prefix
@@ -918,6 +1022,12 @@ def merge(args: argparse.Namespace) -> int:
         decision: Dict[str, Any] = {"status": "SMOKE_NO_DECISION"}
     elif not readme_ok:
         decision = {"status": "INVALID_ANALYSIS", "reason": "README decision rule changed"}
+    elif not provenance["ok"]:
+        decision = {
+            "status": "INVALID_ANALYSIS",
+            "reason": "the shards do not share one code commit and ratification",
+            "problems": provenance["problems"],
+        }
     elif not tier1_complete:
         decision = {"status": "INCOMPLETE"}
     elif "decision" not in summary.get("analysis", {}):

@@ -39,10 +39,19 @@ def index_entries(entries: Iterable[Mapping[str, Any]]) -> Dict[Key, Mapping[str
 
 
 def metric(entry: Mapping[str, Any], name: str) -> float:
-    """``mi5``/``surv5``: the nested episode's prefix block, else the (H5000) record itself;
-    ``mi10``/``surv10``: the full record of a nested episode (one with a prefix block)."""
+    """``mi5``/``surv5``: the nested episode's prefix block, else the record of a direct H5000
+    episode (a record of any other horizon without a prefix block raises: it would be read at
+    the wrong horizon); ``mi10``/``surv10``: the full record of a nested episode (one with a
+    prefix block)."""
     if name in ("mi5", "surv5"):
-        source = entry.get("prefix_h5000") or entry["record"]
+        if entry.get("prefix_h5000") is not None:
+            source = entry["prefix_h5000"]
+        elif int(entry.get("horizon", 0)) == spec.H5000:
+            source = entry["record"]
+        else:
+            raise ValueError(
+                "an H5000 metric needs a nested record's prefix block or a direct H5000 record"
+            )
     elif name in ("mi10", "surv10"):
         if entry.get("prefix_h5000") is None:
             raise ValueError("a long-horizon metric needs a nested record (with a prefix block)")
@@ -334,6 +343,13 @@ def hazard_ratio(
 
 
 # ----------------------------------------------------------------- the decision rule
+def _survival_ok(delta: float) -> bool:
+    """``delta >= SURVIVAL_FLOOR`` with ``spec.SURVIVAL_TOLERANCE`` of slack: the floor is a
+    decimal (-0.03) and a delta computed as a difference of means can land a few ulps below it
+    when it is exactly at the floor."""
+    return bool(float(delta) >= spec.SURVIVAL_FLOOR - spec.SURVIVAL_TOLERANCE)
+
+
 def phase_r_decision(
     mi5: Mapping[str, Any],
     mi10: Mapping[str, Any],
@@ -370,17 +386,14 @@ def phase_r_decision(
             "survival_delta": survival["scripted"],
             "pass": bool(
                 mean_by_mix["scripted"] >= spec.SCRIPTED_MEAN_FLOOR
-                and survival["scripted"] >= spec.SURVIVAL_FLOOR
+                and _survival_ok(survival["scripted"])
             ),
         },
         "c3_frozen_mixed_survival": {
             "rule": f"frozen and mixed survival delta >= {spec.SURVIVAL_FLOOR:g}",
             "frozen": survival["frozen"],
             "mixed": survival["mixed"],
-            "pass": bool(
-                survival["frozen"] >= spec.SURVIVAL_FLOOR
-                and survival["mixed"] >= spec.SURVIVAL_FLOOR
-            ),
+            "pass": bool(_survival_ok(survival["frozen"]) and _survival_ok(survival["mixed"])),
         },
         "c4_positive_seeds": {
             "rule": f">= {spec.MIN_POSITIVE_SEEDS} of {seeds} seeds with a positive pooled "

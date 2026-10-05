@@ -98,6 +98,13 @@ EXPLORATION_FILTERS = (EXPLORATION_FILTER,)
 BOOST_EXPLORATION = 0.0
 DANGER_EXPLORATION = 0.0
 ROSTER_WIDTH = 5
+# Scripted opponent slots of one episode per mix (strict roster: 0 frozen, every slot greedy_food,
+# the even slots random_safe in mixed); F6 ties these to the real StrictRosterPlan rows.
+SCRIPTED_SLOTS_PER_EPISODE = {
+    "frozen": 0,
+    "scripted": ROSTER_WIDTH,
+    "mixed": ROSTER_WIDTH // 2,
+}
 LOG_INTERVAL = 1000
 
 # ----------------------------------------------------------------- namespaces
@@ -129,6 +136,9 @@ F3_MIN_TRANSITIONS = 1000
 F5_EPISODES = 6
 F6_SAMPLER_DRAWS = 3000  # mix draws per actor checked for the equal-probability frequency
 F6_SIGMA = 4.0  # tolerance of the F6 frequency checks (binomial sigmas)
+# Tolerance of the per-run realised-roster gate (verify_run): the finished episodes' mix shares
+# and the scripted-slot mean vs 1/3 and 7/3 (about 6e-7 two-sided false alarm per check).
+RUN_ROSTER_SIGMA = 5.0
 F6_ROSTER_PERIODS = 3  # roster-table parity checked over this many pool periods per mix
 F6_EPISODE_FRAMES = 300  # real no-push episodes per mix
 # Bound on stream indices checked/reserved per training stream (episodes per actor).
@@ -180,6 +190,7 @@ GO_POOLED_DELTA = 25.0  # (1) pooled H5000 delta >= +25 and HK one-sided 90% LB 
 KILL_POOLED_DELTA = 10.0  # KILL-v3 iff pooled H5000 delta < +10
 SCRIPTED_MEAN_FLOOR = 0.0  # (2) scripted mix H5000 mean delta >= 0
 SURVIVAL_FLOOR = -0.03  # (2) scripted, (3) frozen and mixed survival delta >= -0.03
+SURVIVAL_TOLERANCE = 1e-9  # float slack on the floor (a delta at exactly -0.03 passes)
 MIN_POSITIVE_SEEDS = 4  # (4) >= 4 of 5 seeds with a positive pooled H5000 delta
 GO_MI10_DELTA = 20.0  # (5) pooled H10000 MI10 delta point >= +20 (and prefix controls pass)
 SELECTION_CONFIDENCE = 0.80  # two-sided 80% = one-sided 90% (candidate selection)
@@ -249,6 +260,7 @@ def summary_rules() -> Dict[str, object]:
         "kill_pooled_delta": KILL_POOLED_DELTA,
         "scripted_mean_floor": SCRIPTED_MEAN_FLOOR,
         "survival_floor": SURVIVAL_FLOOR,
+        "survival_tolerance": SURVIVAL_TOLERANCE,
         "min_positive_seeds": MIN_POSITIVE_SEEDS,
         "go_mi10_delta": GO_MI10_DELTA,
         "selection_confidence": SELECTION_CONFIDENCE,

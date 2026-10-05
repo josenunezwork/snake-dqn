@@ -57,6 +57,41 @@ def canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+# ----------------------------------------------------------------- mix frequency checks
+# Expected scripted opponent slots per sampled episode: (0 + 5 + 2) / 3 for 5 opponent slots.
+SCRIPTED_SLOTS_MEAN = sum(spec.SCRIPTED_SLOTS_PER_EPISODE[m] for m in spec.MIXES) / 3.0
+SCRIPTED_SLOTS_VAR = (
+    sum(spec.SCRIPTED_SLOTS_PER_EPISODE[m] ** 2 for m in spec.MIXES) / 3.0 - SCRIPTED_SLOTS_MEAN**2
+)
+
+
+def share_problems(counts: Mapping[str, int], sigma: float = spec.F6_SIGMA) -> List[str]:
+    """Mix shares more than ``sigma`` binomial sigmas from 1/3 (empty = equal probability)."""
+    total = sum(int(v) for v in counts.values())
+    if total <= 0:
+        return ["no draws"]
+    spread = sigma * math.sqrt((1 / 3) * (2 / 3) / total)
+    problems = []
+    for mix in spec.MIXES:
+        share = int(counts.get(mix, 0)) / total
+        if abs(share - 1 / 3) > spread:
+            problems.append(f"mix {mix!r} share {share:.4f} is outside 1/3 +- {spread:.4f}")
+    return problems
+
+
+def scripted_slot_problems(
+    mean_slots: float, draws: int, sigma: float = spec.F6_SIGMA
+) -> List[str]:
+    """The mean scripted opponent slots per episode vs 7/3 (0, 5, 2 per mix) within sigma."""
+    spread = sigma * math.sqrt(SCRIPTED_SLOTS_VAR / max(int(draws), 1))
+    if abs(float(mean_slots) - SCRIPTED_SLOTS_MEAN) > spread:
+        return [
+            f"mean scripted slots {mean_slots:.4f} is outside {SCRIPTED_SLOTS_MEAN:.4f} +- "
+            f"{spread:.4f}"
+        ]
+    return []
+
+
 def git_state() -> Dict[str, Any]:
     def run(*args: str) -> str:
         return subprocess.run(

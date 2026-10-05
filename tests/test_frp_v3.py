@@ -400,6 +400,33 @@ def test_decision_go_r_and_every_clause_boundary():
     assert analysis.phase_r_decision(_summary5(), _pooled10(), True)["status_qualifier"] is None
 
 
+def test_survival_floor_tolerates_the_float_representation_of_minus_0_03():
+    exact = (0.9 - 0.03) - 0.9  # -0.030000000000000027 (a delta exactly at the floor)
+    assert exact < spec.SURVIVAL_FLOOR
+    d = analysis.phase_r_decision(
+        _summary5(surv={"frozen": exact, "scripted": exact, "mixed": exact}), _pooled10(), True
+    )
+    assert d["status"] == "GO_R", d["failed_clauses"]
+    assert spec.SURVIVAL_TOLERANCE <= 1e-8
+    for value in (-0.03 - 1e-6, -0.0301):  # a real shortfall still fails
+        d = analysis.phase_r_decision(_summary5(surv={"scripted": value}), _pooled10(), True)
+        assert d["failed_clauses"] == ["c2_scripted"]
+    assert spec.summary_rules()["survival_tolerance"] == spec.SURVIVAL_TOLERANCE
+
+
+def test_metric_refuses_a_record_that_would_be_read_at_the_wrong_horizon():
+    lost_block = _entry("M3@60000", 10, "frozen", 1, 300.0, horizon=10000, prefix=None)
+    with pytest.raises(ValueError, match="H5000 metric needs"):
+        analysis.metric(lost_block, "mi5")
+    with pytest.raises(ValueError, match="H5000 metric needs"):
+        analysis.metric(lost_block, "surv5")
+    direct = _entry("M3@60000", 10, "frozen", 1, 150.0, horizon=5000, prefix=None)
+    assert analysis.metric(direct, "mi5") == 150.0  # a direct H5000 record is read as such
+    no_horizon = {k: v for k, v in direct.items() if k != "horizon"}
+    with pytest.raises(ValueError):
+        analysis.metric(no_horizon, "mi5")
+
+
 def test_decision_kill_v3_is_pooled_h5000_below_plus_10():
     d = analysis.phase_r_decision(_summary5(mu=9.99, lb=-3.0), _pooled10(), True)
     assert d["status"] == "KILL_V3" and "c1_pooled_h5000" in d["failed_clauses"]
@@ -728,11 +755,23 @@ def test_smoke_flags_go_together():
         evaluate.parse_args(["plan", "--smoke-frames", "10"])
 
 
-def _write_shard(directory: Path, units, entries, heroes):
+def _provenance(commit="c0ffee", ratification_sha="r1", **override):
+    """What a real shard's intent records about its code (git, ratification, package, rule)."""
+    out = {
+        "git": {"commit": commit},
+        "ratification": {"sha256": ratification_sha, "commit": commit},
+        "package": {"research/frp_v3_20261005/spec.py": "p1"},
+        "decision_rule_sha256": spec.DECISION_RULE_SHA256,
+    }
+    out.update(override)
+    return out
+
+
+def _write_shard(directory: Path, units, entries, heroes, provenance=None):
     (directory / "records").mkdir(parents=True)
     common.write_new_json(
         directory / "intent.json",
-        {"plan_digest": evaluate.plan_digest(units), "heroes": heroes},
+        {"plan_digest": evaluate.plan_digest(units), "heroes": heroes, **(provenance or {})},
     )
     for entry in entries:
         common.write_new_json(directory / "records" / evaluate.record_name(entry), entry)
@@ -877,7 +916,7 @@ def test_real_merge_statuses_follow_completeness_and_the_pinned_rule(tmp_path, m
     monkeypatch.setattr(evaluate, "training_exploration", lambda root=None: {"runs": {}})
     rng = np.random.default_rng(2)
     heroes, entries = _fake_records(units, {spec.CELL_PRIMARY: 5.0}, rng, tiers=(1,))
-    _write_shard(tmp_path / "s", units, entries, heroes)
+    _write_shard(tmp_path / "s", units, entries, heroes, _provenance())
 
     def merged(name):
         args = evaluate.parse_args(
@@ -887,6 +926,7 @@ def test_real_merge_statuses_follow_completeness_and_the_pinned_rule(tmp_path, m
         return common.read_json(tmp_path / name / "summary.json")
 
     summary = merged("a")  # a real (non-smoke) merge: tier 1 complete, prefix controls differ
+    assert summary["provenance"]["ok"] and summary["provenance"]["commit"] == "c0ffee"
     assert summary["decision"]["status"] in ("KILL_V3", "PARTIAL")
     assert summary["decision"]["clauses"]["c5_prefix_and_h10000"]["prefix_identity_pass"] is False
     assert "PREFIX_CONTROLS_FAILED" in summary["decision"]["status_qualifier"]
@@ -894,6 +934,210 @@ def test_real_merge_statuses_follow_completeness_and_the_pinned_rule(tmp_path, m
     summary = merged("b")
     assert summary["decision"]["status"] == "INVALID_ANALYSIS"
     assert "decision rule" in summary["decision"]["reason"]
+
+
+def _real_merge_env(monkeypatch):
+    """Patch the plan and banks to the smoke ones so a real (non-smoke) merge runs on fakes."""
+    units = evaluate.build_units(smoke_frames=10)
+    smoke_settings = evaluate.phase_settings(10)
+    smoke_bank = evaluate.seed_bank
+    monkeypatch.setattr(evaluate, "build_units", lambda smoke_frames=None: units)
+    monkeypatch.setattr(evaluate, "phase_settings", lambda smoke_frames=None: smoke_settings)
+    monkeypatch.setattr(evaluate, "seed_bank", lambda seed, smoke: smoke_bank(seed, True))
+    monkeypatch.setattr(evaluate, "training_exploration", lambda root=None: {"runs": {}})
+    return units
+
+
+def _merge(tmp_path, shard_dirs, name, *extra):
+    args = evaluate.parse_args(
+        ["merge", "--shard-dirs", *map(str, shard_dirs), "--out", str(tmp_path / name), *extra]
+    )
+    assert evaluate.merge(args) == 0
+    return common.read_json(tmp_path / name / "summary.json")
+
+
+def test_merge_requires_every_shard_to_share_one_commit_and_ratification(tmp_path, monkeypatch):
+    units = _real_merge_env(monkeypatch)
+    rng = np.random.default_rng(3)
+    heroes, entries = _fake_records(units, {spec.CELL_PRIMARY: 40.0}, rng, tiers=(1,))
+    nested = {
+        (e["hero"], e["seed"], e["mix"], e["world_seed"]): e
+        for e in entries
+        if not e.get("control")
+    }
+    for e in entries:  # make the controls match their nested prefixes (prefix identity passes)
+        if e.get("control"):
+            e["record"] = dict(
+                nested[(e["hero"], e["seed"], e["mix"], e["world_seed"])]["prefix_h5000"]
+            )
+    half = len(entries) // 2
+    first, second = entries[:half], entries[half:]
+    cases = {
+        "same": (_provenance(), _provenance(), None),
+        "commit": (_provenance(), _provenance(commit="newer"), "commit"),
+        "ratification": (_provenance(), _provenance(ratification_sha="r2"), "ratification_sha256"),
+        "package": (_provenance(), _provenance(package={"x": "other"}), "package"),
+        "rule": (
+            _provenance(),
+            _provenance(decision_rule_sha256="0" * 64),
+            "decision_rule_sha256",
+        ),
+    }
+    for name, (a, b, differs) in cases.items():
+        _write_shard(tmp_path / f"{name}-0", units, first, heroes, a)
+        _write_shard(tmp_path / f"{name}-1", units, second, heroes, b)
+        summary = _merge(tmp_path, [tmp_path / f"{name}-0", tmp_path / f"{name}-1"], f"m-{name}")
+        assert summary["tier1_complete"], name
+        if differs is None:
+            assert summary["provenance"]["ok"], summary["provenance"]
+            assert summary["decision"]["status"] in ("GO_R", "PARTIAL", "KILL_V3")
+            assert "decision" in summary["analysis"]
+            continue
+        problems = summary["provenance"]["problems"]
+        assert not summary["provenance"]["ok"] and any(differs in p for p in problems), name
+        assert summary["decision"]["status"] == "INVALID_ANALYSIS", name
+        assert summary["decision"]["problems"] == problems
+        assert "analysis" not in summary  # no number is computed from mixed code
+
+
+def test_the_decision_uses_tier_one_prefix_controls_only(tmp_path, monkeypatch):
+    """Clause (5)'s controls are the incumbent's and M3@60000's. A failed descriptive M3@30000
+    control is reported on its own and cannot flip a tier-1 decision (which would otherwise
+    depend on whether the descriptive tier had been run before the merge)."""
+    units = _real_merge_env(monkeypatch)
+    rng = np.random.default_rng(5)
+    heroes, entries = _fake_records(
+        units, {spec.CELL_PRIMARY: 40.0, spec.CELL_DESCRIPTIVE: 10.0}, rng
+    )
+    nested = {
+        (e["hero"], e["seed"], e["mix"], e["world_seed"]): e
+        for e in entries
+        if not e.get("control")
+    }
+    for e in entries:
+        if e.get("control"):
+            partner = nested[(e["hero"], e["seed"], e["mix"], e["world_seed"])]
+            e["record"] = dict(partner["prefix_h5000"])
+    controls = [e for e in entries if e.get("control")]
+    assert {e["hero"] for e in controls} == {analysis.INCUMBENT, *spec.CELL_ORDER}
+
+    def merged(name, broken_hero=None):
+        copies = []
+        for e in entries:
+            e = json.loads(json.dumps(e))
+            if broken_hero and e.get("control") and e["hero"] == broken_hero:
+                e["record"]["mass_integral"] += 1.0
+            copies.append(e)
+        _write_shard(tmp_path / name, units, copies, heroes, _provenance())
+        return _merge(tmp_path, [tmp_path / name], f"m-{name}")
+
+    clean = merged("clean")
+    assert clean["prefix_identity"]["pass"] and clean["prefix_identity_descriptive"]["pass"]
+    assert "descriptive_qualifier" not in clean
+    assert clean["decision"]["clauses"]["c5_prefix_and_h10000"]["prefix_identity_pass"] is True
+    tier2 = merged("tier2", broken_hero=spec.CELL_DESCRIPTIVE)
+    assert tier2["prefix_identity"]["pass"] and not tier2["prefix_identity_descriptive"]["pass"]
+    assert "DESCRIPTIVE_PREFIX_CONTROL_FAILED" in tier2["descriptive_qualifier"]
+    assert tier2["decision"]["status"] == clean["decision"]["status"]
+    assert tier2["decision"]["status_qualifier"] is None
+    assert tier2["analysis"]["decision"]["clauses"] == clean["analysis"]["decision"]["clauses"]
+    tier1 = merged("tier1", broken_hero=spec.CELL_PRIMARY)
+    assert not tier1["prefix_identity"]["pass"]
+    assert "PREFIX_CONTROLS_FAILED" in tier1["decision"]["status_qualifier"]
+    incumbent = merged("incumbent", broken_hero=analysis.INCUMBENT)
+    assert "PREFIX_CONTROLS_FAILED" in incumbent["decision"]["status_qualifier"]
+    # analyze() defaults to the same tier-1 controls
+    settings = evaluate.phase_settings(10)
+    broken = [json.loads(json.dumps(e)) for e in entries]
+    for e in broken:
+        if e.get("control") and e["hero"] == spec.CELL_DESCRIPTIVE:
+            e["record"]["mass_integral"] += 1.0
+    result = evaluate.analyze(broken, settings["seeds"], True, True)
+    assert result["decision"]["clauses"]["c5_prefix_and_h10000"]["prefix_identity_pass"] is True
+
+
+def test_merge_provenance_needs_a_ratified_commit_equal_to_the_git_commit(tmp_path, monkeypatch):
+    units = _real_merge_env(monkeypatch)
+    rng = np.random.default_rng(4)
+    heroes, entries = _fake_records(units, {spec.CELL_PRIMARY: 5.0}, rng, tiers=(1,))
+    bad = {
+        "no-ratification": {"ratification": None},
+        "other-ratified-commit": {"ratification": {"sha256": "r1", "commit": "other"}},
+        "no-commit": {"git": {}},
+    }
+    for name, override in bad.items():
+        _write_shard(tmp_path / name, units, entries, heroes, _provenance(**override))
+        summary = _merge(tmp_path, [tmp_path / name], f"m-{name}")
+        assert summary["decision"]["status"] == "INVALID_ANALYSIS", name
+        assert not summary["provenance"]["ok"], name
+    # a smoke merge needs the shards to agree but not to carry a ratification
+    smoke = evaluate.shard_provenance([{"heroes": {}}, {"heroes": {}}], smoke=True)
+    assert smoke["ok"] and smoke["commit"] is None and smoke["shards"] == 2
+    assert not evaluate.shard_provenance([{"heroes": {}}], smoke=False)["ok"]
+    disagree = evaluate.shard_provenance([{"git": {"commit": "a"}}, {"git": {"commit": "b"}}], True)
+    assert not disagree["ok"]
+    assert evaluate.shard_provenance([], smoke=False)["ok"]  # no shard, nothing to disagree
+
+
+def test_resume_provenance_problems_flag_code_drift(monkeypatch):
+    monkeypatch.setattr(common, "package_hashes", lambda: {"f.py": "h1"})
+    previous = {"git": {"commit": "c1"}, "package": {"f.py": "h1"}, "ratification": {"sha256": "r"}}
+    assert evaluate.resume_provenance_problems(previous, "c1", "r", smoke=False) == []
+    assert evaluate.resume_provenance_problems(previous, "c1", None, smoke=True) == []
+    assert any(
+        "commit" in p for p in evaluate.resume_provenance_problems(previous, "c2", "r", False)
+    )
+    assert any(
+        "ratification" in p
+        for p in evaluate.resume_provenance_problems(previous, "c1", "r2", False)
+    )
+    monkeypatch.setattr(common, "package_hashes", lambda: {"f.py": "h2"})
+    assert any(
+        "package" in p for p in evaluate.resume_provenance_problems(previous, "c1", "r", False)
+    )
+
+
+def test_resume_refuses_a_shard_started_at_another_commit(tmp_path, monkeypatch):
+    """``evaluate run --resume`` after a code change (a new commit, re-ratified) must not append
+    records produced by new code to a shard whose intent names the old code."""
+    units = evaluate.build_units(smoke_frames=10)
+    out = tmp_path / "shard-0"
+    shard_units = evaluate.shard_units(units, 1)[0]
+    (out / "records").mkdir(parents=True)
+    common.write_new_json(
+        out / "intent.json",
+        {
+            "plan_digest": evaluate.plan_digest(units),
+            "my_units": [u.unit_id for u in shard_units],
+            "git": {"commit": "old"},
+            "package": common.package_hashes(),
+        },
+    )
+    args = evaluate.parse_args(
+        [
+            "run",
+            "--shard",
+            "0",
+            "--shards",
+            "1",
+            "--out",
+            str(out),
+            "--resume",
+            "--smoke-frames",
+            "10",
+            "--smoke-candidate",
+            "/x",
+        ]
+    )
+    heroes = {(u.hero, u.seed): ("/x", "0" * 64) for u in units}
+    monkeypatch.setattr(common, "git_state", lambda: {"commit": "new", "dirty_paths": ""})
+    monkeypatch.setattr(
+        evaluate, "snapshot", lambda *a, **k: (_ for _ in ()).throw(AssertionError("ran"))
+    )
+    rc = evaluate._run_shard_body(
+        args, out, units, shard_units, evaluate.plan_digest(units), heroes, None, {}, {}, None
+    )
+    assert rc == 2 and not list((out / "records").iterdir())
 
 
 def test_resolve_heroes_reads_the_completed_runs(tmp_path, monkeypatch):
@@ -1019,10 +1263,16 @@ def _checkpoint(seed: int = 0) -> Dict[str, Any]:
     }
 
 
-def _by_mix(episodes=(5, 4, 6), scripted=33):
+def _by_mix(episodes=(5, 4, 6), scripted=None, slots=None):
+    """A run summary's ``gate_world.by_mix`` block as the actors build it: every episode has
+    ``ROSTER_WIDTH`` opponent slots, 0 / 5 / 2 of them scripted in a frozen / scripted / mixed
+    episode (``scripted`` / ``slots`` override the exact counts)."""
+    counts = dict(zip(spec.MIXES, episodes))
+    expected = sum(counts[m] * spec.SCRIPTED_SLOTS_PER_EPISODE[m] for m in spec.MIXES)
     return {
-        "episodes": dict(zip(spec.MIXES, episodes)),
-        "scripted_opponent_slots": scripted,
+        "episodes": counts,
+        "opponent_slots": spec.ROSTER_WIDTH * sum(episodes) if slots is None else slots,
+        "scripted_opponent_slots": expected if scripted is None else scripted,
     }
 
 
@@ -1051,7 +1301,7 @@ def test_verify_run_checks_marks_u0_and_the_realised_roster(tmp_path):
     (tmp_path / "run_summary.json").write_text(json.dumps(summary))
     result = train_driver.verify_run(tmp_path, step0_path, spec.SAVED_MARKS)
     assert result["ok"], result["reasons"]
-    assert result["gate_world_by_mix"]["scripted_opponent_slots"] == 33
+    assert result["gate_world_by_mix"]["scripted_opponent_slots"] == 4 * 5 + 6 * 2
     # a run whose summary shows a mix never played, or no scripted slot, is not ok
     for by_mix, needle in (
         (_by_mix(episodes=(5, 0, 6)), "'scripted' was never played"),
@@ -1067,6 +1317,66 @@ def test_verify_run_checks_marks_u0_and_the_realised_roster(tmp_path):
     torch.save({**other, "step_count": 0}, tmp_path / "apex_mark_u0.pth")
     result = train_driver.verify_run(tmp_path, step0_path, spec.SAVED_MARKS)
     assert not result["ok"] and any("does not hash" in r for r in result["reasons"])
+
+
+def test_scripted_slot_constants_match_the_strict_roster_plan():
+    """The per-run slot accounting rests on 0 / 5 / 2 scripted slots per episode: the real
+    strict plan (same table F6 checks against dev_screen) has exactly those."""
+    plan = gr.StrictRosterPlan(spec.pool_paths(), spec.ROSTER_WIDTH)
+    for mix in spec.MIXES:
+        assert plan.scripted_slots(mix) == spec.SCRIPTED_SLOTS_PER_EPISODE[mix]
+        for index in range(2 * plan.period):  # constant over the whole rotation
+            assert plan.kinds(mix, index).count("scripted") == plan.scripted_slots(mix)
+    assert common.SCRIPTED_SLOTS_MEAN == pytest.approx(7 / 3)
+    assert common.SCRIPTED_SLOTS_VAR == pytest.approx(38 / 9)
+    assert fidelity.share_problems is common.share_problems
+
+
+def test_roster_realisation_accepts_an_iid_draw_and_gates_frequency_and_accounting():
+    problems = train_driver.roster_realisation_problems
+    ok = {"gate_world": {"by_mix": _by_mix((100, 98, 105))}}
+    assert problems(ok) == []
+    # an iid draw's usual fluctuation (about 2 sigma) is not a failure
+    assert problems({"gate_world": {"by_mix": _by_mix((120, 90, 90))}}) == []
+    # a sampler/actor desync: one mix over-represented far beyond 5 sigma
+    skewed = problems({"gate_world": {"by_mix": _by_mix((200, 50, 50))}})
+    assert any(p.startswith("episode shares") and "'frozen'" in p for p in skewed)
+    assert any(p.startswith("episode shares") and "'scripted'" in p for p in skewed)
+    # shares just inside the per-mix 5-sigma bound but the scripted mean outside it
+    only_scripted = problems({"gate_world": {"by_mix": _by_mix((60, 140, 100))}})
+    assert [p.split(":")[0] for p in only_scripted] == ["scripted slots"]
+    # slot accounting is exact: wrong roster width, or scripted slots missing from the worlds
+    wide = problems({"gate_world": {"by_mix": _by_mix((100, 98, 105), slots=1000)}})
+    assert any("opponent slots for 303 episodes" in p for p in wide)
+    fewer = problems({"gate_world": {"by_mix": _by_mix((100, 98, 105), scripted=98 * 5)}})
+    assert any("scripted opponent slots for episodes" in p for p in fewer)
+    more = problems({"gate_world": {"by_mix": _by_mix((100, 98, 105), scripted=98 * 5 + 211)}})
+    assert any("scripted opponent slots for episodes" in p for p in more)
+    # presence still reported first; no episodes at all returns only the presence problems
+    none = problems({"gate_world": {"by_mix": _by_mix((0, 0, 0))}})
+    assert len([p for p in none if "never played" in p]) == 3 and "no scripted" in " ".join(none)
+    assert not any(p.startswith("episode shares") for p in none)
+    assert problems({"gate_world": {}}) == [
+        "run summary has no per-mix block (not a mixed-roster run)"
+    ]
+
+
+def test_roster_realisation_false_alarm_rate_is_negligible_for_the_real_sampler():
+    """The real sampler's per-actor streams, finished-episode counts like a real run's (~60 per
+    actor, 5 actors): the 5-sigma gate never fires on them."""
+    plan = gr.StrictRosterPlan(spec.pool_paths(), spec.ROSTER_WIDTH)
+    for seed in spec.SEEDS:
+        counts = {m: 0 for m in spec.MIXES}
+        for actor in range(spec.NUM_ACTORS):
+            purpose = spec.train_purpose(seed).format(actor_id=actor)
+            for mix in gr.mix_stream(spec.TRAIN_DOMAIN, purpose, 60):
+                counts[mix] += 1
+        block = _by_mix(tuple(counts[m] for m in spec.MIXES))
+        assert sum(counts.values()) == 300
+        assert train_driver.roster_realisation_problems({"gate_world": {"by_mix": block}}) == []
+        assert block["scripted_opponent_slots"] == sum(
+            counts[m] * plan.scripted_slots(m) for m in spec.MIXES
+        )
 
 
 def test_run_status_and_completed_dir(tmp_path):
@@ -1282,6 +1592,48 @@ def test_opponent_respawn_check_kills_every_slot_and_requires_class_and_respawn(
     runner = SimpleNamespace(new_episode=lambda **kw: episode)
     monkeypatch.setattr(gw, "step_gate_episode", step)
     assert not fidelity._opponent_respawn_check(runner, "mixed")["pass_opponents"]
+
+
+def _respawn_row(monkeypatch, die_at=None, stays_dead=False):
+    """F5's opponent respawn check on a fake world where an opponent also dies naturally at
+    frame ``die_at`` (and never respawns when ``stays_dead``)."""
+    kinds = ["checkpoint", "scripted"] * 2 + ["checkpoint"]
+    gs, base_step = _world(kinds)
+    frames = {"n": 0}
+
+    def step(episode):
+        base_step(episode)
+        if die_at is not None and frames["n"] == die_at:
+            victim = gs.snakes[2]
+            victim.die()
+            if stays_dead:
+                victim.timer = 10**9
+        frames["n"] += 1
+
+    episode = SimpleNamespace(game_state=gs, hero=gs.snakes[0], opponent_kinds=kinds)
+    runner = SimpleNamespace(new_episode=lambda **kw: episode)
+    monkeypatch.setattr(gw, "step_gate_episode", step)
+    monkeypatch.setattr(gw, "release_gate_episode_world", lambda gs: None)
+    return fidelity._opponent_respawn_check(runner, "scripted")
+
+
+def test_opponent_respawn_check_gives_a_snake_that_just_died_its_respawn_window(monkeypatch):
+    """Natural opponent deaths are frequent in the scripted mix: one on the last frames has not
+    had its respawn window yet and must not fail F5; one past the window must."""
+    last = fidelity.F5_RESPAWN_FRAMES - 1
+    row = _respawn_row(monkeypatch, die_at=last, stays_dead=True)
+    assert row["pass_opponents"] and row["dead_in_respawn_window_at_end"] == 1
+    assert row["overdue_at_end"] == 0 and row["still_dead_at_end"] == 1
+    inside = _respawn_row(
+        monkeypatch, die_at=last - fidelity.F5_RESPAWN_WITHIN + 1, stays_dead=True
+    )
+    assert inside["pass_opponents"] and inside["dead_in_respawn_window_at_end"] == 1
+    past = _respawn_row(monkeypatch, die_at=last - fidelity.F5_RESPAWN_WITHIN, stays_dead=True)
+    assert not past["pass_opponents"] and past["overdue_at_end"] == 1
+    early = _respawn_row(monkeypatch, die_at=700, stays_dead=True)
+    assert not early["pass_opponents"] and early["overdue_at_end"] == 1
+    assert _respawn_row(monkeypatch, die_at=last)["pass_opponents"]  # respawns normally
+    assert _respawn_row(monkeypatch)["pass_opponents"]
 
 
 def test_episode_capture_snapshots_types_and_restores(monkeypatch):

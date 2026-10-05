@@ -75,7 +75,6 @@ if __name__ == "__main__":  # a run: cap BLAS/OpenMP threads before numpy/torch 
 import argparse  # noqa: E402
 import contextlib  # noqa: E402
 import json  # noqa: E402
-import math  # noqa: E402
 import queue  # noqa: E402
 import sys  # noqa: E402
 import threading  # noqa: E402
@@ -106,11 +105,8 @@ F5_RESPAWN_WITHIN = 5
 F5_FORCED_KILL_FIRST = 40  # frame of the first forced opponent death, then every 60 frames
 F5_FORCED_KILL_EVERY = 60
 SLOT_TIMEOUT_SECONDS = 600.0
-# Expected scripted opponent slots per sampled episode: (0 + 5 + 2) / 3 for 5 opponent slots.
-SCRIPTED_SLOTS_MEAN = (0 + spec.ROSTER_WIDTH + spec.ROSTER_WIDTH // 2) / 3.0
-SCRIPTED_SLOTS_VAR = (0 + spec.ROSTER_WIDTH**2 + (spec.ROSTER_WIDTH // 2) ** 2) / 3.0 - (
-    SCRIPTED_SLOTS_MEAN**2
-)
+SCRIPTED_SLOTS_MEAN = common.SCRIPTED_SLOTS_MEAN  # (0 + 5 + 2) / 3, defined in common
+SCRIPTED_SLOTS_VAR = common.SCRIPTED_SLOTS_VAR
 
 
 # ----------------------------------------------------------------- small pure helpers
@@ -232,31 +228,8 @@ def compare_rows(expected: Sequence[Mapping[str, Any]], sent: Sequence[Mapping[s
     return problems[:20]
 
 
-def share_problems(counts: Mapping[str, int], sigma: float = spec.F6_SIGMA) -> List[str]:
-    """Mix shares more than ``sigma`` binomial sigmas from 1/3 (empty = equal probability)."""
-    total = sum(int(v) for v in counts.values())
-    if total <= 0:
-        return ["no draws"]
-    spread = sigma * math.sqrt((1 / 3) * (2 / 3) / total)
-    problems = []
-    for mix in spec.MIXES:
-        share = int(counts.get(mix, 0)) / total
-        if abs(share - 1 / 3) > spread:
-            problems.append(f"mix {mix!r} share {share:.4f} is outside 1/3 +- {spread:.4f}")
-    return problems
-
-
-def scripted_slot_problems(
-    mean_slots: float, draws: int, sigma: float = spec.F6_SIGMA
-) -> List[str]:
-    """The mean scripted opponent slots per episode vs 7/3 (0, 5, 2 per mix) within sigma."""
-    spread = sigma * math.sqrt(SCRIPTED_SLOTS_VAR / max(int(draws), 1))
-    if abs(float(mean_slots) - SCRIPTED_SLOTS_MEAN) > spread:
-        return [
-            f"mean scripted slots {mean_slots:.4f} is outside {SCRIPTED_SLOTS_MEAN:.4f} +- "
-            f"{spread:.4f}"
-        ]
-    return []
+share_problems = common.share_problems
+scripted_slot_problems = common.scripted_slot_problems
 
 
 # ----------------------------------------------------------------- shared setup
@@ -951,6 +924,23 @@ def _opponent_respawn_check(runner: Any, mix: str) -> Dict[str, Any]:
                 hero_respawned = True
         final_classes = [type(s).__name__ for s in gs.snakes]
         final_alive = [bool(s.is_alive) for s in gs.snakes]
+        # A snake that died within the last F5_RESPAWN_WITHIN frames has not had its respawn
+        # window yet (natural opponent deaths happen throughout the scripted mix): it is judged
+        # by the delays already seen, not by its state at the end.
+        last_frame = F5_RESPAWN_FRAMES - 1
+        in_window = {
+            snake_id
+            for snake_id, since in dead_since.items()
+            if last_frame - since < F5_RESPAWN_WITHIN
+        }
+        overdue = {
+            snake_id: since for snake_id, since in dead_since.items() if snake_id not in in_window
+        }
+        settled_alive = [
+            alive
+            for snake, alive in zip(gs.snakes[1:], final_alive[1:])
+            if snake.id not in in_window
+        ]
     finally:
         release_gate_episode_world(gs)
     expected_forced = len(classes) - 1
@@ -964,6 +954,8 @@ def _opponent_respawn_check(runner: Any, mix: str) -> Dict[str, Any]:
         "natural_opponent_deaths": natural_deaths,
         "respawn_delays": respawn_delays,
         "still_dead_at_end": len(dead_since),
+        "dead_in_respawn_window_at_end": len(in_window),
+        "overdue_at_end": len(overdue),
         "hero_dead_frames": hero_dead_frames,
         "hero_respawned": hero_respawned,
         "hero_auto_respawn": bool(getattr(hero, "auto_respawn", True)),
@@ -975,8 +967,8 @@ def _opponent_respawn_check(runner: Any, mix: str) -> Dict[str, Any]:
             )
             and all(d <= F5_RESPAWN_WITHIN for d in respawn_delays)
             and final_classes == classes
-            and all(final_alive[1:])
-            and not dead_since
+            and all(settled_alive)
+            and not overdue
         ),
         "pass_hero": (
             getattr(hero, "auto_respawn", True) is False
@@ -1409,10 +1401,19 @@ def fidelity_problems(
     namespace_report: Mapping[str, Any],
     ratification: Mapping[str, Any],
 ) -> List[str]:
-    """Mismatches between the passed checks' recorded inputs and a run's inputs."""
+    """Mismatches between the passed checks' recorded inputs and a run's inputs.
+
+    A check's PASS counts only for the code that is about to train: its intent must record the
+    ratified commit and the ratification file itself (a ratification binds one clean commit, so
+    a later commit, even re-ratified, needs the checks rerun), the step-0 checkpoint and the
+    training exclusion file, and (for the checks that build the world) the ratified exploration
+    filter and the mixed-roster mode.
+    """
     problems = []
     step0_sha = step0["checkpoint"]["sha256"]
     exclusions_sha = namespace_report["training_exclusions"]["sha256"]
+    ratified_commit = ratification.get("commit")
+    ratified_sha = ratification.get("sha256")
     for check, row in snapshot["checks"].items():
         intent = row.get("intent")
         if row.get("status") != "ok":
@@ -1420,6 +1421,14 @@ def fidelity_problems(
         if intent is None:
             problems.append(f"{check}: no intent")
             continue
+        if not ratified_commit or intent.get("commit") != ratified_commit:
+            problems.append(
+                f"{check}: ran at commit {intent.get('commit')!r}, not the ratified "
+                f"{ratified_commit!r} (rerun it on this commit)"
+            )
+        recorded = (intent.get("ratification") or {}).get("sha256")
+        if not ratified_sha or recorded != ratified_sha:
+            problems.append(f"{check}: ran under another ratification file")
         if intent.get("step0_sha256") != step0_sha:
             problems.append(f"{check}: ran on another step-0 checkpoint")
         if intent.get("training_exclusions_sha256") != exclusions_sha:
@@ -1493,9 +1502,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "f5": run_f5,
         "f6": run_f6,
     }
-    if args.check == "hazard":
-        return run_hazard(out, args.hazard_frames)
-    return runners[args.check](out)
+    from research.frp_v3_20261005.ratify import RatificationError
+
+    try:
+        if args.check == "hazard":
+            return run_hazard(out, args.hazard_frames)
+        return runners[args.check](out)
+    except RatificationError as exc:  # raised by _inputs() before anything is created
+        return common.die(f"refusing: {exc}")
 
 
 if __name__ == "__main__":

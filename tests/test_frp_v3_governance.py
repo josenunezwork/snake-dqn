@@ -250,14 +250,18 @@ STEP0 = {"checkpoint": {"sha256": "s0", "path": "/nonexistent/step0.pth"}}
 REPORT = {"training_exclusions": {"sha256": "ex", "path": "/nonexistent/ex.json"}}
 
 
+RATIFIED = {"exploration_filter": "route", "commit": "c0ffee", "sha256": "r"}
+
+
 def test_fidelity_problems_match_inputs_filter_and_roster_mode(tmp_path):
     snapshot = fidelity.verdict_snapshot(_fidelity_root(tmp_path))
     assert snapshot["stage0_fidelity"] == "PASS"
-    assert (
-        fidelity.fidelity_problems(snapshot, STEP0, REPORT, {"exploration_filter": "route"}) == []
-    )
+    assert fidelity.fidelity_problems(snapshot, STEP0, REPORT, RATIFIED) == []
     problems = fidelity.fidelity_problems(
-        snapshot, {"checkpoint": {"sha256": "other"}}, REPORT, {"exploration_filter": "safety"}
+        snapshot,
+        {"checkpoint": {"sha256": "other"}},
+        REPORT,
+        {**RATIFIED, "exploration_filter": "safety"},
     )
     assert len([p for p in problems if "step-0" in p]) == len(fidelity.CHECKS)
     assert sorted(p.split(":")[0] for p in problems if "filter" in p) == sorted(
@@ -268,11 +272,59 @@ def test_fidelity_problems_match_inputs_filter_and_roster_mode(tmp_path):
         tmp_path / "frozen", **{"f4.intent": {"roster_mode": "frozen"}, "hazard.intent": {}}
     )
     problems = fidelity.fidelity_problems(
-        fidelity.verdict_snapshot(frozen), STEP0, REPORT, {"exploration_filter": "route"}
+        fidelity.verdict_snapshot(frozen), STEP0, REPORT, RATIFIED
     )
     assert [p.split(":")[0] for p in problems] == ["f4"] and "roster mode" in problems[0]
     assert set(fidelity.ROSTER_CHECKS) == {"f3", "f4", "f5", "f6", "hazard"}
     assert set(fidelity.FILTER_CHECKS) == {"f3", "f5", "f6", "hazard"}
+
+
+def test_a_fidelity_pass_counts_only_for_the_ratified_commit_and_ratification(tmp_path):
+    """A hotfix commit made after the checks passed (and re-ratified) must not inherit the
+    old PASS: every passing check's intent has to carry the ratified commit and file."""
+    snapshot = fidelity.verdict_snapshot(_fidelity_root(tmp_path))
+    assert fidelity.fidelity_problems(snapshot, STEP0, REPORT, RATIFIED) == []
+    hotfix = {**RATIFIED, "commit": "deadbeef", "sha256": "r2"}
+    problems = fidelity.fidelity_problems(snapshot, STEP0, REPORT, hotfix)
+    commit = [p for p in problems if "ran at commit" in p]
+    ratification = [p for p in problems if "another ratification" in p]
+    assert sorted(p.split(":")[0] for p in commit) == sorted(fidelity.CHECKS)
+    assert sorted(p.split(":")[0] for p in ratification) == sorted(fidelity.CHECKS)
+    assert "'c0ffee'" in commit[0] and "'deadbeef'" in commit[0]
+    # the same commit under another ratification file (re-written, edited) is not the same PASS
+    problems = fidelity.fidelity_problems(snapshot, STEP0, REPORT, {**RATIFIED, "sha256": "r2"})
+    assert problems and all("another ratification" in p for p in problems)
+    # a ratification without a commit or file hash can never match
+    assert fidelity.fidelity_problems(snapshot, STEP0, REPORT, {"exploration_filter": "route"})
+    # one check run at another commit is named alone
+    root = _fidelity_root(tmp_path / "one", **{"f2.intent": {"git": {"commit": "old"}}})
+    problems = fidelity.fidelity_problems(fidelity.verdict_snapshot(root), STEP0, REPORT, RATIFIED)
+    assert [p.split(":")[0] for p in problems] == ["f2"] and "'old'" in problems[0]
+    # a check that did not pass is not judged here (the verdict is NOT_PASSED anyway)
+    root = _fidelity_root(tmp_path / "failed", **{"f2": {"pass": False}})
+    failed = fidelity.verdict_snapshot(root)
+    assert failed["stage0_fidelity"] == "NOT_PASSED"
+    assert fidelity.fidelity_problems(failed, STEP0, REPORT, RATIFIED) == []
+
+
+def test_training_preflight_refuses_a_fidelity_pass_from_another_commit(tmp_path, monkeypatch):
+    out = tmp_path / "train" / "arm-M3" / "seed-10"
+    _preflight_inputs(monkeypatch)
+    old = _fidelity_root(tmp_path / "old", **{"f1.intent": {"git": {"commit": "older"}}})
+    with pytest.raises(RuntimeError, match="ran at commit 'older'"):
+        train_driver.preflight(10, out, fidelity_root=old)
+    assert not out.exists()
+
+
+def test_fidelity_cli_refuses_cleanly_without_a_ratification(tmp_path, monkeypatch, capsys):
+    def refuse(*_a, **_k):
+        raise ratify.RatificationError("no ratification for commit x")
+
+    monkeypatch.setattr(ratify, "load_ratification", refuse)
+    root = tmp_path / "fid"
+    assert fidelity.main(["f2", "--root", str(root)]) == 2
+    assert "no ratification for commit x" in capsys.readouterr().err
+    assert not (root / "f2" / "intent.json").exists()
 
 
 def _preflight_inputs(monkeypatch, explore_filter: str = "route") -> None:
@@ -583,6 +635,46 @@ def test_register_campaign_adds_only_namespaces_to_an_existing_entry(tmp_path):
     assert list(tmp_path.glob(".campaign-*")) == []
 
 
+def test_the_coordinators_frp_v3_entry_is_used_instead_of_a_second_one(tmp_path):
+    """The ledger already carries the coordinator's own ``frp_v3`` progress entry: the
+    namespaces go into it (only that key is added) and no second v3 entry is created."""
+    ledger = tmp_path / "campaign.json"
+    original = {
+        "a": 1,
+        "frp_v3": {"status": "BUILDING", "phaseR_platform": "x", "budget_hard_stop_usd": 10},
+        "z": [1],
+    }
+    ledger.write_text(json.dumps(original, indent=2) + "\n")
+    assert namespaces.campaign_entry_name(original) == "frp_v3"
+    with pytest.raises(ValueError, match="'frp_v3' does not register"):
+        namespaces.campaign_registration(ledger)
+    row = namespaces.register_campaign(ledger)
+    assert row["changed"] and row["entry"] == "frp_v3"
+    data = json.loads(ledger.read_text())
+    assert list(data) == ["a", "frp_v3", "z"]  # no training_bet_frp_v3
+    assert list(data["frp_v3"]) == [
+        "status",
+        "phaseR_platform",
+        "budget_hard_stop_usd",
+        "namespaces",
+    ]
+    assert {k: v for k, v in data["frp_v3"].items() if k != "namespaces"} == original["frp_v3"]
+    assert data["frp_v3"]["namespaces"] == namespaces.campaign_fragment()["namespaces"]
+    assert namespaces.register_campaign(ledger)["changed"] is False
+    assert namespaces.campaign_registration(ledger)["entry"] == "frp_v3"
+    # a ledger with both entries uses training_bet_frp_v3 (the name this package created first)
+    both = {**data, "training_bet_frp_v3": {"status": "x"}}
+    assert namespaces.campaign_entry_name(both) == "training_bet_frp_v3"
+    assert namespaces.campaign_entry_name({"other": 1}) == "training_bet_frp_v3"
+    ledger.write_text(json.dumps({"frp_v3": [1]}))
+    with pytest.raises(ValueError, match="not an object"):
+        namespaces.register_campaign(ledger)
+    ledger.write_text(json.dumps({"frp_v3": None}))
+    with pytest.raises(ValueError, match="not an object"):
+        namespaces.register_campaign(ledger)
+    assert list(tmp_path.glob(".campaign-*")) == []
+
+
 def test_register_campaign_refuses_a_ledger_that_changes_mid_edit(tmp_path, monkeypatch):
     ledger = tmp_path / "campaign.json"
     ledger.write_text(json.dumps({"a": 1}, indent=2))
@@ -600,10 +692,16 @@ def test_register_campaign_refuses_a_ledger_that_changes_mid_edit(tmp_path, monk
     assert list(tmp_path.glob(".campaign-*")) == []
 
 
-def test_print_campaign_fragment(capsys):
-    assert namespaces.main(["--print-campaign-fragment"]) == 0
+def test_print_campaign_fragment(tmp_path, capsys):
+    missing = tmp_path / "missing.json"  # no ledger to read: the default entry name
+    assert namespaces.main(["--print-campaign-fragment", "--campaign", str(missing)]) == 0
     fragment = json.loads(capsys.readouterr().out)
     assert fragment["training_bet_frp_v3"]["namespaces"]["domains"] == list(spec.FRP_DOMAINS)
+    ledger = tmp_path / "campaign.json"
+    ledger.write_text(json.dumps({"frp_v3": {"status": "BUILDING"}}))
+    assert namespaces.main(["--print-campaign-fragment", "--campaign", str(ledger)]) == 0
+    fragment = json.loads(capsys.readouterr().out)
+    assert list(fragment) == ["frp_v3"]
 
 
 def test_namespace_build_refuses_without_registration_or_over_an_existing_dir(tmp_path):
