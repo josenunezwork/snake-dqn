@@ -969,7 +969,7 @@ def test_real_tiny_units_through_the_handler_equal_frp_v3s_per_unit_path(tmp_pat
             cmp = proof.compare_record_bytes((ref_dir / name).read_bytes(), got.read_bytes())
             assert cmp["ok"], cmp
             compared += 1
-    assert compared == 2
+    assert compared == sum(len(u.worlds) for u in units) == 3  # a 2-world unit + its control
 
 
 # ----------------------------------------------------------------- plan / run gates (fake RunPod)
