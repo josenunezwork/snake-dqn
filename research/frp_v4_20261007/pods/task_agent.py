@@ -410,16 +410,20 @@ class Agent:
         self.deleted_tried = 0.0
         self.last_contact = clock()
         self.guard_written = None
+        self.tick = 1.0
         self.cpu = cpu_model()
         self.versions = None
         self.work.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------ logging / status
     def log(self, msg):
-        line = f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {msg}\n"
-        with self.lock:
+        """Never raises (the guard thread depends on it)."""
+        try:
+            line = f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {msg}\n"
             with (self.work / "agent.log").open("a") as fh:
                 fh.write(line)
+        except Exception:  # noqa: BLE001
+            pass
 
     def status(self):
         with self.lock:
@@ -595,8 +599,10 @@ class Agent:
             "LANG": "C.UTF-8",
         }
 
-    def task_env(self):
+    def task_env(self, tid=None):
         env = self.base_env()
+        if tid is not None:
+            env["FRP_V4_TASK_ID"] = str(tid)  # podenv.platform_record -> platform.task_id
         env.update(
             {
                 "FRP_V4_PLATFORM": self.plan["platform"],
@@ -663,7 +669,7 @@ class Agent:
         except FileExistsError:
             self.finish(tid, "failed", rc="log-exists")
             return
-        env = self.task_env()
+        env = self.task_env(tid)
         proc = subprocess.Popen(
             [*self.python_cmd, *t["argv"]],
             cwd=str(self.repo),
@@ -869,14 +875,42 @@ class Agent:
         return dest
 
     # ------------------------------------------------------------ loops
+    def deadline_once(self):
+        """Hard deadline: marker first, then kill every running task's process group."""
+        with self.lock:
+            if self.clock() < self.hard or not self.procs:
+                return False
+            self.write_guard("hard deadline")
+            for tid in list(self.procs):
+                self.kill(tid, "killed-deadline")
+            try:
+                self.persist()
+            except Exception:  # noqa: BLE001
+                pass
+            return True
+
     def loop(self, stop_event=None):
+        """The scheduler (an exception here never reaches the guard thread)."""
         while stop_event is None or not stop_event.is_set():
             try:
                 self.schedule_once()
-                self.reaper_once()
             except Exception as exc:  # noqa: BLE001
                 self.log(f"loop error {exc!r}")
-            time.sleep(1.0)
+            time.sleep(self.tick)
+
+    def guard_loop(self, stop_event=None):
+        """Its own thread: hard-deadline kill and the self-delete reaper (epoch, done grace,
+        no-contact idle), each in its own try/except."""
+        while stop_event is None or not stop_event.is_set():
+            try:
+                self.deadline_once()
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"deadline guard error {exc!r}")
+            try:
+                self.reaper_once()
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"reaper error {exc!r}")
+            time.sleep(self.tick)
 
 
 # ---------------------------------------------------------------- HTTP
@@ -998,6 +1032,7 @@ def main():
     agent.log(f"agent boot {agent.boot} pod={agent.pod_name} tasks={len(agent.order)}")
     threading.Thread(target=agent.run_setup, daemon=True).start()
     threading.Thread(target=agent.loop, daemon=True).start()
+    threading.Thread(target=agent.guard_loop, daemon=True).start()
     port = int(env.get("FANOUT_PORT", "8000"))
     ThreadingHTTPServer(("0.0.0.0", port), make_handler(agent)).serve_forever()
 

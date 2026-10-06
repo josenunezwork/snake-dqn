@@ -25,7 +25,9 @@ JSON keys::
   (d) the drop attributed to the lane, ``delta - other lane's committed`` (a lower bound on this
   lane's spend; it already contains the accrued part of this lane's live pods), plus this lane's
   REMAINING live reservations plus the new pod <= the lane cap; (e) B4's FIRST launch needs
-  ``balance >= 36`` (checked once, recorded in ``lanes.B4.floor_checked``; then only the $8 cap).
+  ``balance >= 36`` (recorded in ``lanes.B4.floor_checked`` once that pod's create succeeded;
+  then only the $8 cap). A balance above ``baseline - accounted spend (settled + accrued live)
+  + $1`` is a top-up and locks launches until ``podrun rebaseline``.
 * **Balance stop** (``balance_stops``): a lane whose attributed drop has passed its cap, or both
   lanes when ``delta`` passed the sum of the caps. The caller raises the pods' stop flag, deletes
   the lane's pods and calls :meth:`mark_stopped`; every runner of a stopped lane aborts (it reads
@@ -216,11 +218,9 @@ class Lanes:
             )
         base = state.get("baseline_balance")
         if base is not None:
-            if float(balance) > float(base) + TOPUP_TOLERANCE_USD:
-                return (
-                    f"balance {balance:.2f} rose above the baseline {float(base):.2f} + $1 "
-                    '(top-up?): run podrun rebaseline --confirm --note "<top-up note>"'
-                )
+            topup = self.topup_problem(state, balance, now)
+            if topup:
+                return topup
             delta = float(base) - float(balance)
             total = sum(self.caps.values())
             if delta > total + EPS:
@@ -232,6 +232,39 @@ class Lanes:
                     f"{t['live_remaining_usd']:.3f} + new {new:.3f} > cap {cap:.2f}"
                 )
         return None
+
+    def expected_balance(self, state: Mapping[str, Any], now: float) -> Optional[float]:
+        """Baseline minus everything both lanes have accounted (settled + accrued live)."""
+        base = state.get("baseline_balance")
+        if base is None:
+            return None
+        return float(base) - sum(t["accrued_usd"] for t in self.totals(state, now).values())
+
+    def topup_problem(
+        self, state: Mapping[str, Any], balance: float, now: Optional[float] = None
+    ) -> Optional[str]:
+        """A balance above (baseline - accounted spend) + $1 is a top-up: launches stay locked
+        until ``podrun rebaseline`` (the spend already accounted is kept)."""
+        now = self.clock() if now is None else now
+        expected = self.expected_balance(state, now)
+        if expected is None or float(balance) <= expected + TOPUP_TOLERANCE_USD:
+            return None
+        return (
+            f"balance {float(balance):.2f} is above baseline - accounted spend = {expected:.2f} "
+            '+ $1 (a top-up?): run podrun rebaseline --confirm --note "<user top-up note>"'
+        )
+
+    def _record_floor(self, state: Dict[str, Any], pod: Mapping[str, Any]) -> None:
+        """B4's floor counts as checked once its first pod EXISTS (a create succeeded)."""
+        if pod.get("lane") != spec.ARM_B4:
+            return
+        row = self.lane_row(state, spec.ARM_B4)
+        if not row.get("floor_checked"):
+            row["floor_checked"] = {
+                "balance": pod.get("balance_at_reserve"),
+                "utc": utc(self.clock()),
+                "pod": pod["name"],
+            }
 
     # ------------------------------------------------------------ mutations
     def reserve(
@@ -256,10 +289,8 @@ class Lanes:
             if state.get("baseline_balance") is None:
                 state["baseline_balance"] = float(balance)
                 state["baseline_utc"], state["baseline_epoch"] = utc(now), now
-            row = self.lane_row(state, lane)
-            if lane == spec.ARM_B4 and not row.get("floor_checked"):
-                row["floor_checked"] = {"balance": float(balance), "utc": utc(now), "pod": name}
             state["pods"][name] = {
+                "balance_at_reserve": float(balance),
                 "name": name,
                 "id": None,
                 "lane": lane,
@@ -278,6 +309,7 @@ class Lanes:
             pod = state["pods"][name]
             pod["id"] = str(pod_id)
             pod["usd_per_hr"] = max(float(rate), float(pod["usd_per_hr"]))
+            self._record_floor(state, pod)
 
     def release(self, name: str, deleted: Optional[float] = None, absent: bool = False) -> None:
         """Mark a pod deleted (confirmed gone); ``absent``: the create made nothing ($0)."""
@@ -403,6 +435,7 @@ class Lanes:
                 if present:
                     if not pod.get("id"):
                         pod["id"] = str(by_name[name]["id"])
+                        self._record_floor(state, pod)
                         out["bound"].append(name)
                     pod["missing_since"] = None
                     continue

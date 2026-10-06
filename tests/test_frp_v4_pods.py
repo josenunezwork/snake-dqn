@@ -493,8 +493,12 @@ def test_lane_reservation_math_and_balance_stops(tmp_path):
     L36 = lanes_mod.Lanes(tmp_path / "l36.json", clock=clock)
     assert "36" in L36.reserve("B4", "train-b4-a", "b0", 0.06, clock() + 3600, 35.99)
     assert L36.reserve("B4", "train-b4-a", "b0", 0.06, clock() + 3600, 36.0) is None
+    # recorded only once that create succeeded: before bind the floor still applies
+    assert L36.read()["lanes"]["B4"]["floor_checked"] is None
+    assert "36" in L36.reserve("B4", "train-b4-b", "b0b", 0.06, clock() + 3600, 35.5)
+    L36.bind("b0", "pod-b0", 0.06)
     assert L36.read()["lanes"]["B4"]["floor_checked"]["balance"] == 36.0
-    assert L36.reserve("B4", "train-b4-b", "b0b", 0.06, clock() + 3600, 35.0) is None
+    assert L36.reserve("B4", "train-b4-b", "b0b", 0.06, clock() + 3600, 35.5) is None
     assert L.reserve("B4", "train-b4-a", "b1", 0.96, train_until, 40.0) is None
     assert "lane B4 cap" in L.reserve("B4", "fidelity-b4", "b2", 0.96, clock() + 2.1 * 3600, 40.0)
     # settle: released pods count at their billed estimate
@@ -524,7 +528,8 @@ def test_lane_reservation_math_and_balance_stops(tmp_path):
     with pytest.raises(ValueError):
         L.review("R4", "  ")
     assert L.review("R4", "owner reviewed: billing lag") is True
-    assert L.reserve("R4", "fetch", "f3", 0.06, clock() + 3900, 40.0) is None
+    exp = L.expected_balance(L.read(), clock())  # baseline - accounted spend
+    assert L.reserve("R4", "fetch", "f3", 0.06, clock() + 3900, exp) is None
     with pytest.raises(ValueError):  # the caps are pre-registered in the ledger
         with lanes_mod.Lanes(tmp_path / "ledger.json", caps={"R4": 20.0, "B4": 8.0}).locked():
             pass
@@ -675,6 +680,8 @@ def test_task_agent_setup_tasks_slots_env_and_status(tmp_path):
     assert not [k for k in env if k.startswith(("FANOUT_TOKEN", "RUNPOD"))]
     assert "sk-secret-value" not in json.dumps(env) and "tok-secret" not in json.dumps(env)
     assert env["FRP_V4_PLATFORM"] == "runpod-pod" and env["FRP_V4_POD_ID"] == "pod-xyz"
+    assert env["FRP_V4_TASK_ID"] == "a"
+    assert json.loads(outs["d"].read_text())["FRP_V4_TASK_ID"] == "d"
     assert env["FRP_V4_COMMIT"] == COMMIT and env["FRP_V4_SLOT_POOL"] == "2"
     assert env["PYTHONPATH"] == str(tmp_path / "work/repo") and env["SNAKE_DQN_DEVICE"] == "cpu"
     assert env["OMP_NUM_THREADS"] == env["MKL_NUM_THREADS"] == env["OPENBLAS_NUM_THREADS"] == "2"
@@ -1528,6 +1535,7 @@ def test_b4_floor_once_review_needs_confirm_and_fetch_needs_rel(world, capsys):
         ctx.lanes.reserve("B4", "fidelity-b4", "b-first", 0.06, world["clock"]() + 600, 40.0)
         is None
     )
+    ctx.lanes.bind("b-first", "pod-bf", 0.06)  # its create succeeded: floor recorded
     ctx.lanes.release("b-first")
     rp.bal = 30.0  # below $36, but B4's floor was checked at its first launch
     assert podrun.main(["launch", "train-b4-b", "--commit", c], ctx=ctx) == 0
@@ -1580,6 +1588,7 @@ def test_runner_deletes_a_pod_that_cannot_self_delete(world):
     finally:
         rp.close()
     assert rp.deleted == ["pod1"] and "cannot delete itself" in r.stop_reason
+    assert rp.agents["pod1"].stop_file.exists()  # stop flag raised before the delete
 
 
 def test_runner_setup_deadline(world):
@@ -1591,6 +1600,7 @@ def test_runner_setup_deadline(world):
     finally:
         rp.close()
     assert rp.deleted == ["pod1"] and "not setup-ready" in r.stop_reason
+    assert "runner exit" in rp.agents["pod1"].stop_file.read_text()
 
 
 def test_runner_releases_lane_reservations_only_for_confirmed_absent_creates(world):
@@ -1652,3 +1662,149 @@ def test_seed_only_ckpts_is_opt_in(monkeypatch):
     assert "--only-ckpts " + ",".join(five) in podrun.seed_command(
         COMMIT, stages.plan_checkpoints(allow)
     )
+
+
+# ---------------------------------------------------------------- re-review fixes
+
+
+def test_topup_detected_against_accounted_spend(tmp_path):
+    clock = Clock(1_800_000_000.0)
+    L = lanes_mod.Lanes(tmp_path / "ledger.json", clock=clock)
+    until = clock() + 12 * 3600
+    assert L.reserve("R4", "train-r4-a", "r1", 0.96, until, 40.0) is None
+    L.bind("r1", "p1", 0.96)
+    clock.t += 9.5 * 3600 / (1.02 * 0.96) - 60  # R4 has accounted ~$9.50
+    L.release("r1")
+    spent = L.totals(L.read())["R4"]["settled_usd"]
+    assert spent == pytest.approx(9.5, abs=0.01)
+    # the balance fell by 9.5 to 30.5, then the user topped up $10: 40.5 is NOT above the old
+    # baseline + $1 (41), but it is above baseline - accounted spend + $1 (31.5) -> locked
+    why = L.reserve("R4", "phaser-0", "r2", 0.96, clock() + 3600, 40.5)
+    assert why and "top-up" in why and "rebaseline" in why
+    assert L.reserve("R4", "phaser-0", "r2", 0.96, clock() + 3600, 30.5 + 0.9) is None  # no top-up
+    L.release("r2", absent=True)
+    row = L.rebaseline(40.5, "user topped up $10 on 2026-10-07")
+    assert row["new"] == pytest.approx(50.0, abs=0.01)
+    assert L.topup_problem(L.read(), 40.5) is None
+    assert L.reserve("R4", "phaser-0", "r3", 0.96, clock() + 3600, 40.5) is None
+
+
+def test_phaser_attempt_dirs_sort_numerically_without_contiguity(tmp_path):
+    root = tmp_path / "run-v1"
+    for name in (
+        "shard-7",
+        "shard-7.recovery-10",
+        "shard-7.recovery-2",
+        "shard-7.recovery-x",
+        "shard-70",
+        "b4-shard-7.recovery-3",
+    ):
+        (root / name).mkdir(parents=True)
+    got = [p.name for p in stages.phaser_attempt_dirs(root, 7)]
+    assert got == ["shard-7", "shard-7.recovery-2", "shard-7.recovery-10"]
+    assert [p.name for p in stages.phaser_attempt_dirs(root, 7, b4=True)] == [
+        "b4-shard-7.recovery-3"
+    ]
+    assert stages.stage("phaser-b4-0", created=0).max_runtime_seconds == int(1.5 * 3600)
+    assert stages.stage("phaser-0", created=0).max_runtime_seconds == 3 * 3600
+    b4 = stages.stage("phaser-b4-1", created=1_800_000_000)
+    argv = b4.tasks[0]["argv"]
+    assert argv[argv.index("--deadline-utc") + 1] == stages.iso_utc(
+        1_800_000_000 + 1.5 * 3600 - 1200
+    )
+
+
+def test_balance_stop_waits_for_owning_runners_before_deleting(tmp_path):
+    clock = Clock(1_800_000_000.0)
+    L = lanes_mod.Lanes(tmp_path / "ledger.json", clock=clock)
+    for name, pid in (("mine", "pM"), ("theirs", "pT"), ("orphan", "pO")):
+        assert L.reserve("R4", "phaser-0", name, 0.96, clock() + 3 * 3600, 40.0) is None
+        L.bind(name, pid, 0.96)
+    rp, events = StopRp(), []
+
+    def stop_fn(pod):
+        events.append(("stop", pod["name"]))
+        return pod["name"] == "mine"  # only "mine" is this caller's (it holds the token)
+
+    def sleep(seconds):
+        events.append(("sleep", seconds, list(rp.deleted)))
+        L.release("theirs")  # the owning runner stops + deletes its pod meanwhile
+
+    out = podrun.enforce_balance_stops(L, rp, 40.0 - 14.5, stop_fn=stop_fn, sleep=sleep)
+    assert [o["lane"] for o in out] == ["R4"] and L.stopped("R4")
+    assert sorted(events[:3]) == [("stop", "mine"), ("stop", "orphan"), ("stop", "theirs")]
+    assert events[3] == ("sleep", podrun.OWNER_WAIT_SECONDS, ["pM"])  # others not yet deleted
+    assert rp.deleted == ["pM", "pO"]  # "theirs" was handled by its owner
+
+
+def test_stop_delete_waits_one_heartbeat(world, capsys):
+    ctx = world["ctx"]()
+    rp = world["rp"]
+    assert (
+        ctx.lanes.reserve("R4", "fidelity", "rpf-frp4-x", 0.96, world["clock"]() + 3600, 40.0)
+        is None
+    )
+    ctx.lanes.bind("rpf-frp4-x", "px", 0.96)
+    rp.pods["px"] = "rpf-frp4-x"
+    t0 = world["clock"]()
+    assert (
+        podrun.main(["stop", "--lane", "R4", "--reason", "r", "--confirm", "--delete"], ctx=ctx)
+        == 0
+    )
+    assert world["clock"]() - t0 >= podrun.OWNER_WAIT_SECONDS and rp.deleted == ["px"]
+
+
+def test_agent_guard_thread_survives_a_broken_scheduler(tmp_path):
+    v = make_volume(tmp_path)
+    clock = Clock()
+    deletes = []
+    plan = make_plan(
+        v,
+        [stub("a", sleep=30), stub("b")],
+        vcpu=4,
+        hard=clock() + 600,
+        soft=clock() + 500,
+        self_delete_epoch=clock() + 900,
+    )
+    agent = make_agent(v, plan, clock=clock, self_delete_fn=lambda: deletes.append(clock()))
+    agent.run_setup()
+    agent.place_gov(v["gov_sha"], v["gov"])
+    calls = []
+
+    def broken_start(tid):
+        calls.append(tid)
+        if tid != "a":
+            raise RuntimeError("start exploded")
+        return real_start(tid)
+
+    real_start, agent.start = agent.start, broken_start
+    agent.tick = 0.05
+    stop = threading.Event()
+    threads = [
+        threading.Thread(target=agent.loop, args=(stop,), daemon=True),
+        threading.Thread(target=agent.guard_loop, args=(stop,), daemon=True),
+    ]
+    for t in threads:
+        t.start()
+    try:
+        t0 = time.time()
+        while calls.count("b") < 3 and time.time() - t0 < 10:
+            time.sleep(0.05)
+        assert calls.count("b") >= 3 and agent.tasks["a"]["state"] == "running"
+        clock.t += 601  # hard deadline: the guard thread kills "a" (marker first)
+        t0 = time.time()
+        while agent.tasks["a"]["state"] == "running" and time.time() - t0 < 10:
+            time.sleep(0.05)
+        assert agent.tasks["a"]["state"] == "killed-deadline"
+        marker = json.loads((agent.pod_dir / "GUARD_STOP.json").read_text())
+        assert marker["reason"] == "hard deadline" and marker["running"] == ["a"]
+        clock.t += 300  # self-delete epoch
+        t0 = time.time()
+        while not deletes and time.time() - t0 < 10:
+            time.sleep(0.05)
+        assert deletes and agent.deleted_reason == "self-delete epoch"
+    finally:
+        stop.set()
+        for t in threads:
+            t.join(timeout=5)
+    assert "loop error" in (tmp_path / "work" / "agent.log").read_text()

@@ -39,6 +39,8 @@ PHASER_SHARDS_PER_POD = 15
 DEFAULT_PHASER_SHARDS = 60
 DEFAULT_PHASER_B4_SHARDS = 60
 PHASER_MAX_RUNTIME_SECONDS = 3 * 3600
+# B4 shards are tier 3 only (~0.5-0.8 h each): 1.5 h pods let 3+ fit under the $8 lane
+PHASER_B4_MAX_RUNTIME_SECONDS = int(1.5 * 3600)
 PHASER_RUN = "run-v1"
 FORBIDDEN = ("strict", "serving", "qualif", "gate", "promot", "tier2", "tier-2")
 STAGE_RE = re.compile(r"^(fidelity|fidelity-b4|fetch|train-(r4|b4)-(a|b)|phaser(-b4)?-\d{1,2})$")
@@ -156,11 +158,19 @@ def phaser_out(shard: int, b4: bool = False, attempt: int = 1) -> Path:
 
 
 def phaser_attempt_dirs(run_root: Path, shard: int, b4: bool = False) -> List[Path]:
-    """Every attempt dir of one shard under ``run_root`` (``.../phaseR/run-v1``)."""
+    """Every attempt dir of one shard under ``run_root`` (``.../phaseR/run-v1``): ``<base>`` then
+    every ``<base>.recovery-N`` sorted NUMERICALLY (recovery-10 after recovery-2), with no
+    contiguity assumed (a failed attempt is quarantined, so recovery-2 may exist without
+    recovery-1). Same rule as ``evaluate.shard_attempt_dirs``."""
     base = f"b4-shard-{shard}" if b4 else f"shard-{shard}"
     root = Path(run_root)
     out = [root / base] if (root / base).exists() else []
-    return out + sorted(root.glob(f"{base}.recovery-*"))
+    rec = []
+    for path in root.glob(f"{base}.recovery-*"):
+        suffix = path.name[len(base) + len(".recovery-") :]
+        if suffix.isdigit() and int(suffix) >= 1:
+            rec.append((int(suffix), path))
+    return out + [path for _, path in sorted(rec)]
 
 
 def rel_of(path: Path) -> str:
@@ -235,7 +245,7 @@ def stage(
                     f"{name}: shards {sorted(set(only) - set(rng))} are not this pod's"
                 )
             rng = only
-        rt = PHASER_MAX_RUNTIME_SECONDS
+        rt = PHASER_B4_MAX_RUNTIME_SECONDS if b4 else PHASER_MAX_RUNTIME_SECONDS
         created = time.time() if created is None else float(created)
         deadline = iso_utc(created + rt - SOFT_MARGIN_SECONDS)
         tiers = "3" if b4 else "1,2"

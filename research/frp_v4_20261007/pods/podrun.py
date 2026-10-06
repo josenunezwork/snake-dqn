@@ -82,6 +82,7 @@ POD_STARTUP_SECONDS = 900.0  # volume pods: image pull + archive extract + runti
 STOCK_WAIT_SECONDS = 900.0  # inside a launch: stock vanished since the pre-probe
 SETUP_DEADLINE_SECONDS = 900.0  # the agent must be setup-ready this long after first health
 STOP_TIMEOUT = 20.0
+OWNER_WAIT_SECONDS = 45.0  # ~one runner heartbeat (30 s) + slack before deleting others' pods
 
 
 class PullError(RuntimeError):
@@ -304,28 +305,53 @@ def enforce_balance_stops(
     rp: Any,
     balance: float,
     log: Callable[..., None] = print,
-    stop_fn: Optional[Callable[[Mapping[str, Any]], None]] = None,
+    stop_fn: Optional[Callable[[Mapping[str, Any]], bool]] = None,
+    sleep: Optional[Callable[[float], None]] = None,
+    wait_seconds: float = OWNER_WAIT_SECONDS,
 ) -> List[Dict[str, Any]]:
-    """Trip the balance stop: POST /stop and wait for its answer (if the caller holds the pod
-    token), delete the lane's pods, mark the lane stopped. Returns the tripped lanes."""
+    """Trip the balance stop. (1) Mark the lane(s) stopped: every live runner of the lane sees
+    it on its next loop, raises its pods' stop flag (waiting for the 200) and deletes them.
+    (2) Pods this caller owns (``stop_fn`` returns True after a successful POST /stop) are
+    deleted at once. (3) For the others it waits ``wait_seconds`` (about one runner heartbeat)
+    so their owning runners can stop them cooperatively, then deletes whatever is still live
+    (a pod whose runner is dead or hung is deleted without a stop flag: its pod agent's own
+    deadline/idle backstops and the money matter more). Returns the tripped lanes."""
     tripped = lanes.balance_stops(balance)
+    if not tripped:
+        return []
+
+    def delete(pod: Mapping[str, Any]) -> None:
+        if not pod.get("id"):
+            return
+        try:
+            rp.delete_pod(pod["id"], confirm=True)
+            lanes.release(pod["name"])
+        except RunPodError as exc:
+            log(f"!!! balance-stop delete of {pod['id']} failed: {str(exc)[:200]}")
+
     with no_interrupts():
         for row in tripped:
-            lane = row["lane"]
-            lanes.mark_stopped(lane, row["reason"])  # first: every runner of the lane aborts
-            for pod in lanes.live_pods(lane):
+            lanes.mark_stopped(row["lane"], row["reason"])
+            log(f"BALANCE STOP lane {row['lane']}: {row['reason']}")
+        others = []
+        for row in tripped:
+            for pod in lanes.live_pods(row["lane"]):
+                owned = False
                 if stop_fn is not None:
                     try:
-                        stop_fn(pod)
+                        owned = bool(stop_fn(pod))
                     except Exception as exc:  # noqa: BLE001 - deleting is what matters
                         log(f"stop flag on {pod['name']} failed: {str(exc)[:120]}")
-                if pod.get("id"):
-                    try:
-                        rp.delete_pod(pod["id"], confirm=True)
-                        lanes.release(pod["name"])
-                    except RunPodError as exc:
-                        log(f"!!! balance-stop delete of {pod['id']} failed: {str(exc)[:200]}")
-            log(f"BALANCE STOP lane {lane}: {row['reason']}")
+                if owned:
+                    delete(pod)
+                else:
+                    others.append(pod["name"])
+        if others and sleep is not None:
+            log(f"waiting {wait_seconds:.0f} s for the owning runners of {others}")
+            sleep(wait_seconds)
+        for row in tripped:
+            for pod in lanes.live_pods(row["lane"]):
+                delete(pod)
     return tripped
 
 
@@ -671,6 +697,10 @@ class StageRunner(rmod.Runner):
         stopped = self.lanes.stopped(self.st.lane)  # every loop: a stopped lane aborts its runs
         if stopped:
             self.abort_for_lane(f"lane {self.st.lane} is stopped: {stopped.get('reason')}")
+        req = stop_request(self.st.lane, self.stop_root)  # every loop: operator stop requests
+        if req and not self.stop_sent and float(req.get("epoch") or 0) >= self.start:
+            self.stop_sent = True
+            self.post_stop(f"operator: {req.get('reason')}")
         if now - self.last_balance_check < 60 and self.last_balance_check:
             return
         self.last_balance_check = now
@@ -680,19 +710,23 @@ class StageRunner(rmod.Runner):
             self.log("balance_unreadable", detail=str(exc)[:160])
             return
         mine = {p.name for p in self.pods.values()}
+
+        def stop_mine(row: Mapping[str, Any]) -> bool:
+            if row["name"] not in mine:
+                return False
+            self.post_stop("balance stop")
+            return True
+
         tripped = enforce_balance_stops(
             self.lanes,
             self.rp,
             balance,
             log=lambda m: self.log("balance_stop", detail=m),
-            stop_fn=lambda row: self.post_stop("balance stop") if row["name"] in mine else None,
+            stop_fn=stop_mine,
+            sleep=self.sleep,
         )
         if any(t["lane"] == self.st.lane for t in tripped):
             self.abort_for_lane(f"balance stop on lane {self.st.lane}")
-        req = stop_request(self.st.lane, self.stop_root)
-        if req and not self.stop_sent and float(req.get("epoch") or 0) >= self.start:
-            self.stop_sent = True
-            self.post_stop(f"operator: {req.get('reason')}")
 
     # ------------------------------------------------------------ pulls
     def pull_one(self, agent, rel: str, dest: Path, label: str) -> bool:
@@ -855,6 +889,14 @@ class StageRunner(rmod.Runner):
             self.write_state()
             if not self.finished:
                 self.sleep(hb)
+
+    def delete_everything(self, attempts: int = 10) -> List[Dict[str, Any]]:
+        """Every abort (setup failed / setup deadline / cannot self-delete / pod lost / lane
+        stop / deadline): raise the stop flag first on every reachable pod (waiting for the
+        200, short timeout), then delete. A finished stage needs no stop flag."""
+        if not self.finished:
+            self.post_stop(f"runner exit: {self.stop_reason or 'abort'}")
+        return super().delete_everything(attempts)
 
     def run(self) -> int:
         self.episodes, self.order, self.pending, self.units = {}, ["stage"], [], {}
@@ -1115,7 +1157,7 @@ def launch(
     )
     balance = float(ctx.rp.balance())
     if confirm:
-        tripped = enforce_balance_stops(ctx.lanes, ctx.rp, balance)
+        tripped = enforce_balance_stops(ctx.lanes, ctx.rp, balance, sleep=ctx.sleep)
         reconciled = ctx.lanes.reconcile(ctx.rp)
     else:
         tripped, reconciled = ctx.lanes.balance_stops(balance), None
@@ -1131,12 +1173,9 @@ def launch(
             f"lane {st.lane} is stopped ({lane_state['stopped']['reason']}): pass "
             '--lane-stop-reviewed "<note>" --confirm after review'
         )
-    base = state.get("baseline_balance")
-    if base is not None and balance > float(base) + lanes_mod.TOPUP_TOLERANCE_USD:
-        problems.append(
-            f"balance {balance:.2f} rose above the baseline {float(base):.2f} + $1: run "
-            'podrun rebaseline --confirm --note "<user top-up note>"'
-        )
+    topup = ctx.lanes.topup_problem(state, balance)
+    if topup:
+        problems.append(topup)
     rows = usable(probe_stock(ctx.rp, st, ctx.fp, ctx.sp["data_center"]))
     top = st.max_usd_per_hr(max(st.vcpu_prefs))
     summary = {
@@ -1338,6 +1377,11 @@ def cmd_stop(a, ctx: Ctx) -> int:
     )
     bad = []
     if a.delete:
+        # the running launch raises the stop flag at its next loop (it holds the token):
+        # give it about one heartbeat, then delete what is still live
+        print(f"waiting {OWNER_WAIT_SECONDS:.0f} s for the owning runners", file=sys.stderr)
+        ctx.sleep(OWNER_WAIT_SECONDS)
+        live = ctx.lanes.live_pods(a.lane)
         with no_interrupts():
             for p in live:
                 if not p.get("id"):
