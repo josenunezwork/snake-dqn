@@ -135,8 +135,6 @@ HANDLER_SOURCE = HERE / "sls_handler.py"
 HANDLERS = {
     "fanout": HANDLER_SOURCE,
     "strict": REPO / "research" / "sequential_strict_template" / "strict_sls_handler.py",
-    # FRP-v4 Phase R serverless fallback: the study's pod task agent doubles as the handler.
-    "frp4": REPO / "research" / "frp_v4_20261007" / "pods" / "task_agent.py",
 }
 SEED_AGENT_SOURCE = HERE / "seed_agent.py"
 REGISTRY_SCHEMA = "runpod-fanout-serverless-registry/v1"
@@ -2859,6 +2857,18 @@ def cmd_volume_create(a, fp, sp) -> int:
     return 0
 
 
+def seed_checkpoints(allow: Mapping[str, Any], only: Optional[str] = None) -> List[str]:
+    """The checkpoints a seed uploads: every allow-listed one (default), or with
+    ``--only-ckpts SHA,SHA`` that subset (each must be allow-listed)."""
+    if not only:
+        return sorted(allow)
+    shas = sorted({s.strip() for s in str(only).split(",") if s.strip()})
+    bad = [s for s in shas if s not in allow]
+    if bad or not shas:
+        raise SystemExit(f"--only-ckpts: not on the allow-list: {[b[:16] for b in bad]}")
+    return shas
+
+
 def cmd_seed(a, fp, sp) -> int:
     allow = jobspec.load_allowlist()
     rp = RpClient()
@@ -2877,7 +2887,7 @@ def cmd_seed(a, fp, sp) -> int:
         else {"id": "<volume id>", "dataCenterId": sp["data_center"]}
     )
     commit = jobspec.git(REPO, "rev-parse", a.commit).stdout.strip()
-    ckpts = sorted(allow)  # the allow-listed checkpoints, nothing else
+    ckpts = seed_checkpoints(allow, getattr(a, "only_ckpts", None))
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     handler = HANDLERS[getattr(a, "handler", "fanout") or "fanout"]
     probe = SeedRunner(
@@ -3103,6 +3113,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sd.add_argument("--volume-id")
     sd.add_argument("--budget", type=float, default=0.2)
     sd.add_argument("--confirm", action="store_true")
+    sd.add_argument(
+        "--only-ckpts",
+        default=None,
+        metavar="SHA,SHA",
+        help="upload only these allow-listed checkpoints (default: every allow-listed one)",
+    )
     sd.add_argument(
         "--handler",
         choices=sorted(HANDLERS),

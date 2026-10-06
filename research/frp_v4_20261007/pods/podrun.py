@@ -11,27 +11,43 @@ volume and are pulled create-only (sha-verified against the pod's index) to the 
     podrun.py plan   STAGE --commit C [--shards S] [--probe]   # read-only (--probe: stock, $/hr)
     podrun.py launch STAGE --commit C --confirm                # one pod; pull; delete; receipt
     podrun.py poll   STAGE --commit C [--every 1800] [--max-polls 4] [--confirm]
-    podrun.py status [--offline]
+    podrun.py launch phaser-<i> --commit C --attempt N --confirm   # recovery: shard-K.recovery-
+                                                               #   {N-1} of shards w/o a complete
+                                                               #   attempt
+    podrun.py status [--offline]                               # reports only (never deletes)
     podrun.py pull   STAGE --commit C --confirm                # a fetch pod pulls STAGE's trees
     podrun.py fetch  --commit C --rel SUBTREE ... --confirm    # a fetch pod pulls named trees
     podrun.py stop   --lane R4|B4 --reason R --confirm [--delete]
+    podrun.py baseline --confirm [--note N]                    # set the lane baseline early
+    podrun.py rebaseline --confirm --note "<user top-up note>" # after a top-up
+    podrun.py reconcile                                        # lane ledger vs GET /pods
     podrun.py cleanup --confirm                                # delete ONLY rpf-frp4- pods
 
+No serverless fallback (owner decision): after ``poll`` exhausts its polls it exits 7, "pause
+and report", for every stage.
+
 Money safety (README G5): every launch reserves its worst case (rate x (max runtime + delete
-grace + 1 min) x 1.02) in the study lane ledger (``lanes.py``: R4 $14, B4 $8, B4 needs a
-balance >= $36) AND in the account-level SharedLedger (the runner base class); the pod has an
-agent hard deadline, a self-delete epoch, a detached local watchdog and the runner's delete.
-A balance stop (checked every loop and by every command) raises the pod stop flag, deletes
-the lane's pods and locks the lane until ``--lane-stop-reviewed "<note>"``.
+grace + 1 min) x 1.02) in the study lane ledger (``lanes.py``: R4 $14, B4 $8, B4's first launch
+needs a balance >= $36) AND in the account-level SharedLedger (the runner base class). Each pod
+has an agent hard deadline, pod-side self-deletes (epoch, done grace, 45 min without runner
+contact; the pod-scoped key's delete is UNVERIFIED live, so a pod whose /health says it cannot
+self-delete is deleted at once), a detached local watchdog and the runner's delete. A balance
+stop (checked every runner loop; ``launch/poll --confirm`` enforce it too, ``plan --probe`` and
+``status`` only report it) marks the lane stopped, raises the pods' stop flag (waiting for the
+200), deletes the lane's pods; every runner of a stopped lane aborts and new pods are refused
+until ``--lane-stop-reviewed "<note>" --confirm``. Outputs of tasks that did not end ok are
+pulled to ``pods/<pod>/quarantine/``, never into the study tree.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import io
 import json
 import shutil
+import signal
 import sys
 import tarfile
 import tempfile
@@ -64,6 +80,8 @@ HOLD_SECONDS = 3600
 PULL_TIMEOUT = 900.0
 POD_STARTUP_SECONDS = 900.0  # volume pods: image pull + archive extract + runtime probe
 STOCK_WAIT_SECONDS = 900.0  # inside a launch: stock vanished since the pre-probe
+SETUP_DEADLINE_SECONDS = 900.0  # the agent must be setup-ready this long after first health
+STOP_TIMEOUT = 20.0
 
 
 class PullError(RuntimeError):
@@ -101,6 +119,10 @@ class StudyAgentClient(rmod.AgentClient):
 
     def get_bytes_long(self, path: str, timeout: float = PULL_TIMEOUT) -> bytes:
         return self._req("GET", path, timeout=timeout)
+
+    def post_json_short(self, path: str, body: Mapping[str, Any]) -> Any:
+        data = json.dumps(body).encode()
+        return json.loads(self._req("POST", path, data, "application/json", timeout=STOP_TIMEOUT))
 
 
 # ---------------------------------------------------------------- pulls (create-only)
@@ -261,6 +283,22 @@ def usable(rows: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
 # ---------------------------------------------------------------- stops
 
 
+@contextlib.contextmanager
+def no_interrupts():
+    """Ignore SIGINT/SIGTERM/SIGHUP while deleting pods (teardown must not be cut short)."""
+    old = {}
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        try:
+            old[sig] = signal.signal(sig, signal.SIG_IGN)
+        except ValueError:  # not the main thread
+            pass
+    try:
+        yield
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
+
+
 def enforce_balance_stops(
     lanes: lanes_mod.Lanes,
     rp: Any,
@@ -268,25 +306,26 @@ def enforce_balance_stops(
     log: Callable[..., None] = print,
     stop_fn: Optional[Callable[[Mapping[str, Any]], None]] = None,
 ) -> List[Dict[str, Any]]:
-    """Trip the balance stop: POST /stop (if the caller holds the pod token), delete the lane's
-    pods, mark the lane stopped. Returns the tripped lanes."""
+    """Trip the balance stop: POST /stop and wait for its answer (if the caller holds the pod
+    token), delete the lane's pods, mark the lane stopped. Returns the tripped lanes."""
     tripped = lanes.balance_stops(balance)
-    for row in tripped:
-        lane = row["lane"]
-        for pod in lanes.live_pods(lane):
-            if stop_fn is not None:
-                try:
-                    stop_fn(pod)
-                except Exception as exc:  # noqa: BLE001 - deleting is what matters
-                    log(f"stop flag on {pod['name']} failed: {str(exc)[:120]}")
-            if pod.get("id"):
-                try:
-                    rp.delete_pod(pod["id"], confirm=True)
-                    lanes.release(pod["name"])
-                except RunPodError as exc:
-                    log(f"!!! balance-stop delete of {pod['id']} failed: {str(exc)[:200]}")
-        lanes.mark_stopped(lane, row["reason"])
-        log(f"BALANCE STOP lane {lane}: {row['reason']}")
+    with no_interrupts():
+        for row in tripped:
+            lane = row["lane"]
+            lanes.mark_stopped(lane, row["reason"])  # first: every runner of the lane aborts
+            for pod in lanes.live_pods(lane):
+                if stop_fn is not None:
+                    try:
+                        stop_fn(pod)
+                    except Exception as exc:  # noqa: BLE001 - deleting is what matters
+                        log(f"stop flag on {pod['name']} failed: {str(exc)[:120]}")
+                if pod.get("id"):
+                    try:
+                        rp.delete_pod(pod["id"], confirm=True)
+                        lanes.release(pod["name"])
+                    except RunPodError as exc:
+                        log(f"!!! balance-stop delete of {pod['id']} failed: {str(exc)[:200]}")
+            log(f"BALANCE STOP lane {lane}: {row['reason']}")
     return tripped
 
 
@@ -301,6 +340,14 @@ def stop_request(lane: str, root: Optional[Path] = None) -> Optional[Dict[str, A
 # ---------------------------------------------------------------- seed state
 
 
+def seed_command(commit: str, ckpts: Sequence[Mapping[str, str]]) -> str:
+    only = ",".join(c["sha256"] for c in ckpts)
+    return (
+        f"{PY} -m research.runpod_fanout.serverless seed --commit {commit} --only-ckpts {only}"
+        "   # dry run; then add --confirm"
+    )
+
+
 def seed_state(
     commit: str,
     *,
@@ -311,8 +358,9 @@ def seed_state(
     registry: Optional[serverless.Registry] = None,
     rid: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """The volume must hold the commit archive, the plan's checkpoints and the READY runtime
-    (``serverless.seed_problems`` empty); the archive sha is recomputed here from git."""
+    """The volume must hold the commit archive, the plan's 5 checkpoints (only those are
+    checked) and the READY runtime (``serverless.seed_problems`` empty); the archive sha is
+    recomputed here from git."""
     reg = (registry or serverless.Registry(fp)).read()
     rid = rid or serverless.runtime_id(fp, sp)
     ckpts = stages.plan_checkpoints(allowlist)
@@ -338,11 +386,39 @@ def seed_state(
         "volume": volume or None,
         "checkpoints": ckpts,
         "problems": problems,
-        "seed_command": (
-            f"{PY} -m research.runpod_fanout.serverless seed --commit {commit}   "
-            f"# dry run; then add --confirm (and template-create if listed)"
+        "seed_command": seed_command(commit, ckpts),
+        "checkpoint_note": (
+            "only the plan's 5 checkpoints (dev_screen.POOL + step 0) are required and checked; "
+            "a plain `serverless seed` would upload every allow-listed checkpoint (all approved "
+            "and already on the volume): podrun's seed command restricts it with --only-ckpts"
         ),
     }
+
+
+# ---------------------------------------------------------------- pull routing
+
+
+def latest_task_rows(dest_root: Path) -> Dict[str, Dict[str, Any]]:
+    """output rel -> the newest status row (by end time) of a task producing it, read from the
+    pulled ``pods/*/status.json`` files (with the pod name)."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for path in sorted((Path(dest_root) / "pods").glob("*/status.json")):
+        try:
+            status = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        for row in status.get("tasks") or []:
+            rel = row.get("output")
+            if not rel:
+                continue
+            old = out.get(rel)
+            if old is None or float(row.get("ended") or 0) >= float(old.get("ended") or 0):
+                out[rel] = dict(row, pod_name=status.get("pod_name"))
+    return out
+
+
+def quarantine_root(dest_root: Path, pod_name: str) -> Path:
+    return Path(dest_root) / "pods" / pod_name / "quarantine"
 
 
 # ---------------------------------------------------------------- the runner
@@ -366,10 +442,13 @@ class StageRunner(rmod.Runner):
         gov_blobs: Mapping[str, bytes],
         lanes: lanes_mod.Lanes,
         attempt: int = 1,
+        only: Optional[Sequence[int]] = None,
         shards: Optional[int] = None,
         dest_root: Path = spec.ARTIFACT_ROOT,
         extra_pull: Sequence[str] = (),
         stop_root: Optional[Path] = None,
+        job_id: Optional[str] = None,
+        require_self_delete: bool = True,
         **kw: Any,
     ):
         self.st, self.sp, self.fp = st, sp, fp
@@ -377,10 +456,12 @@ class StageRunner(rmod.Runner):
         self.governance = [dict(g) for g in governance]
         self.gov_blobs = dict(gov_blobs)
         self.lanes = lanes
+        self.attempt, self.only = int(attempt), (None if only is None else tuple(only))
         self.shards = shards
         self.dest_root = Path(dest_root)
-        self.pull_rels = list(st.pull) + [task_agent.validate_rel(r) for r in extra_pull]
+        self.extra_pull = [task_agent.validate_rel(r, allow_empty=False) for r in extra_pull]
         self.stop_root = stop_root
+        self.require_self_delete = require_self_delete
         prefs = st.vcpu_prefs
         policy = dict(
             fp,
@@ -394,12 +475,13 @@ class StageRunner(rmod.Runner):
             ),
         )
         job = {
-            "job_id": job_id_for(st, commit, attempt),
+            "job_id": job_id or job_id_for(st, commit, attempt),
             "repo_commit": commit,
             "episodes": [],
             "checkpoints": [c["sha256"] for c in seed["checkpoints"]],
             "max_wall_minutes": (st.max_runtime_seconds + 1800) / 60.0,
             "stage": st.name,
+            "attempt": self.attempt,
         }
         kw.setdefault(
             "agent_factory",
@@ -413,8 +495,10 @@ class StageRunner(rmod.Runner):
         self.launched = False
         self.finished = False
         self.health: Dict[str, Any] = {}
+        self.first_health_at: Optional[float] = None
         self.pulls: List[Dict[str, Any]] = []
         self.pull_errors: List[str] = []
+        self.quarantined: List[str] = []
         self.stop_sent = False
         self.last_balance_check = 0.0
         self.lane_refusals: List[str] = []
@@ -424,7 +508,9 @@ class StageRunner(rmod.Runner):
         return usable(probe_stock(self.rp, self.st, self.policy, self.volume["dataCenterId"]))
 
     def stage_for(self, now: float) -> stages.Stage:
-        return stages.stage(self.st.name, shards=self.shards, created=now)
+        return stages.stage(
+            self.st.name, shards=self.shards, created=now, attempt=self.attempt, only=self.only
+        )
 
     def pod_body_for(self, name, row, token_sha, now, until):
         st = self.stage_for(now)
@@ -475,18 +561,34 @@ class StageRunner(rmod.Runner):
             self.lane_refusals.append(why)
             self.log("launch_refused_lane", row=row, reason=why)
             return False
-        ok = super().create_pod(row)
-        pod = next((p for p in self.pods.values() if p.name == name), None)
-        if ok and pod is not None:
-            self.lanes.bind(name, pod.id, pod.rate)
-            self.launched = True
-        elif name not in self.held:  # definite refusal: nothing exists
-            self.lanes.release(name, absent=True)
+        returned, ok = False, False
+        try:
+            ok = super().create_pod(row)
+            returned = True
+        finally:
+            pod = next((p for p in self.pods.values() if p.name == name), None)
+            if pod is not None:
+                self.lanes.bind(name, pod.id, pod.rate)
+                self.launched = self.launched or ok
+            elif returned and name not in self.held:
+                self.lanes.release(name, absent=True)  # a definite refusal: nothing exists
+            # else: an unknown create keeps its reservation until check_pending_creates /
+            # lanes.reconcile prove the pod absent (two empty listings >= 60 s apart)
         return ok
+
+    def check_pending_creates(self) -> None:
+        before = set(self.pending_creates)
+        super().check_pending_creates()
+        for name in before - set(self.pending_creates):
+            pod = next((p for p in self.pods.values() if p.name == name), None)
+            if pod is not None:  # it surfaced: tracked (and deleted as an orphan)
+                self.lanes.bind(name, pod.id, pod.rate)
+            else:  # proven absent
+                self.lanes.release(name, absent=True)
 
     def delete_pod(self, pod, why: str, tries: int = 3) -> None:
         super().delete_pod(pod, why, tries)
-        if pod.deleted is not None:
+        if pod.deleted is not None:  # confirmed gone
             self.lanes.release(pod.name, pod.deleted)
 
     def prepare_uploads(self, workdir: Path) -> Dict[str, Any]:
@@ -514,6 +616,7 @@ class StageRunner(rmod.Runner):
             "cost": {
                 "stage": self.st.name,
                 "lane": self.st.lane,
+                "attempt": self.attempt,
                 "budget_usd_hard_cap": self.budget,
                 "worst_case_at_max_rate_usd": self.st.worst_case_usd(top),
                 "max_runtime_seconds": self.st.max_runtime_seconds,
@@ -525,28 +628,49 @@ class StageRunner(rmod.Runner):
         return {
             "stage": self.st.name,
             "lane": self.st.lane,
+            "attempt": self.attempt,
+            "only": self.only,
             "commit": self.commit,
             "plans": {n: task_agent.plan_digest(p) for n, p in self.plans.items()},
             "tasks": self.health.get("tasks"),
             "setup": self.health.get("setup"),
             "cpu_model": self.health.get("cpu_model"),
+            "guard_marker": self.health.get("guard_marker"),
             "pulls": self.pulls,
             "pull_errors": self.pull_errors,
+            "quarantined": self.quarantined,
             "lane_refusals": self.lane_refusals[-5:],
             "lanes": self.lanes.totals(self.lanes.read()),
         }
 
-    # ------------------------------------------------------------ loop
+    # ------------------------------------------------------------ stops
     def post_stop(self, reason: str) -> None:
+        """POST /stop to every live pod and wait for its 200 (short timeout)."""
         for pod in self.pods.values():
             if pod.deleted is None and pod.id in self.agents:
                 try:
-                    self.agents[pod.id].post_json("/stop", {"reason": reason})
+                    agent = self.agents[pod.id]
+                    if hasattr(agent, "post_json_short"):
+                        agent.post_json_short("/stop", {"reason": reason})
+                    else:
+                        agent.post_json("/stop", {"reason": reason})
                     self.log("stop_flag_sent", pod=pod.id, reason=reason)
                 except rmod.NET_ERRORS as exc:
                     self.log("stop_flag_failed", pod=pod.id, detail=str(exc)[:160])
 
+    def abort_for_lane(self, why: str) -> None:
+        self.stop_reason = why
+        self.post_stop(why)
+        with no_interrupts():
+            for pod in list(self.pods.values()):
+                if pod.deleted is None:
+                    self.delete_pod(pod, why)
+        raise rmod.Abort(why)
+
     def check_balance(self, now: float) -> None:
+        stopped = self.lanes.stopped(self.st.lane)  # every loop: a stopped lane aborts its runs
+        if stopped:
+            self.abort_for_lane(f"lane {self.st.lane} is stopped: {stopped.get('reason')}")
         if now - self.last_balance_check < 60 and self.last_balance_check:
             return
         self.last_balance_check = now
@@ -564,41 +688,80 @@ class StageRunner(rmod.Runner):
             stop_fn=lambda row: self.post_stop("balance stop") if row["name"] in mine else None,
         )
         if any(t["lane"] == self.st.lane for t in tripped):
-            raise rmod.Abort(f"balance stop on lane {self.st.lane}")
+            self.abort_for_lane(f"balance stop on lane {self.st.lane}")
         req = stop_request(self.st.lane, self.stop_root)
         if req and not self.stop_sent and float(req.get("epoch") or 0) >= self.start:
             self.stop_sent = True
             self.post_stop(f"operator: {req.get('reason')}")
 
-    def pull_all(self, pod, agent) -> None:
+    # ------------------------------------------------------------ pulls
+    def pull_one(self, agent, rel: str, dest: Path, label: str) -> bool:
+        try:
+            out = pull_subtree(agent, rel, dest)
+            row = dict(out, written=len(out["written"]), identical=len(out["identical"]))
+            row["dest"] = label
+            self.pulls.append(row)
+            if not out["ok"]:
+                self.pull_errors.append(f"{rel}: conflicts {out['conflicts'][:5]}")
+            self.log(
+                "pulled", rel=rel, dest=label, files=out["files"], conflicts=len(out["conflicts"])
+            )
+            return bool(out["ok"])
+        except (PullError, task_agent.PlanError, tarfile.TarError, *rmod.NET_ERRORS) as exc:
+            self.pull_errors.append(f"{rel}: {type(exc).__name__}: {str(exc)[:200]}")
+            self.log("pull_failed", rel=rel, detail=str(exc)[:200])
+            return False
+
+    def pull_all(self, pod, agent, health: Mapping[str, Any]) -> None:
+        """Outputs of tasks that ended ok go to the study tree; outputs of tasks that started
+        and did not end ok go to ``pods/<pod>/quarantine/`` (never the study tree). A fetch
+        pod routes each requested subtree by the newest pulled status row producing it."""
         try:
             agent.post_json("/hold", {"seconds": HOLD_SECONDS})
         except rmod.NET_ERRORS as exc:
             self.log("hold_failed", detail=str(exc)[:160])
-        for rel in self.pull_rels + [f"pods/{pod.name}"]:
-            try:
-                out = pull_subtree(agent, rel, self.dest_root)
-                row = dict(out, written=len(out["written"]), identical=len(out["identical"]))
-                self.pulls.append(row)
-                if not out["ok"]:
-                    self.pull_errors.append(f"{rel}: conflicts {out['conflicts'][:5]}")
-                self.log("pulled", rel=rel, files=out["files"], conflicts=len(out["conflicts"]))
-            except (PullError, task_agent.PlanError, tarfile.TarError, *rmod.NET_ERRORS) as exc:
-                self.pull_errors.append(f"{rel}: {type(exc).__name__}: {str(exc)[:200]}")
-                self.log("pull_failed", rel=rel, detail=str(exc)[:200])
+        quarantine = quarantine_root(self.dest_root, pod.name)
+        if self.extra_pull:  # fetch pod: status files first, then route
+            self.pull_one(agent, "pods", self.dest_root, "study")
+            latest = latest_task_rows(self.dest_root)
+            for rel in self.extra_pull:
+                row = latest.get(rel)
+                if row is not None and row.get("state") == "ok":
+                    self.pull_one(agent, rel, self.dest_root, "study")
+                else:
+                    self.quarantined.append(rel)
+                    self.pull_one(agent, rel, quarantine, "quarantine")
+        for t in health.get("tasks") or []:
+            rel = t.get("output")
+            if not rel:
+                continue
+            if t.get("state") == "ok":
+                self.pull_one(agent, rel, self.dest_root, "study")
+            elif t.get("started") is not None:
+                self.quarantined.append(rel)
+                self.pull_one(agent, rel, quarantine, "quarantine")
+        self.pull_one(agent, f"pods/{pod.name}", self.dest_root, "study")
 
+    # ------------------------------------------------------------ loop
     def tick_stage(self, pod, agent) -> None:
         h = agent.get_json("/health")
         self.health = h
+        now = self.clock()
         pod.cpu_model = h.get("cpu_model")
         if pod.state == "booting":
             pod.state = "ready"
+            self.first_health_at = now
             self.log(
                 "pod_ready",
                 pod=pod.id,
                 cpu_model=pod.cpu_model,
                 setup=h.get("setup", {}).get("state"),
+                self_delete_capable=h.get("self_delete_capable"),
             )
+            if self.require_self_delete and not h.get("self_delete_capable"):
+                raise rmod.Abort(
+                    "pod cannot delete itself (no pod-scoped RunPod key): deleting it now"
+                )
         setup = (h.get("setup") or {}).get("state")
         if setup == "failed":
             raise rmod.Abort(f"pod setup failed: {(h.get('setup') or {}).get('error')}")
@@ -608,14 +771,27 @@ class StageRunner(rmod.Runner):
                 if g["sha256"] not in placed:
                     out = agent.put_bytes(f"/in/gov/{g['sha256']}", self.gov_blobs[g["sha256"]])
                     self.log("governance_uploaded", dest=g["dest"], status=out.get("status"))
+        if (
+            setup != "ready"
+            and not h.get("all_finished")
+            and self.first_health_at is not None
+            and now - self.first_health_at > SETUP_DEADLINE_SECONDS
+        ):
+            raise rmod.Abort(
+                f"pod not setup-ready {SETUP_DEADLINE_SECONDS:.0f} s after first health"
+            )
         if h.get("all_finished") and not self.finished:
-            self.pull_all(pod, agent)
+            self.pull_all(pod, agent, h)
             self.finished = True
             tasks_ok = h.get("all_ok") or not self.plans.get(pod.name, {}).get("tasks")
-            if tasks_ok and not self.pull_errors:
+            if tasks_ok and not self.pull_errors and not (self.extra_pull and self.quarantined):
                 self.completed["stage"] = task_agent.plan_digest(self.plans.get(pod.name, {}))
             else:
-                self.failed["stage"] = {"tasks_ok": bool(tasks_ok), "pull_errors": self.pull_errors}
+                self.failed["stage"] = {
+                    "tasks_ok": bool(tasks_ok),
+                    "pull_errors": self.pull_errors,
+                    "quarantined": self.quarantined,
+                }
             self.stop_reason = "stage finished"
 
     def loop(self) -> None:
@@ -628,7 +804,11 @@ class StageRunner(rmod.Runner):
                 self.post_stop("runner deadline")
                 for pod in self.pods.values():
                     if pod.deleted is None and pod.id in self.agents:
-                        self.pull_all(pod, self.agents[pod.id])
+                        try:
+                            h = self.agents[pod.id].get_json("/health")
+                        except rmod.NET_ERRORS:
+                            h = self.health
+                        self.pull_all(pod, self.agents[pod.id], h)
                 return
             self.check_watchdog()
             self.check_pending_creates()
@@ -643,9 +823,20 @@ class StageRunner(rmod.Runner):
                     self.last_capacity_check = now
                     rows = self.probe()
                     self.log("capacity_probe", stocked=rows)
+                    before = len(self.lane_refusals)
+                    created = False
                     for row in rows:
+                        if self.bad_slots.get((row["vcpu"], row["dc"]), 0) > now:
+                            continue  # a create just failed there (runner base: 10 min)
                         if self.launch_allowed(row["usd_per_hr"]) is None and self.create_pod(row):
+                            created = True
                             break
+                    tried = [r for r in rows if self.bad_slots.get((r["vcpu"], r["dc"]), 0) <= now]
+                    if tried and not created and len(self.lane_refusals) - before == len(tried):
+                        raise rmod.Abort(
+                            f"lane {self.st.lane} refused the reservation (nothing created): "
+                            f"{self.lane_refusals[-1]}"
+                        )
             for pod in live:
                 if pod.id not in self.agents:
                     self.delete_pod(pod, "orphan")
@@ -673,6 +864,15 @@ class StageRunner(rmod.Runner):
 # ---------------------------------------------------------------- context / commands
 
 
+def default_complete_fn(run_root: Path, shard: int, b4: bool) -> Optional[Path]:
+    from research.frp_v4_20261007 import evaluate
+
+    fn = getattr(evaluate, "complete_shard_attempt", None)
+    if fn is None:
+        raise RuntimeError("evaluate.complete_shard_attempt is unavailable (fail closed)")
+    return fn(run_root, shard, b4)
+
+
 class Ctx:
     """Everything a command touches (tests replace the parts)."""
 
@@ -691,6 +891,7 @@ class Ctx:
         self.sleep = kw.get("sleep") or time.sleep
         self.runner_kw = dict(kw.get("runner_kw") or {})
         self.gov_files = kw.get("gov_files")
+        self.complete_fn = kw.get("complete_fn") or default_complete_fn
 
     @property
     def rp(self):
@@ -699,7 +900,60 @@ class Ctx:
         return self._rp
 
 
-def stage_report(ctx: Ctx, st: stages.Stage, commit: str, probe: bool, attempt: int = 1):
+def phaser_run_root(ctx: Ctx) -> Path:
+    return ctx.dest_root / stages.rel_of(spec.PHASE_R_ROOT / stages.PHASER_RUN)
+
+
+def phaser_selection(ctx: Ctx, stage_name: str, commit: str, shards, attempt: int):
+    """(only, problems) for a Phase R pod: attempt 1 refuses if any attempt of its shards
+    exists (study tree, quarantine, or an attempt-1 pod in the lane ledger); attempt N > 1 runs
+    only the shards without a complete attempt (``evaluate.complete_shard_attempt``)."""
+    st = stages.stage(stage_name, shards=shards)
+    b4 = stage_name.startswith("phaser-b4-")
+    run_root = phaser_run_root(ctx)
+    if attempt == 1:
+        problems = []
+        rel_run = stages.rel_of(spec.PHASE_R_ROOT / stages.PHASER_RUN)
+        roots = [run_root] + sorted(ctx.dest_root.glob(f"pods/*/quarantine/{rel_run}"))
+        found = [
+            str(d) for k in st.shards for r in roots for d in stages.phaser_attempt_dirs(r, k, b4)
+        ]
+        if found:
+            problems.append(f"attempt dirs already exist for this pod's shards: {found[:4]}")
+        prefix = f"rpf-{job_id_for(st, commit, 1)}--"
+        rows = [
+            n for n, p in ctx.lanes.read()["pods"].items() if n.startswith(prefix) and p.get("id")
+        ]
+        if rows:
+            problems.append(f"attempt 1 of {stage_name} was already launched ({rows[0]})")
+        return None, problems
+    try:
+        only = [k for k in st.shards if ctx.complete_fn(run_root, k, b4) is None]
+    except Exception as exc:  # noqa: BLE001
+        return None, [f"shard completeness unreadable: {exc}"]
+    if not only:
+        return [], [f"{stage_name}: every shard has a complete attempt (nothing to recover)"]
+    return only, []
+
+
+def stage_succeeded(ctx: Ctx, st: stages.Stage, commit: str) -> Optional[str]:
+    """A receipt with exit 0 for this stage (any attempt) at this commit."""
+    base = job_id_for(st, commit, 1)
+    for receipt in sorted((ctx.root / "runs").glob(f"{base}*/*/receipt.json")):
+        jid = receipt.parent.parent.name
+        if jid != base and not jid.startswith(base + "-a"):
+            continue
+        try:
+            if json.loads(receipt.read_text()).get("exit_code") == 0:
+                return str(receipt)
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def stage_report(
+    ctx: Ctx, st: stages.Stage, commit: str, probe: bool, attempt: int = 1, job_id=None
+):
     out: Dict[str, Any] = {"stage": st.public(), "commit": commit}
     seed = seed_state(
         commit, repo=ctx.repo, fp=ctx.fp, sp=ctx.sp, allowlist=ctx.allow, registry=ctx.registry
@@ -718,35 +972,36 @@ def stage_report(ctx: Ctx, st: stages.Stage, commit: str, probe: bool, attempt: 
         balance = float(ctx.rp.balance())
         out["stock"] = rows
         out["balance_usd"] = balance
-    out["preconditions"] = stages.preconditions(st, commit, ctx.checks, balance)
+    state = ctx.lanes.read()
+    floor = bool((state["lanes"].get(spec.ARM_B4) or {}).get("floor_checked"))
+    out["preconditions"] = stages.preconditions(st, commit, ctx.checks, balance, floor)
     if st.lane == spec.ARM_B4 and not probe:
         out["preconditions"] = [p for p in out["preconditions"] if "balance not read" not in p]
-        out["preconditions_note"] = "B4 balance floor checked at launch (or with --probe)"
-    sizes = []
-    for v in st.vcpu_prefs:
-        listed = [r for r in rows if r["vcpu"] == v]
-        sizes.append(
-            {
-                "vcpu": v,
-                "max_usd_per_hr": st.max_usd_per_hr(v),
-                "worst_case_at_max_usd": st.worst_case_usd(st.max_usd_per_hr(v)),
-                "worst_case_at_cpu3c_list_usd": st.worst_case_usd(stages.CPU3C_USD_PER_VCPU_HR * v),
-                "stock": (
-                    [
-                        {k: r[k] for k in ("flavor", "stock", "usd_per_hr", "within_cap")}
-                        for r in listed
-                    ]
-                    if probe
-                    else "not probed (use --probe)"
-                ),
-            }
-        )
-    out["sizes"] = sizes
-    state = ctx.lanes.read()
+        out["preconditions_note"] = "B4 balance floor checked at B4's first launch (or --probe)"
+    out["sizes"] = [
+        {
+            "vcpu": v,
+            "max_usd_per_hr": st.max_usd_per_hr(v),
+            "worst_case_at_max_usd": st.worst_case_usd(st.max_usd_per_hr(v)),
+            "worst_case_at_cpu3c_list_usd": st.worst_case_usd(stages.CPU3C_USD_PER_VCPU_HR * v),
+            "stock": (
+                [
+                    {k: r[k] for k in ("flavor", "stock", "usd_per_hr", "within_cap")}
+                    for r in rows
+                    if r["vcpu"] == v
+                ]
+                if probe
+                else "not probed (use --probe)"
+            ),
+        }
+        for v in st.vcpu_prefs
+    ]
     out["lanes"] = {
         "baseline_balance": state.get("baseline_balance"),
         **ctx.lanes.totals(state, ctx.clock()),
     }
+    if probe:
+        out["balance_stops_would_trip"] = ctx.lanes.balance_stops(balance)  # report only
     peek = SharedLedger(ctx.fp).peek()
     out["account_ledger"] = {
         "spent_usd": peek["spent_usd"],
@@ -761,13 +1016,19 @@ def stage_report(ctx: Ctx, st: stages.Stage, commit: str, probe: bool, attempt: 
             else round(balance - float(ctx.fp["global_floor_usd"]) - peek["reserved_usd"], 3)
         ),
     }
-    jid = job_id_for(st, commit, attempt)
+    jid = job_id or job_id_for(st, commit, attempt)
     if seed["volume"] and seed["archive_sha256"]:
         now = ctx.clock()
         name = f"rpf-{jid}--run-{datetime.fromtimestamp(now, timezone.utc):%Y%m%dT%H%M%SZ}-1"
         try:
             plan = stages.build_plan(
-                stages.stage(st.name, shards=st.shard_total, created=now),
+                stages.stage(
+                    st.name,
+                    shards=st.shard_total,
+                    created=now,
+                    attempt=st.attempt,
+                    only=st.shards if st.kind == "phaser" else None,
+                ),
                 commit=commit,
                 archive_sha256=seed["archive_sha256"],
                 runtime_id=seed["runtime_id"],
@@ -796,22 +1057,21 @@ def stage_report(ctx: Ctx, st: stages.Stage, commit: str, probe: bool, attempt: 
     out["launch_command"] = (
         f"{PY} -m research.frp_v4_20261007.pods.podrun launch {st.name} --commit {commit}"
         + (f" --shards {st.shard_total}" if st.shard_total else "")
+        + (f" --attempt {attempt}" if attempt > 1 else "")
         + " --confirm"
     )
     return out, seed, gov_rows, blobs, rows
 
 
-def check_stops_every_command(ctx: Ctx, balance: Optional[float]) -> List[Dict[str, Any]]:
-    if balance is None:
-        return []
-    return enforce_balance_stops(ctx.lanes, ctx.rp, balance)
-
-
 def cmd_plan(a, ctx: Ctx) -> int:
-    st = stages.stage(a.stage, shards=a.shards)
+    """Read-only: with --probe it reads stock and balance and REPORTS a balance stop that
+    would trip (it never deletes; launch/poll --confirm and stop enforce)."""
+    only, problems = (None, [])
+    if a.stage.startswith("phaser"):
+        only, problems = phaser_selection(ctx, a.stage, a.commit, a.shards, a.attempt)
+    st = stages.stage(a.stage, shards=a.shards, attempt=a.attempt, only=only if only else None)
     out = stage_report(ctx, st, a.commit, bool(a.probe), a.attempt)[0]
-    if a.probe:
-        out["balance_stops"] = check_stops_every_command(ctx, out.get("balance_usd"))
+    out["attempt_problems"] = problems
     out["dry_run"] = True
     print(json.dumps(out, indent=1, sort_keys=True, default=str))
     return 0
@@ -829,29 +1089,64 @@ def launch(
     review: Optional[str] = None,
     st=None,
 ) -> int:
-    st = st or stages.stage(stage_name, shards=shards)
-    if review:
+    problems: List[str] = []
+    only = None
+    if stage_name.startswith("phaser"):
+        only, problems = phaser_selection(ctx, stage_name, commit, shards, attempt)
+    if problems:
+        print("refusing: " + "; ".join(problems), file=sys.stderr)
+        return 2
+    st = st or stages.stage(stage_name, shards=shards, attempt=attempt, only=only)
+    if st.kind != "fetch":
+        done = stage_succeeded(ctx, st, commit)
+        if done:
+            print(f"refusing: {st.name} already succeeded ({done})", file=sys.stderr)
+            return 2
+    if review and confirm:
         ctx.lanes.review(st.lane, review)
-    out, seed, gov_rows, blobs, _ = stage_report(ctx, st, commit, probe=False, attempt=attempt)
+    elif review:
+        print("note: --lane-stop-reviewed takes effect only with --confirm", file=sys.stderr)
+    jid = None
+    if st.kind == "fetch":
+        stamp = datetime.fromtimestamp(ctx.clock(), timezone.utc).strftime("%Y%m%dt%H%M%S")
+        jid = f"{job_id_for(st, commit, attempt)}-{stamp}"
+    out, seed, gov_rows, blobs, _ = stage_report(
+        ctx, st, commit, probe=False, attempt=attempt, job_id=jid
+    )
     balance = float(ctx.rp.balance())
-    tripped = check_stops_every_command(ctx, balance)
-    problems = stages.preconditions(st, commit, ctx.checks, balance)
+    if confirm:
+        tripped = enforce_balance_stops(ctx.lanes, ctx.rp, balance)
+        reconciled = ctx.lanes.reconcile(ctx.rp)
+    else:
+        tripped, reconciled = ctx.lanes.balance_stops(balance), None
+    state = ctx.lanes.read()
+    floor = bool((state["lanes"].get(spec.ARM_B4) or {}).get("floor_checked"))
+    problems = stages.preconditions(st, commit, ctx.checks, balance, floor)
     problems += [f"volume not seeded: {p}" for p in seed["problems"]]
     if out.get("governance_error"):
         problems.append(out["governance_error"])
-    lane_state = ctx.lanes.read()["lanes"].get(st.lane) or {}
+    lane_state = state["lanes"].get(st.lane) or {}
     if lane_state.get("stopped"):
         problems.append(
             f"lane {st.lane} is stopped ({lane_state['stopped']['reason']}): pass "
-            '--lane-stop-reviewed "<note>" after review'
+            '--lane-stop-reviewed "<note>" --confirm after review'
+        )
+    base = state.get("baseline_balance")
+    if base is not None and balance > float(base) + lanes_mod.TOPUP_TOLERANCE_USD:
+        problems.append(
+            f"balance {balance:.2f} rose above the baseline {float(base):.2f} + $1: run "
+            'podrun rebaseline --confirm --note "<user top-up note>"'
         )
     rows = usable(probe_stock(ctx.rp, st, ctx.fp, ctx.sp["data_center"]))
     top = st.max_usd_per_hr(max(st.vcpu_prefs))
     summary = {
         "stage": st.name,
         "lane": st.lane,
+        "attempt": attempt,
+        "shards": list(st.shards),
         "balance_usd": balance,
         "balance_stops": tripped,
+        "lanes_reconciled": reconciled,
         "stock": rows,
         "first_choice": rows[0] if rows else None,
         "usd_per_hr": rows[0]["usd_per_hr"] if rows else None,
@@ -871,7 +1166,7 @@ def launch(
         print("dry run: add --confirm to create the pod (spends money)", file=sys.stderr)
         return 0
     stamp = datetime.fromtimestamp(ctx.clock(), timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    jid = job_id_for(st, commit, attempt)
+    jid = jid or job_id_for(st, commit, attempt)
     runner = StageRunner(
         ctx.fp,
         ctx.sp,
@@ -884,10 +1179,12 @@ def launch(
         gov_blobs=blobs,
         lanes=ctx.lanes,
         attempt=attempt,
+        only=only,
         shards=st.shard_total,
         dest_root=ctx.dest_root,
         extra_pull=extra_pull,
         stop_root=ctx.root,
+        job_id=jid,
         rp=ctx.rp,
         budget=st.worst_case_usd(top) + 0.01,
         confirm=True,
@@ -897,7 +1194,16 @@ def launch(
         **ctx.runner_kw,
     )
     code = runner.run()
-    print(json.dumps({"stage": st.name, "exit_code": code, "run_dir": str(runner.run_dir)}))
+    print(
+        json.dumps(
+            {
+                "stage": st.name,
+                "exit_code": code,
+                "stop_reason": runner.stop_reason,
+                "run_dir": str(runner.run_dir),
+            }
+        )
+    )
     return code
 
 
@@ -918,14 +1224,6 @@ def append_poll(root: Path, row: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as fh:
         fh.write(json.dumps(dict(row), sort_keys=True) + "\n")
-
-
-def fallback_command(stage_name: str, commit: str, shards: Optional[int]) -> str:
-    return (
-        f"{PY} -m research.frp_v4_20261007.pods.sls_fallback plan {stage_name} --commit {commit}"
-        + (f" --shards {shards}" if shards else "")
-        + "   # then: run ... --confirm"
-    )
 
 
 def cmd_poll(a, ctx: Ctx) -> int:
@@ -964,20 +1262,16 @@ def cmd_poll(a, ctx: Ctx) -> int:
                 + stage_report(ctx, st, a.commit, False, a.attempt)[0]["launch_command"]
             )
             return 0
-    if st.kind == "phaser":
-        print(
-            f"no stock after {a.max_polls} polls: the serverless fallback is eligible for phaser "
-            f"stages only. Fallback: {fallback_command(st.name, a.commit, a.shards)}"
-        )
-    else:
-        print(f"no stock after {a.max_polls} polls: {st.kind} stages need pods; pause and report.")
+    print(f"no stock after {a.max_polls} polls: pause and report")
     return EXIT_NO_STOCK
 
 
 def cmd_status(a, ctx: Ctx) -> int:
+    """Reports only: a balance stop that would trip is shown, never enforced here."""
     state = ctx.lanes.read()
     out: Dict[str, Any] = {
         "baseline_balance": state.get("baseline_balance"),
+        "rebaselines": state.get("rebaselines"),
         "lanes": ctx.lanes.totals(state, ctx.clock()),
         "pods": state["pods"],
     }
@@ -989,7 +1283,7 @@ def cmd_status(a, ctx: Ctx) -> int:
     if not a.offline:
         balance = float(ctx.rp.balance())
         out["balance_usd"] = balance
-        out["balance_stops"] = check_stops_every_command(ctx, balance)
+        out["balance_stops_would_trip"] = ctx.lanes.balance_stops(balance)
         out["live_frp4_pods"] = [
             {k: p.get(k) for k in ("id", "name", "desiredStatus", "costPerHr")}
             for p in ctx.rp.list_pods()
@@ -1000,21 +1294,24 @@ def cmd_status(a, ctx: Ctx) -> int:
 
 
 def cmd_fetch(a, ctx: Ctx, rels: Sequence[str]) -> int:
-    rels = [task_agent.validate_rel(r, allow_empty=True) for r in rels]
+    if not rels:
+        print("refusing: fetch needs at least one --rel SUBTREE", file=sys.stderr)
+        return 2
+    rels = [task_agent.validate_rel(r, allow_empty=False) for r in rels]
     return launch(
         ctx,
         "fetch",
         a.commit,
         confirm=a.confirm,
-        attempt=a.attempt,
+        attempt=1,
         extra_pull=rels,
         review=a.lane_stop_reviewed,
     )
 
 
 def cmd_pull(a, ctx: Ctx) -> int:
-    st = stages.stage(a.stage, shards=a.shards)
-    return cmd_fetch(a, ctx, list(st.pull) + ["pods"])
+    st = stages.stage(a.stage, shards=a.shards, attempt=a.attempt)
+    return cmd_fetch(a, ctx, list(st.pull))
 
 
 def cmd_stop(a, ctx: Ctx) -> int:
@@ -1041,17 +1338,42 @@ def cmd_stop(a, ctx: Ctx) -> int:
     )
     bad = []
     if a.delete:
-        for p in live:
-            if not p.get("id"):
-                bad.append(p["name"])
-                continue
-            try:
-                ctx.rp.delete_pod(p["id"], confirm=True)
-                ctx.lanes.release(p["name"])
-            except RunPodError as exc:
-                bad.append(p["name"])
-                print(f"!!! delete of {p['id']} failed: {exc}", file=sys.stderr)
+        with no_interrupts():
+            for p in live:
+                if not p.get("id"):
+                    bad.append(p["name"])
+                    continue
+                try:
+                    ctx.rp.delete_pod(p["id"], confirm=True)
+                    ctx.lanes.release(p["name"])
+                except RunPodError as exc:
+                    bad.append(p["name"])
+                    print(f"!!! delete of {p['id']} failed: {exc}", file=sys.stderr)
     return 0 if not bad else 5
+
+
+def cmd_baseline(a, ctx: Ctx, rebase: bool) -> int:
+    balance = float(ctx.rp.balance())
+    state = ctx.lanes.read()
+    print(json.dumps({"balance_usd": balance, "baseline": state.get("baseline_balance")}))
+    if not a.confirm:
+        print("dry run: add --confirm", file=sys.stderr)
+        return 0
+    if rebase:
+        if not str(a.note or "").strip():
+            print('refusing: rebaseline needs --note "<user top-up note>"', file=sys.stderr)
+            return 2
+        print(json.dumps(ctx.lanes.rebaseline(balance, a.note)))
+        return 0
+    if not ctx.lanes.set_baseline(balance, a.note or ""):
+        print("refusing: the baseline is already set (rebaseline after a top-up)", file=sys.stderr)
+        return 2
+    return 0
+
+
+def cmd_reconcile(a, ctx: Ctx) -> int:
+    print(json.dumps(ctx.lanes.reconcile(ctx.rp), sort_keys=True))
+    return 0
 
 
 def cmd_cleanup(a, ctx: Ctx) -> int:
@@ -1075,13 +1397,14 @@ def cmd_cleanup(a, ctx: Ctx) -> int:
     if not a.confirm:
         return 0
     by_id = {p.get("id"): p["name"] for p in ctx.lanes.read()["pods"].values()}
-    for p in pods:
-        try:
-            ctx.rp.delete_pod(p["id"], confirm=True)
-            if p["id"] in by_id:
-                ctx.lanes.release(by_id[p["id"]])
-        except RunPodError as exc:
-            print(f"!!! delete of {p['id']} failed: {exc}", file=sys.stderr)
+    with no_interrupts():
+        for p in pods:
+            try:
+                ctx.rp.delete_pod(p["id"], confirm=True)
+                if p["id"] in by_id:
+                    ctx.lanes.release(by_id[p["id"]])
+            except RunPodError as exc:
+                print(f"!!! delete of {p['id']} failed: {exc}", file=sys.stderr)
     left = [p for p in ctx.rp.list_pods() if str(p.get("name", "")).startswith(NAME_PREFIX)]
     print(json.dumps({"left": [p["id"] for p in left]}))
     return 0 if not left else 5
@@ -1120,6 +1443,11 @@ def build_parser() -> argparse.ArgumentParser:
     so.add_argument("--reason", required=True)
     so.add_argument("--confirm", action="store_true")
     so.add_argument("--delete", action="store_true")
+    for name in ("baseline", "rebaseline"):
+        b = sub.add_parser(name)
+        b.add_argument("--note", default="")
+        b.add_argument("--confirm", action="store_true")
+    sub.add_parser("reconcile")
     cl = sub.add_parser("cleanup")
     cl.add_argument("--confirm", action="store_true")
     cl.add_argument("--force", action="store_true")
@@ -1132,23 +1460,25 @@ def main(argv: Optional[Sequence[str]] = None, ctx: Optional[Ctx] = None) -> int
     if getattr(a, "commit", None) and not task_agent.COMMIT_RE.match(a.commit):
         print("--commit must be the full 40-hex commit", file=sys.stderr)
         return 2
+    if getattr(a, "attempt", 1) < 1:
+        print("--attempt must be >= 1", file=sys.stderr)
+        return 2
     try:
-        if a.cmd == "plan":
-            return cmd_plan(a, ctx)
-        if a.cmd == "launch":
-            return cmd_launch(a, ctx)
-        if a.cmd == "poll":
-            return cmd_poll(a, ctx)
-        if a.cmd == "status":
-            return cmd_status(a, ctx)
-        if a.cmd == "pull":
-            return cmd_pull(a, ctx)
-        if a.cmd == "fetch":
-            return cmd_fetch(a, ctx, a.rel or [""])
-        if a.cmd == "stop":
-            return cmd_stop(a, ctx)
-        return cmd_cleanup(a, ctx)
-    except (stages.StageError, task_agent.PlanError, jobspec.JobError) as exc:
+        handlers = {
+            "plan": cmd_plan,
+            "launch": cmd_launch,
+            "poll": cmd_poll,
+            "status": cmd_status,
+            "pull": cmd_pull,
+            "fetch": lambda a_, c_: cmd_fetch(a_, c_, a_.rel),
+            "stop": cmd_stop,
+            "baseline": lambda a_, c_: cmd_baseline(a_, c_, rebase=False),
+            "rebaseline": lambda a_, c_: cmd_baseline(a_, c_, rebase=True),
+            "reconcile": cmd_reconcile,
+            "cleanup": cmd_cleanup,
+        }
+        return handlers[a.cmd](a, ctx)
+    except (stages.StageError, task_agent.PlanError, jobspec.JobError, ValueError) as exc:
         print(f"refusing: {exc}", file=sys.stderr)
         return 2
 

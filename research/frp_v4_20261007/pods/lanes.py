@@ -4,20 +4,34 @@ Ledger: ``spec.PODS_ROOT/ledger.json`` (fcntl lock ``ledger.lock``, atomic rewri
 on top of the account-level ``research.runpod_fanout.ledger.SharedLedger`` (the runner base
 class still reserves every pod there too); this one only knows the study's two lanes.
 
-* **Baseline**: the account balance read at the FIRST confirmed study pod launch; never changed.
-* **Pod rows** ``{name, id, lane, stage, usd_per_hr, created, until, deleted, settled_usd}``.
-  A live pod is counted at its full reservation ``rate x (until - created + 60) / 3600 x 1.02``;
-  a deleted one at ``settled_usd`` (``rate x (deleted - created + 60) / 3600 x 1.02``).
-* **reserve(lane, rate, until)** is allowed iff (a) the lane is not stopped; (b) lane settled +
-  every live pod of the lane + the new one <= the lane cap; (c) the balance drop since baseline
-  ``delta <= R4 cap + B4 cap``; (d) per lane, the drop attributed to it ``delta - (the other
-  lane's settled + live reservations)`` (a lower bound on this lane's spend) plus this lane's
-  live reservations plus the new one <= the lane cap; (e) B4 needs ``balance >= 36``.
-* **Balance stop** (``balance_stops``): a lane whose attributed drop (the same lower bound) has
-  passed its cap, or both lanes when ``delta`` passed the sum of the caps. The caller raises
-  the pods' stop flag, deletes
-  the lane's pods and calls :meth:`mark_stopped`; new pods of a stopped lane are refused until
-  the owner records a review (:meth:`review`, CLI ``--lane-stop-reviewed "<note>"``).
+JSON keys::
+
+    baseline_balance, baseline_utc, baseline_epoch          set once (first confirmed launch or
+                                                            ``podrun baseline``), reset only by
+                                                            ``podrun rebaseline`` (``rebaselines``)
+    lanes.<R4|B4>.stopped {reason, utc} | null, .reviews [...], .floor_checked {balance, utc}
+    pods.<pod name> {name, id, lane, stage, usd_per_hr, created, until, deleted, settled_usd,
+                     missing_since}
+        created = epoch of the reservation, taken just before the create call; id = the RunPod
+        pod id once the create returned (null = refused / unknown create).
+
+* A live pod is committed at its full reservation ``rate x (until - created + 60)/3600 x 1.02``
+  and its *remaining* reservation is ``rate x (until - now + 60)/3600 x 1.02``; a deleted one
+  counts ``settled_usd`` (``rate x (deleted - created + 60)/3600 x 1.02``, or 0 when the create
+  was confirmed absent).
+* **reserve(lane, rate, until)** is allowed iff (a) the lane is not stopped; (b) lane committed
+  + the new pod <= the lane cap; (c) the balance has not RISEN above baseline + $1 (a top-up:
+  ``podrun rebaseline`` first) and the drop ``delta = baseline - balance <= R4 cap + B4 cap``;
+  (d) the drop attributed to the lane, ``delta - other lane's committed`` (a lower bound on this
+  lane's spend; it already contains the accrued part of this lane's live pods), plus this lane's
+  REMAINING live reservations plus the new pod <= the lane cap; (e) B4's FIRST launch needs
+  ``balance >= 36`` (checked once, recorded in ``lanes.B4.floor_checked``; then only the $8 cap).
+* **Balance stop** (``balance_stops``): a lane whose attributed drop has passed its cap, or both
+  lanes when ``delta`` passed the sum of the caps. The caller raises the pods' stop flag, deletes
+  the lane's pods and calls :meth:`mark_stopped`; every runner of a stopped lane aborts (it reads
+  the flag every loop) and new pods are refused until the owner records a review.
+* Reservations are released only for pods confirmed absent (a definite create refusal, a delete
+  the runner confirmed, or :meth:`reconcile`: absent from two GET /pods listings >= 60 s apart).
 """
 
 from __future__ import annotations
@@ -36,10 +50,17 @@ SCHEMA = "frp-v4-lanes/v1"
 SAFETY = 1.02
 SLACK_SECONDS = 60.0
 EPS = 1e-9
+TOPUP_TOLERANCE_USD = 1.0
+ABSENT_CONFIRM_SECONDS = 60.0
+NAME_PREFIX = "rpf-frp4-"
 
 
 def reservation(rate: float, created: float, until: float) -> float:
     return SAFETY * float(rate) * (max(0.0, float(until) - float(created)) + SLACK_SECONDS) / 3600.0
+
+
+def utc(epoch: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
 
 
 class Lanes:
@@ -65,7 +86,11 @@ class Lanes:
             "b4_min_balance_usd": self.b4_floor,
             "baseline_balance": None,
             "baseline_utc": None,
-            "lanes": {lane: {"stopped": None, "reviews": []} for lane in self.caps},
+            "baseline_epoch": None,
+            "rebaselines": [],
+            "lanes": {
+                lane: {"stopped": None, "reviews": [], "floor_checked": None} for lane in self.caps
+            },
             "pods": {},
         }
 
@@ -97,12 +122,26 @@ class Lanes:
         with self.locked(write=False) as state:
             return json.loads(json.dumps(state))
 
+    @staticmethod
+    def lane_row(state: Dict[str, Any], lane: str) -> Dict[str, Any]:
+        row = state["lanes"].setdefault(lane, {})
+        row.setdefault("stopped", None)
+        row.setdefault("reviews", [])
+        row.setdefault("floor_checked", None)
+        return row
+
     # ------------------------------------------------------------ accounting
     @staticmethod
     def pod_committed(pod: Mapping[str, Any]) -> float:
         if pod.get("deleted") is not None:
             return float(pod.get("settled_usd") or 0.0)
         return reservation(pod["usd_per_hr"], pod["created"], pod["until"])
+
+    @staticmethod
+    def pod_remaining(pod: Mapping[str, Any], now: float) -> float:
+        if pod.get("deleted") is not None:
+            return 0.0
+        return reservation(pod["usd_per_hr"], min(float(now), float(pod["until"])), pod["until"])
 
     @staticmethod
     def pod_accrued(pod: Mapping[str, Any], now: float) -> float:
@@ -118,16 +157,17 @@ class Lanes:
             pods = [p for p in state["pods"].values() if p["lane"] == lane]
             settled = sum(float(p.get("settled_usd") or 0.0) for p in pods if p.get("deleted"))
             live = sum(self.pod_committed(p) for p in pods if p.get("deleted") is None)
-            accrued = sum(self.pod_accrued(p, now) for p in pods)
             out[lane] = {
                 "cap_usd": self.caps[lane],
                 "settled_usd": round(settled, 5),
                 "live_reserved_usd": round(live, 5),
+                "live_remaining_usd": round(sum(self.pod_remaining(p, now) for p in pods), 5),
                 "committed_usd": round(settled + live, 5),
-                "accrued_usd": round(accrued, 5),
+                "accrued_usd": round(sum(self.pod_accrued(p, now) for p in pods), 5),
                 "headroom_usd": round(self.caps[lane] - settled - live, 5),
                 "live_pods": sorted(p["name"] for p in pods if p.get("deleted") is None),
                 "stopped": (state["lanes"].get(lane) or {}).get("stopped"),
+                "floor_checked": (state["lanes"].get(lane) or {}).get("floor_checked"),
             }
         return out
 
@@ -137,8 +177,7 @@ class Lanes:
 
     def attributed(self, state: Mapping[str, Any], lane: str, balance: float, now: float) -> float:
         """Balance drop since baseline that the other lane cannot explain: ``delta - (other
-        lane's settled + live reservations)``, a lower bound on this lane's spend (the other
-        lane can have spent at most what it committed)."""
+        lane's settled + live reservations)``, a lower bound on this lane's spend."""
         base = state.get("baseline_balance")
         if base is None:
             return 0.0
@@ -156,11 +195,17 @@ class Lanes:
     ) -> Optional[str]:
         if lane not in self.caps:
             return f"unknown lane {lane}"
-        stopped = (state["lanes"].get(lane) or {}).get("stopped")
-        if stopped:
-            return f"lane {lane} is stopped ({stopped.get('reason')}); --lane-stop-reviewed needed"
-        if lane == spec.ARM_B4 and float(balance) < self.b4_floor:
-            return f"B4 needs balance >= {self.b4_floor:.2f}; balance is {float(balance):.2f}"
+        row = state["lanes"].get(lane) or {}
+        if row.get("stopped"):
+            return (
+                f"lane {lane} is stopped ({row['stopped'].get('reason')}); "
+                '--lane-stop-reviewed "<note>" --confirm needed'
+            )
+        if lane == spec.ARM_B4 and not row.get("floor_checked"):
+            if float(balance) < self.b4_floor:
+                return (
+                    f"B4's first launch needs balance >= {self.b4_floor:.2f}; it is {balance:.2f}"
+                )
         t = self.totals(state, now)[lane]
         new = reservation(rate, now, until)
         cap = self.caps[lane]
@@ -171,15 +216,20 @@ class Lanes:
             )
         base = state.get("baseline_balance")
         if base is not None:
+            if float(balance) > float(base) + TOPUP_TOLERANCE_USD:
+                return (
+                    f"balance {balance:.2f} rose above the baseline {float(base):.2f} + $1 "
+                    '(top-up?): run podrun rebaseline --confirm --note "<top-up note>"'
+                )
             delta = float(base) - float(balance)
             total = sum(self.caps.values())
             if delta > total + EPS:
                 return f"balance drop {delta:.3f} since baseline > both lane caps {total:.2f}"
             attr = self.attributed(state, lane, balance, now)
-            if attr + t["live_reserved_usd"] + new > cap + EPS:
+            if attr + t["live_remaining_usd"] + new > cap + EPS:
                 return (
-                    f"lane {lane} balance check: attributed drop {attr:.3f} + live "
-                    f"{t['live_reserved_usd']:.3f} + new {new:.3f} > cap {cap:.2f}"
+                    f"lane {lane} balance check: attributed drop {attr:.3f} + remaining live "
+                    f"{t['live_remaining_usd']:.3f} + new {new:.3f} > cap {cap:.2f}"
                 )
         return None
 
@@ -195,7 +245,7 @@ class Lanes:
         confirm: bool = True,
     ) -> Optional[str]:
         """Atomically check and reserve a pod; returns a refusal reason or None. The first
-        confirmed reservation fixes the baseline balance."""
+        confirmed reservation fixes the baseline balance (and B4's floor check)."""
         now = self.clock()
         with self.locked() as state:
             if name in state["pods"]:
@@ -205,7 +255,10 @@ class Lanes:
                 return why
             if state.get("baseline_balance") is None:
                 state["baseline_balance"] = float(balance)
-                state["baseline_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+                state["baseline_utc"], state["baseline_epoch"] = utc(now), now
+            row = self.lane_row(state, lane)
+            if lane == spec.ARM_B4 and not row.get("floor_checked"):
+                row["floor_checked"] = {"balance": float(balance), "utc": utc(now), "pod": name}
             state["pods"][name] = {
                 "name": name,
                 "id": None,
@@ -216,6 +269,7 @@ class Lanes:
                 "until": float(until),
                 "deleted": None,
                 "settled_usd": None,
+                "missing_since": None,
             }
             return None
 
@@ -226,7 +280,7 @@ class Lanes:
             pod["usd_per_hr"] = max(float(rate), float(pod["usd_per_hr"]))
 
     def release(self, name: str, deleted: Optional[float] = None, absent: bool = False) -> None:
-        """Mark a pod deleted; ``absent`` (a refused create) settles it at $0."""
+        """Mark a pod deleted (confirmed gone); ``absent``: the create made nothing ($0)."""
         with self.locked() as state:
             pod = state["pods"].get(name)
             if pod is None or pod.get("deleted") is not None:
@@ -237,20 +291,58 @@ class Lanes:
                 0.0 if absent else round(reservation(pod["usd_per_hr"], pod["created"], end), 5)
             )
 
+    def set_baseline(self, balance: float, note: str = "") -> bool:
+        """Set the baseline if none is set yet (e.g. before seeding); False if already set."""
+        now = self.clock()
+        with self.locked() as state:
+            if state.get("baseline_balance") is not None:
+                return False
+            state["baseline_balance"] = float(balance)
+            state["baseline_utc"], state["baseline_epoch"] = utc(now), now
+            state.setdefault("rebaselines", []).append(
+                {"kind": "initial", "balance": float(balance), "note": note, "utc": utc(now)}
+            )
+            return True
+
+    def rebaseline(self, balance: float, note: str) -> Dict[str, Any]:
+        """After a top-up: baseline := balance + every lane's accrued spend, so the drop since
+        the new baseline still carries what each lane has already spent."""
+        if not str(note or "").strip():
+            raise ValueError("rebaseline needs the user's top-up note")
+        now = self.clock()
+        with self.locked() as state:
+            accrued = sum(t["accrued_usd"] for t in self.totals(state, now).values())
+            old = state.get("baseline_balance")
+            new = round(float(balance) + accrued, 5)
+            state["baseline_balance"] = new
+            state["baseline_utc"], state["baseline_epoch"] = utc(now), now
+            row = {
+                "old": old,
+                "new": new,
+                "balance": float(balance),
+                "accrued_usd": accrued,
+                "note": str(note),
+                "utc": utc(now),
+            }
+            state.setdefault("rebaselines", []).append(row)
+            return row
+
     def mark_stopped(self, lane: str, reason: str) -> None:
         with self.locked() as state:
-            state["lanes"].setdefault(lane, {"stopped": None, "reviews": []})
-            state["lanes"][lane]["stopped"] = {
+            self.lane_row(state, lane)["stopped"] = {
                 "reason": str(reason),
-                "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.clock())),
+                "utc": utc(self.clock()),
             }
+
+    def stopped(self, lane: str) -> Optional[Dict[str, Any]]:
+        return (self.read()["lanes"].get(lane) or {}).get("stopped")
 
     def review(self, lane: str, note: str) -> bool:
         """The owner's review re-opens a stopped lane (recorded); False if it was not stopped."""
         if not str(note or "").strip():
             raise ValueError("a review needs a note")
         with self.locked() as state:
-            row = state["lanes"].setdefault(lane, {"stopped": None, "reviews": []})
+            row = self.lane_row(state, lane)
             if not row.get("stopped"):
                 return False
             row["reviews"].append(
@@ -291,3 +383,47 @@ class Lanes:
             for p in self.read()["pods"].values()
             if p.get("deleted") is None and (lane is None or p["lane"] == lane)
         ]
+
+    def reconcile(self, rp: Any) -> Dict[str, Any]:
+        """Square the ledger with GET /pods: bind ids of listed unknown creates, release rows
+        absent from two listings >= 60 s apart (only then), report untracked frp4 pods."""
+        listed = rp.list_pods()
+        by_id = {str(p.get("id")): p for p in listed}
+        by_name = {str(p.get("name")): p for p in listed}
+        now = self.clock()
+        out: Dict[str, List[str]] = {"bound": [], "released": [], "missing": [], "untracked": []}
+        with self.locked() as state:
+            known_ids = {str(p.get("id")) for p in state["pods"].values() if p.get("id")}
+            for name, pod in state["pods"].items():
+                if pod.get("deleted") is not None:
+                    continue
+                present = (pod.get("id") and str(pod["id"]) in by_id) or (
+                    not pod.get("id") and name in by_name
+                )
+                if present:
+                    if not pod.get("id"):
+                        pod["id"] = str(by_name[name]["id"])
+                        out["bound"].append(name)
+                    pod["missing_since"] = None
+                    continue
+                first = pod.get("missing_since")
+                if first is None:
+                    pod["missing_since"] = now
+                    out["missing"].append(name)
+                elif now - float(first) >= ABSENT_CONFIRM_SECONDS:
+                    end = min(float(first), float(pod["until"]))
+                    pod["deleted"] = end
+                    pod["settled_usd"] = (
+                        round(reservation(pod["usd_per_hr"], pod["created"], end), 5)
+                        if pod.get("id")
+                        else 0.0
+                    )
+                    out["released"].append(name)
+                else:
+                    out["missing"].append(name)
+            for p in listed:
+                name = str(p.get("name"))
+                if name.startswith(NAME_PREFIX) and str(p.get("id")) not in known_ids:
+                    if name not in state["pods"]:
+                        out["untracked"].append(f"{p.get('id')}:{name}")
+        return out

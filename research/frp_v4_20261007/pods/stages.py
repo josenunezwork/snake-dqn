@@ -9,6 +9,7 @@ readers (tests pass fakes); they fail closed.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import math
 import re
@@ -60,6 +61,7 @@ class Stage:
     seeds: Tuple[int, ...] = ()
     shards: Tuple[int, ...] = ()
     shard_total: Optional[int] = None
+    attempt: int = 1
     done_grace_seconds: int = 900
     notes: Tuple[str, ...] = field(default_factory=tuple)
 
@@ -83,6 +85,7 @@ class Stage:
             "pull": list(self.pull),
             "shards": list(self.shards),
             "shard_total": self.shard_total,
+            "attempt": self.attempt,
             "notes": list(self.notes),
         }
 
@@ -91,14 +94,19 @@ def iso_utc(epoch: float) -> str:
     return datetime.fromtimestamp(float(epoch), timezone.utc).isoformat(timespec="seconds")
 
 
-def _task(tid: str, argv: Sequence[str], slots: int, timeout: int, after=()) -> Dict[str, Any]:
-    return {
+def _task(
+    tid: str, argv: Sequence[str], slots: int, timeout: int, after=(), output: Optional[str] = None
+) -> Dict[str, Any]:
+    row = {
         "id": tid,
         "argv": task_agent.validate_argv(list(argv)),
         "slots": int(slots),
         "after": list(after),
         "timeout_seconds": int(timeout),
     }
+    if output:  # the task's output subtree (relative to the study root): pulled only if ok
+        row["output"] = task_agent.validate_rel(output, allow_empty=False)
+    return row
 
 
 def fidelity_argv(check: str, arm: Optional[str] = None) -> List[str]:
@@ -138,48 +146,95 @@ def phaser_range(index: int, shards: int) -> Tuple[int, ...]:
     return tuple(range(lo, min(lo + PHASER_SHARDS_PER_POD, shards)))
 
 
-def phaser_out(shard: int, b4: bool = False) -> Path:
-    return spec.PHASE_R_ROOT / PHASER_RUN / (f"b4-shard-{shard}" if b4 else f"shard-{shard}")
+def phaser_out(shard: int, b4: bool = False, attempt: int = 1) -> Path:
+    """Attempt 1 writes ``shard-K`` (B4: ``b4-shard-K``); attempt N > 1 (a whole-shard fresh
+    rerun at the same commit) writes ``shard-K.recovery-{N-1}``."""
+    base = f"b4-shard-{shard}" if b4 else f"shard-{shard}"
+    if int(attempt) > 1:
+        base += f".recovery-{int(attempt) - 1}"
+    return spec.PHASE_R_ROOT / PHASER_RUN / base
+
+
+def phaser_attempt_dirs(run_root: Path, shard: int, b4: bool = False) -> List[Path]:
+    """Every attempt dir of one shard under ``run_root`` (``.../phaseR/run-v1``)."""
+    base = f"b4-shard-{shard}" if b4 else f"shard-{shard}"
+    root = Path(run_root)
+    out = [root / base] if (root / base).exists() else []
+    return out + sorted(root.glob(f"{base}.recovery-*"))
 
 
 def rel_of(path: Path) -> str:
     return str(Path(path).relative_to(spec.ARTIFACT_ROOT))
 
 
-def stage(name: str, *, shards: Optional[int] = None, created: Optional[float] = None) -> Stage:
-    """The catalogue entry for ``name`` (phaser stages need ``created`` for the deadline)."""
+def stage(
+    name: str,
+    *,
+    shards: Optional[int] = None,
+    created: Optional[float] = None,
+    attempt: int = 1,
+    only: Optional[Sequence[int]] = None,
+) -> Stage:
+    """The catalogue entry for ``name`` (phaser stages need ``created`` for the deadline;
+    ``attempt`` > 1 / ``only`` select the recovery dirs / the shards still missing)."""
     if not STAGE_RE.match(str(name)):
         raise StageError(f"unknown stage {name!r}")
+    if int(attempt) < 1:
+        raise StageError("attempt must be >= 1")
     slots_train = int(spec.TRAIN_SLOTS_POD)
+    fid = lambda c: rel_of(spec.FIDELITY_ROOT / c)  # noqa: E731
     if name == "fidelity":
         rt = 3 * 3600
-        checks = [_task(c, fidelity_argv(c), 1, rt) for c in ("f1", "f2", "f3", "f4", "f5", "f6")]
-        checks.append(_task("hazard", fidelity_argv("hazard"), slots_train, rt))
+        checks = [
+            _task(c, fidelity_argv(c), 1, rt, output=fid(c))
+            for c in ("f1", "f2", "f3", "f4", "f5", "f6")
+        ]
+        checks.append(
+            _task("hazard", fidelity_argv("hazard"), slots_train, rt, output=fid("hazard"))
+        )
         ids = [t["id"] for t in checks]
         checks.append(_task("verdict", fidelity_argv("verdict"), 1, 600, after=ids))
-        st = Stage(name, spec.ARM_R4, "fidelity", (32,), rt, tuple(checks), ("fidelity",))
+        st = Stage(name, spec.ARM_R4, "fidelity", (32,), rt, tuple(checks))
     elif name == "fidelity-b4":
         rt = 2 * 3600
         tasks = [
-            _task("b4cap", fidelity_argv("b4cap"), 1, rt),
+            _task("b4cap", fidelity_argv("b4cap"), 1, rt, output=fid("b4cap")),
             _task("verdict-b4", fidelity_argv("verdict", spec.ARM_B4), 1, 600, after=["b4cap"]),
         ]
-        st = Stage(name, spec.ARM_B4, "fidelity", (8, 16), rt, tuple(tasks), ("fidelity",))
+        st = Stage(name, spec.ARM_B4, "fidelity", (8, 16), rt, tuple(tasks))
     elif name.startswith("train-"):
         arm = spec.ARM_R4 if "-r4-" in name else spec.ARM_B4
         seeds = tuple(spec.SEEDS[:4]) if name.endswith("-a") else (spec.SEEDS[4],)
         rt = int(6.75 * 3600)
         tasks = [
-            _task(f"train-{arm.lower()}-s{s}", train_argv(s, arm), slots_train, rt) for s in seeds
+            _task(
+                f"train-{arm.lower()}-s{s}",
+                train_argv(s, arm),
+                slots_train,
+                rt,
+                output=rel_of(spec.train_dir(s, arm=arm)),
+            )
+            for s in seeds
         ]
+        # 8 vCPU = 4 slots = TRAIN_SLOTS_POD: every size in the list fits one run (validated)
         prefs = (32,) if name.endswith("-a") else (8, 16, 32)
-        pull = tuple(rel_of(spec.train_dir(s, arm=arm)) for s in seeds)
-        st = Stage(name, arm, "train", prefs, rt, tuple(tasks), pull, arm=arm, seeds=seeds)
+        st = Stage(name, arm, "train", prefs, rt, tuple(tasks), arm=arm, seeds=seeds)
     elif name.startswith("phaser"):
         b4 = name.startswith("phaser-b4-")
         index = int(name.rsplit("-", 1)[1])
         total = int(shards or (DEFAULT_PHASER_B4_SHARDS if b4 else DEFAULT_PHASER_SHARDS))
         rng = phaser_range(index, total)
+        if only is not None:
+            only = tuple(sorted(set(int(k) for k in only)))
+            if not only:
+                raise StageError(
+                    f"{name}: no shard left to run (every shard has a complete attempt)"
+                )
+            if not set(only) <= set(rng):
+                raise StageError(
+                    f"{name}: shards {sorted(set(only) - set(rng))} are not this pod's"
+                )
+            rng = only
         rt = PHASER_MAX_RUNTIME_SECONDS
         created = time.time() if created is None else float(created)
         deadline = iso_utc(created + rt - SOFT_MARGIN_SECONDS)
@@ -187,28 +242,29 @@ def stage(name: str, *, shards: Optional[int] = None, created: Optional[float] =
         tasks = [
             _task(
                 f"shard-{k}",
-                evaluate_argv(tiers, total, k, phaser_out(k, b4), deadline),
+                evaluate_argv(tiers, total, k, phaser_out(k, b4, attempt), deadline),
                 1,
                 rt,
+                output=rel_of(phaser_out(k, b4, attempt)),
             )
             for k in rng
         ]
-        pull = tuple(rel_of(phaser_out(k, b4)) for k in rng)
         st = Stage(
             name,
             spec.ARM_B4 if b4 else spec.ARM_R4,
             "phaser",
-            (32, 16),
+            (32,),  # Phase R pods: 32 vCPU only (15 shards in one wave)
             rt,
             tuple(tasks),
-            pull,
             arm=spec.ARM_B4 if b4 else spec.ARM_R4,
-            shards=rng,
+            shards=tuple(rng),
             shard_total=total,
+            attempt=int(attempt),
             notes=(f"--deadline-utc {deadline} = created + max runtime - 20 min",),
         )
-    else:  # fetch
-        st = Stage(name, spec.ARM_R4, "fetch", (2,), 3600, (), (), done_grace_seconds=1800)
+    else:  # fetch (lane R4)
+        st = Stage(name, spec.ARM_R4, "fetch", (2,), 3600, (), done_grace_seconds=1800)
+    st = dataclasses.replace(st, pull=tuple(t["output"] for t in st.tasks if t.get("output")))
     validate_stage(st)
     return st
 
@@ -367,6 +423,16 @@ def default_train_status(seed: int, arm: str) -> Optional[str]:
     return train_driver.run_status(seed, arm=arm)
 
 
+def default_cap_problems() -> List[str]:
+    """The owner's pre-Phase-R cap decision must exist (``evaluate.cap_decision_problems``)."""
+    from research.frp_v4_20261007 import evaluate
+
+    fn = getattr(evaluate, "cap_decision_problems", None)
+    if fn is None:
+        return ["evaluate.cap_decision_problems is unavailable (fail closed)"]
+    return list(fn())
+
+
 @dataclass
 class Checks:
     repo: Path = spec.REPO
@@ -374,14 +440,20 @@ class Checks:
     fidelity_fn: Callable[[], str] = default_fidelity_verdict
     b4_verdict_fn: Callable[[], str] = default_b4_verdict
     train_status_fn: Callable[[int, str], Optional[str]] = default_train_status
+    cap_fn: Callable[[], List[str]] = default_cap_problems
     governance: Optional[Sequence[Tuple[Path, str]]] = None
 
 
 def preconditions(
-    st: Stage, commit: str, checks: Optional[Checks] = None, balance: Optional[float] = None
+    st: Stage,
+    commit: str,
+    checks: Optional[Checks] = None,
+    balance: Optional[float] = None,
+    b4_floor_recorded: bool = False,
 ) -> List[str]:
-    """Problems that block a launch of ``st`` at ``commit`` ([] = ok). ``balance`` None means
-    'not read' and blocks B4 stages (fail closed)."""
+    """Problems that block a launch of ``st`` at ``commit`` ([] = ok). The B4 balance floor is
+    checked once, at B4's first launch (``b4_floor_recorded`` = the lane ledger has it); before
+    that a ``balance`` of None means 'not read' and blocks B4 (fail closed)."""
     c = checks or Checks()
     out: List[str] = []
     try:
@@ -419,7 +491,11 @@ def preconditions(
                     s = f"unreadable: {exc}"
                 if s != "ok":
                     out.append(f"train {arm} seed {seed} is {s}, not ok (pull it first)")
-    if st.lane == spec.ARM_B4:
+        try:
+            out += [f"cap decision: {p}" for p in c.cap_fn()]
+        except Exception as exc:  # noqa: BLE001
+            out.append(f"cap decision unreadable: {exc}")
+    if st.lane == spec.ARM_B4 and not b4_floor_recorded:
         if balance is None:
             out.append(f"B4 needs balance >= ${spec.B4_MIN_BALANCE_USD:.0f}: balance not read")
         elif float(balance) < spec.B4_MIN_BALANCE_USD:

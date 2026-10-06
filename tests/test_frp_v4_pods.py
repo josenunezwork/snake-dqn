@@ -24,7 +24,7 @@ import pytest
 
 from research.frp_v4_20261007 import podenv, spec
 from research.frp_v4_20261007.pods import lanes as lanes_mod
-from research.frp_v4_20261007.pods import podrun, sls_fallback, stages, task_agent
+from research.frp_v4_20261007.pods import podrun, stages, task_agent
 from research.runpod_fanout import jobspec, serverless
 from research.runpod_fanout.rp_client import RpClient, RunPodError
 
@@ -47,6 +47,7 @@ d = os.path.join(paths["artifacts"], "frp-v4-20261007", "fidelity", check)
 os.makedirs(d, exist_ok=True)
 with open(os.path.join(d, "result.json"), "w") as fh:
     json.dump({"check": check, "argv": sys.argv[1:], "platform": os.environ["FRP_V4_PLATFORM"]}, fh)
+sys.exit(1 if check in paths.get("fail", []) else 0)
 """
 
 
@@ -93,7 +94,7 @@ def tar_bytes(files):
     return buf.getvalue()
 
 
-def make_volume(tmp, extra_files=None):
+def make_volume(tmp, extra_files=None, fail=()):
     tmp = Path(tmp)
     mac = tmp / "mac"
     files = {
@@ -102,7 +103,7 @@ def make_volume(tmp, extra_files=None):
         "research/frp_v4_20261007/stubtask.py": STUB,
         "research/frp_v4_20261007/fidelity.py": FIDELITY_STUB,
         "research/frp_v4_20261007/_test_paths.json": json.dumps(
-            {"artifacts": str(mac / "artifacts")}
+            {"artifacts": str(mac / "artifacts"), "fail": list(fail)}
         ),
         "src/x.py": "X = 1\n",
     }
@@ -272,7 +273,7 @@ def test_podenv_contract_constants_match_the_agent():
     assert task_agent.MAC_CKPT_DIR == str(podenv.MAC_CHECKPOINT_DIR)
     assert task_agent.MAC_VENV == str(podenv.MAC_VENV)
     assert task_agent.NUMERICS_ENV == podenv.NUMERICS_ENV
-    assert set(task_agent.PLATFORMS) == set(podenv.CLOUD_PLATFORMS)
+    assert set(task_agent.PLATFORMS) == {"runpod-pod"} <= set(podenv.CLOUD_PLATFORMS)
     assert task_agent.STUDY_ID == spec.STUDY_ID
 
 
@@ -290,7 +291,10 @@ def test_stage_catalogue_tasks_shards_and_deadlines():
         ]
     assert by_id["hazard"]["slots"] == spec.TRAIN_SLOTS_POD
     assert set(by_id["verdict"]["after"]) == {"f1", "f2", "f3", "f4", "f5", "f6", "hazard"}
-    assert fid.pull == ("fidelity",)
+    assert fid.pull == tuple(
+        f"fidelity/{c}" for c in ("f1", "f2", "f3", "f4", "f5", "f6", "hazard")
+    )
+    assert "output" not in by_id["verdict"]
     b4f = stages.stage("fidelity-b4")
     assert b4f.lane == "B4" and b4f.vcpu_prefs == (8, 16)
     assert [t["argv"][2:] for t in b4f.tasks] == [["b4cap"], ["verdict", "--arm", "B4"]]
@@ -335,6 +339,7 @@ def test_stage_catalogue_tasks_shards_and_deadlines():
         iso,
     ]
     assert p1.pull[0] == "phaseR/run-v1/shard-15" and p1.lane == "R4"
+    assert p1.vcpu_prefs == (32,) and p1.attempt == 1
     pb = stages.stage("phaser-b4-3", created=created)
     assert pb.lane == "B4" and pb.tasks[-1]["argv"][4] == "3"
     assert pb.tasks[-1]["argv"][10] == str(spec.PHASE_R_ROOT / "run-v1" / "b4-shard-59")
@@ -416,6 +421,7 @@ def test_preconditions_fail_closed(tmp_path):
         fidelity_fn=lambda: "PASS",
         b4_verdict_fn=lambda: "PASS",
         train_status_fn=lambda seed, arm: "ok",
+        cap_fn=lambda: [],
         governance=[(gov, "ratifications/x.json")],
     )
     c = stages.Checks(**good)
@@ -449,6 +455,15 @@ def test_preconditions_fail_closed(tmp_path):
 
     c6 = stages.Checks(**dict(good, fidelity_fn=boom))
     assert stages.preconditions(stages.stage("train-r4-a"), COMMIT, c6)
+    # G: Phase R needs the owner's pre-Phase-R cap decision
+    c7 = stages.Checks(**dict(good, cap_fn=lambda: ["no cap decision file"]))
+    assert any(
+        "cap decision" in p for p in stages.preconditions(stages.stage("phaser-0"), COMMIT, c7)
+    )
+    assert stages.preconditions(stages.stage("fidelity"), COMMIT, c7) == []
+    # F: once B4's floor is recorded, the balance no longer gates B4
+    b4 = stages.stage("train-b4-a")
+    assert stages.preconditions(b4, COMMIT, c, 20.0, b4_floor_recorded=True) == []
 
 
 # ---------------------------------------------------------------- lanes
@@ -474,10 +489,12 @@ def test_lane_reservation_math_and_balance_stops(tmp_path):
     why = L.reserve("R4", "train-r4-a", "p3", 0.96, train_until, 40.0)
     assert why and "lane R4 cap" in why
     assert L.reserve("R4", "x", "p2", 0.1, clock() + 60, 40.0).startswith("pod name")
-    # B4: balance floor 36 (a separate ledger whose baseline is 36), own cap $8
+    # B4: balance floor 36 checked ONCE at B4's first launch (recorded), then only the cap
     L36 = lanes_mod.Lanes(tmp_path / "l36.json", clock=clock)
-    assert "36" in L36.reserve("B4", "train-b4-a", "b0", 0.96, train_until, 35.99)
-    assert L36.reserve("B4", "train-b4-a", "b0", 0.96, train_until, 36.0) is None
+    assert "36" in L36.reserve("B4", "train-b4-a", "b0", 0.06, clock() + 3600, 35.99)
+    assert L36.reserve("B4", "train-b4-a", "b0", 0.06, clock() + 3600, 36.0) is None
+    assert L36.read()["lanes"]["B4"]["floor_checked"]["balance"] == 36.0
+    assert L36.reserve("B4", "train-b4-b", "b0b", 0.06, clock() + 3600, 35.0) is None
     assert L.reserve("B4", "train-b4-a", "b1", 0.96, train_until, 40.0) is None
     assert "lane B4 cap" in L.reserve("B4", "fidelity-b4", "b2", 0.96, clock() + 2.1 * 3600, 40.0)
     # settle: released pods count at their billed estimate
@@ -488,9 +505,14 @@ def test_lane_reservation_math_and_balance_stops(tmp_path):
     assert row["settled_usd"] == pytest.approx(1.02 * 0.96 * 3660 / 3600, abs=1e-4)
     L.release("p1", absent=True)  # idempotent once deleted
     assert L.read()["pods"]["p1"]["settled_usd"] == row["settled_usd"]
-    # balance-delta check (d): a drop the other lane cannot explain blocks a new R4 pod
+    # balance-delta check (d): attributed drop + REMAINING live reservations + new <= cap
     why = L.reserve("R4", "fetch", "f1", 0.06, clock() + 3900, 40.0 - 13.5)
-    assert why and "balance check" in why
+    assert why and "balance check" in why and "remaining live" in why
+    st = L.read()
+    rem = L.totals(st)["R4"]["live_remaining_usd"]
+    assert rem == pytest.approx(1.02 * 0.96 * (train_until - clock() + 60) / 3600, abs=1e-3)
+    assert rem < L.totals(st)["R4"]["live_reserved_usd"]  # accrued spend is not double-counted
+    assert L.reserve("R4", "fetch", "f1", 0.06, clock() + 3900, 40.0 - 7.0) is None
     # balance stops: R4 committed ~7.70 (p1 settled + p2 live), B4 ~1.0 (b1 settled): a drop
     # of 15.4 is > 14 + B4's 1.0 (R4 trips) but <= 8 + R4's 7.70 (B4 does not)
     stops = L.balance_stops(40.0 - 15.4)
@@ -716,6 +738,8 @@ def test_task_agent_stop_flag_deadline_kill_and_self_delete(tmp_path):
     drive(agent, until=lambda a: a.tasks["long"]["state"] == "running", timeout=10)
     assert agent.tasks["free"]["state"] == "pending"  # pool 1 is busy
     agent.raise_stop("balance stop")
+    marker = json.loads((agent.pod_dir / "GUARD_STOP.json").read_text())
+    assert marker["reason"] == "stop flag: balance stop" and marker["running"] == ["long"]
     assert (tmp_path / "work" / "STOP").read_text() == "balance stop"
     agent.schedule_once()
     assert agent.tasks["free"]["state"] == "not-started-stop"
@@ -796,36 +820,6 @@ def test_task_agent_http_index_tar_auth_and_pull(tmp_path):
         server.shutdown()
 
 
-def test_sls_handle_runs_one_task_with_the_agent_setup(tmp_path):
-    v = make_volume(tmp_path)
-    out = tmp_path / "env.json"
-    plan = make_plan(
-        v, [stub("shard-3", out=out)], vcpu=2, platform="runpod-serverless", self_delete_epoch=0
-    )
-    kw = dict(
-        volume_root=v["vol"],
-        work=tmp_path / "w",
-        mac_venv=v["mac"] / "venv",
-        mac_artifacts=v["mac"] / "artifacts",
-        mac_ckpt_dir=v["mac"] / "saved_snakes",
-        probe_code=CHEAP_PROBE,
-        env={},
-    )
-    res = task_agent.sls_handle(
-        {"plan": plan, "governance_blobs": {v["gov_sha"]: base64.b64encode(v["gov"]).decode()}},
-        **kw,
-    )
-    assert res["all_ok"] is True and res["tasks"][0]["state"] == "ok", res
-    assert json.loads(out.read_text())["FRP_V4_PLATFORM"] == "runpod-serverless"
-    assert "error" in task_agent.sls_handle({"plan": dict(plan, platform="runpod-pod")}, **kw)
-    two = dict(plan, tasks=[stub("a"), stub("b")])
-    assert "exactly one task" in task_agent.sls_handle({"plan": two}, **kw)["error"]
-    bad = {"plan": plan, "governance_blobs": {v["gov_sha"]: base64.b64encode(b"x").decode()}}
-    v2 = make_volume(tmp_path / "v2")
-    kw2 = dict(kw, volume_root=v2["vol"], work=tmp_path / "w2")
-    assert "governance" in task_agent.sls_handle(bad, **kw2)["error"]
-
-
 # ---------------------------------------------------------------- pod body
 
 
@@ -891,11 +885,8 @@ def test_pod_body_and_docker_start_cmd(tmp_path):
         podrun.volume_pod_body(
             fp, sp, pod, {"id": "v", "dataCenterId": "US-1"}, "cpu3c", 32, "f" * 64, plan, 0, "job"
         )
-    # the serverless fallback runtime is the task agent itself
-    assert serverless.HANDLERS["frp4"].resolve() == Path(task_agent.__file__).resolve()
-    assert serverless.runtime_id(fp, sp, serverless.HANDLERS["frp4"]) != serverless.runtime_id(
-        fp, sp
-    )
+    # no serverless fallback for FRP-v4 (owner decision)
+    assert "frp4" not in serverless.HANDLERS
 
 
 # ---------------------------------------------------------------- world (Mac side)
@@ -1002,10 +993,7 @@ def world(tmp_path):
     allow = jobspec.load_allowlist()
     archive = jobspec.git_archive(repo, commit, tmp_path / "a.tgz")
     reg = serverless.Registry(fp)
-    rids = [
-        serverless.runtime_id(fp, sp),
-        serverless.runtime_id(fp, sp, serverless.HANDLERS["frp4"]),
-    ]
+    rids = [serverless.runtime_id(fp, sp)]
     with reg.locked() as state:
         state["volume"] = {"id": "vol1", "name": "rpf-sls-eu-ro-1", "dataCenterId": "EU-RO-1"}
         state["commits"][commit] = {"repo_sha256": archive}
@@ -1024,6 +1012,7 @@ def world(tmp_path):
         fidelity_fn=lambda: "PASS",
         b4_verdict_fn=lambda: "PASS",
         train_status_fn=lambda s, a: "ok",
+        cap_fn=lambda: [],
         governance=govs,
     )
     clock = Clock(1_800_000_000.0)
@@ -1146,7 +1135,7 @@ def test_poll_launches_only_with_confirm_and_exhaustion_exits_7(world, capsys, m
     c = world["commit"]
     assert podrun.main(["poll", "phaser-0", "--commit", c, "--every", "1800"], ctx=ctx) == 0
     assert calls == [] and "launch with" in capsys.readouterr().out
-    rp2 = FakeRp(stocked_after=4 * 2)  # 4 probes per poll (32,16 x cpu3c,cpu5c): third poll
+    rp2 = FakeRp(stocked_after=2 * 2)  # 2 probes per poll (32 vCPU x cpu3c, cpu5c): 3rd poll
     ctx2 = world["ctx"](rp=rp2)
     assert podrun.main(["poll", "phaser-0", "--commit", c, "--confirm"], ctx=ctx2) == 0
     assert len(calls) == 1 and calls[0][1]["confirm"] is True
@@ -1165,18 +1154,11 @@ def test_poll_launches_only_with_confirm_and_exhaustion_exits_7(world, capsys, m
         == 7
     )
     out = capsys.readouterr().out
-    assert "serverless fallback is eligible" in out and "sls_fallback plan phaser-1" in out
+    assert "no stock after 4 polls: pause and report" in out and "serverless" not in out
     assert len(calls) == 1
-    elig = sls_fallback.eligibility("phaser-1", ctx3.root, world["clock"]())
-    assert elig["eligible"] and elig["failed_polls"] == 4 and elig["span_seconds"] >= 7200
     assert world["clock"]() - t0 == pytest.approx(3 * 1800, abs=1)
-    assert not sls_fallback.eligibility("phaser-0", ctx3.root, world["clock"]())["eligible"]
-    assert not sls_fallback.eligibility("phaser-1", ctx3.root, world["clock"]() + 3 * 3600)[
-        "eligible"
-    ]
     assert podrun.main(["poll", "train-r4-a", "--commit", c, "--max-polls", "2"], ctx=ctx3) == 7
     assert "pause and report" in capsys.readouterr().out
-    assert not sls_fallback.eligibility("train-r4-a", ctx3.root)["eligible"]
 
 
 def test_cleanup_and_stop_touch_only_frp4_pods(world, capsys):
@@ -1206,13 +1188,18 @@ def test_cleanup_and_stop_touch_only_frp4_pods(world, capsys):
 class PodRp(FakeRp):
     """create_pod starts the real task agent in-process on 127.0.0.1 over the fake volume."""
 
-    def __init__(self, v, balance_after_create=None, **kw):
+    def __init__(
+        self, v, balance_after_create=None, key=True, setup=True, on_create=None, errors=(), **kw
+    ):
         super().__init__(**kw)
         self.v, self.balance_after_create = v, balance_after_create
+        self.key, self.setup, self.on_create, self.errors = key, setup, on_create, list(errors)
         self.agents, self.servers, self.stops, self.self_deletes = {}, {}, {}, []
 
     def create_pod(self, body_path, max_hourly, confirm):
         assert confirm is True
+        if self.errors:
+            raise self.errors.pop(0)
         body = json.loads(Path(body_path).read_text())
         assert max_hourly <= 1.28 * 1.01 and body["networkVolumeId"] == "vol1"
         pid = f"pod{len(self.created) + 1}"
@@ -1222,13 +1209,14 @@ class PodRp(FakeRp):
             json.loads(env["FRP4_POD_PLAN_JSON"]),
             work=f"work-{pid}",
             token_sha=env["FANOUT_TOKEN_SHA256"],
-            env={"RUNPOD_POD_ID": pid, "RUNPOD_API_KEY": "sk-x"},
+            env={"RUNPOD_POD_ID": pid, **({"RUNPOD_API_KEY": "sk-x"} if self.key else {})},
             hard_deadline=float(env["FANOUT_DEADLINE_EPOCH"]),
             self_delete_epoch=float(env["FANOUT_SELF_DELETE_EPOCH"]) + 10**6,  # not in this test
             self_delete_fn=lambda: self.self_deletes.append(pid),
         )
         stop = threading.Event()
-        threading.Thread(target=agent.run_setup, daemon=True).start()
+        if self.setup:
+            threading.Thread(target=agent.run_setup, daemon=True).start()
         threading.Thread(target=agent.loop, args=(stop,), daemon=True).start()
         server, url = serve(agent)
         self.agents[pid], self.servers[pid], self.stops[pid] = agent, (server, url), stop
@@ -1236,6 +1224,8 @@ class PodRp(FakeRp):
         self.created.append(body)
         if self.balance_after_create is not None:
             self.bal = self.balance_after_create
+        if self.on_create:
+            self.on_create()
         return {"id": pid, "costPerHr": 0.96}
 
     def delete_pod(self, pod_id, confirm):
@@ -1304,7 +1294,8 @@ def test_stage_runner_end_to_end_fidelity_pull_and_delete(world):
     plan = json.loads(body["env"]["FRP4_POD_PLAN_JSON"])
     assert plan["pod_name"] == body["name"] and body["name"].startswith("rpf-frp4-fidelity-")
     dest = world["tmp"] / "macdest"
-    for check in ("f1", "f2", "f3", "f4", "f5", "f6", "hazard", "verdict"):
+    assert not (dest / "fidelity" / "verdict").exists()  # no declared output: not pulled
+    for check in ("f1", "f2", "f3", "f4", "f5", "f6", "hazard"):
         res = json.loads((dest / "fidelity" / check / "result.json").read_text())
         assert res["check"] == check and res["platform"] == "runpod-pod"
     status = json.loads((dest / "pods" / body["name"] / "status.json").read_text())
@@ -1338,108 +1329,326 @@ def test_stage_runner_balance_stop_raises_stop_flag_and_deletes(world):
     assert rp.deleted == ["pod1"]
     agent = rp.agents["pod1"]
     assert agent.stop_file.exists() and "balance stop" in agent.stop_file.read_text()
+    marker = json.loads((agent.pod_dir / "GUARD_STOP.json").read_text())
+    assert "balance stop" in marker["reason"]
     led = r.lanes.read()
     assert led["lanes"]["R4"]["stopped"] and led["pods"][rp.created[0]["name"]]["deleted"]
     assert "balance stop" in r.stop_reason
 
 
-# ---------------------------------------------------------------- serverless fallback
+# ---------------------------------------------------------------- review fixes (B-H)
 
 
-def write_polls(root, stage_name, n, clock, every=1800.0):
-    for i in range(n):
-        podrun.append_poll(
-            root,
-            {
-                "stage": stage_name,
-                "epoch": clock() - (n - 1 - i) * every,
-                "stocked": False,
-                "every": every,
-            },
-        )
+def test_agent_deadline_marker_contact_idle_and_negative_content_length(tmp_path):
+    import http.client
 
-
-def test_sls_fallback_eligibility_and_endpoint_always_deleted(world, capsys):
-    rp = world["rp"]
-    ctx = world["ctx"]()
-    c = world["commit"]
-    kw = dict(spawn_watchdog=lambda shim: None)
-    # not eligible: no recorded poll exhaustion -> nothing created
-    assert (
-        sls_fallback.main(
-            ["run", "phaser-0", "--commit", c, "--workers", "2", "--confirm"], ctx=ctx, **kw
-        )
-        == 2
+    v = make_volume(tmp_path)
+    clock = Clock()
+    deletes = []
+    plan = make_plan(v, [stub("long", sleep=30)], vcpu=2, hard=clock() + 600, soft=clock() + 500)
+    token = "tok-xyz"
+    agent = make_agent(
+        v,
+        plan,
+        clock=clock,
+        token_sha=hashlib.sha256(token.encode()).hexdigest(),
+        self_delete_fn=lambda: deletes.append(clock()),
     )
-    assert rp.endpoints == {} and rp.ep_deleted == []
-    assert sls_fallback.main(["plan", "train-r4-a", "--commit", c], ctx=ctx, **kw) == 2
-    write_polls(ctx.root, "phaser-0", 3, world["clock"])
-    assert not sls_fallback.eligibility("phaser-0", ctx.root, world["clock"]())["eligible"]
-    world["clock"].t += 1800
-    write_polls(ctx.root, "phaser-0", 1, world["clock"])  # 4 failed polls covering 2 h
+    agent.run_setup()
+    agent.place_gov(v["gov_sha"], v["gov"])
+    drive(agent, until=lambda a: a.tasks["long"]["state"] == "running", timeout=10)
+    clock.t += 601
+    agent.schedule_once()  # D: the marker is written BEFORE the deadline kill
+    marker = json.loads((agent.pod_dir / "GUARD_STOP.json").read_text())
+    assert marker["reason"] == "hard deadline" and marker["running"] == ["long"]
+    assert agent.tasks["long"]["state"] == "killed-deadline"
+    assert agent.raise_stop("later") is None  # create-only: the first reason stays
+    assert json.loads((agent.pod_dir / "GUARD_STOP.json").read_text())["reason"] == "hard deadline"
+    # E2: no authenticated contact for 45 min and nothing running -> self-delete
+    a2 = make_agent(
+        v,
+        make_plan(v, [stub("x")], self_delete_epoch=0),
+        work="w2",
+        clock=clock,
+        self_delete_fn=lambda: deletes.append("idle"),
+    )
+    clock.t += 2600
+    assert a2.reaper_once() is None
+    a2.touch()
+    clock.t += 2600
+    assert a2.reaper_once() is None
+    clock.t += 200
+    assert a2.reaper_once() == "no runner contact and nothing running" and deletes == ["idle"]
+    # H: negative Content-Length is refused; authenticated requests count as contact
+    server, url = serve(agent)
+    try:
+        port = server.server_address[1]
+        for method, path in (("PUT", f"/in/gov/{v['gov_sha']}"), ("POST", "/stop")):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.putrequest(method, path)
+            conn.putheader("X-Fanout-Token", token)
+            conn.putheader("Content-Length", "-5")
+            conn.endheaders()
+            assert conn.getresponse().status == 400
+            conn.close()
+        before = agent.last_contact
+        clock.t += 5
+        podrun.StudyAgentClient(url, token).get_json("/health")
+        assert agent.last_contact == before + 5
+    finally:
+        server.shutdown()
+
+
+def test_lanes_topup_rebaseline_and_reconcile(tmp_path):
+    clock = Clock(1_800_000_000.0)
+    L = lanes_mod.Lanes(tmp_path / "ledger.json", clock=clock)
+    assert L.set_baseline(40.0, "before seeding") is True
+    assert L.set_baseline(45.0) is False and L.read()["baseline_balance"] == 40.0
+    why = L.reserve("R4", "fetch", "r0", 0.06, clock() + 3600, 41.5)
+    assert why and "rebaseline" in why
+    row = L.rebaseline(41.5, "user topped up $10 on 2026-10-07")
+    assert row["new"] == 41.5 and L.read()["rebaselines"][-1]["note"].startswith("user")
+    with pytest.raises(ValueError):
+        L.rebaseline(41.5, " ")
+
+    class ListRp:
+        def __init__(self):
+            self.rows = []
+
+        def list_pods(self):
+            return list(self.rows)
+
+    rp = ListRp()
+    assert L.reserve("R4", "fetch", "r1", 0.06, clock() + 3600, 41.5) is None  # unknown create
+    assert L.reserve("R4", "fetch", "r2", 0.96, clock() + 3600, 41.5) is None
+    L.bind("r2", "pX", 0.96)
+    rp.rows = [{"id": "pX", "name": "r2"}, {"id": "zz", "name": "rpf-frp4-stray--run-1"}]
+    out = L.reconcile(rp)
+    assert out["missing"] == ["r1"] and out["untracked"] == ["zz:rpf-frp4-stray--run-1"]
+    assert L.read()["pods"]["r1"]["deleted"] is None  # one listing is not proof
+    clock.t += 61
+    rp.rows = [{"id": "pX", "name": "r2"}]
+    out = L.reconcile(rp)
+    assert out["released"] == ["r1"] and L.read()["pods"]["r1"]["settled_usd"] == 0.0
+    rp.rows = [{"id": "r1-surfaced", "name": "r3"}]
+    assert L.reserve("R4", "fetch", "r3", 0.06, clock() + 3600, 41.5) is None
+    assert L.reconcile(rp)["bound"] == ["r3"] and L.read()["pods"]["r3"]["id"] == "r1-surfaced"
+    clock.t += 61
+    L.reconcile(rp)  # r2 missing twice >= 60 s apart -> released at its estimate
+    assert L.read()["pods"]["r2"]["deleted"] is not None
+    assert L.read()["pods"]["r2"]["settled_usd"] > 0
+    accrued = sum(t["accrued_usd"] for t in L.totals(L.read()).values())
+    assert L.rebaseline(50.0, "second top-up")["new"] == pytest.approx(50.0 + accrued, abs=1e-4)
+
+
+def test_stage_pools_cover_task_slots():
+    for name in stages.all_stage_names():
+        st = stages.stage(name, created=1_800_000_000)
+        pool = min(st.vcpu_prefs) // 2
+        assert all(t["slots"] <= pool for t in st.tasks), name
+        if st.kind == "phaser":
+            assert st.vcpu_prefs == (32,) and len(st.tasks) <= pool
+    assert stages.stage("train-r4-b").vcpu_prefs == (8, 16, 32) and spec.TRAIN_SLOTS_POD <= 4
+
+
+def test_phaser_recovery_attempts_and_stage_success_refusal(world, capsys, monkeypatch):
+    st = stages.stage("phaser-1", created=1_800_000_000, attempt=2, only=[20, 16])
+    assert [t["id"] for t in st.tasks] == ["shard-16", "shard-20"] and st.shards == (16, 20)
+    assert st.pull == ("phaseR/run-v1/shard-16.recovery-1", "phaseR/run-v1/shard-20.recovery-1")
+    argv = st.tasks[0]["argv"]
+    assert argv[argv.index("--out") + 1].endswith("phaseR/run-v1/shard-16.recovery-1")
+    b4 = stages.stage("phaser-b4-0", created=1_800_000_000, attempt=3, only=[2])
+    assert b4.pull == ("phaseR/run-v1/b4-shard-2.recovery-2",)
+    for bad in ([], [3]):
+        with pytest.raises(stages.StageError):
+            stages.stage("phaser-1", attempt=2, only=bad)
+    complete = {k for k in range(15, 30)} - {16, 20}
+    ctx = world["ctx"](complete_fn=lambda root, k, b4_: (root / f"s{k}") if k in complete else None)
+    c = world["commit"]
+    assert podrun.phaser_selection(ctx, "phaser-1", c, None, 1) == (None, [])
+    run_root = podrun.phaser_run_root(ctx)
+    (run_root / "shard-17").mkdir(parents=True)
+    assert (
+        "attempt dirs already exist" in podrun.phaser_selection(ctx, "phaser-1", c, None, 1)[1][0]
+    )
+    (run_root / "shard-17").rmdir()
+    q = (
+        ctx.dest_root
+        / "pods"
+        / "rpf-x"
+        / "quarantine"
+        / "phaseR"
+        / "run-v1"
+        / "shard-18.recovery-1"
+    )
+    q.mkdir(parents=True)
+    assert podrun.phaser_selection(ctx, "phaser-1", c, None, 1)[1]
+    assert podrun.main(["launch", "phaser-1", "--commit", c, "--confirm"], ctx=ctx) == 2
+    assert podrun.phaser_selection(ctx, "phaser-1", c, None, 2) == ([16, 20], [])
+    ran = []
+    monkeypatch.setattr(podrun.StageRunner, "run", lambda self: ran.append(self) or 0)
     capsys.readouterr()
     assert (
-        sls_fallback.main(["plan", "phaser-0", "--commit", c, "--workers", "2"], ctx=ctx, **kw) == 0
-    )
-    view = json.loads(capsys.readouterr().out)
-    assert view["eligibility"]["eligible"] and view["problems"] == []
-    assert view["runtime_id"] == world["rids"][1] and view["endpoint_body"]["workersMax"] == 2
-    assert (
-        view["endpoint_body"]["workersMin"] == 0
-        and view["endpoint_body"]["networkVolumeId"] == "vol1"
-    )
-    assert view["usd_per_hr_reserved"] == pytest.approx(2 * 0.61 * 1.25)
-    assert len(view["jobs"]) == 15 and rp.endpoints == {}
-    clock = world["clock"]
-    # failure path: a status call blows up -> the endpoint is still deleted
-    rp.status_script = {"job3": RunPodError("boom", {"http_status": 500})}
-    assert (
-        sls_fallback.main(
-            ["run", "phaser-0", "--commit", c, "--workers", "2", "--confirm"], ctx=ctx, **kw
-        )
-        == 3
-    )
-    assert rp.ep_deleted == ["ep1"] and rp.endpoints == {}
-    assert ("ep1", {"workersMin": 0, "workersMax": 0}) in rp.ep_updates
-    # a stopped lane refuses before anything is created
-    clock.t += 60
-    ctx.lanes.mark_stopped("R4", "test")
-    rp.ep_deleted, rp.jobs, rp.status_script = [], {}, {}
-    assert (
-        sls_fallback.main(
-            ["run", "phaser-0", "--commit", c, "--workers", "2", "--confirm"], ctx=ctx, **kw
-        )
-        == 2
-    )
-    assert rp.ep_deleted == [] and rp.endpoints == {} and rp.jobs == {}
-    assert ctx.lanes.review("R4", "reviewed")
-    # happy path: one job per shard, endpoint torn down, lanes settled
-    clock.t += 60
-    assert (
-        sls_fallback.main(
-            ["run", "phaser-0", "--commit", c, "--workers", "2", "--confirm"], ctx=ctx, **kw
-        )
+        podrun.main(["launch", "phaser-1", "--commit", c, "--attempt", "2", "--confirm"], ctx=ctx)
         == 0
     )
-    assert rp.ep_deleted == ["ep1"] and rp.endpoints == {} and len(rp.jobs) == 15
-    first = next(iter(rp.jobs.values()))["input"]
-    plan = first["plan"]
-    assert plan["platform"] == "runpod-serverless" and len(plan["tasks"]) == 1
-    assert plan["self_delete_epoch"] == 0 and set(first["governance_blobs"]) == {
-        g["sha256"] for g in view["governance"]
-    }
-    argv = plan["tasks"][0]["argv"]
-    assert argv[argv.index("--deadline-utc") + 1] == stages.iso_utc(
-        plan["created_epoch"] + view["horizon_seconds"] - 1200
-    )
-    assert rp.ep_body["executionTimeoutMs"] == int(view["horizon_seconds"] * 1000)
-    led = ctx.lanes.read()
-    assert all(p["deleted"] for p in led["pods"].values()) and len(led["pods"]) == 2
-    # the same stage cannot run twice once complete (account ledger idempotency)
-    clock.t += 60
+    r = ran[0]
+    assert r.only == (16, 20) and r.job["job_id"].endswith("-a2") and r.attempt == 2
+    plan_st = r.stage_for(1_800_000_000)
+    assert [t["output"] for t in plan_st.tasks] == list(st.pull)
+    everything = world["ctx"](complete_fn=lambda root, k, b4_: root)
     assert (
-        sls_fallback.main(
-            ["run", "phaser-0", "--commit", c, "--workers", "2", "--confirm"], ctx=ctx, **kw
+        podrun.main(
+            ["launch", "phaser-1", "--commit", c, "--attempt", "2", "--confirm"], ctx=everything
         )
         == 2
+    )
+    assert "nothing to recover" in capsys.readouterr().err
+    # attempt 1 refused once its pod was launched (lane ledger row with an id)
+    fresh = world["ctx"](dest_root=world["tmp"] / "dest2")
+    name = f"rpf-{podrun.job_id_for(stages.stage('phaser-2'), c, 1)}--run-1-1"
+    assert fresh.lanes.reserve("R4", "phaser-2", name, 0.96, world["clock"]() + 3600, 40.0) is None
+    fresh.lanes.bind(name, "pod-p2", 0.96)
+    assert podrun.phaser_selection(fresh, "phaser-2", c, None, 1)[1]
+    # --attempt refuses once the stage succeeded
+    jid = podrun.job_id_for(stages.stage("fidelity"), c, 1)
+    rdir = fresh.root / "runs" / jid / "run-1"
+    rdir.mkdir(parents=True)
+    (rdir / "receipt.json").write_text(json.dumps({"exit_code": 0}))
+    capsys.readouterr()
+    assert podrun.main(["launch", "fidelity", "--commit", c, "--attempt", "2"], ctx=fresh) == 2
+    assert "already succeeded" in capsys.readouterr().err
+
+
+def test_b4_floor_once_review_needs_confirm_and_fetch_needs_rel(world, capsys):
+    ctx = world["ctx"]()
+    c = world["commit"]
+    rp = world["rp"]
+    assert (
+        ctx.lanes.reserve("B4", "fidelity-b4", "b-first", 0.06, world["clock"]() + 600, 40.0)
+        is None
+    )
+    ctx.lanes.release("b-first")
+    rp.bal = 30.0  # below $36, but B4's floor was checked at its first launch
+    assert podrun.main(["launch", "train-b4-b", "--commit", c], ctx=ctx) == 0
+    ctx.lanes.mark_stopped("R4", "x")
+    capsys.readouterr()
+    assert (
+        podrun.main(["launch", "fetch", "--commit", c, "--lane-stop-reviewed", "ok"], ctx=ctx) == 2
+    )
+    assert "only with --confirm" in capsys.readouterr().err and ctx.lanes.stopped("R4")
+    assert podrun.main(["fetch", "--commit", c, "--confirm"], ctx=ctx) == 2
+    assert "at least one --rel" in capsys.readouterr().err
+    # fetch routing: the newest status row decides (ok -> study tree, else quarantine)
+    for pod, state, ended in (("podA", "failed", 10), ("podB", "ok", 20)):
+        d = ctx.dest_root / "pods" / pod
+        d.mkdir(parents=True)
+        (d / "status.json").write_text(
+            json.dumps(
+                {
+                    "pod_name": pod,
+                    "tasks": [
+                        {"id": "f1", "output": "fidelity/f1", "state": state, "ended": ended}
+                    ],
+                }
+            )
+        )
+    rows = podrun.latest_task_rows(ctx.dest_root)
+    assert rows["fidelity/f1"]["pod_name"] == "podB" and rows["fidelity/f1"]["state"] == "ok"
+
+
+def test_runner_aborts_when_its_lane_is_stopped_elsewhere(world):
+    v = make_volume(world["tmp"] / "e1")
+    other = lanes_mod.Lanes(world["tmp"] / "pods" / "ledger.json", clock=world["clock"])
+    rp = PodRp(v, on_create=lambda: other.mark_stopped("R4", "another runner's balance stop"))
+    try:
+        r = stage_runner(world, v, rp, stages.stage("fidelity"))
+        assert r.run() == 3
+    finally:
+        rp.close()
+    assert rp.deleted == ["pod1"] and rp.agents["pod1"].stop_file.exists()
+    assert "lane R4 is stopped" in r.stop_reason
+    assert r.lanes.read()["pods"][rp.created[0]["name"]]["deleted"]
+
+
+def test_runner_deletes_a_pod_that_cannot_self_delete(world):
+    v = make_volume(world["tmp"] / "e2")
+    rp = PodRp(v, key=False)
+    try:
+        r = stage_runner(world, v, rp, stages.stage("fidelity"))
+        assert r.run() == 3
+    finally:
+        rp.close()
+    assert rp.deleted == ["pod1"] and "cannot delete itself" in r.stop_reason
+
+
+def test_runner_setup_deadline(world):
+    v = make_volume(world["tmp"] / "e6")
+    rp = PodRp(v, setup=False)  # the agent never becomes setup-ready
+    try:
+        r = stage_runner(world, v, rp, stages.stage("fidelity"))
+        assert r.run() == 3
+    finally:
+        rp.close()
+    assert rp.deleted == ["pod1"] and "not setup-ready" in r.stop_reason
+
+
+def test_runner_releases_lane_reservations_only_for_confirmed_absent_creates(world):
+    v = make_volume(world["tmp"] / "e5")
+    rp = PodRp(
+        v,
+        errors=[
+            RunPodError("bad", {"http_status": 400}),
+            RunPodError("boom", {"http_status": 500}),
+        ],
+    )
+    try:
+        r = stage_runner(world, v, rp, stages.stage("fidelity"))
+        assert r.run() == 3
+    finally:
+        rp.close()
+    rows = r.lanes.read()["pods"]
+    assert len(rows) == 2 and not rp.created
+    assert all(p["deleted"] is not None and p["settled_usd"] == 0.0 for p in rows.values())
+    assert any(
+        e
+        for e in (r.run_dir / "events.jsonl").read_text().splitlines()
+        if "failed_create_confirmed_absent" in e
+    )
+
+
+def test_failed_task_outputs_are_quarantined(world):
+    v = make_volume(world["tmp"] / "q", fail=["f3"])
+    rp = PodRp(v)
+    try:
+        r = stage_runner(world, v, rp, stages.stage("fidelity"))
+        assert r.run() == 4
+    finally:
+        rp.close()
+    dest = world["tmp"] / "macdest"
+    name = rp.created[0]["name"]
+    assert not (dest / "fidelity" / "f3").exists()
+    q = dest / "pods" / name / "quarantine" / "fidelity" / "f3" / "result.json"
+    assert json.loads(q.read_text())["check"] == "f3"
+    assert (dest / "fidelity" / "f1" / "result.json").exists()
+    receipt = json.loads((r.run_dir / "receipt.json").read_text())
+    assert receipt["quarantined"] == ["fidelity/f3"]
+    states = {t["id"]: t["state"] for t in receipt["tasks"]}
+    assert states["f3"] == "failed" and states["verdict"] == "skipped"
+
+
+def test_seed_only_ckpts_is_opt_in(monkeypatch):
+    allow = jobspec.load_allowlist()
+    assert serverless.seed_checkpoints(allow) == sorted(allow)
+    five = [r["sha256"] for r in stages.plan_checkpoints(allow)]
+    assert serverless.seed_checkpoints(allow, ",".join(five)) == sorted(five)
+    with pytest.raises(SystemExit):
+        serverless.seed_checkpoints(allow, "0" * 64)
+    seen = []
+    monkeypatch.setattr(serverless, "cmd_seed", lambda a, fp, sp: seen.append(a) or 0)
+    assert serverless.main(["seed", "--commit", COMMIT, "--only-ckpts", ",".join(five)]) == 0
+    assert serverless.main(["seed", "--commit", COMMIT]) == 0
+    assert seen[0].only_ckpts == ",".join(five) and seen[1].only_ckpts is None
+    assert "--only-ckpts " + ",".join(five) in podrun.seed_command(
+        COMMIT, stages.plan_checkpoints(allow)
     )

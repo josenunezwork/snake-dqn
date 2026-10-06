@@ -26,9 +26,16 @@ and the agent-accounted free slots cover them. Each runs ``<MAC_VENV>/bin/python
 ``<study>/pods/<pod>/<task>.log`` (create-only) and ``status.json`` (rewritten atomically).
 
 Deadlines: the study code guard-stops itself after the soft deadline or when ``/r/STOP``
-exists; at the hard deadline running task process groups are killed and nothing starts; at the
-self-delete epoch, or ``done_grace_seconds`` after every task finished (unless the runner sent
-``POST /hold``), the pod deletes itself with the pod-scoped RunPod credentials.
+exists; at the hard deadline running task process groups are killed and nothing starts. Before
+the stop flag is raised and before a deadline kill the agent writes
+``<study>/pods/<pod>/GUARD_STOP.json`` (create-only: reason, epoch, running task ids), so the
+study treats those attempts as guard-stopped. Pod-side money backstops, independent of the Mac:
+the pod deletes itself (pod-scoped ``RUNPOD_POD_ID`` / ``RUNPOD_API_KEY``) ALWAYS at the
+self-delete epoch, ``done_grace_seconds`` after every task finished (unless the runner sent
+``POST /hold``), and when no task runs and no authenticated request came for 45 min. Deletion
+with the pod-scoped key is UNVERIFIED live: the Mac runner's delete, its detached watchdog and
+the account ledger's horizon remain the backstops (the runner aborts a pod whose /health says it
+cannot self-delete).
 
 GET  /health                 setup, governance, slots, tasks, deadlines, cpu model
 GET  /log/<task id>          tail of a task log
@@ -39,11 +46,8 @@ POST /stop {"reason"}        raise the stop flag (tasks guard-stop cooperatively
 POST /hold {"seconds"}       postpone the done-grace self-delete (the runner is pulling)
 
 With an empty task list the agent is a "fetch" pod that only serves ``/index`` and ``/tar``.
-Serverless mode (the fallback for Phase R shards; NOT exercised live): run as the runtime's
-``sls_handler.py`` it performs the same setup per job and runs one task synchronously.
 """
 
-import base64
 import hashlib
 import hmac
 import json
@@ -70,11 +74,13 @@ MAC_CKPT_DIR = MAC_MAIN_CHECKOUT + "/saved_snakes"
 MAC_VENV = MAC_MAIN_CHECKOUT + "/venv"
 NUMERICS_ENV = {"MKL_CBWR": "COMPATIBLE", "ATEN_CPU_CAPABILITY": "avx2", "PYTHONHASHSEED": "0"}
 THREADS = "2"
-PLATFORMS = ("runpod-pod", "runpod-serverless")
+PLATFORMS = ("runpod-pod",)  # FRP-v4 runs on pods only (no serverless fallback)
 LANES = ("R4", "B4")
 DONE_GRACE_DEFAULT = 900.0
 GOV_WAIT_SECONDS = 1800.0
 HOLD_MAX_SECONDS = 7200.0
+CONTACT_IDLE_SECONDS = 2700.0  # no authenticated request for 45 min and nothing running
+GUARD_MARKER = "GUARD_STOP.json"
 MAX_TASKS, MAX_ARGS, MAX_ARG_LEN = 64, 64, 512
 
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -201,15 +207,16 @@ def validate_plan(plan):
         timeout = t.get("timeout_seconds")
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
             raise PlanError(f"task {tid}: timeout_seconds must be > 0")
-        tasks.append(
-            {
-                "id": tid,
-                "argv": validate_argv(t.get("argv")),
-                "slots": slots,
-                "after": after,
-                "timeout_seconds": float(timeout),
-            }
-        )
+        row = {
+            "id": tid,
+            "argv": validate_argv(t.get("argv")),
+            "slots": slots,
+            "after": after,
+            "timeout_seconds": float(timeout),
+        }
+        if t.get("output"):
+            row["output"] = validate_rel(t["output"], allow_empty=False)
+        tasks.append(row)
         ids.append(tid)
     out = dict(plan)
     out.update(
@@ -401,6 +408,8 @@ class Agent:
         self.hold_until = 0.0
         self.deleted_reason = None
         self.deleted_tried = 0.0
+        self.last_contact = clock()
+        self.guard_written = None
         self.cpu = cpu_model()
         self.versions = None
         self.work.mkdir(parents=True, exist_ok=True)
@@ -674,6 +683,8 @@ class Agent:
         changed = False
         with self.lock:
             now = self.clock()
+            if now >= self.hard and self.procs:
+                self.write_guard("hard deadline")
             for tid in list(self.procs):  # finished / hard deadline / timed out
                 t, proc = self.tasks[tid], self.procs[tid]
                 rc = proc.poll()
@@ -743,6 +754,8 @@ class Agent:
             and now >= self.hold_until
         ):
             why = "done grace"
+        elif not self.procs and now - self.last_contact > CONTACT_IDLE_SECONDS:
+            why = "no runner contact and nothing running"
         if why and (self.deleted_reason is None or now - self.deleted_tried >= 600):
             self.deleted_reason, self.deleted_tried = why, now
             self.log(f"self-delete: {why}")
@@ -750,9 +763,35 @@ class Agent:
             fn()
         return why
 
+    def write_guard(self, reason):
+        """``<study>/pods/<pod>/GUARD_STOP.json`` (create-only; the first reason wins)."""
+        if self.setup["steps"].get("artifacts") is None:
+            return None
+        body = {
+            "reason": str(reason)[:500],
+            "epoch": self.clock(),
+            "pod_name": self.pod_name,
+            "running": sorted(self.procs),
+        }
+        try:
+            status = create_only(
+                self.pod_dir / GUARD_MARKER, json.dumps(body, sort_keys=True).encode()
+            )
+        except OSError as exc:
+            self.log(f"guard marker failed: {exc}")
+            return None
+        self.guard_written = self.guard_written or body
+        return status
+
     def raise_stop(self, reason):
-        self.stop_file.write_text(str(reason or "operator stop")[:500])
-        self.log(f"stop flag raised: {str(reason)[:120]}")
+        reason = str(reason or "operator stop")[:500]
+        with self.lock:
+            self.write_guard(f"stop flag: {reason}")
+            self.stop_file.write_text(reason)
+        self.log(f"stop flag raised: {reason[:120]}")
+
+    def touch(self):
+        self.last_contact = self.clock()
 
     def hold(self, seconds):
         seconds = max(0.0, min(float(seconds or 1800), HOLD_MAX_SECONDS))
@@ -783,6 +822,8 @@ class Agent:
                     self.env.get("RUNPOD_POD_ID") and self.env.get("RUNPOD_API_KEY")
                 ),
                 "deleted_reason": self.deleted_reason,
+                "last_contact": self.last_contact,
+                "guard_marker": self.guard_written,
             }
 
     # ------------------------------------------------------------ export
@@ -837,14 +878,6 @@ class Agent:
                 self.log(f"loop error {exc!r}")
             time.sleep(1.0)
 
-    def run_until_finished(self, poll=0.5):
-        """Synchronous mode (serverless job): setup must be done; run every task."""
-        while True:
-            self.schedule_once()
-            if self.all_finished_at is not None:
-                return
-            time.sleep(poll)
-
 
 # ---------------------------------------------------------------- HTTP
 
@@ -864,12 +897,15 @@ def make_handler(agent):
         def _authed(self):
             token = self.headers.get("X-Fanout-Token", "")
             digest = hashlib.sha256(token.encode()).hexdigest()
-            return bool(agent.token_sha) and hmac.compare_digest(digest, agent.token_sha)
+            ok = bool(agent.token_sha) and hmac.compare_digest(digest, agent.token_sha)
+            if ok:
+                agent.touch()
+            return ok
 
         def _read(self, limit):
             n = int(self.headers.get("Content-Length", "0"))
-            if n > limit:
-                raise ValueError("body too large")
+            if n < 0 or n > limit:
+                raise ValueError("bad Content-Length")
             return self.rfile.read(n) if n else b""
 
         def do_GET(self):
@@ -918,7 +954,7 @@ def make_handler(agent):
             try:
                 data = self._read(8 << 20)
             except ValueError as exc:
-                return self._send(413, {"error": str(exc)})
+                return self._send(400, {"error": str(exc)})
             return self._send(*agent.place_gov(m.group(1), data))
 
         def do_POST(self):
@@ -941,54 +977,8 @@ def make_handler(agent):
     return Handler
 
 
-# ---------------------------------------------------------------- serverless mode
-
-
-def sls_handle(inp, **agent_kw):
-    """One serverless job = one task (NOT exercised live). Same setup as a pod (reused when
-    the worker already holds the same archive), governance blobs placed create-only."""
-    plan = dict(inp.get("plan") or {})
-    if plan.get("platform") != "runpod-serverless":
-        return {"error": "plan.platform must be runpod-serverless"}
-    if len(plan.get("tasks") or []) != 1:
-        return {"error": "a serverless job runs exactly one task"}
-    try:
-        agent = Agent(plan, **agent_kw)
-    except PlanError as exc:
-        return {"error": f"plan refused: {exc}"}
-    agent.run_setup()
-    for sha, blob in sorted((inp.get("governance_blobs") or {}).items()):
-        code, out = agent.place_gov(str(sha), base64.b64decode(blob))
-        if code != 200:
-            return {"error": f"governance {sha[:12]}: {out}", "setup": agent.setup}
-    if agent.setup["state"] == "waiting_gov":
-        return {"error": "governance files missing", "setup": agent.setup}
-    agent.run_until_finished()
-    h = agent.health()
-    return {
-        "agent": AGENT,
-        "setup": h["setup"],
-        "tasks": h["tasks"],
-        "all_ok": h["all_ok"],
-        "cpu_model": h["cpu_model"],
-        "pod_name": agent.pod_name,
-    }
-
-
 def main():
     env = os.environ
-    if not env.get("FRP4_POD_PLAN_JSON") and env.get("RPF_VOLUME_ROOT"):
-        import runpod  # the runtime's handler venv only
-
-        def handler(job):
-            return sls_handle(
-                job.get("input") or {},
-                volume_root=env["RPF_VOLUME_ROOT"],
-                work=env.get("FRP4_WORK", "/r"),
-            )
-
-        runpod.serverless.start({"handler": handler})
-        return
     try:
         agent = Agent(
             json.loads(env.get("FRP4_POD_PLAN_JSON") or "{}"),
