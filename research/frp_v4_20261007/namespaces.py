@@ -98,6 +98,9 @@ NEWER_DOMAINS: Dict[str, Sequence[str]] = {
     # LH-1 (lh1-screen branch, research/longh_screen/jobs.py): shared calibration banks.
     "apex-lh1-calibration-v1": _W,
     "apex-lh1-calibration-smoke-v1": _W,
+    # LH-1's screen of frp3-s12 (lh1-screen branch, jobs.screen_domain("frp3-s12")).
+    "apex-lh1-screen-frp3-s12-v1": _W,
+    "apex-lh1-screen-frp3-s12-smoke-v1": _W,
     # frp3 death census (census-frp3 branch) and frp3 serving lanes (frp3-serving branch).
     "apex-frp3-census-v1": _W,
     "apex-frp3-census-smoke-v1": _W,

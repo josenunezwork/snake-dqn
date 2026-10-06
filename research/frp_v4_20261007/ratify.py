@@ -10,7 +10,8 @@ The research loop owner records, before any fidelity check, training run or scre
   proposals kept: 0.049 / 0.026 / 0.015 / 0.008 / 0.003 for nominal 0.1 ... 0.01 in FRP-v2's
   hazard check). v4 (like v3) offers no other filter; the field stays so fidelity and training
   can match it.
-* four acknowledgements (``spec.RATIFICATION_ACKS``; texts below and in ``README.md``).
+* six acknowledgements (``spec.RATIFICATION_ACKS``; texts below; the two v4 ones are
+  ``second_round`` and ``runpod_platform``).
 
 A ratification binds to the checkout's commit (the tree must be clean), ``README.md``'s sha256
 (the protocol and the pre-registration), the pinned decision-rule block's sha256 and the package

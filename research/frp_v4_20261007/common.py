@@ -186,14 +186,37 @@ def pid_alive(pid: Any) -> bool:
     return True
 
 
+GUARD_STOP_MARKER = "GUARD_STOP.json"  # written by the pod agent on a stop flag / hard deadline
+
+
+def pod_guard_stop_marker(pod_name: Any) -> Optional[Path]:
+    """``<study>/pods/<pod>/GUARD_STOP.json`` if the attempt's pod recorded a guard stop."""
+    if not pod_name or "/" in str(pod_name) or str(pod_name).startswith("."):
+        return None
+    path = spec.PODS_ROOT / str(pod_name) / GUARD_STOP_MARKER
+    return path if path.is_file() else None
+
+
 def _unfinished(path: Path) -> str:
+    """An attempt without ``result.json``: ``running`` (its driver lives), ``guard_stopped`` (its
+    pod recorded a stop flag / hard-deadline kill: rerun fresh, not a failure) or ``incomplete``.
+
+    On RunPod the driver PID is meaningful only on the pod that wrote the intent (a PID can be
+    reused on another pod): a PID is checked only when the intent's pod id equals this
+    process's pod id (or both are absent, i.e. the Mac)."""
     intent = Path(path) / "intent.json"
     if intent.is_file():
         try:
-            pid = read_json(intent).get("driver_pid")
+            row = read_json(intent)
         except (OSError, ValueError):
-            pid = None
-        if pid is not None and int(pid) != os.getpid() and pid_alive(pid):
+            row = {}
+        platform = row.get("platform") or {}
+        if pod_guard_stop_marker(platform.get("pod_name")) is not None:
+            return "guard_stopped"
+        here = os.environ.get("FRP_V4_POD_ID") or None
+        same_host = (platform.get("pod_id") or None) == here
+        pid = row.get("driver_pid")
+        if same_host and pid is not None and int(pid) != os.getpid() and pid_alive(pid):
             return "running"
     return "incomplete"
 

@@ -904,66 +904,125 @@ def worlds_by_seed(seeds: Sequence[int], smoke: bool) -> Dict[int, Dict[str, Lis
 
 
 # ----------------------------------------------------------------- cap in force (G4)
-CAP_RECORD_NAME = "strict_cap_record.json"
+CAP_DECISION_NAME = "strict_cap_decision.json"
+LANE_LEDGER = spec.PODS_ROOT / "ledger.json"
 
 
-def cap_in_force(
-    intents: Sequence[Mapping[str, Any]], root: Path = spec.GOVERNANCE_ROOT
-) -> Dict[str, Any]:
-    """The strict cap clause (7) is judged against: 600 per mix, or 1300 iff the create-only
-    cap record exists and its ``created_utc`` precedes every shard intent's ``created_utc``."""
-    path = Path(root) / CAP_RECORD_NAME
-    row: Dict[str, Any] = {"cap": spec.STRICT_CAP_DEFAULT, "record": None, "record_ignored": None}
-    if not path.is_file():
-        return row
+def _epoch(value: Any) -> Optional[float]:
     try:
-        record = common.read_json(path)
-        cap = int(record["cap"])
-        created = datetime.fromisoformat(str(record["created_utc"]))
-        approval = str(record.get("approval") or "").strip()
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        row["record_ignored"] = f"unreadable cap record: {exc!r}"
-        return row
-    row["record"] = {**record, "path": str(path), "sha256": common.sha256_file(path)}
-    starts = []
-    for intent in intents:
-        try:
-            starts.append(datetime.fromisoformat(str(intent["created_utc"])))
-        except (KeyError, ValueError, TypeError):
-            row["record_ignored"] = "a shard intent has no created_utc (fail closed: cap 600)"
-            return row
-    if cap != spec.STRICT_CAP_TOPUP or not approval:
-        row["record_ignored"] = (
-            f"record cap {cap} / approval {approval!r} is not a valid 1300 record"
-        )
-    elif not starts or not all(created < t for t in starts):
-        row["record_ignored"] = "the cap record does not precede every Phase R shard intent"
-    else:
-        row["cap"] = spec.STRICT_CAP_TOPUP
-    return row
+        return datetime.fromisoformat(str(value)).timestamp()
+    except (TypeError, ValueError):
+        return None
 
 
-def write_cap_record(cap: int, approval: str, root: Path = spec.GOVERNANCE_ROOT) -> Path:
-    """The owner's create-only cap record (only 1300 is meaningful; refuses after Phase R)."""
-    if int(cap) != spec.STRICT_CAP_TOPUP:
-        raise ValueError(f"only {spec.STRICT_CAP_TOPUP} needs a record (600 is the default)")
-    if not str(approval).strip():
-        raise ValueError("--approval must quote the user's >= $15 top-up approval and its date")
-    if any(Path(spec.PHASE_R_ROOT).glob("**/intent.json")):
-        raise ValueError("a Phase R shard intent exists: the cap can no longer change")
+def first_phase_r_launch_epoch(ledger: Path = LANE_LEDGER) -> Optional[float]:
+    """The earliest ``created`` epoch of a Phase R pod in the study lane ledger (or None)."""
+    try:
+        pods = (common.read_json(ledger).get("pods") or {}).values()
+    except (OSError, ValueError, AttributeError):
+        return None
+    starts = [float(p["created"]) for p in pods if str(p.get("stage", "")).startswith("phaser")]
+    return min(starts) if starts else None
+
+
+def phase_r_intent_epochs(root: Path = spec.PHASE_R_ROOT) -> List[Optional[float]]:
+    """``created_utc`` of every Phase R shard intent pulled under ``root`` (any attempt)."""
+    return [
+        _epoch(common.read_json(p).get("created_utc"))
+        for p in sorted(Path(root).glob("**/intent.json"))
+    ]
+
+
+def write_cap_decision(
+    cap: int,
+    by: str,
+    approval: str = "",
+    root: Path = spec.GOVERNANCE_ROOT,
+    ledger: Path = LANE_LEDGER,
+    phase_r_root: Path = spec.PHASE_R_ROOT,
+) -> Path:
+    """The owner's G4 decision (create-only): the strict cap in force for clause (7). 600 is the
+    pre-registered default; 1300 needs the user's approval of a top-up of at least $15. Refused
+    once a Phase R pod was launched or any Phase R intent exists."""
+    if int(cap) not in spec.STRICT_CAPS:
+        raise ValueError(f"cap must be one of {spec.STRICT_CAPS}")
+    if not str(by).strip():
+        raise ValueError("--by must name who decides (the research loop owner)")
+    if int(cap) == spec.STRICT_CAP_TOPUP and not str(approval).strip():
+        raise ValueError("1300 needs --approval quoting the user's >= $15 top-up and its date")
+    if first_phase_r_launch_epoch(ledger) is not None or phase_r_intent_epochs(phase_r_root):
+        raise ValueError("a Phase R pod or shard already exists: the cap can no longer change")
     Path(root).mkdir(parents=True, exist_ok=True)
-    path = Path(root) / CAP_RECORD_NAME
+    path = Path(root) / CAP_DECISION_NAME
     common.write_new_json(
         path,
         {
-            "schema": f"{spec.SCHEMA_PREFIX}/strict-cap/v1",
+            "schema": f"{spec.SCHEMA_PREFIX}/strict-cap-decision/v1",
             "cap": int(cap),
+            "by": str(by),
             "approval": str(approval),
             "created_utc": common.utc_now(),
-            "git": common.git_state(),
+            "rule": "README G4 / clause (7): 600 per mix unless a >= $15 top-up was approved "
+            "before Phase R",
         },
     )
     return path
+
+
+def cap_decision_problems(root: Path = spec.GOVERNANCE_ROOT) -> List[str]:
+    """Why a Phase R pod may not launch yet (the G4 decision must exist first; [] = ok)."""
+    path = Path(root) / CAP_DECISION_NAME
+    if not path.is_file():
+        return [
+            f"no owner G4 cap decision ({path}); run 'python -m research.frp_v4_20261007.evaluate "
+            'record-cap-decision --cap 600 --by "research loop owner"\' on the Mac'
+        ]
+    try:
+        row = common.read_json(path)
+        if int(row["cap"]) not in spec.STRICT_CAPS or _epoch(row["created_utc"]) is None:
+            return [f"{path} is not a valid cap decision"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return [f"{path} unreadable: {exc!r}"]
+    return []
+
+
+def cap_in_force(
+    intents: Sequence[Mapping[str, Any]],
+    root: Path = spec.GOVERNANCE_ROOT,
+    ledger: Path = LANE_LEDGER,
+    phase_r_root: Path = spec.PHASE_R_ROOT,
+) -> Dict[str, Any]:
+    """The strict cap clause (7) is judged against: the owner's decision when it precedes the
+    first Phase R pod launch (lane ledger) and every Phase R shard intent (merged ones and every
+    pulled one, any attempt); else the default 600. Only 1300 can differ from the default."""
+    path = Path(root) / CAP_DECISION_NAME
+    row: Dict[str, Any] = {"cap": spec.STRICT_CAP_DEFAULT, "decision": None, "ignored": None}
+    if not path.is_file():
+        row["ignored"] = "no owner cap decision recorded (default 600)"
+        return row
+    try:
+        decision = common.read_json(path)
+        cap = int(decision["cap"])
+        created = _epoch(decision["created_utc"])
+        approval = str(decision.get("approval") or "").strip()
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        row["ignored"] = f"unreadable cap decision: {exc!r}"
+        return row
+    row["decision"] = {**decision, "path": str(path), "sha256": common.sha256_file(path)}
+    later = [_epoch(i.get("created_utc")) for i in intents] + phase_r_intent_epochs(phase_r_root)
+    launch = first_phase_r_launch_epoch(ledger)
+    row["first_phase_r_launch_epoch"] = launch
+    if cap not in spec.STRICT_CAPS or created is None:
+        row["ignored"] = f"cap {cap} / created {decision.get('created_utc')!r} invalid"
+    elif cap == spec.STRICT_CAP_TOPUP and not approval:
+        row["ignored"] = "1300 without the user's top-up approval"
+    elif any(t is None for t in later):
+        row["ignored"] = "a Phase R intent has no readable created_utc (fail closed: 600)"
+    elif any(created >= t for t in later) or (launch is not None and created >= launch):
+        row["ignored"] = "the decision does not precede every Phase R launch and intent"
+    else:
+        row["cap"] = cap
+    return row
 
 
 # ----------------------------------------------------------------- per-world platform
@@ -983,6 +1042,71 @@ def per_world_platform(
         "worlds_with_several_cpu_models": mixed,
         "pass": not mixed,
     }
+
+
+# ----------------------------------------------------------------- shard attempts (recovery)
+def shard_attempt_dirs(run_root: Path, shard: int, b4: bool = False) -> List[Path]:
+    """``shard-K``, ``shard-K.recovery-1``, ... (b4: ``b4-shard-K...``) that exist, in order."""
+    base = Path(run_root) / (f"b4-shard-{int(shard)}" if b4 else f"shard-{int(shard)}")
+    out = [base] if base.is_dir() else []
+    n = 1
+    while Path(f"{base}.recovery-{n}").is_dir():
+        out.append(Path(f"{base}.recovery-{n}"))
+        n += 1
+    return out
+
+
+def attempt_complete(directory: Path) -> bool:
+    """A shard attempt is complete iff its latest shard summary says so and every record of
+    its planned units exists (completeness only; outcomes are never looked at)."""
+    summaries = sorted(
+        Path(directory).glob("shard-summary-*.json"),
+        key=lambda p: int(p.stem.rsplit("-", 1)[1]),
+    )
+    if not summaries or not (Path(directory) / "intent.json").is_file():
+        return False
+    if not common.read_json(summaries[-1]).get("complete"):
+        return False
+    intent = common.read_json(Path(directory) / "intent.json")
+    units = {u.unit_id: u for u in build_units(intent.get("smoke_frames"))}
+    for uid in intent.get("my_units") or []:
+        if uid not in units:
+            return False
+        for name in unit_record_names(units[uid]):
+            if not (Path(directory) / "records" / name).is_file():
+                return False
+    return True
+
+
+def complete_shard_attempt(run_root: Path, shard: int, b4: bool = False) -> Optional[Path]:
+    """Pre-registered recovery rule: the FIRST complete attempt of a shard (original, then
+    recovery-1, ...); incomplete attempts are discarded whole (a world group never mixes pods)."""
+    for directory in shard_attempt_dirs(run_root, shard, b4):
+        if attempt_complete(directory):
+            return directory
+    return None
+
+
+def select_shard_dirs(run_root: Path) -> Dict[str, Any]:
+    """Every shard index found under ``run_root`` -> its selected attempt (or None)."""
+    found: Dict[Tuple[bool, int], None] = {}
+    for path in Path(run_root).iterdir() if Path(run_root).is_dir() else []:
+        name = path.name.split(".recovery-")[0]
+        for prefix, b4 in (("b4-shard-", True), ("shard-", False)):
+            if name.startswith(prefix) and name[len(prefix) :].isdigit():
+                found[(b4, int(name[len(prefix) :]))] = None
+                break
+    chosen, missing = [], []
+    rows = {}
+    for b4, k in sorted(found):
+        pick = complete_shard_attempt(run_root, k, b4)
+        label = f"{'b4-' if b4 else ''}shard-{k}"
+        rows[label] = {
+            "attempts": [str(p) for p in shard_attempt_dirs(run_root, k, b4)],
+            "selected": None if pick is None else str(pick),
+        }
+        (chosen if pick is not None else missing).append(str(pick) if pick else label)
+    return {"selected": chosen, "without_complete_attempt": missing, "by_shard": rows}
 
 
 def analyze(
@@ -1038,6 +1162,8 @@ def analyze(
         primary["h5000_prefix"], primary["h10000"], bool(prefix["pass"]), guard, cap
     )
     decision["cell"] = spec.CELL_PRIMARY
+    if "clauses" in decision:
+        decision["clauses"]["c5_prefix_and_mi10"]["controls_of"] = list(DECISION_HEROES)
     out: Dict[str, Any] = {
         "cells": {spec.CELL_PRIMARY: primary},
         "champion_guard": guard,
@@ -1108,6 +1234,10 @@ def merge(args: argparse.Namespace) -> int:
     out = Path(args.out).resolve()
     if out.exists():
         return common.die(f"refusing: {out} exists (create-only)")
+    selection = None
+    if args.run_root is not None:
+        selection = select_shard_dirs(args.run_root)
+        args.shard_dirs = [Path(d) for d in selection["selected"]]
     intents = [common.read_json(Path(d) / "intent.json") for d in args.shard_dirs]
     digest = plan_digest(units)
     problems = [str(d) for d, i in zip(args.shard_dirs, intents) if i.get("plan_digest") != digest]
@@ -1170,6 +1300,7 @@ def merge(args: argparse.Namespace) -> int:
         "decision_rule_sha256": spec.DECISION_RULE_SHA256,
         "decision_rule_sha256_readme": spec.decision_rule_sha256(),
         "shard_dirs": [str(d) for d in args.shard_dirs],
+        "shard_selection": selection,
         "shard_tiers": [i.get("tiers") for i in intents],
         "shard_platforms": [i.get("platform") for i in intents],
     }
@@ -1242,13 +1373,22 @@ def parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
             p.add_argument("--deadline-utc", type=_utc, default=None)
             p.add_argument("--resume", action="store_true", help="continue this shard's dir")
         if name == "merge":
-            p.add_argument("--shard-dirs", type=Path, nargs="+", required=True)
+            group = p.add_mutually_exclusive_group(required=True)
+            group.add_argument("--shard-dirs", type=Path, nargs="+")
+            group.add_argument(
+                "--run-root",
+                type=Path,
+                help="select the first complete attempt of every shard under it (recovery rule)",
+            )
             p.add_argument("--out", type=Path, required=True)
-    cap = sub.add_parser("record-cap", help="owner: create-only 1300 cap record (before Phase R)")
-    cap.add_argument("--cap", type=int, required=True)
-    cap.add_argument("--approval", required=True)
+    cap = sub.add_parser(
+        "record-cap-decision", help="owner (G4): the strict cap in force, before Phase R"
+    )
+    cap.add_argument("--cap", type=int, choices=spec.STRICT_CAPS, required=True)
+    cap.add_argument("--by", required=True)
+    cap.add_argument("--approval", default="")
     args = parser.parse_args(argv)
-    if args.command == "record-cap":
+    if args.command == "record-cap-decision":
         return args
     if (args.smoke_frames is None) != (args.smoke_candidate is None):
         parser.error("--smoke-frames and --smoke-candidate go together (plumbing smoke)")
@@ -1297,9 +1437,9 @@ def plan_summary(units: Sequence[Unit], shards: int, tiers: Sequence[int]) -> Di
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
-    if args.command == "record-cap":
+    if args.command == "record-cap-decision":
         try:
-            print(write_cap_record(args.cap, args.approval))
+            print(write_cap_decision(args.cap, args.by, args.approval))
         except (ValueError, FileExistsError) as exc:
             return common.die(f"refusing: {exc}")
         return 0

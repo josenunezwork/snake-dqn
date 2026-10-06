@@ -282,7 +282,13 @@ def test_eval_banks_are_fresh_and_disjoint_from_frp_v3s():
 
 
 def test_namespace_exclusions_cover_census_smoke_strict_and_serving():
-    for domain in ("apex-frp3-census-v1", "apex-frp3-census-smoke-v1"):
+    for domain in (
+        "apex-frp3-census-v1",
+        "apex-frp3-census-smoke-v1",
+        "apex-lh1-screen-frp3-s12-v1",
+        "apex-lh1-screen-frp3-s12-smoke-v1",
+        "apex-lh1-calibration-v1",
+    ):
         assert domain in namespaces.NEWER_DOMAINS
     assert namespaces.FRP3_STRICT_DOMAINS == (
         "apex-frp3-strict-dev-v1",
@@ -537,34 +543,110 @@ def test_real_shard_needs_a_deadline(tmp_path):
 
 
 # ----------------------------------------------------------------- cap in force and platform
-def test_cap_in_force_needs_a_record_before_every_shard(tmp_path):
+def test_cap_in_force_needs_a_decision_before_every_launch_and_intent(tmp_path):
+    gov, ledger, phr = tmp_path / "gov", tmp_path / "ledger.json", tmp_path / "phaseR"
     intents = [{"created_utc": "2026-10-08T10:00:00+00:00"}]
-    assert evaluate.cap_in_force(intents, tmp_path)["cap"] == 600
-    record = tmp_path / evaluate.CAP_RECORD_NAME
+
+    def cap(rows=intents):
+        return evaluate.cap_in_force(rows, gov, ledger, phr)
+
+    assert cap()["cap"] == 600 and "default" in cap()["ignored"]
+    gov.mkdir()
     common.write_new_json(
-        record,
+        gov / evaluate.CAP_DECISION_NAME,
         {
             "cap": 1300,
+            "by": "owner",
             "approval": "user 2026-10-07: top-up $20",
             "created_utc": "2026-10-07T00:00:00+00:00",
         },
     )
-    assert evaluate.cap_in_force(intents, tmp_path)["cap"] == 1300
-    late = [{"created_utc": "2026-10-06T00:00:00+00:00"}]
-    row = evaluate.cap_in_force(late, tmp_path)
-    assert row["cap"] == 600 and "precede" in row["record_ignored"]
-    record.unlink()
+    assert cap()["cap"] == 1300
+    assert cap([{"created_utc": "2026-10-06T00:00:00+00:00"}])["cap"] == 600
+    common.write_new_json(ledger, {"pods": {"p": {"stage": "phaser-0", "created": 1.0}}})
+    assert cap()["cap"] == 600 and "precede" in cap()["ignored"]  # launched before the decision
+    ledger.unlink()
+    (phr / "run-v1" / "shard-9.recovery-1").mkdir(parents=True)
     common.write_new_json(
-        record, {"cap": 1300, "approval": "", "created_utc": "2026-10-07T00:00:00+00:00"}
+        phr / "run-v1" / "shard-9.recovery-1" / "intent.json",
+        {"created_utc": "2026-10-06T12:00:00+00:00"},
     )
-    assert evaluate.cap_in_force(intents, tmp_path)["cap"] == 600
+    assert cap()["cap"] == 600  # an unmerged earlier intent also counts
 
 
-def test_write_cap_record_only_1300_with_an_approval(tmp_path):
+def test_write_cap_decision_rules(tmp_path):
+    gov, ledger, phr = tmp_path / "gov", tmp_path / "l.json", tmp_path / "phr"
     with pytest.raises(ValueError):
-        evaluate.write_cap_record(600, "x", tmp_path)
+        evaluate.write_cap_decision(900, "owner", "", gov, ledger, phr)
     with pytest.raises(ValueError):
-        evaluate.write_cap_record(1300, " ", tmp_path)
+        evaluate.write_cap_decision(1300, "owner", " ", gov, ledger, phr)
+    with pytest.raises(ValueError):
+        evaluate.write_cap_decision(600, " ", "", gov, ledger, phr)
+    assert evaluate.cap_decision_problems(gov)
+    path = evaluate.write_cap_decision(600, "owner", "", gov, ledger, phr)
+    assert path.is_file() and evaluate.cap_decision_problems(gov) == []
+    with pytest.raises(FileExistsError):
+        evaluate.write_cap_decision(600, "owner", "", gov, ledger, phr)
+    common.write_new_json(ledger, {"pods": {"x": {"stage": "phaser-1", "created": 5.0}}})
+    with pytest.raises(ValueError):
+        evaluate.write_cap_decision(1300, "owner", "ok", tmp_path / "g2", ledger, phr)
+
+
+def _attempt(directory: Path, units, complete=True, drop=0, summaries=(True,)):
+    (directory / "records").mkdir(parents=True)
+    common.write_new_json(
+        directory / "intent.json",
+        {"my_units": [u.unit_id for u in units], "smoke_frames": 10, "created_utc": "x"},
+    )
+    names = [n for u in units for n in evaluate.unit_record_names(u)]
+    for n in names[: len(names) - drop]:
+        (directory / "records" / n).write_text("{}")
+    for i, flag in enumerate(summaries, start=1):
+        common.write_new_json(directory / f"shard-summary-{i}.json", {"complete": flag})
+
+
+def test_shard_recovery_selects_the_first_complete_attempt_whole(tmp_path):
+    units = evaluate.build_units(smoke_frames=10)
+    mine = evaluate.shard_units(evaluate.select_tiers(units, (1, 2)), 3)
+    root = tmp_path / "run-v1"
+    _attempt(root / "shard-0", mine[0], summaries=(False,))
+    _attempt(root / "shard-0.recovery-1", mine[0])
+    _attempt(root / "shard-1", mine[1])
+    _attempt(root / "shard-1.recovery-1", mine[1])
+    _attempt(root / "shard-2", mine[2], drop=1)
+    assert evaluate.complete_shard_attempt(root, 0) == root / "shard-0.recovery-1"
+    assert evaluate.complete_shard_attempt(root, 1) == root / "shard-1"
+    assert evaluate.complete_shard_attempt(root, 2) is None
+    picked = evaluate.select_shard_dirs(root)
+    assert picked["selected"] == [str(root / "shard-0.recovery-1"), str(root / "shard-1")]
+    assert picked["without_complete_attempt"] == ["shard-2"]
+    _attempt(root / "shard-2.recovery-1", mine[2], summaries=(False, True))
+    assert evaluate.complete_shard_attempt(root, 2) == root / "shard-2.recovery-1"
+
+
+def test_merge_run_root_uses_the_selected_attempts(tmp_path, monkeypatch):
+    units = _real_merge_env(monkeypatch)
+    rng = np.random.default_rng(5)
+    heroes, entries = _fake_records(units, {spec.CELL_PRIMARY: 30.0}, rng, tiers=(1, 2))
+    root = tmp_path / "run-v1"
+    _write_shard(root / "shard-0", units, entries[:10], heroes, _provenance())  # incomplete
+    _write_shard(root / "shard-0.recovery-1", units, entries, heroes, _provenance())
+    for d in (root / "shard-0", root / "shard-0.recovery-1"):
+        intent = common.read_json(d / "intent.json")
+        (d / "intent.json").unlink()
+        common.write_new_json(
+            d / "intent.json",
+            {**intent, "my_units": [u.unit_id for u in units if u.tier in (1, 2)]},
+        )
+    common.write_new_json(root / "shard-0" / "shard-summary-1.json", {"complete": False})
+    common.write_new_json(root / "shard-0.recovery-1" / "shard-summary-1.json", {"complete": True})
+    args = evaluate.parse_args(["merge", "--run-root", str(root), "--out", str(tmp_path / "m")])
+    assert evaluate.merge(args) == 0
+    summary = common.read_json(tmp_path / "m" / "summary.json")
+    assert summary["shard_dirs"] == [str(root / "shard-0.recovery-1")]
+    assert summary["tier1_complete"] and not summary["duplicates"]
+    clause5 = summary["decision"]["clauses"]["c5_prefix_and_mi10"]
+    assert clause5["controls_of"] == list(evaluate.DECISION_HEROES)
 
 
 def test_per_world_platform_rule():
@@ -825,3 +907,24 @@ def test_package_hashes_cover_the_pod_runner_and_configs():
     assert "research/frp_v4_20261007/podenv.py" in hashes
     assert "research/frp_v4_20261007/configs/arm_B4.yaml" in hashes
     assert "research/frp_v4_20261007/README.md" in hashes
+
+
+def test_attempt_liveness_is_pod_aware_and_guard_stop_markers_count(tmp_path, monkeypatch):
+    attempt = tmp_path / "a"
+    attempt.mkdir()
+    common.write_new_json(
+        attempt / "intent.json",
+        {"driver_pid": os.getppid(), "platform": {"pod_id": "pod-A", "pod_name": "rpf-frp4-x-1"}},
+    )
+    monkeypatch.setattr(spec, "PODS_ROOT", tmp_path / "pods")
+    monkeypatch.setenv("FRP_V4_POD_ID", "pod-B")  # another pod: the PID means nothing
+    assert common.run_attempt_status(attempt) == "incomplete"
+    monkeypatch.setenv("FRP_V4_POD_ID", "pod-A")  # same pod: a live PID is running
+    assert common.run_attempt_status(attempt) == "running"
+    marker = tmp_path / "pods" / "rpf-frp4-x-1" / common.GUARD_STOP_MARKER
+    marker.parent.mkdir(parents=True)
+    marker.write_text("{}")
+    assert common.run_attempt_status(attempt) == "guard_stopped"
+    out, kind = common.next_attempt_dir(tmp_path / "a", common.run_attempt_status)
+    assert kind == "guard_rerun"
+    assert common.pod_guard_stop_marker("../evil") is None
