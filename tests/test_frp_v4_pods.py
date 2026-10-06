@@ -1,0 +1,1445 @@
+"""Tests for the FRP-v4 RunPod pod runner (research/frp_v4_20261007/pods). No network: every
+RunPod call goes to a fake; the task agent runs in-process on 127.0.0.1 against a fake volume
+directory, its tasks are tiny stub modules from a fake repo archive."""
+
+from __future__ import annotations
+
+import base64
+import gzip
+import hashlib
+import io
+import json
+import os
+import socket
+import stat
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from research.frp_v4_20261007 import podenv, spec
+from research.frp_v4_20261007.pods import lanes as lanes_mod
+from research.frp_v4_20261007.pods import podrun, sls_fallback, stages, task_agent
+from research.runpod_fanout import jobspec, serverless
+from research.runpod_fanout.rp_client import RpClient, RunPodError
+
+COMMIT = "ab" * 20
+RID = "0123456789abcdef"
+CHEAP_PROBE = "import json;print(json.dumps({'torch':'2.9.1+cpu','numpy':'1.26.4'}))"
+STUB = """import json, os, sys, time
+args = dict(a.split("=", 1) for a in sys.argv[1:])
+if "out" in args:
+    with open(args["out"], "w") as fh:
+        json.dump(dict(os.environ), fh)
+time.sleep(float(args.get("sleep", "0")))
+sys.exit(int(args.get("rc", "0")))
+"""
+FIDELITY_STUB = """import json, os, sys
+here = os.path.dirname(__file__)
+paths = json.load(open(os.path.join(here, "_test_paths.json")))
+check = sys.argv[1]
+d = os.path.join(paths["artifacts"], "frp-v4-20261007", "fidelity", check)
+os.makedirs(d, exist_ok=True)
+with open(os.path.join(d, "result.json"), "w") as fh:
+    json.dump({"check": check, "argv": sys.argv[1:], "platform": os.environ["FRP_V4_PLATFORM"]}, fh)
+"""
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    def fatal_call(self, *args):
+        raise AssertionError(f"real rp.py call attempted: {args[:3]}")
+
+    monkeypatch.setattr(RpClient, "_call", fatal_call)
+    real_connect = socket.socket.connect
+
+    def guarded(sock, address):
+        host = address[0] if isinstance(address, tuple) else address
+        if host not in ("127.0.0.1", "::1", "localhost"):
+            raise AssertionError(f"network call to {address} attempted")
+        return real_connect(sock, address)
+
+    monkeypatch.setattr(socket.socket, "connect", guarded)
+
+
+class Clock:
+    def __init__(self, t=None):
+        self.t = time.time() if t is None else t
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+        time.sleep(0.05)
+
+
+# ---------------------------------------------------------------- fake volume
+
+
+def tar_bytes(files):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, text in sorted(files.items()):
+            data = text.encode()
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(data), 0o644
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def make_volume(tmp, extra_files=None):
+    tmp = Path(tmp)
+    mac = tmp / "mac"
+    files = {
+        "research/__init__.py": "",
+        "research/frp_v4_20261007/__init__.py": "",
+        "research/frp_v4_20261007/stubtask.py": STUB,
+        "research/frp_v4_20261007/fidelity.py": FIDELITY_STUB,
+        "research/frp_v4_20261007/_test_paths.json": json.dumps(
+            {"artifacts": str(mac / "artifacts")}
+        ),
+        "src/x.py": "X = 1\n",
+    }
+    files.update(extra_files or {})
+    blob = tar_bytes(files)
+    vol = tmp / "vol" / "rpf"
+    (vol / "commits" / COMMIT).mkdir(parents=True)
+    (vol / "commits" / COMMIT / "repo.tar.gz").write_bytes(blob)
+    rdir = vol / "runtime" / RID
+    (rdir / "evenv" / "bin").mkdir(parents=True)
+    py = rdir / "evenv" / "bin" / "python"
+    py.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+    py.chmod(0o755)
+    (rdir / "READY.json").write_text(json.dumps({"torch": "2.9.1+cpu", "numpy": "1.26.4"}))
+    (vol / "ckpt").mkdir()
+    ck = b"hero-weights"
+    ck_sha = hashlib.sha256(ck).hexdigest()
+    (vol / "ckpt" / f"{ck_sha}.pth").write_bytes(ck)
+    gov = b'{"ratified": true}\n'
+    return {
+        "tmp": tmp,
+        "vol": vol,
+        "mac": mac,
+        "files": files,
+        "archive_sha": hashlib.sha256(blob).hexdigest(),
+        "ckpt": {"name": "hero.pth", "sha256": ck_sha},
+        "gov": gov,
+        "gov_sha": hashlib.sha256(gov).hexdigest(),
+    }
+
+
+def make_plan(v, tasks, vcpu=4, name="rpf-frp4-test--run-1", soft=None, hard=None, **over):
+    now = time.time()
+    plan = {
+        "schema": task_agent.PLAN_SCHEMA,
+        "study_id": spec.STUDY_ID,
+        "commit": COMMIT,
+        "archive_sha256": v["archive_sha"],
+        "runtime_id": RID,
+        "checkpoints": [v["ckpt"]],
+        "governance": [{"sha256": v["gov_sha"], "dest": f"ratifications/{COMMIT}.json"}],
+        "tasks": tasks,
+        "vcpu": vcpu,
+        "lane": "R4",
+        "platform": "runpod-pod",
+        "pod_name": name,
+        "hard_deadline_epoch": hard or now + 3600,
+        "soft_deadline_epoch": soft or now + 3000,
+        "self_delete_epoch": now + 4000,
+        "done_grace_seconds": 900,
+    }
+    plan.update(over)
+    return plan
+
+
+def make_agent(v, plan, work="work", **kw):
+    kw.setdefault(
+        "env",
+        {
+            "RUNPOD_POD_ID": "pod-xyz",
+            "RUNPOD_API_KEY": "sk-secret-value",
+            "FANOUT_TOKEN": "tok-secret",
+            "HOME": "/root",
+        },
+    )
+    kw.setdefault("probe_code", CHEAP_PROBE)
+    return task_agent.Agent(
+        plan,
+        volume_root=v["vol"],
+        work=v["tmp"] / work,
+        mac_venv=v["mac"] / "venv",
+        mac_artifacts=v["mac"] / "artifacts",
+        mac_ckpt_dir=v["mac"] / "saved_snakes",
+        **kw,
+    )
+
+
+def stub(tid, out=None, rc=0, sleep=0.0, slots=1, after=(), timeout=60):
+    argv = ["-m", "research.frp_v4_20261007.stubtask", f"rc={rc}", f"sleep={sleep}"]
+    if out:
+        argv.append(f"out={out}")
+    return {
+        "id": tid,
+        "argv": argv,
+        "slots": slots,
+        "after": list(after),
+        "timeout_seconds": timeout,
+    }
+
+
+def drive(agent, until=lambda a: a.all_finished_at is not None, timeout=30.0, check=None):
+    t0 = time.time()
+    while not until(agent):
+        agent.schedule_once()
+        if check:
+            check(agent)
+        if time.time() - t0 > timeout:
+            raise AssertionError(f"agent did not finish: {agent.health()['tasks']}")
+        time.sleep(0.05)
+
+
+def serve(agent):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), task_agent.make_handler(agent))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+
+# ---------------------------------------------------------------- allow-list
+
+
+def test_argv_allow_list_is_enforced_on_both_sides(tmp_path):
+    ok = [
+        "-m",
+        "research.frp_v4_20261007.evaluate",
+        "run",
+        "--shard",
+        "7",
+        "--out",
+        "/Users/x/a-b/shard-7",
+        "--deadline-utc",
+        "2026-10-07T12:00:00+00:00",
+    ]
+    assert task_agent.validate_argv(ok) == ok
+    bad = [
+        ["research.frp_v4_20261007.fidelity", "f1"],  # no -m
+        ["-c", "import os"],
+        ["-m", "research.frp_v3_20261005.fidelity"],  # another package
+        ["-m", "research.frp_v4_20261007.pods.task_agent"],  # nested module
+        ["-m", "os"],
+        ["-m", "research.frp_v4_20261007.fidelity", "f1; rm -rf /"],
+        ["-m", "research.frp_v4_20261007.fidelity", "$(id)"],
+        ["-m", "research.frp_v4_20261007.fidelity", "a b"],
+        ["-m", "research.frp_v4_20261007.fidelity", ""],
+        ["-m", "research.frp_v4_20261007.fidelity", "x" * 600],
+        ["-m", "research.frp_v4_20261007.fidelity"] + ["a"] * 70,
+        "-m research.frp_v4_20261007.fidelity",
+    ]
+    for argv in bad:
+        with pytest.raises(task_agent.PlanError):
+            task_agent.validate_argv(argv)
+    # Mac side: the catalogue only builds allow-listed argv; a hand-built bad task is refused
+    with pytest.raises(task_agent.PlanError):
+        stages._task("x", ["-m", "os", "system"], 1, 10)
+    # pod side: a plan with a bad argv never constructs an agent
+    v = make_volume(tmp_path)
+    plan = make_plan(
+        v,
+        [{"id": "a", "argv": ["-m", "subprocess"], "slots": 1, "after": [], "timeout_seconds": 5}],
+    )
+    with pytest.raises(task_agent.PlanError):
+        make_agent(v, plan)
+    for bad_plan in (
+        make_plan(v, [stub("a", slots=3)], vcpu=4),  # slots > pool
+        make_plan(v, [stub("a", after=["b"]), stub("b")]),  # forward dependency
+        make_plan(v, [stub("a"), stub("a")]),  # duplicate id
+        make_plan(v, [], study_id="frp-v3-20261005"),
+        make_plan(v, [], governance=[{"sha256": v["gov_sha"], "dest": "../escape.json"}]),
+        make_plan(v, [], checkpoints=[{"name": "../x.pth", "sha256": v["ckpt"]["sha256"]}]),
+        make_plan(v, [], lane="X9"),
+    ):
+        with pytest.raises(task_agent.PlanError):
+            task_agent.validate_plan(bad_plan)
+
+
+def test_podenv_contract_constants_match_the_agent():
+    assert task_agent.MAC_ARTIFACTS == str(podenv.MAC_ARTIFACTS)
+    assert task_agent.MAC_CKPT_DIR == str(podenv.MAC_CHECKPOINT_DIR)
+    assert task_agent.MAC_VENV == str(podenv.MAC_VENV)
+    assert task_agent.NUMERICS_ENV == podenv.NUMERICS_ENV
+    assert set(task_agent.PLATFORMS) == set(podenv.CLOUD_PLATFORMS)
+    assert task_agent.STUDY_ID == spec.STUDY_ID
+
+
+# ---------------------------------------------------------------- stage catalogue
+
+
+def test_stage_catalogue_tasks_shards_and_deadlines():
+    fid = stages.stage("fidelity")
+    assert fid.lane == "R4" and fid.vcpu_prefs == (32,) and fid.max_runtime_seconds == 3 * 3600
+    by_id = {t["id"]: t for t in fid.tasks}
+    for c in ("f1", "f2", "f3", "f4", "f5", "f6"):
+        assert by_id[c]["slots"] == 1 and by_id[c]["argv"][1:] == [
+            "research.frp_v4_20261007.fidelity",
+            c,
+        ]
+    assert by_id["hazard"]["slots"] == spec.TRAIN_SLOTS_POD
+    assert set(by_id["verdict"]["after"]) == {"f1", "f2", "f3", "f4", "f5", "f6", "hazard"}
+    assert fid.pull == ("fidelity",)
+    b4f = stages.stage("fidelity-b4")
+    assert b4f.lane == "B4" and b4f.vcpu_prefs == (8, 16)
+    assert [t["argv"][2:] for t in b4f.tasks] == [["b4cap"], ["verdict", "--arm", "B4"]]
+    ra = stages.stage("train-r4-a")
+    assert ra.vcpu_prefs == (32,) and ra.max_runtime_seconds == int(6.75 * 3600)
+    assert [t["argv"][2:] for t in ra.tasks] == [
+        ["run", "--arm", "R4", "--seed", str(s)] for s in (20, 21, 22, 23)
+    ]
+    assert all(t["slots"] == spec.TRAIN_SLOTS_POD for t in ra.tasks)
+    assert ra.pull == tuple(f"train/arm-R4/seed-{s}" for s in (20, 21, 22, 23))
+    rb = stages.stage("train-r4-b")
+    assert rb.vcpu_prefs == (8, 16, 32) and rb.seeds == (24,)
+    bb = stages.stage("train-b4-b")
+    assert bb.lane == "B4" and bb.tasks[0]["argv"][2:] == ["run", "--arm", "B4", "--seed", "24"]
+    created = 1_800_000_000.0
+    ranges = [stages.stage(f"phaser-{i}", created=created).shards for i in range(4)]
+    assert ranges == [
+        tuple(range(0, 15)),
+        tuple(range(15, 30)),
+        tuple(range(30, 45)),
+        tuple(range(45, 60)),
+    ]
+    with pytest.raises(stages.StageError):
+        stages.stage("phaser-4", created=created)
+    p1 = stages.stage("phaser-1", created=created)
+    t = p1.tasks[0]["argv"]
+    iso = stages.iso_utc(created + 3 * 3600 - 1200)
+    assert iso.endswith("+00:00")
+    assert t == [
+        "-m",
+        "research.frp_v4_20261007.evaluate",
+        "run",
+        "--tiers",
+        "1,2",
+        "--shards",
+        "60",
+        "--shard",
+        "15",
+        "--out",
+        str(spec.PHASE_R_ROOT / "run-v1" / "shard-15"),
+        "--deadline-utc",
+        iso,
+    ]
+    assert p1.pull[0] == "phaseR/run-v1/shard-15" and p1.lane == "R4"
+    pb = stages.stage("phaser-b4-3", created=created)
+    assert pb.lane == "B4" and pb.tasks[-1]["argv"][4] == "3"
+    assert pb.tasks[-1]["argv"][10] == str(spec.PHASE_R_ROOT / "run-v1" / "b4-shard-59")
+    assert [
+        stages.stage(f"phaser-{i}", shards=48, created=created).shards[-1] for i in range(4)
+    ] == [14, 29, 44, 47]
+    fetch = stages.stage("fetch")
+    assert fetch.tasks == () and fetch.vcpu_prefs == (2,)
+    names = stages.all_stage_names()
+    assert len(names) == 15
+    for n in names:
+        st = stages.stage(n, created=created)
+        jid = podrun.job_id_for(st, "f" * 40)
+        assert stages.forbidden_fragment(n) is None and stages.forbidden_fragment(jid) is None
+        assert f"rpf-{jid}--run-20261007T000000Z-1".startswith(podrun.NAME_PREFIX)
+    with pytest.raises(stages.StageError):
+        stages.stage("strict-gate")
+    # worst case = rate x (max runtime + delete grace + 1 min) x 1.02
+    assert fid.worst_case_usd(0.96) == pytest.approx(
+        1.02 * 0.96 * (3 * 3600 + 360) / 3600, abs=1e-4
+    )
+
+
+def test_plan_governance_pins_and_checkpoints(tmp_path):
+    allow = jobspec.load_allowlist()
+    rows = stages.plan_checkpoints(allow)
+    assert [r["name"] for r in rows][-1] == spec.STEP0_NAME and len(rows) == 5
+    assert rows[0]["sha256"] == spec.CHAMPION[1]
+    with pytest.raises(stages.StageError):
+        stages.plan_checkpoints({k: v for k, v in allow.items() if k != spec.STEP0_SHA256})
+    files = []
+    for name, dest in (
+        ("r.json", f"ratifications/{COMMIT}.json"),
+        ("n.json", "namespaces/namespace_report.json"),
+        ("e.json", "namespaces/training_exclusions.json"),
+    ):
+        (tmp_path / name).write_text(json.dumps({"f": name}))
+        files.append((tmp_path / name, dest))
+    gov, blobs = stages.governance_pins(COMMIT, files)
+    assert [g["dest"] for g in gov] == [d for _, d in files]
+    assert all(hashlib.sha256(blobs[g["sha256"]]).hexdigest() == g["sha256"] for g in gov)
+    assert [d for _, d in stages.governance_files(COMMIT)] == [d for _, d in files]
+    st = stages.stage("phaser-0", created=1_800_000_000)
+    plan = stages.build_plan(
+        st,
+        commit=COMMIT,
+        archive_sha256="1" * 64,
+        runtime_id=RID,
+        checkpoints=rows,
+        governance=gov,
+        vcpu=32,
+        pod_name="rpf-frp4-phaser-0-abababab--run-x-1",
+        created=1_800_000_000,
+    )
+    assert plan["hard_deadline_epoch"] == 1_800_000_000 + 3 * 3600
+    assert plan["soft_deadline_epoch"] == plan["hard_deadline_epoch"] - 1200
+    assert plan["self_delete_epoch"] == plan["hard_deadline_epoch"] + 300
+    assert task_agent.validate_plan(plan)["tasks"][0]["slots"] == 1
+    with pytest.raises(stages.StageError):
+        stages.build_plan(
+            st,
+            commit=COMMIT,
+            archive_sha256="1" * 64,
+            runtime_id=RID,
+            checkpoints=rows,
+            governance=gov,
+            vcpu=32,
+            pod_name="rpf-frp4-gate-1",
+            created=1_800_000_000,
+        )
+
+
+def test_preconditions_fail_closed(tmp_path):
+    gov = tmp_path / "g.json"
+    gov.write_text("{}")
+    good = dict(
+        repo=tmp_path,
+        git_fn=lambda r: {"head": COMMIT, "dirty": []},
+        fidelity_fn=lambda: "PASS",
+        b4_verdict_fn=lambda: "PASS",
+        train_status_fn=lambda seed, arm: "ok",
+        governance=[(gov, "ratifications/x.json")],
+    )
+    c = stages.Checks(**good)
+    for name in ("fidelity", "train-r4-a", "phaser-0", "fetch"):
+        assert stages.preconditions(stages.stage(name), COMMIT, c) == []
+    assert stages.preconditions(stages.stage("train-b4-a"), COMMIT, c, balance=36.0) == []
+    bad = stages.preconditions(stages.stage("train-b4-a"), COMMIT, c, balance=35.99)
+    assert any("36" in p for p in bad)
+    assert any(
+        "not read" in p for p in stages.preconditions(stages.stage("fidelity-b4"), COMMIT, c)
+    )
+    c2 = stages.Checks(
+        **dict(
+            good,
+            git_fn=lambda r: {"head": "cd" * 20, "dirty": [" M x.py"]},
+            governance=[(tmp_path / "missing.json", "x.json")],
+        )
+    )
+    out = stages.preconditions(stages.stage("fidelity"), COMMIT, c2)
+    assert len(out) == 3
+    c3 = stages.Checks(**dict(good, fidelity_fn=lambda: "NOT_PASSED"))
+    assert stages.preconditions(stages.stage("train-r4-b"), COMMIT, c3)
+    c4 = stages.Checks(**dict(good, b4_verdict_fn=lambda: "KILL"))
+    assert stages.preconditions(stages.stage("train-r4-a"), COMMIT, c4) == []
+    assert stages.preconditions(stages.stage("train-b4-a"), COMMIT, c4, balance=40)
+    c5 = stages.Checks(**dict(good, train_status_fn=lambda s, a: "ok" if s != 22 else "failed"))
+    assert any("seed 22" in p for p in stages.preconditions(stages.stage("phaser-1"), COMMIT, c5))
+
+    def boom():
+        raise FileNotFoundError("no verdict")
+
+    c6 = stages.Checks(**dict(good, fidelity_fn=boom))
+    assert stages.preconditions(stages.stage("train-r4-a"), COMMIT, c6)
+
+
+# ---------------------------------------------------------------- lanes
+
+
+def test_lane_reservation_math_and_balance_stops(tmp_path):
+    clock = Clock(1_800_000_000.0)
+    L = lanes_mod.Lanes(tmp_path / "ledger.json", clock=clock)
+    h = 3 * 3600 + 300
+    # not confirmed: no baseline, no row
+    assert L.reserve("R4", "fidelity", "p0", 0.96, clock() + h, 40.0, confirm=False) is None
+    assert L.read()["baseline_balance"] is None and L.read()["pods"] == {}
+    assert L.reserve("R4", "fidelity", "p1", 0.96, clock() + h, 40.0) is None
+    st = L.read()
+    assert st["baseline_balance"] == 40.0
+    fid = lanes_mod.reservation(0.96, clock(), clock() + h)
+    assert fid == pytest.approx(1.02 * 0.96 * (h + 60) / 3600)
+    assert L.totals(st)["R4"]["committed_usd"] == pytest.approx(fid, abs=1e-4)
+    # a 6.75 h 32-vCPU training pod at $0.96 fits next to it ($3.04 + $6.75 < $14) ...
+    train_until = clock() + int(6.75 * 3600) + 300
+    assert L.reserve("R4", "train-r4-a", "p2", 0.96, train_until, 40.0) is None
+    # ... a second one does not
+    why = L.reserve("R4", "train-r4-a", "p3", 0.96, train_until, 40.0)
+    assert why and "lane R4 cap" in why
+    assert L.reserve("R4", "x", "p2", 0.1, clock() + 60, 40.0).startswith("pod name")
+    # B4: balance floor 36 (a separate ledger whose baseline is 36), own cap $8
+    L36 = lanes_mod.Lanes(tmp_path / "l36.json", clock=clock)
+    assert "36" in L36.reserve("B4", "train-b4-a", "b0", 0.96, train_until, 35.99)
+    assert L36.reserve("B4", "train-b4-a", "b0", 0.96, train_until, 36.0) is None
+    assert L.reserve("B4", "train-b4-a", "b1", 0.96, train_until, 40.0) is None
+    assert "lane B4 cap" in L.reserve("B4", "fidelity-b4", "b2", 0.96, clock() + 2.1 * 3600, 40.0)
+    # settle: released pods count at their billed estimate
+    clock.t += 3600
+    L.release("p1")
+    L.release("b1")
+    row = L.read()["pods"]["p1"]
+    assert row["settled_usd"] == pytest.approx(1.02 * 0.96 * 3660 / 3600, abs=1e-4)
+    L.release("p1", absent=True)  # idempotent once deleted
+    assert L.read()["pods"]["p1"]["settled_usd"] == row["settled_usd"]
+    # balance-delta check (d): a drop the other lane cannot explain blocks a new R4 pod
+    why = L.reserve("R4", "fetch", "f1", 0.06, clock() + 3900, 40.0 - 13.5)
+    assert why and "balance check" in why
+    # balance stops: R4 committed ~7.70 (p1 settled + p2 live), B4 ~1.0 (b1 settled): a drop
+    # of 15.4 is > 14 + B4's 1.0 (R4 trips) but <= 8 + R4's 7.70 (B4 does not)
+    stops = L.balance_stops(40.0 - 15.4)
+    assert [s["lane"] for s in stops] == ["R4"]
+    assert L.balance_stops(40.0 - 23.0)[0]["reason"].startswith("balance drop")
+    L.mark_stopped("R4", "test stop")
+    assert "stopped" in L.reserve("R4", "fetch", "f2", 0.06, clock() + 3900, 40.0)
+    assert [s["lane"] for s in L.balance_stops(10.0)] == ["B4"]  # R4 already marked
+    with pytest.raises(ValueError):
+        L.review("R4", "  ")
+    assert L.review("R4", "owner reviewed: billing lag") is True
+    assert L.reserve("R4", "fetch", "f3", 0.06, clock() + 3900, 40.0) is None
+    with pytest.raises(ValueError):  # the caps are pre-registered in the ledger
+        with lanes_mod.Lanes(tmp_path / "ledger.json", caps={"R4": 20.0, "B4": 8.0}).locked():
+            pass
+
+
+class StopRp:
+    def __init__(self):
+        self.deleted = []
+
+    def delete_pod(self, pod_id, confirm):
+        assert confirm
+        self.deleted.append(pod_id)
+
+
+def test_enforce_balance_stops_deletes_the_lane_pods(tmp_path):
+    clock = Clock(1_800_000_000.0)
+    L = lanes_mod.Lanes(tmp_path / "ledger.json", clock=clock)
+    assert L.reserve("R4", "train-r4-a", "r1", 0.96, clock() + 24300, 40.0) is None  # 6.62
+    assert L.reserve("B4", "train-b4-a", "b1", 0.24, clock() + 7200, 40.0) is None  # 0.49
+    L.bind("r1", "podR", 0.96)
+    L.bind("b1", "podB", 0.24)
+    rp, stopped = StopRp(), []
+    assert podrun.enforce_balance_stops(L, rp, 39.0, stop_fn=stopped.append) == []
+    out = podrun.enforce_balance_stops(
+        L, rp, 40.0 - 14.55, stop_fn=lambda p: stopped.append(p["name"])
+    )
+    assert [o["lane"] for o in out] == ["R4"] and rp.deleted == ["podR"] and stopped == ["r1"]
+    st = L.read()
+    assert (
+        st["lanes"]["R4"]["stopped"]
+        and st["pods"]["r1"]["deleted"]
+        and not st["pods"]["b1"]["deleted"]
+    )
+
+
+# ---------------------------------------------------------------- pulls
+
+
+def pull_blob(entries):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, data, kind in entries:
+            info = tarfile.TarInfo(name)
+            if kind == "sym":
+                info.type, info.linkname = tarfile.SYMTYPE, "/etc/passwd"
+                tar.addfile(info)
+            else:
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def idx(entries):
+    return [
+        {"path": n, "sha256": hashlib.sha256(d).hexdigest(), "bytes": len(d)} for n, d, _ in entries
+    ]
+
+
+def test_pull_is_create_only_and_sha_verified(tmp_path):
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    ents = [("a/result.json", b'{"ok":1}', "f"), ("b.log", b"log", "f")]
+    out = podrun.apply_pull("fidelity", idx(ents), pull_blob(ents), dest)
+    assert out["ok"] and sorted(out["written"]) == ["a/result.json", "b.log"]
+    assert (dest / "fidelity" / "a" / "result.json").read_bytes() == b'{"ok":1}'
+    again = podrun.apply_pull("fidelity", idx(ents), pull_blob(ents), dest)
+    assert again["ok"] and sorted(again["identical"]) == ["a/result.json", "b.log"]
+    (dest / "fidelity" / "b.log").write_bytes(b"local edit")
+    out = podrun.apply_pull("fidelity", idx(ents), pull_blob(ents), dest)
+    assert not out["ok"] and out["conflicts"] == ["b.log"]
+    assert (dest / "fidelity" / "b.log").read_bytes() == b"local edit"  # never overwritten
+    # index/tar disagreement: nothing written
+    wrong = idx(ents)
+    wrong[0]["sha256"] = "0" * 64
+    ents2 = [("c/new.json", b"x", "f")]
+    with pytest.raises(podrun.PullError):
+        podrun.apply_pull("fidelity", wrong + idx(ents2), pull_blob(ents + ents2), dest)
+    assert not (dest / "fidelity" / "c").exists()
+    with pytest.raises(podrun.PullError):
+        podrun.apply_pull("fidelity", idx(ents), pull_blob(ents + ents2), dest)
+    for bad in (
+        [("../escape.json", b"x", "f")],
+        [("/etc/x.json", b"x", "f")],
+        [("ok/../../x", b"x", "f")],
+        [("link", b"", "sym")],
+    ):
+        with pytest.raises(podrun.PullError):
+            podrun.apply_pull("t", idx(bad) if bad[0][2] == "f" else [], pull_blob(bad), dest)
+    assert not (tmp_path / "escape.json").exists() and not (dest / "t").exists()
+    with pytest.raises(task_agent.PlanError):
+        podrun.apply_pull("../up", [], pull_blob([]), dest)
+    # a symlinked destination component is refused
+    (dest / "sl").symlink_to(tmp_path)
+    with pytest.raises(podrun.PullError):
+        podrun.apply_pull("sl", idx(ents2), pull_blob(ents2), dest)
+
+
+# ---------------------------------------------------------------- task agent
+
+
+def test_task_agent_setup_tasks_slots_env_and_status(tmp_path):
+    v = make_volume(tmp_path)
+    outs = {k: tmp_path / f"env-{k}.json" for k in "abde"}
+    tasks = [
+        stub("a", out=outs["a"], sleep=0.3),
+        stub("b", out=outs["b"], rc=3, after=["a"]),
+        stub("c", after=["b"]),  # b failed -> skipped
+        stub("d", out=outs["d"], slots=2, sleep=0.2),  # needs the whole pool (vcpu 4 -> 2)
+        stub("e", out=outs["e"], sleep=0.1),
+    ]
+    agent = make_agent(v, make_plan(v, tasks, vcpu=4))
+    agent.run_setup()
+    assert agent.setup["state"] == "waiting_gov", agent.setup
+    # (a) manifest = every regular archive member with its sha256; tree read-only
+    man = json.loads((tmp_path / "work" / "tree_manifest.json").read_text())
+    assert man["archive_sha256"] == v["archive_sha"]
+    assert man["files"] == {
+        n: hashlib.sha256(t.encode()).hexdigest() for n, t in v["files"].items()
+    }
+    assert not os.stat(tmp_path / "work/repo/src/x.py").st_mode & stat.S_IWUSR
+    # (b) venv symlink, (c) checkpoints copied + verified, (d) artifacts symlink
+    assert os.readlink(v["mac"] / "venv") == str(v["vol"] / "runtime" / RID / "evenv")
+    assert (v["mac"] / "saved_snakes" / "hero.pth").read_bytes() == b"hero-weights"
+    assert os.readlink(v["mac"] / "artifacts") == str(v["vol"] / "frp-v4" / "artifacts")
+    # tasks wait for governance
+    agent.schedule_once()
+    assert all(t["state"] == "pending" for t in agent.tasks.values())
+    # (e) governance: undeclared / wrong bytes refused, the right bytes accepted create-only
+    assert agent.place_gov("1" * 64, b"x")[0] == 403
+    assert agent.place_gov(v["gov_sha"], b"tampered")[0] == 400
+    code, body = agent.place_gov(v["gov_sha"], v["gov"])
+    assert code == 200 and body["status"] == "written" and agent.setup["state"] == "ready"
+    gov_path = v["vol"] / "frp-v4/artifacts" / spec.STUDY_ID / f"ratifications/{COMMIT}.json"
+    assert gov_path.read_bytes() == v["gov"]
+    assert agent.place_gov(v["gov_sha"], v["gov"])[1]["status"] == "identical"
+    peak = []
+
+    def check(a):
+        assert a.used_slots() <= a.pool
+        peak.append(a.used_slots())
+
+    drive(agent, check=check)
+    states = {i: t["state"] for i, t in agent.tasks.items()}
+    assert states == {"a": "ok", "b": "failed", "c": "skipped", "d": "ok", "e": "ok"}
+    assert agent.tasks["b"]["rc"] == 3 and max(peak) == 2
+    # task env: clean, no secrets, the podenv contract
+    env = json.loads(outs["a"].read_text())
+    assert not [k for k in env if k.startswith(("FANOUT_TOKEN", "RUNPOD"))]
+    assert "sk-secret-value" not in json.dumps(env) and "tok-secret" not in json.dumps(env)
+    assert env["FRP_V4_PLATFORM"] == "runpod-pod" and env["FRP_V4_POD_ID"] == "pod-xyz"
+    assert env["FRP_V4_COMMIT"] == COMMIT and env["FRP_V4_SLOT_POOL"] == "2"
+    assert env["PYTHONPATH"] == str(tmp_path / "work/repo") and env["SNAKE_DQN_DEVICE"] == "cpu"
+    assert env["OMP_NUM_THREADS"] == env["MKL_NUM_THREADS"] == env["OPENBLAS_NUM_THREADS"] == "2"
+    assert all(env[k] == val for k, val in podenv.NUMERICS_ENV.items())
+    assert env["PYTHONDONTWRITEBYTECODE"] == "1" and "FRP_V4_STOP_FILE" in env
+    # the study's own contract accepts the agent's tree and env
+    assert podenv.tree_problems(tmp_path / "work/repo", env) == []
+    assert podenv.cloud_guard_state(env)["ok"] is True
+    assert podenv.platform_record(env)["pod_id"] == "pod-xyz"
+    # status.json + per-task logs on the volume
+    pod_dir = v["vol"] / "frp-v4/artifacts" / spec.STUDY_ID / "pods" / agent.pod_name
+    status = json.loads((pod_dir / "status.json").read_text())
+    assert {t["id"]: t["state"] for t in status["tasks"]} == states
+    assert (pod_dir / "a.log").exists() and not (pod_dir / "c.log").exists()
+    h = agent.health()
+    assert h["all_finished"] and not h["all_ok"] and h["counts"]["ok"] == 3
+    # a second agent on the same worker reuses the extracted tree
+    again = make_agent(v, make_plan(v, [], name="rpf-frp4-test--run-2"))
+    again.run_setup()
+    assert again.setup["steps"]["archive"]["status"] == "reused"
+    assert again.setup["state"] == "ready"  # governance already on the volume (identical)
+
+
+def test_task_agent_setup_fails_closed(tmp_path):
+    v = make_volume(tmp_path)
+    bad = make_agent(v, make_plan(v, [stub("a")], archive_sha256="2" * 64))
+    bad.run_setup()
+    assert bad.setup["state"] == "failed" and "archive sha256" in bad.setup["error"]
+    bad.schedule_once()
+    assert bad.tasks["a"]["state"] == "not-started-setup-failed" and bad.all_finished_at
+    (v["vol"] / "ckpt" / f"{v['ckpt']['sha256']}.pth").write_bytes(b"corrupt")
+    a2 = make_agent(v, make_plan(v, [stub("a")]), work="w2")
+    a2.mac_ckpt_dir = tmp_path / "other_ckpts"
+    a2.run_setup()
+    assert a2.setup["state"] == "failed" and "checkpoint" in a2.setup["error"]
+    v3 = make_volume(tmp_path / "v3")
+    (v3["vol"] / "runtime" / RID / "READY.json").unlink()
+    a3 = make_agent(v3, make_plan(v3, [stub("a")]))
+    a3.run_setup()
+    assert a3.setup["state"] == "failed" and "READY" in a3.setup["error"]
+    v4 = make_volume(tmp_path / "v4")
+    a4 = make_agent(v4, make_plan(v4, []), probe_code=CHEAP_PROBE.replace("1.26.4", "2.0.0"))
+    a4.run_setup()
+    assert a4.setup["state"] == "failed" and "numpy" in a4.setup["error"]
+
+
+def test_task_agent_stop_flag_deadline_kill_and_self_delete(tmp_path):
+    v = make_volume(tmp_path)
+    clock = Clock()
+    deletes = []
+    plan = make_plan(
+        v,
+        [stub("long", sleep=30), stub("next", after=["long"]), stub("free")],
+        vcpu=2,
+        hard=clock() + 600,
+        soft=clock() + 500,
+    )
+    agent = make_agent(v, plan, clock=clock, self_delete_fn=lambda: deletes.append(clock()))
+    agent.run_setup()
+    agent.place_gov(v["gov_sha"], v["gov"])
+    drive(agent, until=lambda a: a.tasks["long"]["state"] == "running", timeout=10)
+    assert agent.tasks["free"]["state"] == "pending"  # pool 1 is busy
+    agent.raise_stop("balance stop")
+    assert (tmp_path / "work" / "STOP").read_text() == "balance stop"
+    agent.schedule_once()
+    assert agent.tasks["free"]["state"] == "not-started-stop"
+    env = agent.task_env()
+    assert podenv.cloud_guard_state(env)["ok"] is False
+    clock.t += 601  # hard deadline: the running task's process group is killed
+    agent.schedule_once()
+    assert agent.tasks["long"]["state"] == "killed-deadline"
+    assert agent.tasks["next"]["state"] == "not-started-stop" and agent.all_finished_at is not None
+    assert not agent.procs
+    # done grace: held -> no delete; after the hold -> self-delete
+    agent.hold(1000)
+    clock.t += 950
+    assert agent.reaper_once() is None and deletes == []
+    clock.t += 100
+    assert agent.reaper_once() == "done grace" and len(deletes) == 1
+    assert agent.reaper_once() == "done grace" and len(deletes) == 1  # retried only after 600 s
+    a2 = make_agent(
+        v,
+        make_plan(v, [], self_delete_epoch=clock() + 10),
+        work="w2",
+        clock=clock,
+        self_delete_fn=lambda: deletes.append("epoch"),
+    )
+    clock.t += 11
+    assert a2.reaper_once() == "self-delete epoch" and deletes[-1] == "epoch"
+
+
+def test_task_agent_http_index_tar_auth_and_pull(tmp_path):
+    v = make_volume(tmp_path)
+    token = "tok-123"
+    agent = make_agent(v, make_plan(v, []), token_sha=hashlib.sha256(token.encode()).hexdigest())
+    agent.run_setup()
+    server, url = serve(agent)
+    try:
+        anon = podrun.StudyAgentClient(url, "wrong")
+        with pytest.raises(Exception) as exc:
+            anon.get_json("/health")
+        assert getattr(exc.value, "code", None) == 403
+        c = podrun.StudyAgentClient(url, token)
+        assert c.get_json("/health")["setup"]["state"] == "waiting_gov"
+        with pytest.raises(Exception) as exc:
+            c.put_bytes(f"/in/gov/{v['gov_sha']}", b"wrong bytes")
+        assert getattr(exc.value, "code", None) == 400
+        assert c.put_bytes(f"/in/gov/{v['gov_sha']}", v["gov"])["status"] == "written"
+        h = c.get_json("/health")
+        assert h["setup"]["state"] == "ready" and h["all_finished"] is False
+        agent.schedule_once()  # empty task list: a fetch pod is "finished" at once
+        assert c.get_json("/health")["all_finished"] is True
+        study = v["vol"] / "frp-v4/artifacts" / spec.STUDY_ID
+        (study / "fidelity/f1/attempt-1").mkdir(parents=True)
+        (study / "fidelity/f1/attempt-1/result.json").write_text('{"status": "ok"}')
+        (study / "fidelity/f1/model.pth").write_bytes(b"\x00\x01")
+        (tmp_path / "outside.txt").write_text("secret outside the tree")
+        (study / "fidelity/f1/leak.txt").symlink_to(tmp_path / "outside.txt")
+        (study / "fidelity/linkdir").symlink_to(tmp_path)
+        index = c.get_json("/index?rel=fidelity")
+        assert sorted(r["path"] for r in index) == ["f1/attempt-1/result.json", "f1/model.pth"]
+        for bad in ("..", "fidelity/../..", "/etc", "fidelity/linkdir"):
+            with pytest.raises(Exception) as exc:
+                c.get_json("/index?rel=" + bad.replace("/", "%2F"))
+            assert getattr(exc.value, "code", None) == 400
+        dest = tmp_path / "macdest"
+        out = podrun.pull_subtree(c, "fidelity", dest)
+        assert out["ok"] and out["files"] == 2
+        assert (dest / "fidelity/f1/model.pth").read_bytes() == b"\x00\x01"
+        assert not (dest / "fidelity/f1/leak.txt").exists()
+        whole = c.get_json("/index?rel=")
+        assert any(r["path"].startswith("ratifications/") for r in whole)
+        assert c.get_json("/index?rel=nothing-here") == []
+        assert c.post_json("/stop", {"reason": "operator"})["stop"] is True
+        assert (tmp_path / "work" / "STOP").exists()
+        assert c.post_json("/hold", {"seconds": 99999})["hold_until"] <= time.time() + 7201
+        with pytest.raises(Exception) as exc:
+            c.put_bytes("/in/repo.tar.gz", b"x")
+        assert getattr(exc.value, "code", None) == 403
+    finally:
+        server.shutdown()
+
+
+def test_sls_handle_runs_one_task_with_the_agent_setup(tmp_path):
+    v = make_volume(tmp_path)
+    out = tmp_path / "env.json"
+    plan = make_plan(
+        v, [stub("shard-3", out=out)], vcpu=2, platform="runpod-serverless", self_delete_epoch=0
+    )
+    kw = dict(
+        volume_root=v["vol"],
+        work=tmp_path / "w",
+        mac_venv=v["mac"] / "venv",
+        mac_artifacts=v["mac"] / "artifacts",
+        mac_ckpt_dir=v["mac"] / "saved_snakes",
+        probe_code=CHEAP_PROBE,
+        env={},
+    )
+    res = task_agent.sls_handle(
+        {"plan": plan, "governance_blobs": {v["gov_sha"]: base64.b64encode(v["gov"]).decode()}},
+        **kw,
+    )
+    assert res["all_ok"] is True and res["tasks"][0]["state"] == "ok", res
+    assert json.loads(out.read_text())["FRP_V4_PLATFORM"] == "runpod-serverless"
+    assert "error" in task_agent.sls_handle({"plan": dict(plan, platform="runpod-pod")}, **kw)
+    two = dict(plan, tasks=[stub("a"), stub("b")])
+    assert "exactly one task" in task_agent.sls_handle({"plan": two}, **kw)["error"]
+    bad = {"plan": plan, "governance_blobs": {v["gov_sha"]: base64.b64encode(b"x").decode()}}
+    v2 = make_volume(tmp_path / "v2")
+    kw2 = dict(kw, volume_root=v2["vol"], work=tmp_path / "w2")
+    assert "governance" in task_agent.sls_handle(bad, **kw2)["error"]
+
+
+# ---------------------------------------------------------------- pod body
+
+
+def test_pod_body_and_docker_start_cmd(tmp_path):
+    fp, sp = jobspec.load_policy(), serverless.load_sls_policy()
+    assert task_agent.__file__ and Path(task_agent.__file__).stat().st_size < 60_000
+    vol = {"id": "vol1", "dataCenterId": "EU-RO-1"}
+    rows = stages.plan_checkpoints(jobspec.load_allowlist())
+    gov = [{"sha256": "3" * 64, "dest": f"ratifications/{COMMIT}.json"}]
+    for name in stages.all_stage_names():
+        st = stages.stage(name, created=1_800_000_000)
+        pod = f"rpf-{podrun.job_id_for(st, COMMIT)}--run-20261007T000000Z-1"
+        plan = stages.build_plan(
+            st,
+            commit=COMMIT,
+            archive_sha256="1" * 64,
+            runtime_id=RID,
+            checkpoints=rows,
+            governance=gov,
+            vcpu=st.vcpu_prefs[0],
+            pod_name=pod,
+            created=1_800_000_000,
+        )
+        body = podrun.volume_pod_body(
+            fp,
+            sp,
+            pod,
+            vol,
+            "cpu3c",
+            st.vcpu_prefs[0],
+            "f" * 64,
+            plan,
+            plan["self_delete_epoch"],
+            "job",
+        )
+        assert body["networkVolumeId"] == "vol1" and body["volumeMountPath"] == "/runpod-volume"
+        assert body["dataCenterIds"] == ["EU-RO-1"] and body["cloudType"] == "SECURE"
+        assert body["imageName"] == sp["image"] and "@sha256:" in body["imageName"]
+        assert body["computeType"] == "CPU" and body["cpuFlavorIds"] == ["cpu3c"]
+        assert set(body["env"]) == {
+            "FANOUT_TOKEN_SHA256",
+            "FANOUT_DEADLINE_EPOCH",
+            "FANOUT_SELF_DELETE_EPOCH",
+            "FANOUT_JOB",
+            "FRP4_VOLUME_ROOT",
+            "FRP4_POD_PLAN_JSON",
+        }
+        assert body["env"]["FRP4_VOLUME_ROOT"] == "/runpod-volume/rpf"
+        assert len(json.dumps(body)) < 48_000
+        assert stages.forbidden_fragment(body["name"]) is None
+        red = podrun.redacted_body(body)
+        assert "f" * 64 not in json.dumps(red) and red["env"]["FRP4_POD_PLAN_JSON"]["stage"] == name
+    cmd = body["dockerStartCmd"]
+    assert cmd[:2] == ["bash", "-c"] and len(cmd[2]) < 40_000
+    blob = cmd[2].split("echo ", 1)[1].split(" |", 1)[0]
+    assert gzip.decompress(base64.b64decode(blob)) == Path(task_agent.__file__).read_bytes()
+    assert "exec python /r/task_agent.py" in cmd[2]
+    with pytest.raises(stages.StageError):
+        podrun.volume_pod_body(fp, sp, pod, vol, "cpu9x", 32, "f" * 64, plan, 0, "job")
+    with pytest.raises(stages.StageError):
+        podrun.volume_pod_body(fp, sp, "rpf-other-1", vol, "cpu3c", 32, "f" * 64, plan, 0, "job")
+    with pytest.raises(stages.StageError):
+        podrun.volume_pod_body(
+            fp, sp, pod, {"id": "v", "dataCenterId": "US-1"}, "cpu3c", 32, "f" * 64, plan, 0, "job"
+        )
+    # the serverless fallback runtime is the task agent itself
+    assert serverless.HANDLERS["frp4"].resolve() == Path(task_agent.__file__).resolve()
+    assert serverless.runtime_id(fp, sp, serverless.HANDLERS["frp4"]) != serverless.runtime_id(
+        fp, sp
+    )
+
+
+# ---------------------------------------------------------------- world (Mac side)
+
+
+def git_repo(tmp):
+    repo = Path(tmp) / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("x\n")
+    env = dict(
+        os.environ,
+        GIT_AUTHOR_NAME="t",
+        GIT_AUTHOR_EMAIL="t@t",
+        GIT_COMMITTER_NAME="t",
+        GIT_COMMITTER_EMAIL="t@t",
+    )
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, env=env)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "x"], check=True, env=env)
+    commit = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    return repo, commit
+
+
+class FakeRp:
+    """Stock / balance / pods / endpoints, all in memory."""
+
+    def __init__(self, stocked_after=0, balance=40.0, price=0.96):
+        self.stock_calls, self.stocked_after = 0, stocked_after
+        self.bal, self.price = balance, price
+        self.pods, self.deleted, self.created = {}, [], []
+        self.endpoints, self.ep_deleted, self.ep_updates, self.jobs = {}, [], [], {}
+        self.status_script = {}
+
+    def balance(self):
+        return self.bal
+
+    def stock(self, flavor, vcpu, ram, dc):
+        assert dc == "EU-RO-1" and ram == 2 * vcpu
+        self.stock_calls += 1
+        if self.stock_calls <= self.stocked_after or flavor != "cpu3c":
+            return {"stockStatus": None, "securePrice": None}
+        return {"stockStatus": "High", "securePrice": self.price * vcpu / 32}
+
+    def list_pods(self):
+        return [{"id": i, "name": n} for i, n in self.pods.items()]
+
+    def get_pod(self, pod_id):
+        return {"id": pod_id} if pod_id in self.pods else None
+
+    def delete_pod(self, pod_id, confirm):
+        assert confirm is True
+        if pod_id not in self.pods:
+            raise RunPodError("not found", {"http_status": 404})
+        self.pods.pop(pod_id)
+        self.deleted.append(pod_id)
+        return {}
+
+    # serverless
+    def list_endpoints(self):
+        return [{"id": i, "name": n, "workersMax": 2} for i, n in self.endpoints.items()]
+
+    def create_endpoint(self, body_path, confirm):
+        assert confirm is True
+        body = json.loads(Path(body_path).read_text())
+        self.endpoints["ep1"] = body["name"]
+        self.ep_body = body
+        return {"id": "ep1"}
+
+    def update_endpoint(self, eid, body, confirm):
+        self.ep_updates.append((eid, body))
+        return {}
+
+    def get_endpoint(self, eid, workers=False):
+        return {"id": eid, "workers": []} if eid in self.endpoints else None
+
+    def delete_endpoint(self, eid, confirm):
+        self.endpoints.pop(eid, None)
+        self.ep_deleted.append(eid)
+        return {}
+
+    def sls(self, eid, op, job_id=None, body=None, confirm=False):
+        if op == "run":
+            jid = f"job{len(self.jobs) + 1}"
+            self.jobs[jid] = body
+            return {"id": jid}
+        if op == "status":
+            script = self.status_script.get(job_id)
+            if isinstance(script, Exception):
+                raise script
+            return script or {
+                "status": "COMPLETED",
+                "output": {"all_ok": True, "cpu_model": "EPYC"},
+            }
+        return {}
+
+
+@pytest.fixture
+def world(tmp_path):
+    repo, commit = git_repo(tmp_path)
+    fp = dict(jobspec.load_policy(), artifacts_root=str(tmp_path / "artifacts"))
+    sp = serverless.load_sls_policy()
+    allow = jobspec.load_allowlist()
+    archive = jobspec.git_archive(repo, commit, tmp_path / "a.tgz")
+    reg = serverless.Registry(fp)
+    rids = [
+        serverless.runtime_id(fp, sp),
+        serverless.runtime_id(fp, sp, serverless.HANDLERS["frp4"]),
+    ]
+    with reg.locked() as state:
+        state["volume"] = {"id": "vol1", "name": "rpf-sls-eu-ro-1", "dataCenterId": "EU-RO-1"}
+        state["commits"][commit] = {"repo_sha256": archive}
+        for r in stages.plan_checkpoints(allow):
+            state["ckpts"][r["sha256"]] = "t"
+        for rid in rids:
+            state["runtimes"][rid] = {"ready": {"runtime_id": rid}, "template_id": f"tpl-{rid[:4]}"}
+    govs = []
+    for i, dest in enumerate(d for _, d in stages.governance_files(commit)):
+        p = tmp_path / f"gov{i}.json"
+        p.write_text(json.dumps({"i": i}))
+        govs.append((p, dest))
+    checks = stages.Checks(
+        repo=repo,
+        git_fn=lambda r: {"head": commit, "dirty": []},
+        fidelity_fn=lambda: "PASS",
+        b4_verdict_fn=lambda: "PASS",
+        train_status_fn=lambda s, a: "ok",
+        governance=govs,
+    )
+    clock = Clock(1_800_000_000.0)
+    rp = FakeRp()
+
+    def ctx(**over):
+        kw = dict(
+            fp=fp,
+            sp=sp,
+            allow=allow,
+            registry=reg,
+            rp=rp,
+            checks=checks,
+            repo=repo,
+            lanes=lanes_mod.Lanes(tmp_path / "pods" / "ledger.json", clock=clock),
+            root=tmp_path / "pods",
+            dest_root=tmp_path / "dest",
+            clock=clock,
+            sleep=clock.sleep,
+            gov_files=govs,
+        )
+        kw.update(over)
+        return podrun.Ctx(**kw)
+
+    return {
+        "repo": repo,
+        "commit": commit,
+        "fp": fp,
+        "sp": sp,
+        "reg": reg,
+        "rp": rp,
+        "clock": clock,
+        "ctx": ctx,
+        "tmp": tmp_path,
+        "archive": archive,
+        "rids": rids,
+    }
+
+
+def test_plan_dry_run_reports_without_secrets(world, capsys):
+    ctx = world["ctx"]()
+    assert podrun.main(["plan", "phaser-2", "--commit", world["commit"]], ctx=ctx) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["dry_run"] and out["seed_state"]["problems"] == [] and out["preconditions"] == []
+    assert out["stage"]["shards"] == list(range(30, 45))
+    assert out["pod_body"]["env"]["FANOUT_TOKEN_SHA256"] == "<sha256 of a fresh token>"
+    assert out["pod_body"]["networkVolumeId"] == "vol1"
+    assert out["sizes"][0]["worst_case_at_max_usd"] == pytest.approx(
+        1.02 * 1.28 * (3 * 3600 + 360) / 3600, abs=1e-3
+    )
+    assert out["sizes"][0]["stock"] == "not probed (use --probe)" and world["rp"].stock_calls == 0
+    assert out["lanes"]["R4"]["cap_usd"] == 14.0 and out["lanes"]["B4"]["cap_usd"] == 8.0
+    assert "--confirm" in out["launch_command"]
+    assert podrun.main(["plan", "phaser-2", "--commit", world["commit"], "--probe"], ctx=ctx) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["sizes"][0]["stock"][0]["usd_per_hr"] == 0.96 and out["balance_usd"] == 40.0
+    assert podrun.main(["plan", "phaser-2", "--commit", "abc"], ctx=ctx) == 2
+
+
+def test_launch_refusals_seed_state_and_stopped_lane(world, capsys, monkeypatch):
+    ctx = world["ctx"]()
+    with world["reg"].locked() as st:
+        st["commits"].pop(world["commit"])
+    assert (
+        podrun.main(["launch", "fidelity", "--commit", world["commit"], "--confirm"], ctx=ctx) == 2
+    )
+    out = capsys.readouterr()
+    assert "serverless seed --commit " + world["commit"] in out.out and "refusing" in out.err
+    with world["reg"].locked() as st:
+        st["commits"][world["commit"]] = {"repo_sha256": world["archive"]}
+    ran = []
+    monkeypatch.setattr(podrun.StageRunner, "run", lambda self: ran.append(self) or 0)
+    assert podrun.main(["launch", "fidelity", "--commit", world["commit"]], ctx=ctx) == 0
+    assert ran == []  # dry run without --confirm
+    assert (
+        podrun.main(["launch", "fidelity", "--commit", world["commit"], "--confirm"], ctx=ctx) == 0
+    )
+    r = ran[0]
+    assert r.st.name == "fidelity" and r.job["job_id"] == f"frp4-fidelity-{world['commit'][:8]}"
+    assert r.budget == pytest.approx(stages.stage("fidelity").worst_case_usd(1.28) + 0.01)
+    assert r.policy["max_hourly_per_pod_usd"] == 1.28
+    assert r.policy["pod_max_lifetime_seconds"] == 3 * 3600
+    ctx.lanes.mark_stopped("R4", "balance stop")
+    capsys.readouterr()
+    assert podrun.main(["launch", "fetch", "--commit", world["commit"], "--confirm"], ctx=ctx) == 2
+    assert "lane-stop-reviewed" in capsys.readouterr().err
+    assert (
+        podrun.main(
+            [
+                "launch",
+                "fetch",
+                "--commit",
+                world["commit"],
+                "--confirm",
+                "--lane-stop-reviewed",
+                "reviewed",
+            ],
+            ctx=ctx,
+        )
+        == 0
+    )
+    # B4 needs balance >= 36
+    world["rp"].bal = 35.0
+    assert (
+        podrun.main(["launch", "train-b4-b", "--commit", world["commit"], "--confirm"], ctx=ctx)
+        == 2
+    )
+    # no stock: exit 7, nothing created
+    world["rp"].bal, world["rp"].stocked_after = 40.0, 10**6
+    assert (
+        podrun.main(["launch", "fidelity", "--commit", world["commit"], "--confirm"], ctx=ctx) == 7
+    )
+
+
+def test_poll_launches_only_with_confirm_and_exhaustion_exits_7(world, capsys, monkeypatch):
+    calls = []
+    monkeypatch.setattr(podrun, "launch", lambda ctx, *a, **k: calls.append((a, k)) or 0)
+    rp = FakeRp(stocked_after=0)  # stocked at the first poll
+    ctx = world["ctx"](rp=rp)
+    c = world["commit"]
+    assert podrun.main(["poll", "phaser-0", "--commit", c, "--every", "1800"], ctx=ctx) == 0
+    assert calls == [] and "launch with" in capsys.readouterr().out
+    rp2 = FakeRp(stocked_after=4 * 2)  # 4 probes per poll (32,16 x cpu3c,cpu5c): third poll
+    ctx2 = world["ctx"](rp=rp2)
+    assert podrun.main(["poll", "phaser-0", "--commit", c, "--confirm"], ctx=ctx2) == 0
+    assert len(calls) == 1 and calls[0][1]["confirm"] is True
+    rows = [json.loads(line) for line in podrun.poll_log_path(ctx.root).read_text().splitlines()]
+    assert [r["stocked"] for r in rows] == [True, False, False, True]
+    # exhaustion
+    rp3 = FakeRp(stocked_after=10**6)
+    ctx3 = world["ctx"](rp=rp3)
+    capsys.readouterr()
+    t0 = world["clock"]()
+    assert (
+        podrun.main(
+            ["poll", "phaser-1", "--commit", c, "--every", "1800", "--max-polls", "4", "--confirm"],
+            ctx=ctx3,
+        )
+        == 7
+    )
+    out = capsys.readouterr().out
+    assert "serverless fallback is eligible" in out and "sls_fallback plan phaser-1" in out
+    assert len(calls) == 1
+    elig = sls_fallback.eligibility("phaser-1", ctx3.root, world["clock"]())
+    assert elig["eligible"] and elig["failed_polls"] == 4 and elig["span_seconds"] >= 7200
+    assert world["clock"]() - t0 == pytest.approx(3 * 1800, abs=1)
+    assert not sls_fallback.eligibility("phaser-0", ctx3.root, world["clock"]())["eligible"]
+    assert not sls_fallback.eligibility("phaser-1", ctx3.root, world["clock"]() + 3 * 3600)[
+        "eligible"
+    ]
+    assert podrun.main(["poll", "train-r4-a", "--commit", c, "--max-polls", "2"], ctx=ctx3) == 7
+    assert "pause and report" in capsys.readouterr().out
+    assert not sls_fallback.eligibility("train-r4-a", ctx3.root)["eligible"]
+
+
+def test_cleanup_and_stop_touch_only_frp4_pods(world, capsys):
+    rp = world["rp"]
+    rp.pods = {"p1": "rpf-frp4-fidelity-x--run-1-1", "p2": "rpf-other--run-1", "p3": "mine"}
+    ctx = world["ctx"]()
+    assert podrun.main(["cleanup"], ctx=ctx) == 0 and rp.deleted == []
+    assert podrun.main(["cleanup", "--confirm"], ctx=ctx) == 0
+    assert rp.deleted == ["p1"] and set(rp.pods) == {"p2", "p3"}
+    clock = world["clock"]
+    assert ctx.lanes.reserve("B4", "train-b4-a", "rpf-frp4-b", 0.96, clock() + 3600, 40.0) is None
+    ctx.lanes.bind("rpf-frp4-b", "p9", 0.96)
+    rp.pods["p9"] = "rpf-frp4-b"
+    assert podrun.main(["stop", "--lane", "B4", "--reason", "owner"], ctx=ctx) == 0
+    assert "p9" in rp.pods
+    assert (
+        podrun.main(["stop", "--lane", "B4", "--reason", "owner", "--confirm", "--delete"], ctx=ctx)
+        == 0
+    )
+    assert "p9" not in rp.pods and podrun.stop_request("B4", ctx.root)["reason"] == "owner"
+    assert podrun.main(["status", "--offline"], ctx=ctx) == 0
+
+
+# ---------------------------------------------------------------- end to end (fake RunPod)
+
+
+class PodRp(FakeRp):
+    """create_pod starts the real task agent in-process on 127.0.0.1 over the fake volume."""
+
+    def __init__(self, v, balance_after_create=None, **kw):
+        super().__init__(**kw)
+        self.v, self.balance_after_create = v, balance_after_create
+        self.agents, self.servers, self.stops, self.self_deletes = {}, {}, {}, []
+
+    def create_pod(self, body_path, max_hourly, confirm):
+        assert confirm is True
+        body = json.loads(Path(body_path).read_text())
+        assert max_hourly <= 1.28 * 1.01 and body["networkVolumeId"] == "vol1"
+        pid = f"pod{len(self.created) + 1}"
+        env = body["env"]
+        agent = make_agent(
+            self.v,
+            json.loads(env["FRP4_POD_PLAN_JSON"]),
+            work=f"work-{pid}",
+            token_sha=env["FANOUT_TOKEN_SHA256"],
+            env={"RUNPOD_POD_ID": pid, "RUNPOD_API_KEY": "sk-x"},
+            hard_deadline=float(env["FANOUT_DEADLINE_EPOCH"]),
+            self_delete_epoch=float(env["FANOUT_SELF_DELETE_EPOCH"]) + 10**6,  # not in this test
+            self_delete_fn=lambda: self.self_deletes.append(pid),
+        )
+        stop = threading.Event()
+        threading.Thread(target=agent.run_setup, daemon=True).start()
+        threading.Thread(target=agent.loop, args=(stop,), daemon=True).start()
+        server, url = serve(agent)
+        self.agents[pid], self.servers[pid], self.stops[pid] = agent, (server, url), stop
+        self.pods[pid] = body["name"]
+        self.created.append(body)
+        if self.balance_after_create is not None:
+            self.bal = self.balance_after_create
+        return {"id": pid, "costPerHr": 0.96}
+
+    def delete_pod(self, pod_id, confirm):
+        out = super().delete_pod(pod_id, confirm)
+        self.stops[pod_id].set()
+        self.servers[pod_id][0].shutdown()
+        agent = self.agents[pod_id]
+        for tid in list(agent.procs):  # the pod is gone: so are its processes
+            agent.kill(tid, "killed-deadline")
+        return out
+
+    def close(self):
+        for pid in list(self.pods):
+            self.delete_pod(pid, True)
+
+
+def stage_runner(world, v, rp, st, **kw):
+    fp, sp = world["fp"], world["sp"]
+    seed = {
+        "archive_sha256": v["archive_sha"],
+        "runtime_id": RID,
+        "volume": {"id": "vol1", "dataCenterId": "EU-RO-1"},
+        "checkpoints": [v["ckpt"]],
+        "problems": [],
+    }
+    gov = [{"sha256": v["gov_sha"], "dest": f"ratifications/{COMMIT}.json"}]
+    clock = world["clock"]
+    lanes = lanes_mod.Lanes(world["tmp"] / "pods" / "ledger.json", clock=clock)
+    return podrun.StageRunner(
+        fp,
+        sp,
+        jobspec.load_allowlist(),
+        world["tmp"] / "pods" / "runs" / st.name / "run-1",
+        st=st,
+        commit=COMMIT,
+        seed=seed,
+        governance=gov,
+        gov_blobs={v["gov_sha"]: v["gov"]},
+        lanes=lanes,
+        dest_root=world["tmp"] / "macdest",
+        stop_root=world["tmp"] / "pods",
+        rp=rp,
+        budget=st.worst_case_usd(1.28) + 0.01,
+        confirm=True,
+        clock=clock,
+        sleep=clock.sleep,
+        agent_factory=lambda pod_id, token: podrun.StudyAgentClient(rp.servers[pod_id][1], token),
+        spawn_watchdog=lambda r: None,
+        preflight_fn=lambda: [],
+        **kw,
+    )
+
+
+def test_stage_runner_end_to_end_fidelity_pull_and_delete(world):
+    v = make_volume(world["tmp"] / "e2e")
+    rp = PodRp(v)
+    try:
+        r = stage_runner(world, v, rp, stages.stage("fidelity"))
+        code = r.run()
+        assert code == 0, (r.run_dir / "events.jsonl").read_text()[-3000:]
+    finally:
+        rp.close()
+    assert rp.deleted == ["pod1"] and len(rp.created) == 1
+    body = rp.created[0]
+    assert body["vcpuCount"] == 32 and body["cpuFlavorIds"] == ["cpu3c"]
+    plan = json.loads(body["env"]["FRP4_POD_PLAN_JSON"])
+    assert plan["pod_name"] == body["name"] and body["name"].startswith("rpf-frp4-fidelity-")
+    dest = world["tmp"] / "macdest"
+    for check in ("f1", "f2", "f3", "f4", "f5", "f6", "hazard", "verdict"):
+        res = json.loads((dest / "fidelity" / check / "result.json").read_text())
+        assert res["check"] == check and res["platform"] == "runpod-pod"
+    status = json.loads((dest / "pods" / body["name"] / "status.json").read_text())
+    assert all(t["state"] == "ok" for t in status["tasks"])
+    receipt = json.loads((r.run_dir / "receipt.json").read_text())
+    assert (
+        receipt["exit_code"] == 0 and receipt["stage"] == "fidelity" and not receipt["pull_errors"]
+    )
+    led = r.lanes.read()
+    assert led["baseline_balance"] == 40.0
+    row = led["pods"][body["name"]]
+    assert row["id"] == "pod1" and row["deleted"] and row["settled_usd"] > 0
+    acct = json.loads(
+        (Path(world["fp"]["artifacts_root"]) / "runpod-fanout/ledger-v2.json").read_text()
+    )
+    assert any(run["job_id"] == r.job["job_id"] for run in acct["runs"].values())
+
+
+def test_stage_runner_balance_stop_raises_stop_flag_and_deletes(world):
+    v = make_volume(
+        world["tmp"] / "bs",
+        extra_files={"research/frp_v4_20261007/train_driver.py": "import time\ntime.sleep(5)\n"},
+    )
+    rp = PodRp(v, balance_after_create=25.0)  # $15 drop > R4 $14
+    st = stages.stage("train-r4-b")
+    try:
+        r = stage_runner(world, v, rp, st)
+        assert r.run() == 3
+    finally:
+        rp.close()
+    assert rp.deleted == ["pod1"]
+    agent = rp.agents["pod1"]
+    assert agent.stop_file.exists() and "balance stop" in agent.stop_file.read_text()
+    led = r.lanes.read()
+    assert led["lanes"]["R4"]["stopped"] and led["pods"][rp.created[0]["name"]]["deleted"]
+    assert "balance stop" in r.stop_reason
+
+
+# ---------------------------------------------------------------- serverless fallback
+
+
+def write_polls(root, stage_name, n, clock, every=1800.0):
+    for i in range(n):
+        podrun.append_poll(
+            root,
+            {
+                "stage": stage_name,
+                "epoch": clock() - (n - 1 - i) * every,
+                "stocked": False,
+                "every": every,
+            },
+        )
+
+
+def test_sls_fallback_eligibility_and_endpoint_always_deleted(world, capsys):
+    rp = world["rp"]
+    ctx = world["ctx"]()
+    c = world["commit"]
+    kw = dict(spawn_watchdog=lambda shim: None)
+    # not eligible: no recorded poll exhaustion -> nothing created
+    assert (
+        sls_fallback.main(
+            ["run", "phaser-0", "--commit", c, "--workers", "2", "--confirm"], ctx=ctx, **kw
+        )
+        == 2
+    )
+    assert rp.endpoints == {} and rp.ep_deleted == []
+    assert sls_fallback.main(["plan", "train-r4-a", "--commit", c], ctx=ctx, **kw) == 2
+    write_polls(ctx.root, "phaser-0", 3, world["clock"])
+    assert not sls_fallback.eligibility("phaser-0", ctx.root, world["clock"]())["eligible"]
+    world["clock"].t += 1800
+    write_polls(ctx.root, "phaser-0", 1, world["clock"])  # 4 failed polls covering 2 h
+    capsys.readouterr()
+    assert (
+        sls_fallback.main(["plan", "phaser-0", "--commit", c, "--workers", "2"], ctx=ctx, **kw) == 0
+    )
+    view = json.loads(capsys.readouterr().out)
+    assert view["eligibility"]["eligible"] and view["problems"] == []
+    assert view["runtime_id"] == world["rids"][1] and view["endpoint_body"]["workersMax"] == 2
+    assert (
+        view["endpoint_body"]["workersMin"] == 0
+        and view["endpoint_body"]["networkVolumeId"] == "vol1"
+    )
+    assert view["usd_per_hr_reserved"] == pytest.approx(2 * 0.61 * 1.25)
+    assert len(view["jobs"]) == 15 and rp.endpoints == {}
+    clock = world["clock"]
+    # failure path: a status call blows up -> the endpoint is still deleted
+    rp.status_script = {"job3": RunPodError("boom", {"http_status": 500})}
+    assert (
+        sls_fallback.main(
+            ["run", "phaser-0", "--commit", c, "--workers", "2", "--confirm"], ctx=ctx, **kw
+        )
+        == 3
+    )
+    assert rp.ep_deleted == ["ep1"] and rp.endpoints == {}
+    assert ("ep1", {"workersMin": 0, "workersMax": 0}) in rp.ep_updates
+    # a stopped lane refuses before anything is created
+    clock.t += 60
+    ctx.lanes.mark_stopped("R4", "test")
+    rp.ep_deleted, rp.jobs, rp.status_script = [], {}, {}
+    assert (
+        sls_fallback.main(
+            ["run", "phaser-0", "--commit", c, "--workers", "2", "--confirm"], ctx=ctx, **kw
+        )
+        == 2
+    )
+    assert rp.ep_deleted == [] and rp.endpoints == {} and rp.jobs == {}
+    assert ctx.lanes.review("R4", "reviewed")
+    # happy path: one job per shard, endpoint torn down, lanes settled
+    clock.t += 60
+    assert (
+        sls_fallback.main(
+            ["run", "phaser-0", "--commit", c, "--workers", "2", "--confirm"], ctx=ctx, **kw
+        )
+        == 0
+    )
+    assert rp.ep_deleted == ["ep1"] and rp.endpoints == {} and len(rp.jobs) == 15
+    first = next(iter(rp.jobs.values()))["input"]
+    plan = first["plan"]
+    assert plan["platform"] == "runpod-serverless" and len(plan["tasks"]) == 1
+    assert plan["self_delete_epoch"] == 0 and set(first["governance_blobs"]) == {
+        g["sha256"] for g in view["governance"]
+    }
+    argv = plan["tasks"][0]["argv"]
+    assert argv[argv.index("--deadline-utc") + 1] == stages.iso_utc(
+        plan["created_epoch"] + view["horizon_seconds"] - 1200
+    )
+    assert rp.ep_body["executionTimeoutMs"] == int(view["horizon_seconds"] * 1000)
+    led = ctx.lanes.read()
+    assert all(p["deleted"] for p in led["pods"].values()) and len(led["pods"]) == 2
+    # the same stage cannot run twice once complete (account ledger idempotency)
+    clock.t += 60
+    assert (
+        sls_fallback.main(
+            ["run", "phaser-0", "--commit", c, "--workers", "2", "--confirm"], ctx=ctx, **kw
+        )
+        == 2
+    )

@@ -135,6 +135,8 @@ HANDLER_SOURCE = HERE / "sls_handler.py"
 HANDLERS = {
     "fanout": HANDLER_SOURCE,
     "strict": REPO / "research" / "sequential_strict_template" / "strict_sls_handler.py",
+    # FRP-v4 Phase R serverless fallback: the study's pod task agent doubles as the handler.
+    "frp4": REPO / "research" / "frp_v4_20261007" / "pods" / "task_agent.py",
 }
 SEED_AGENT_SOURCE = HERE / "seed_agent.py"
 REGISTRY_SCHEMA = "runpod-fanout-serverless-registry/v1"
