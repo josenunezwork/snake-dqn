@@ -341,3 +341,71 @@ P(promotion) <= 0.1. The value of this round is mostly informational (saturation
 * G1 and G3 are assumptions recorded as owner decisions, not measurements.
 * The memo's step-0 length-aware census re-analysis is the premise check of the O4 fallback after
   a KILL-v4; it is not part of this package and not needed for the Phase R decision.
+
+---
+
+# Addendum after the build and the adversarial review (operational; the decision rule is unchanged, its sha256 pin still holds)
+
+* **Serverless fallback dropped** (owner decision at review: a serverless worker could not finish
+  a Phase R shard inside the R4 headroom). Cheap pods only; when `podrun poll` finds no stock after
+  4 polls (~2 h) it exits 7 and the study pauses and reports. Training and fidelity never used
+  serverless.
+* **Phase R pods are 32 vCPU only** (15 shards on 16 slots; a 16-vCPU pod would need two waves).
+* **Shard recovery (pre-registered).** An interrupted shard is rerun *whole* at the same commit into
+  `shard-K.recovery-N` (`podrun launch phaser-i --attempt N+1`, only the pod's shards without a
+  complete attempt). `evaluate merge --run-root <phaseR/run-v1>` takes, per shard, the **first
+  complete attempt** (latest shard summary complete and every planned record present; outcomes are
+  never read) and discards incomplete attempts whole, so a world group never mixes pods.
+* **Guard stops on pods.** The agent writes `<study>/pods/<pod>/GUARD_STOP.json` before a stop-flag
+  stop or a hard-deadline kill; an attempt without `result.json` whose pod has that marker is
+  `guard_stopped` (rerun fresh), and a driver PID counts as alive only on the pod that wrote it.
+* **G4 cap decision.** The owner records the cap in force with `evaluate record-cap-decision --cap
+  600 --by "research loop owner"` (1300 needs `--approval` quoting the user's >= $15 top-up) on the
+  Mac **before the first Phase R pod**; Phase R pods refuse to launch without it, and clause (7)
+  uses it only if it precedes the first Phase R pod launch (lane ledger) and every Phase R intent
+  (else 600). This replaces the "cap record" wording above; the cap values are unchanged.
+* **Money.** B4's $36 balance floor is checked once, at the first B4 launch; afterwards the $8 lane
+  cap governs. A balance rise above baseline + $1 (a top-up) locks launches until `podrun
+  rebaseline --confirm --note "<top-up>"`. Lane reservations are worst cases (rate x (max runtime
+  + 6 min) x 1.02), so within a lane pods are **serialised** when their reservations do not fit
+  the cap: Phase R tier 1+2 runs 2 pods at a time under the $14 R4 cap (~3 h wall instead of
+  ~1.5 h), and B4's Phase R pods run one at a time under $8.
+* **Namespace preflight** stays a Mac step (it reads every local branch and every artifact root;
+  nothing about it can run on a pod without uploading those). It refuses on battery unless the
+  user approves `--battery-approval`; otherwise it waits for AC.
+* **Not built:** the memo's step-0 length-aware census re-analysis (input = the census windows on
+  the Mac, not on the allow-list); it is the O4 premise check after a KILL-v4, not part of this
+  decision.
+
+# Operator runbook (RunPod; every money step is a dry run until `--confirm` and needs the user's yes)
+
+```
+W=/Users/josenunez/.codex/worktrees/frp-v4/snake-dqn; cd $W
+P=/Users/josenunez/Projects/ml/snake-dqn/venv/bin/python
+R="$P -m research.frp_v4_20261007.pods.podrun"
+C=$(git rev-parse HEAD)          # the ratified commit (commit nothing after step 2)
+# 0. read-only
+python3 ~/.claude/skills/runpod/scripts/rp.py account
+# 1. owner: campaign registration (seconds), namespace preflight (Mac, ~5 min: AC or user approval)
+$P -m research.frp_v4_20261007.namespaces --register-campaign
+$P -m research.frp_v4_20261007.namespaces [--battery-approval "<user, date>"]
+# 2. owner: ratification of HEAD; G4 cap decision (before any Phase R pod)
+$P -m research.frp_v4_20261007.ratify write --by "research loop owner" --exploration-filter route \
+   --ack effective_exploration --ack optimizer_scale --ack guard_stop_rule \
+   --ack scripted_opponents --ack second_round --ack runpod_platform
+$P -m research.frp_v4_20261007.evaluate record-cap-decision --cap 600 --by "research loop owner"
+# 3. seed the commit on the volume (cpu 2-4 vCPU seeder pod, < $0.10; FRP-v4's 5 checkpoints only)
+$P -m research.runpod_fanout.serverless seed --commit $C --only-ckpts <the 5 shas podrun plan prints>
+$P -m research.runpod_fanout.serverless seed --commit $C --only-ckpts ... --budget <budget_needed> --confirm
+# 4. lanes baseline, then each stage: plan (read-only) -> poll/launch --confirm
+$R baseline --confirm --note "study start"
+$R plan fidelity --commit $C --probe
+$R poll fidelity --commit $C --every 1800 --max-polls 4 --confirm
+$R poll train-r4-a --commit $C --confirm ; $R poll train-r4-b --commit $C --confirm
+$R poll phaser-0 --commit $C --confirm ; $R poll phaser-1 ... ; phaser-2 ; phaser-3   # 2 at a time
+$P -m research.frp_v4_20261007.evaluate merge --run-root <artifacts>/frp-v4-20261007/phaseR/run-v1 \
+   --out <artifacts>/frp-v4-20261007/phaseR/merged-v1
+# B4 (only after the top-up; balance >= $36 at the first B4 launch; own $8 cap)
+$R poll fidelity-b4 --commit $C --confirm ; train-b4-a ; train-b4-b ; phaser-b4-0..3 (one at a time)
+# always: $R status ; $R reconcile ; $R cleanup --confirm (deletes only rpf-frp4- pods)
+```

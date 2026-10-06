@@ -1,7 +1,8 @@
 # Amendment draft G4: strict-template N_max and final compute caps for the FRP-v4 strict gate
 
-- Status: DRAFT (the cap number is pre-registered in the FRP-v4 README; this text is ratified
-  before the strict gate starts).
+- Status: DRAFT. Timing: the cap NUMBER is decided before Phase R (README value 600; the owner's
+  `evaluate record-cap-decision` file must precede the first Phase R pod and every Phase R intent);
+  this TEMPLATE change is ratified later, before the strict gate starts, and cannot change the cap.
 - Decision: pending
 - Option: n/a
 - Changes, if any: for the FRP-v4 strict gate only (one candidate: the GO-R candidate of FRP-v4
