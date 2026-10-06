@@ -66,7 +66,8 @@
         "train_commit": "41a160840231ff059965a6ba47e24f2382a46fc4",
         "train_ratification_sha256": "7fa9a505aa9aeba1ca5bd58f359a9de84bcea533f9d20cb0741e903ed24891ec",
         "verify_run_ok": true
-      }
+      },
+      "strict_gate_use": "user approval in chat 2026-10-05 (relayed by the coordinator): this already-uploaded checkpoint may be used for the Tier-2 sequential strict gate frp3-m3s12-strict-20261005 (research/frp3_strict_20261005)"
     },
     {
       "path": "frp-v3-20261005/train/arm-M3/seed-13/checkpoints/apex_mark_u60000.pth",
