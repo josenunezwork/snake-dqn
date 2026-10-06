@@ -414,4 +414,6 @@ $P -m research.frp_v4_20261007.evaluate merge --run-root <artifacts>/frp-v4-2026
 # B4 (only after the top-up; balance >= $36 at the first B4 launch; own $8 cap)
 $R poll fidelity-b4 --commit $C --confirm ; train-b4-a ; train-b4-b ; phaser-b4-0..3 (one at a time)
 # always: $R status ; $R reconcile ; $R cleanup --confirm (deletes only rpf-frp4- pods)
+# if launches lock as a "top-up" with no top-up made: RunPod's balance can trail billing; wait
+#   ~10 min and re-check before `$R rebaseline --confirm --note ...`.
 ```

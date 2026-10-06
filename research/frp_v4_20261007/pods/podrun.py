@@ -895,7 +895,10 @@ class StageRunner(rmod.Runner):
         stop / deadline): raise the stop flag first on every reachable pod (waiting for the
         200, short timeout), then delete. A finished stage needs no stop flag."""
         if not self.finished:
-            self.post_stop(f"runner exit: {self.stop_reason or 'abort'}")
+            try:
+                self.post_stop(f"runner exit: {self.stop_reason or 'abort'}")
+            except Exception as exc:  # noqa: BLE001 - never skip the deletes below
+                self.log("post_stop_failed", detail=repr(exc)[:200])
         return super().delete_everything(attempts)
 
     def run(self) -> int:
