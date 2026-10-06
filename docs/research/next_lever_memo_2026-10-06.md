@@ -30,8 +30,13 @@ That rules out any next step that does not change big-body behaviour.
 
 ## 2. Options compared
 
-Costs are Mac wall hours unless noted. RunPod is used only for a step projected ≥ 4× faster than
-the Mac's 3 slots (Tier-1) or 2 slots (strict); balance $26.96 (read-only check 2026-10-06).
+**Platform rule (user, 2026-10-06):** the Mac is going off AC power, so **no further Mac compute**.
+All compute for the recommended option is planned on RunPod: cheap CPU pods first, with stock polled
+about every 30 min; serverless only if cheap pods stay unavailable. The ≥ 4× per-step rule assumed a
+Mac baseline. With the Mac unavailable it no longer decides the platform; the Mac-hour figures below
+are kept only to compare effort. Balance $26.95–26.96 (read-only checks 2026-10-06). Read-only
+price check: cpu3c 32 vCPU / 64 GB in EU-RO-1 at $0.96/h ($0.03 per vCPU-hour); cpu5c $1.12/h.
+Cloud cores are about 3.6× slower than an M5 Pro core (measured).
 "Gain" means the H5000 mass integral against **frp3-s12 + v8** (the new incumbent) unless marked
 MI10.
 
@@ -44,9 +49,9 @@ MI10.
   * **Arm R ("dose"):** the identical recipe, continued.
   * **Arm B ("big-body"):** the same plus two config-only changes aimed at the census's failure
     mode: death-length cap 8 → 16, and training episode horizon 10000 → 20000.
-    * **Cap.** At cap 8 the death penalty stops growing at length 1200. The median death length
-      is now 1087, and about half of deaths are near or above the cap, so the reward
-      under-prices exactly the deaths the metric is losing.
+    * **Cap.** At cap 8 the death penalty stops growing at length 1200. The median self-death
+      length is now 1087; 38% of self deaths are at L >= 1200 and 55% at L >= 1000, so the
+      reward under-prices exactly the deaths the metric is losing.
     * **Horizon.** H20000 gives the ~24% of episodes alive at 10000 another up-to-10000 frames at
       mass 1500+, where frp3 has only 83k frames in the census.
 * **Evidence for a gain.**
@@ -64,36 +69,61 @@ MI10.
 * **Cost.**
   * Build: about 1 dev-day (fork the v3 package, new spec, step 0 = frp3-s12, arm B config,
     tests).
-  * Fidelity: about 1.5 h Mac.
-  * Training: 10 runs × 30–40 min = 5–7 h Mac. FRP-v3 measured 1769–1849 s per run. The learner
-    is serial, so RunPod gains less than 2× and training stays on the Mac.
-  * Phase R:
-    * About 1440 nested H10000 episodes plus controls (incumbent + R@60k + B@60k on 5 × 32
-      worlds × 3 mixes).
-    * Mac 3 slots: about 5.3 h. RunPod serverless 10 × 32 vCPU: about 35–45 min end to end,
-      about 7×, which clears 4×.
-    * Cost about $3–6. FRP-v3 Phase R: about 980 episodes, about $1.7–3.7.
-  * LH-1: about 1.1 h Mac.
-  * Strict: see risk.
-  * Serving qualification: about 0.5 h Mac.
+  * All on cheap RunPod CPU pods (cpu3c, $0.03/vCPU-h); estimates use the 3.6× per-core slowdown.
+  * Fidelity: about 1.5 h on the Mac, so about 3–4 h on one 32-vCPU pod; **~$3–4**.
+    * F1/F4 compare SIMD/live records against the frp3-s12 + v8 reference. On a pod, that
+      reference must be regenerated on the pod itself (same platform), not taken from Mac
+      artifacts.
+  * Training: 10 runs. On the Mac a run takes 30–40 min (FRP-v3 measured 1769–1849 s) using
+    ~7 threads.
+    * On pods: one run per 8-vCPU share, so 4 runs on each of three 32-vCPU pods in parallel.
+    * About 2–2.5 h wall; ~3 pods × $0.96 × 2.5 h ≈ **~$7**.
+  * Phase R: about 1440 nested H10000 episodes plus controls (incumbent + R@60k + B@60k on
+    5 × 32 worlds × 3 mixes).
+    * About 40 Mac-slot-s per episode × 3.6 ≈ 58 cloud slot-hours ≈ 115 vCPU-h.
+    * Four 32-vCPU pods: about 1 h wall plus setup; **~$4–5**.
+    * For reference, FRP-v3 Phase R on serverless (about 980 episodes) cost about $1.7–3.7.
+  * LH-1: 12,024 Mac slot-s × 3.6 ≈ 24 vCPU-h; one pod, about 45–60 min; **~$1**.
+  * Strict: see risk; **≤ ~$11** under the §5 cap.
+  * Serving qualification: about 0.5 h. Governance says it stays on the Mac (the real serving
+    platform), so **it waits for the Mac to be back on AC**, or needs an explicit governance
+    decision.
+  * Pod overheads: image/venv setup and transfer, about 10–15 min per pod (~$0.25 each). The
+    uploads are the frp3-s12 + pool checkpoints and code, private volume only, allow-listed by
+    sha256; they need user approval of this plan.
 * **Risk.**
   * **Detectability.** A second-round gain of +20–35 against frp3 is below the last strict MDE of
     65 at N_max 275. The census paired H5000 SD is 228, and between-checkpoint SDs are 187–277.
   * The sequential gate needs N_max ≈ 275 × (65 / MDE)² per mix: about 1300 for MDE 30, about
-    1860 for MDE 25. That is about 36–52 h on 2 Mac slots, so it needs RunPod under the
-    strict-on-RunPod amendment.
-  * The RunPod cost estimate is about $8–20, against a balance of $27 minus Phase R. Two caveats:
-    the frp3 gate skipped RunPod because the runner's worst-case reservation exceeded the
-    balance, and early stopping usually ends the run well before N_max.
+    1860 for MDE 25. It must run on RunPod under the strict-on-RunPod amendment.
+    * The amendment's Mac↔RunPod byte-identity pre-check needs the Mac for a few minutes of
+      replay. With the Mac off, it waits for AC, or needs a governance decision (e.g. accept
+      FRP-v3's 18/18 Mac↔RunPod prefix identity as the platform evidence).
+  * Strict cost on cheap pods:
+    * One H5000 strict episode costs about 33 Mac-slot-s × 3.6 ≈ 2 min of cloud slot time,
+      about $0.002.
+    * 900 worlds/mix × 3 mixes × 2 arms = 5400 episodes, about $11.
+    * 1300/mix comes to about $16.
+  * Budget, total $26.95:
+    * Phase-R decision (fidelity + training + Phase R + overheads): about $15–17.
+    * LH-1: about $1.
+    * Strict: at most about $9–11 left.
+    * So the feasibility cap in §5 is **N_max ≤ 900 per mix**, or a balance top-up decided at
+      GO-R.
+  * The frp3 gate skipped RunPod because the runner's worst-case reservation exceeded the
+    balance. Pods bill by the hour, not by reservation, so the strict runner needs a pod backend
+    or a reservation equal to the §5 cap. Early stopping usually ends the run well before
+    N_max.
   * The decision rule (§6) therefore has a **gate-feasibility clause**: only a GO-R whose
     measured effect and SD put N_max within budget goes to a gate.
   * Arm B changes two knobs. It is a package: the attribution between them is not identified,
     and promotion does not need it. R is the control for "more of the same".
 * **Governance path.** Pre-registration README (this rule) → disjointness and campaign
-  registration → fidelity F1–F6 + hazard → train 5 seeds × 2 arms on the Mac → Phase R (RunPod,
-  ≥ 4×, Tier-1) → LH-1 screen of the selected candidate vs frp3-s12+v8 (Mac) → strict sequential
-  gate, survival band v2 (RunPod under the amendment with the Mac↔RunPod identity pre-check,
-  else Mac) → Mac web serving qualification → checkpoint-swap release (veto stays v8).
+  registration → fidelity F1–F6 + hazard (RunPod pod) → train 5 seeds × 2 arms (RunPod pods) →
+  Phase R (RunPod pods, Tier-1) → LH-1 screen of the selected candidate vs frp3-s12+v8 (RunPod
+  pod) → strict sequential gate, survival band v2 (RunPod under the amendment; the identity
+  pre-check needs the Mac or a governance decision) → Mac web serving qualification (waits for
+  the Mac) → checkpoint-swap release (veto stays v8).
 
 ### O2. v8x cross-speed-mode re-rank fix
 
@@ -131,7 +161,7 @@ MI10.
   * The trap closes after the last open move in 73/79 cases, so it is prediction, not
     perception.
   * Memo A's own estimate is H5000 +5..+18, MI10 +25..+60, P(promotion) ≈ 5%.
-  * Cost: about 35–40 h Mac plus 3–4 dev-days.
+  * Cost: about 35–40 h Mac-equivalent (now RunPod pods only, roughly $15–25) plus 3–4 dev-days.
 * **Verdict:** this is the fallback if FRP-v4 shows training is saturated (the KILL branch of §6).
   It is also the right home for any future length-aware v8 `need`.
 
@@ -152,7 +182,7 @@ MI10.
   * enemy_body deaths are 9/144 episodes, worth MI10 headroom +19..+44.
   * The gate's frozen mix still uses the old four-checkpoint pool, so training against frp3-s12
     would move the training distribution away from what is evaluated.
-  * FRP-v3's +24 gain over FRP-v2 came from **mirroring** the gate roster.
+  * FRP-v3's ~+24 point gain over FRP-v2 (different seeds and worlds, so not a paired contrast) came with **mirroring** the gate roster.
   * The 40% of enclosures closed by opponents are already experienced under the mirrored roster.
 * **Verdict:** not now. Revisit if the gate pool is ever refreshed.
 
@@ -160,7 +190,7 @@ MI10.
 
 | Option | Expected H5000 gain vs frp3 | MI10 | Mac h | RunPod $ | P(promote) | Risk |
 |---|---|---|---|---|---|---|
-| **O1 FRP-v4 (R + B)** | +10..+35 | +20..+90 | ~14–17 + strict | ~$3–6 Phase R; ~$8–20 strict | ~0.2 | detectability |
+| **O1 FRP-v4 (R + B)** | +10..+35 | +20..+90 | (0 Mac; ~14–17 Mac-equivalent) | ~$15–17 to Phase R decision; ≤ ~$11 strict | ~0.2 | detectability; budget |
 | O4 70-D | +5..+18 | +25..+60 | ~35–40 + 3–4 dev-days | 0 | ~0.05 | build + fidelity |
 | O2 v8x | +3..+6 | small | ~8 | 0 | ~0 (undetectable) | veto requalification |
 | O3 H10000 endpoint | 0 (endpoint) | — | build ~1 day | 0 | — | no power gain |
@@ -214,9 +244,10 @@ If it is KILLed, the next lever is O4 (70-D), with the dose result as its contro
 `N_max(MDE) = 275 × (65 / MDE)² × (SD_measured / 228)²` per mix (the frp3 strict design scaled by
 the effect and by Phase R's measured paired SD of the selected cell).
 
-* Feasible = N_max ≤ 1300 per mix. That is about the $20 RunPod ceiling at the measured ~$1–2
-  per 1000 H5000 episodes. It also fits a ≤ 36 h Mac fallback, used only if the RunPod
-  identity pre-check fails.
+* Feasible = N_max ≤ 900 per mix: 5400 H5000 strict episodes, about $11 on cheap cpu3c pods at
+  about $0.002 per episode. That is what is left of the $26.95 balance after the
+  Phase-R-decision stage (about $15–17) and LH-1 (about $1). A balance top-up decided at GO-R
+  may raise the cap; the rule records the cap in force at GO-R.
 * For the MDE, use 0.8 × the selected cell's shrunk effect: the pooled HK mean, not the selected
   seed's own estimate.
 
@@ -231,7 +262,8 @@ GO-R(A) iff ALL:
  (3) frozen and mixed survival delta >= -0.03;
  (4) >= 4 of 5 seeds with positive pooled H5000 delta;
  (5) all H5000-prefix identity controls pass AND pooled MI10 delta point >= +20;
- (6) gate feasibility: N_max(0.8 x pooled delta, measured SD) <= 1300 per mix (section 5).
+ (6) gate feasibility: N_max(0.8 x pooled delta, measured SD) <= 900 per mix (section 5;
+     the cap in force at GO-R, 900 unless the balance is topped up first).
 Arm choice if both GO-R: the higher pooled H5000 HK lower bound (tie -> R4, the simpler change).
 Candidate: within the chosen arm, the seed whose @60000 cell has the highest one-sided 90% lower
 bound of its own H5000 effect (ties -> lowest seed).
@@ -249,8 +281,9 @@ Descriptive only: big-body MH hazard ratio (mass >= 1000) per arm; B4 vs R4 cont
 1. A GO-R candidate goes to the LH-1 screen against frp3-s12+v8. The LH-1 rules are frozen as
    ratified on 2026-10-05: C1 H5000 prefix UB < 0 BLOCK; C3 binding at mass ≥ 300.
 2. Then the strict sequential gate, sized by §5, with survival band v2 (`pooled_ni_continue`
-   option 1). The platform is pre-registered: RunPod with the identity pre-check, else Mac.
-3. Then Mac serving qualification.
+   option 1). The platform is pre-registered as RunPod cheap pods. The identity pre-check needs
+   the Mac on AC, or a recorded governance decision.
+3. Then Mac serving qualification, when the Mac is back on AC.
 4. Release is a checkpoint swap (`SNAKE_SERVE_CHECKPOINT` registry entry plus the strict pin);
    rollback is `SNAKE_SERVE_CHECKPOINT=frp3-s12`.
 
@@ -277,24 +310,40 @@ Descriptive only: big-body MH hazard ratio (mass >= 1000) per arm; B4 vs R4 cont
      (`./venv/bin/python -m pytest -q -p no:xdist`, real exit code).
 3. **Review.** Independent adversarial review of the package. Fix, re-review, commit, then owner
    ratification (`ratify write …`). Commit nothing after ratification.
-4. **Run, from the clean `frp-v4` worktree** (`P=./venv/bin/python`,
-   `SNAKE_DQN_DEVICE=cpu OMP_NUM_THREADS=2 MKL_NUM_THREADS=2`, AC + lid checked, one uniquely
-   named tmux session, `caffeinate -dimsu`):
+4. **Build a pod backend** (code only, no Mac compute).
+   * The FRP-v3 RunPod adapter (`frp-v3-phaser-rp`) targets serverless. Add a pod runner: a
+     bootstrap script that clones the pinned `frp-v4` commit, builds the venv from
+     `requirements.txt` and verifies checkpoint sha256s from the private volume.
+   * Each pod gets a per-pod job list: fidelity / train seeds / Phase R shards / LH-1.
+   * Results are written create-only to the volume.
+   * There is a hard stop by balance delta, and every pod is deleted at job end
+     (`runpod-pods` skill: dry run by default, `--confirm` only after the user approves).
+5. **Run on RunPod only** (user rule 2026-10-06), after the user approves the plan, the uploads
+   and the spend:
 
    ```
-   $P -m research.frp_v4_20261007.namespaces --register-campaign   # owner
-   $P -m research.frp_v4_20261007.namespaces                       # ~5 min, 1 slot
-   for c in f2 f6 f4 f5 f3 f1 hazard; do caffeinate -dimsu $P -m research.frp_v4_20261007.fidelity $c; done
-   $P -m research.frp_v4_20261007.fidelity verdict                 # exit 0 required
-   caffeinate -dimsu $P -m research.frp_v4_20261007.train_driver run-all   # 10 runs, ~5-7 h, 3 slots
-   # Phase R: print the RunPod runner plan; launch only if projected >= 4x vs Mac 3 slots
-   # (expected ~7x) and the balance-delta hard stop is set (<= $8); else 3 Mac shards (~5.3 h).
+   # 0. read-only: balance and cheap-pod stock
+   python3 ~/.claude/skills/runpod/scripts/rp.py account
+   python3 ~/.claude/skills/runpod/scripts/rp.py price-cpu --vcpu 32      # cpu3c/cpu5c
+   # 1. stock poll: every ~30 min try (dry run, then --confirm) a cpu3c 32-vCPU pod in the
+   #    volume's DC (EU-RO-1); after 4 polls (~2 h) without cheap stock, fall back to the
+   #    existing serverless setup (sls-batch / frp-v3-phaser-rp adapter, 10 x 32 vCPU).
+   # 2. namespaces: register the campaign entry, then run the disjointness preflight
+   #    (light, can run on the first pod).
+   # 3. pod A: fidelity f2 f6 f4 f5 f3 f1 hazard + verdict (exit 0 required, ~3-4 h, ~$3-4).
+   # 4. pods A-C: train_driver, 4 runs per 32-vCPU pod (10 runs, ~2-2.5 h, ~$7).
+   # 5. pods A-D: Phase R shards (tier 1 first, ~1 h, ~$4-5), merge, decision.
+   # hard stop: abort and delete all pods if the balance falls below $26.95 - $17 = $9.95
+   #            before the Phase-R decision.
    ```
 5. **Close.** Merge Phase R and record the decision. Write the result doc and campaign entry
    `frp_v4`. If GO-R, continue with LH-1 → strict → serving per §6.
 
-**Time to a Phase R decision:** about 1 dev-day of build and review, plus about 8–9 h unattended
-(fidelity, training, Phase R), plus about 1 h of analysis. **Money:** about $3–6. Training stays $0.
+**Time to a Phase R decision:** about 1–1.5 dev-days of build and review (the pod backend
+included), then about 7–8 h of RunPod wall (fidelity 3–4 h, training 2–2.5 h, Phase R about 1 h,
+plus stock waits), plus about 1 h of analysis. **Money:** about $15–17 to the Phase R decision,
+about $1 for LH-1 and at most about $11 for strict, about $26–28 in total. That is at or just
+above the $26.95 balance, so the §5 cap or a top-up decides strict. **Mac compute: none.**
 
 ## 8. Adversarial review
 
