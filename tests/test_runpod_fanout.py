@@ -726,7 +726,7 @@ def test_cli_run_refuses_without_budget(tmp_path, monkeypatch, capsys):
     jf.write_text(json.dumps(job()))
     assert runner.main(["run", str(jf), "--confirm"]) == 2
     assert runner.main(["run", str(jf), "--budget", "0.5"]) == 2
-    assert runner.main(["run", str(jf), "--budget", "80", "--confirm"]) == 2  # above the project cap
+    assert runner.main(["run", str(jf), "--budget", "80", "--confirm"]) == 2  # > cap
 
 
 def test_agent_rejects_bad_token_and_unlisted_uploads(tmp_path):
