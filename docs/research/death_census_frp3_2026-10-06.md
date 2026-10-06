@@ -65,7 +65,7 @@ Survival to 5000 is unchanged, and to 10000 is only slightly better.
 * Non-self deaths were mostly removed: enemy_body 21 → 9, head_on and wall to zero.
   Of the 26 non-self champion deaths, 17 became self deaths in frp3's world, 6 survived and
   3 were still enemy_body.
-* **What is left is big-body self-enclosure.** Median self-death length is 1087 (champion 964).
+* **What is left is big-body self-enclosure.** Median self-death length is 1068.5 (champion 964).
   Every death (109/109) happens while v8 reports `no_spacious`: the veto is passive. The median
   run of `no_spacious` decisions right before death is 32 (champion 20); 75% of deaths come after
   ≥ 10 such decisions.
@@ -73,6 +73,12 @@ Survival to 5000 is unchanged, and to 10000 is only slightly better.
   0.095 / 0.072; 500–1000 0.113 / 0.144; 1000–1500 **0.211 / 0.266**; 1500+ 0.156 / (champion
   barely reaches, 4.4k frames). The hazard still rises steeply with body size.
   The 300–500 band is worse for frp3, as LH-1 also saw (0.121 vs 0.070); n is small (12 vs 11 deaths).
+* **Caveat added after review — the next bullet is largely an artifact of the 160 cap.** The PNR
+  search's `need` is capped at 160 cells (`trap_horizon_20261001/diagnose.py` `need_for` and
+  `tail_aware_count`). For a length-~1000 snake, "escape" therefore means reaching a 160-cell
+  pocket. That overstates escape, and every non-closed case is a "threshold" case by
+  construction (73 − 29 − 44 = 0). Do not use these splits for decisions until they are rerun
+  with a length-aware `need`.
 * Trap structure (count-only point of no return, exact walks): frp3's own move at the PNR still
   had a count-only escape in 73/79. The trap closed on a later frame. The closure check (v8 census
   rule) attributes **29/73 (40%)** to other snakes' movement (champion 22/67, 33%). Most of the rest
@@ -109,5 +115,10 @@ are closed by opponents after the hero's last open move.
   champion; the frp3 strict gate used the same SIMD engine).
 * "Hazard by band" attributes each death to the mass at death and uses alive frames per band.
   This is crude person-time, not LH-1's MH estimator.
+* **Before frame 5000, small- and mid-body self deaths rose** (found in review): self deaths
+  in 0–5000 went 31 → 44, and 0 of 44 frp3 (0 of 31 champion) were at L ≥ 1200. The H5000
+  gain therefore comes despite more early self deaths, carried by growth.
+* The paired CIs treat the 144 episodes as independent. They are 48 worlds × 3 mixes on the same
+  world seeds, so world-clustered CIs would be somewhat wider.
 * The v8 search caps (depth 40, 50k nodes, 300 s CPU) make 21% of count-only walks `unknown` for
   frp3's longer bodies.
