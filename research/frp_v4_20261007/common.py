@@ -197,6 +197,24 @@ def pod_guard_stop_marker(pod_name: Any) -> Optional[Path]:
     return path if path.is_file() else None
 
 
+def marker_covers(platform: Mapping[str, Any], created_utc: Any) -> bool:
+    """The attempt's pod recorded a guard stop that covers THIS attempt: its task id is in the
+    marker's ``running`` list and the attempt started before the marker (fail closed: anything
+    missing or unreadable means not covered)."""
+    path = pod_guard_stop_marker(platform.get("pod_name"))
+    task = platform.get("task_id")
+    if path is None or not task:
+        return False
+    try:
+        marker = read_json(path)
+        started = datetime.fromisoformat(str(created_utc)).timestamp()
+        return str(task) in [str(t) for t in marker.get("running") or []] and started < float(
+            marker["epoch"]
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def _unfinished(path: Path) -> str:
     """An attempt without ``result.json``: ``running`` (its driver lives), ``guard_stopped`` (its
     pod recorded a stop flag / hard-deadline kill: rerun fresh, not a failure) or ``incomplete``.
@@ -211,7 +229,7 @@ def _unfinished(path: Path) -> str:
         except (OSError, ValueError):
             row = {}
         platform = row.get("platform") or {}
-        if pod_guard_stop_marker(platform.get("pod_name")) is not None:
+        if marker_covers(platform, row.get("created_utc")):
             return "guard_stopped"
         here = os.environ.get("FRP_V4_POD_ID") or None
         same_host = (platform.get("pod_id") or None) == here

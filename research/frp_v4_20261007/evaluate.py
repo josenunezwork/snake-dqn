@@ -1049,11 +1049,13 @@ def shard_attempt_dirs(run_root: Path, shard: int, b4: bool = False) -> List[Pat
     """``shard-K``, ``shard-K.recovery-1``, ... (b4: ``b4-shard-K...``) that exist, in order."""
     base = Path(run_root) / (f"b4-shard-{int(shard)}" if b4 else f"shard-{int(shard)}")
     out = [base] if base.is_dir() else []
-    n = 1
-    while Path(f"{base}.recovery-{n}").is_dir():
-        out.append(Path(f"{base}.recovery-{n}"))
-        n += 1
-    return out
+    recoveries = []
+    for path in Path(run_root).glob(f"{base.name}.recovery-*"):
+        tail = path.name.rsplit(".recovery-", 1)[1]
+        if path.is_dir() and tail.isdigit():
+            recoveries.append((int(tail), path))
+    # numeric order; gaps allowed (a failed attempt is pulled to quarantine, not here)
+    return out + [path for _n, path in sorted(recoveries)]
 
 
 def attempt_complete(directory: Path) -> bool:

@@ -33,7 +33,7 @@ Environment (set by the agent for every task; never secrets)::
     FRP_V4_SLOT_POOL           number of slots on this pod (vCPU // 2)
     FRP_V4_STOP_FILE           its existence guard-stops every task (contents = reason)
     FRP_V4_SOFT_DEADLINE_EPOCH after it every task is guard-stopped
-    FRP_V4_POD_ID / FRP_V4_POD_NAME / FRP_V4_CPU_MODEL / FRP_V4_LANE   recorded only
+    FRP_V4_POD_ID / FRP_V4_POD_NAME / FRP_V4_CPU_MODEL / FRP_V4_LANE / FRP_V4_TASK_ID  recorded
 """
 
 from __future__ import annotations
@@ -54,7 +54,13 @@ SLOT_ROOT_ENV = "FRP_V4_SLOT_ROOT"
 SLOT_POOL_ENV = "FRP_V4_SLOT_POOL"
 STOP_FILE_ENV = "FRP_V4_STOP_FILE"
 SOFT_DEADLINE_ENV = "FRP_V4_SOFT_DEADLINE_EPOCH"
-RECORD_ENVS = ("FRP_V4_POD_ID", "FRP_V4_POD_NAME", "FRP_V4_CPU_MODEL", "FRP_V4_LANE")
+RECORD_ENVS = (
+    "FRP_V4_POD_ID",
+    "FRP_V4_POD_NAME",
+    "FRP_V4_CPU_MODEL",
+    "FRP_V4_LANE",
+    "FRP_V4_TASK_ID",
+)
 MAC = "mac"
 CLOUD_PLATFORMS = ("runpod-pod", "runpod-serverless")
 PLATFORMS = (MAC, *CLOUD_PLATFORMS)

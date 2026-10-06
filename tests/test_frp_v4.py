@@ -909,22 +909,57 @@ def test_package_hashes_cover_the_pod_runner_and_configs():
     assert "research/frp_v4_20261007/README.md" in hashes
 
 
-def test_attempt_liveness_is_pod_aware_and_guard_stop_markers_count(tmp_path, monkeypatch):
+def test_attempt_liveness_is_pod_aware_and_guard_stop_markers_are_task_scoped(
+    tmp_path, monkeypatch
+):
     attempt = tmp_path / "a"
     attempt.mkdir()
+    platform = {"pod_id": "pod-A", "pod_name": "rpf-frp4-x-1", "task_id": "train-r4-s20"}
     common.write_new_json(
         attempt / "intent.json",
-        {"driver_pid": os.getppid(), "platform": {"pod_id": "pod-A", "pod_name": "rpf-frp4-x-1"}},
+        {
+            "driver_pid": os.getppid(),
+            "created_utc": "2026-10-08T00:00:00+00:00",
+            "platform": platform,
+        },
     )
     monkeypatch.setattr(spec, "PODS_ROOT", tmp_path / "pods")
     monkeypatch.setenv("FRP_V4_POD_ID", "pod-B")  # another pod: the PID means nothing
     assert common.run_attempt_status(attempt) == "incomplete"
     monkeypatch.setenv("FRP_V4_POD_ID", "pod-A")  # same pod: a live PID is running
     assert common.run_attempt_status(attempt) == "running"
+    monkeypatch.setenv("FRP_V4_POD_ID", "pod-B")
     marker = tmp_path / "pods" / "rpf-frp4-x-1" / common.GUARD_STOP_MARKER
     marker.parent.mkdir(parents=True)
-    marker.write_text("{}")
+    from datetime import datetime
+
+    epoch = datetime.fromisoformat("2026-10-08T01:00:00+00:00").timestamp()
+    marker.write_text(json.dumps({"epoch": epoch, "running": ["other-task"]}))
+    assert common.run_attempt_status(attempt) == "incomplete"  # not this attempt's task
+    marker.write_text(json.dumps({"epoch": epoch, "running": ["train-r4-s20"]}))
     assert common.run_attempt_status(attempt) == "guard_stopped"
+    marker.write_text(json.dumps({"epoch": epoch - 7200, "running": ["train-r4-s20"]}))
+    assert common.run_attempt_status(attempt) == "incomplete"  # attempt started after the stop
+    marker.write_text(json.dumps({"epoch": epoch, "running": ["train-r4-s20"]}))
     out, kind = common.next_attempt_dir(tmp_path / "a", common.run_attempt_status)
     assert kind == "guard_rerun"
     assert common.pod_guard_stop_marker("../evil") is None
+
+
+def test_shard_attempts_sort_numerically_and_allow_gaps(tmp_path):
+    root = tmp_path / "run-v1"
+    for name in ("shard-3", "shard-3.recovery-10", "shard-3.recovery-2", "shard-3.recovery-x"):
+        (root / name).mkdir(parents=True)
+    got = [p.name for p in evaluate.shard_attempt_dirs(root, 3)]
+    assert got == ["shard-3", "shard-3.recovery-2", "shard-3.recovery-10"]
+
+
+def test_arm_configs_carry_the_pre_declared_caps():
+    assert train_driver.arm_config_problems("R4") == []
+    assert train_driver.arm_config_problems("B4") == []
+
+
+def test_task_id_is_recorded_on_pods(monkeypatch):
+    monkeypatch.setenv(podenv.PLATFORM_ENV, "runpod-pod")
+    monkeypatch.setenv("FRP_V4_TASK_ID", "shard-7")
+    assert podenv.platform_record()["task_id"] == "shard-7"

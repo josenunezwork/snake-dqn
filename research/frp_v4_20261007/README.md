@@ -369,7 +369,12 @@ P(promotion) <= 0.1. The value of this round is mostly informational (saturation
   rebaseline --confirm --note "<top-up>"`. Lane reservations are worst cases (rate x (max runtime
   + 6 min) x 1.02), so within a lane pods are **serialised** when their reservations do not fit
   the cap: Phase R tier 1+2 runs 2 pods at a time under the $14 R4 cap (~3 h wall instead of
-  ~1.5 h), and B4's Phase R pods run one at a time under $8.
+  ~1.5 h); B4's Phase R pods (1.5 h max runtime each) run as their reservations fit $8. The
+  per-lane balance attribution subtracts the other lane's live reservation, so one lane's
+  untracked overspend can hide behind the other's unspent reservation; the combined $22 check
+  still catches it.
+* The README's main text above predates the review: where it mentions 16-vCPU Phase R pods or
+  a serverless fallback for Phase R, this addendum overrides it.
 * **Namespace preflight** stays a Mac step (it reads every local branch and every artifact root;
   nothing about it can run on a pod without uploading those). It refuses on battery unless the
   user approves `--battery-approval`; otherwise it waits for AC.
@@ -394,12 +399,13 @@ $P -m research.frp_v4_20261007.ratify write --by "research loop owner" --explora
    --ack effective_exploration --ack optimizer_scale --ack guard_stop_rule \
    --ack scripted_opponents --ack second_round --ack runpod_platform
 $P -m research.frp_v4_20261007.evaluate record-cap-decision --cap 600 --by "research loop owner"
-# 3. seed the commit on the volume (cpu 2-4 vCPU seeder pod, < $0.10; FRP-v4's 5 checkpoints only)
-$P -m research.runpod_fanout.serverless seed --commit $C --only-ckpts <the 5 shas podrun plan prints>
-$P -m research.runpod_fanout.serverless seed --commit $C --only-ckpts ... --budget <budget_needed> --confirm
-# 4. lanes baseline, then each stage: plan (read-only) -> poll/launch --confirm
+# 3. lanes baseline FIRST (seeding is R4-lane spend), then read-only plan (prints the 5 shas)
 $R baseline --confirm --note "study start"
 $R plan fidelity --commit $C --probe
+# 4. seed the commit on the volume (cpu 2-4 vCPU seeder pod, < $0.10; FRP-v4's 5 checkpoints only)
+$P -m research.runpod_fanout.serverless seed --commit $C --only-ckpts <the 5 shas plan printed>
+$P -m research.runpod_fanout.serverless seed --commit $C --only-ckpts ... --budget <budget_needed> --confirm
+# 5. each stage: poll (launches when stocked) with --confirm
 $R poll fidelity --commit $C --every 1800 --max-polls 4 --confirm
 $R poll train-r4-a --commit $C --confirm ; $R poll train-r4-b --commit $C --confirm
 $R poll phaser-0 --commit $C --confirm ; $R poll phaser-1 ... ; phaser-2 ; phaser-3   # 2 at a time

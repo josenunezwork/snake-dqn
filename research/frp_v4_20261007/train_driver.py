@@ -300,6 +300,22 @@ def verify_run(
     }
 
 
+def arm_config_problems(arm: str) -> List[str]:
+    """The arm's config, parsed by the project's own loader, carries the pre-declared death-length
+    cap (8 for R4, 10 for B4) and reward scale (what every spawned actor loads)."""
+    from src.core.config_loader import load_config
+
+    rewards = load_config(str(spec.ARM_CONFIGS[arm])).rewards
+    problems = []
+    if float(rewards.death_length_cap) != spec.DEATH_LENGTH_CAPS[arm]:
+        problems.append(
+            f"death_length_cap {rewards.death_length_cap} != {spec.DEATH_LENGTH_CAPS[arm]}"
+        )
+    if float(rewards.scale) != spec.REWARD_SCALE:
+        problems.append(f"rewards.scale {rewards.scale} != {spec.REWARD_SCALE}")
+    return problems
+
+
 def preflight(
     seed: int,
     out: Path,
@@ -324,6 +340,9 @@ def preflight(
         raise ValueError(f"unknown seed {seed}")
     if arm not in spec.ARMS:
         raise ValueError(f"unknown arm {arm!r}")
+    config_problems = arm_config_problems(arm)
+    if config_problems:
+        raise ValueError(f"arm {arm} config: {config_problems}")
     if out.exists():
         raise FileExistsError(f"{out} already exists (create-only)")
     ratification = load_ratification()
