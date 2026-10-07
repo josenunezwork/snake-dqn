@@ -320,6 +320,230 @@
         "train_ratification_sha256": "4ec072c1fc10478763ee172bc957109ebcc6f2b5bdedacf74220a2b11cf09e26",
         "verify_run_ok": true
       }
+    },
+    {
+      "path": "frp-v5s2-20261009/train/arm-S/seed-40/checkpoints/apex_mark_u60000.pth",
+      "root": "artifacts_root",
+      "sha256": "d533d21d613e82ee92c2421fc25a3e1ed408ee3141eb2ec3ff10a2844e91b710",
+      "role": "frp-v5s2-20261009 S@60000 seed 40 (Phase R hero)",
+      "approved": "user chat 2026-10-07 (pods approved for FRP-v5-S's Phase R incl. checkpoint uploads to the private network volume 9ybxzl88ve, EU-RO-1; FRP-v5-S2 superseded FRP-v5-S; S2 addendum P1)",
+      "pinned_from": {
+        "train_result": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v5s2-20261009/train/arm-S/seed-40/result.json",
+        "result_sha256": "2592e37348bbbbd0ae35584cc4cc6f690ed3095dda5cc4cd2da665cce1876640",
+        "train_commit": "d1432123ea596cae67c15397e0100ccec11cbfa4",
+        "train_ratification_sha256": "90c5fd506b2523a6604ce0b7ac5779491674c87ca70c303a3a9488ad6377fb77",
+        "verify_run_ok": true
+      }
+    },
+    {
+      "path": "frp-v5s2-20261009/train/arm-S/seed-41/checkpoints/apex_mark_u60000.pth",
+      "root": "artifacts_root",
+      "sha256": "27d5d367b568f4c12f5e7e642c20687064ef318a7fd55b2470765db0ac7b1ea4",
+      "role": "frp-v5s2-20261009 S@60000 seed 41 (Phase R hero)",
+      "approved": "user chat 2026-10-07 (pods approved for FRP-v5-S's Phase R incl. checkpoint uploads to the private network volume 9ybxzl88ve, EU-RO-1; FRP-v5-S2 superseded FRP-v5-S; S2 addendum P1)",
+      "pinned_from": {
+        "train_result": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v5s2-20261009/train/arm-S/seed-41/result.json",
+        "result_sha256": "70204bc218113c4e381bde36d7f43c7fe6a8f69725736ba6d5627766f737f943",
+        "train_commit": "d1432123ea596cae67c15397e0100ccec11cbfa4",
+        "train_ratification_sha256": "90c5fd506b2523a6604ce0b7ac5779491674c87ca70c303a3a9488ad6377fb77",
+        "verify_run_ok": true
+      }
+    },
+    {
+      "path": "frp-v5s2-20261009/train/arm-S/seed-42/checkpoints/apex_mark_u60000.pth",
+      "root": "artifacts_root",
+      "sha256": "2b597a8f0ab6854b7b09e2bb4ddfcc4de1e8d0758a7a9feb3d24ee4aed06d05e",
+      "role": "frp-v5s2-20261009 S@60000 seed 42 (Phase R hero)",
+      "approved": "user chat 2026-10-07 (pods approved for FRP-v5-S's Phase R incl. checkpoint uploads to the private network volume 9ybxzl88ve, EU-RO-1; FRP-v5-S2 superseded FRP-v5-S; S2 addendum P1)",
+      "pinned_from": {
+        "train_result": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v5s2-20261009/train/arm-S/seed-42/result.json",
+        "result_sha256": "fad95a61d276b6b92619fdd716b5c0220ac1a1b28863f37f3181afd76672172e",
+        "train_commit": "d1432123ea596cae67c15397e0100ccec11cbfa4",
+        "train_ratification_sha256": "90c5fd506b2523a6604ce0b7ac5779491674c87ca70c303a3a9488ad6377fb77",
+        "verify_run_ok": true
+      }
+    },
+    {
+      "path": "frp-v5s2-20261009/train/arm-S/seed-43/checkpoints/apex_mark_u60000.pth",
+      "root": "artifacts_root",
+      "sha256": "64d2df98d77c4f9c8f98eeca55bc83516268d44b52cc4104c804146faa4ca3e1",
+      "role": "frp-v5s2-20261009 S@60000 seed 43 (Phase R hero)",
+      "approved": "user chat 2026-10-07 (pods approved for FRP-v5-S's Phase R incl. checkpoint uploads to the private network volume 9ybxzl88ve, EU-RO-1; FRP-v5-S2 superseded FRP-v5-S; S2 addendum P1)",
+      "pinned_from": {
+        "train_result": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v5s2-20261009/train/arm-S/seed-43/result.json",
+        "result_sha256": "0486b798d9af1fc42e19919a092d7a662d4115df2dc31b6840d5d266bb11dd44",
+        "train_commit": "d1432123ea596cae67c15397e0100ccec11cbfa4",
+        "train_ratification_sha256": "90c5fd506b2523a6604ce0b7ac5779491674c87ca70c303a3a9488ad6377fb77",
+        "verify_run_ok": true
+      }
+    },
+    {
+      "path": "frp-v5s2-20261009/train/arm-S/seed-44/checkpoints/apex_mark_u60000.pth",
+      "root": "artifacts_root",
+      "sha256": "ecdd450b6447c9fd749773e809cfc4d77736fa95fd34a7ba078b3046e49b47c7",
+      "role": "frp-v5s2-20261009 S@60000 seed 44 (Phase R hero)",
+      "approved": "user chat 2026-10-07 (pods approved for FRP-v5-S's Phase R incl. checkpoint uploads to the private network volume 9ybxzl88ve, EU-RO-1; FRP-v5-S2 superseded FRP-v5-S; S2 addendum P1)",
+      "pinned_from": {
+        "train_result": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v5s2-20261009/train/arm-S/seed-44/result.json",
+        "result_sha256": "910493e438a41886e8cabc3a2078f440d4e548163fb51b153a2e2f53ba265dc3",
+        "train_commit": "d1432123ea596cae67c15397e0100ccec11cbfa4",
+        "train_ratification_sha256": "90c5fd506b2523a6604ce0b7ac5779491674c87ca70c303a3a9488ad6377fb77",
+        "verify_run_ok": true
+      }
+    },
+    {
+      "path": "frp-v5s2-20261009/train/arm-S/seed-45/checkpoints/apex_mark_u60000.pth",
+      "root": "artifacts_root",
+      "sha256": "d38d32f46673f3378e89bf2e4f54a863cb3a8a921524a7451a3ff114224e6ff8",
+      "role": "frp-v5s2-20261009 S@60000 seed 45 (Phase R hero)",
+      "approved": "user chat 2026-10-07 (pods approved for FRP-v5-S's Phase R incl. checkpoint uploads to the private network volume 9ybxzl88ve, EU-RO-1; FRP-v5-S2 superseded FRP-v5-S; S2 addendum P1)",
+      "pinned_from": {
+        "train_result": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v5s2-20261009/train/arm-S/seed-45/result.json",
+        "result_sha256": "e9ec9bda895e614a2e4c8f0eb6f4377bd08e7b08d4f96d5feadc62cf33b0d309",
+        "train_commit": "d1432123ea596cae67c15397e0100ccec11cbfa4",
+        "train_ratification_sha256": "90c5fd506b2523a6604ce0b7ac5779491674c87ca70c303a3a9488ad6377fb77",
+        "verify_run_ok": true
+      }
+    },
+    {
+      "path": "frp-v5s2-20261009/train/arm-S/seed-46/checkpoints/apex_mark_u60000.pth",
+      "root": "artifacts_root",
+      "sha256": "78258daacd44174163e0a43cd6eabf33f158a47ae390a6c6d2b6ffd5355f3f67",
+      "role": "frp-v5s2-20261009 S@60000 seed 46 (Phase R hero)",
+      "approved": "user chat 2026-10-07 (pods approved for FRP-v5-S's Phase R incl. checkpoint uploads to the private network volume 9ybxzl88ve, EU-RO-1; FRP-v5-S2 superseded FRP-v5-S; S2 addendum P1)",
+      "pinned_from": {
+        "train_result": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v5s2-20261009/train/arm-S/seed-46/result.json",
+        "result_sha256": "5b80a52e9719f7348772fe46239737d0dd0b8edd99fcc499ab0d240e07b87424",
+        "train_commit": "d1432123ea596cae67c15397e0100ccec11cbfa4",
+        "train_ratification_sha256": "90c5fd506b2523a6604ce0b7ac5779491674c87ca70c303a3a9488ad6377fb77",
+        "verify_run_ok": true
+      }
+    },
+    {
+      "path": "frp-v5s2-20261009/train/arm-S/seed-47/checkpoints/apex_mark_u60000.pth",
+      "root": "artifacts_root",
+      "sha256": "3b518e9c4c248a600a43e95ec4e2da7828a3539a58459f60f7f8fc8bcdc140b4",
+      "role": "frp-v5s2-20261009 S@60000 seed 47 (Phase R hero)",
+      "approved": "user chat 2026-10-07 (pods approved for FRP-v5-S's Phase R incl. checkpoint uploads to the private network volume 9ybxzl88ve, EU-RO-1; FRP-v5-S2 superseded FRP-v5-S; S2 addendum P1)",
+      "pinned_from": {
+        "train_result": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v5s2-20261009/train/arm-S/seed-47/result.json",
+        "result_sha256": "570b887e025f4523452e4e858be33d9c79607994796b810a07f138764aa7d022",
+        "train_commit": "d1432123ea596cae67c15397e0100ccec11cbfa4",
+        "train_ratification_sha256": "90c5fd506b2523a6604ce0b7ac5779491674c87ca70c303a3a9488ad6377fb77",
+        "verify_run_ok": true
+      }
+    },
+    {
+      "path": "frp-v5s2-20261009/train/arm-C/seed-40/checkpoints/apex_mark_u60000.pth",
+      "root": "artifacts_root",
+      "sha256": "0b1c738132db11a0e93c33bbdb1265b1aeb00cac769ee23d7136dab2fc3cf7c5",
+      "role": "frp-v5s2-20261009 C@60000 seed 40 (Phase R hero)",
+      "approved": "user chat 2026-10-07 (pods approved for FRP-v5-S's Phase R incl. checkpoint uploads to the private network volume 9ybxzl88ve, EU-RO-1; FRP-v5-S2 superseded FRP-v5-S; S2 addendum P1)",
+      "pinned_from": {
+        "train_result": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v5s2-20261009/train/arm-C/seed-40/result.json",
+        "result_sha256": "2bad143337aae39ae63d47aeb2c9942a5028a8841d811b05214ce9950d00d854",
+        "train_commit": "d1432123ea596cae67c15397e0100ccec11cbfa4",
+        "train_ratification_sha256": "90c5fd506b2523a6604ce0b7ac5779491674c87ca70c303a3a9488ad6377fb77",
+        "verify_run_ok": true
+      }
+    },
+    {
+      "path": "frp-v5s2-20261009/train/arm-C/seed-41/checkpoints/apex_mark_u60000.pth",
+      "root": "artifacts_root",
+      "sha256": "dacc3a8bb1b301c1294858fdc17a6c0065a499a5c0251801e7b0925029a3a105",
+      "role": "frp-v5s2-20261009 C@60000 seed 41 (Phase R hero)",
+      "approved": "user chat 2026-10-07 (pods approved for FRP-v5-S's Phase R incl. checkpoint uploads to the private network volume 9ybxzl88ve, EU-RO-1; FRP-v5-S2 superseded FRP-v5-S; S2 addendum P1)",
+      "pinned_from": {
+        "train_result": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v5s2-20261009/train/arm-C/seed-41/result.json",
+        "result_sha256": "3392e90622bfca137003f2f54e1d639dd5cb7dcd8e7b39a9448a857e8e614316",
+        "train_commit": "d1432123ea596cae67c15397e0100ccec11cbfa4",
+        "train_ratification_sha256": "90c5fd506b2523a6604ce0b7ac5779491674c87ca70c303a3a9488ad6377fb77",
+        "verify_run_ok": true
+      }
+    },
+    {
+      "path": "frp-v5s2-20261009/train/arm-C/seed-42/checkpoints/apex_mark_u60000.pth",
+      "root": "artifacts_root",
+      "sha256": "b1528e98eb6120fcd05d4290b46f2a7a7984f3eee953660d9dcbcec39d2f1738",
+      "role": "frp-v5s2-20261009 C@60000 seed 42 (Phase R hero)",
+      "approved": "user chat 2026-10-07 (pods approved for FRP-v5-S's Phase R incl. checkpoint uploads to the private network volume 9ybxzl88ve, EU-RO-1; FRP-v5-S2 superseded FRP-v5-S; S2 addendum P1)",
+      "pinned_from": {
+        "train_result": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v5s2-20261009/train/arm-C/seed-42/result.json",
+        "result_sha256": "2c73eb153b666a6897acd4466b7c8eeafa2792991f35fd3f09a048deaf5d4e5d",
+        "train_commit": "d1432123ea596cae67c15397e0100ccec11cbfa4",
+        "train_ratification_sha256": "90c5fd506b2523a6604ce0b7ac5779491674c87ca70c303a3a9488ad6377fb77",
+        "verify_run_ok": true
+      }
+    },
+    {
+      "path": "frp-v5s2-20261009/train/arm-C/seed-43/checkpoints/apex_mark_u60000.pth",
+      "root": "artifacts_root",
+      "sha256": "59157f5e03f4f191fcf3ed6f795fc09e1c48d74f09fbc600d5fc86d7658305af",
+      "role": "frp-v5s2-20261009 C@60000 seed 43 (Phase R hero)",
+      "approved": "user chat 2026-10-07 (pods approved for FRP-v5-S's Phase R incl. checkpoint uploads to the private network volume 9ybxzl88ve, EU-RO-1; FRP-v5-S2 superseded FRP-v5-S; S2 addendum P1)",
+      "pinned_from": {
+        "train_result": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v5s2-20261009/train/arm-C/seed-43/result.json",
+        "result_sha256": "225780efa1fd6309eb0a9ace66e66bb173010355f147bd37469ff70cb41ace84",
+        "train_commit": "d1432123ea596cae67c15397e0100ccec11cbfa4",
+        "train_ratification_sha256": "90c5fd506b2523a6604ce0b7ac5779491674c87ca70c303a3a9488ad6377fb77",
+        "verify_run_ok": true
+      }
+    },
+    {
+      "path": "frp-v5s2-20261009/train/arm-C/seed-44/checkpoints/apex_mark_u60000.pth",
+      "root": "artifacts_root",
+      "sha256": "1793589d2ab66c5a6d77fa9de330619e1b77e8fdd8a61104f16418ae080b5594",
+      "role": "frp-v5s2-20261009 C@60000 seed 44 (Phase R hero)",
+      "approved": "user chat 2026-10-07 (pods approved for FRP-v5-S's Phase R incl. checkpoint uploads to the private network volume 9ybxzl88ve, EU-RO-1; FRP-v5-S2 superseded FRP-v5-S; S2 addendum P1)",
+      "pinned_from": {
+        "train_result": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v5s2-20261009/train/arm-C/seed-44/result.json",
+        "result_sha256": "4b95d6b44ed92862ea63a69bcd9603a5f7c4fb26d9818fb33cdacd9e8b70d1fe",
+        "train_commit": "d1432123ea596cae67c15397e0100ccec11cbfa4",
+        "train_ratification_sha256": "90c5fd506b2523a6604ce0b7ac5779491674c87ca70c303a3a9488ad6377fb77",
+        "verify_run_ok": true
+      }
+    },
+    {
+      "path": "frp-v5s2-20261009/train/arm-C/seed-45/checkpoints/apex_mark_u60000.pth",
+      "root": "artifacts_root",
+      "sha256": "629ae5d4ed4859c4fc5b6c92e8133b2bf257ae950c9a1f8eff02242dda830952",
+      "role": "frp-v5s2-20261009 C@60000 seed 45 (Phase R hero)",
+      "approved": "user chat 2026-10-07 (pods approved for FRP-v5-S's Phase R incl. checkpoint uploads to the private network volume 9ybxzl88ve, EU-RO-1; FRP-v5-S2 superseded FRP-v5-S; S2 addendum P1)",
+      "pinned_from": {
+        "train_result": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v5s2-20261009/train/arm-C/seed-45/result.json",
+        "result_sha256": "b22db401a381dc044fb331bab194b85799d5ca70456961f49bcadfabdd6f1509",
+        "train_commit": "d1432123ea596cae67c15397e0100ccec11cbfa4",
+        "train_ratification_sha256": "90c5fd506b2523a6604ce0b7ac5779491674c87ca70c303a3a9488ad6377fb77",
+        "verify_run_ok": true
+      }
+    },
+    {
+      "path": "frp-v5s2-20261009/train/arm-C/seed-46/checkpoints/apex_mark_u60000.pth",
+      "root": "artifacts_root",
+      "sha256": "1af5dd8aeee24ca93840b2c20e4940cab3d3d5b8915670b5e2e5c288ca6797f8",
+      "role": "frp-v5s2-20261009 C@60000 seed 46 (Phase R hero)",
+      "approved": "user chat 2026-10-07 (pods approved for FRP-v5-S's Phase R incl. checkpoint uploads to the private network volume 9ybxzl88ve, EU-RO-1; FRP-v5-S2 superseded FRP-v5-S; S2 addendum P1)",
+      "pinned_from": {
+        "train_result": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v5s2-20261009/train/arm-C/seed-46/result.json",
+        "result_sha256": "03a7e0089bb4e385287511d03975674b76eaa3a347403d79a4909e512d282946",
+        "train_commit": "d1432123ea596cae67c15397e0100ccec11cbfa4",
+        "train_ratification_sha256": "90c5fd506b2523a6604ce0b7ac5779491674c87ca70c303a3a9488ad6377fb77",
+        "verify_run_ok": true
+      }
+    },
+    {
+      "path": "frp-v5s2-20261009/train/arm-C/seed-47/checkpoints/apex_mark_u60000.pth",
+      "root": "artifacts_root",
+      "sha256": "d251ab9e8191fee4cbdf5c822b7d34701b580dac8775faad6410807873579512",
+      "role": "frp-v5s2-20261009 C@60000 seed 47 (Phase R hero)",
+      "approved": "user chat 2026-10-07 (pods approved for FRP-v5-S's Phase R incl. checkpoint uploads to the private network volume 9ybxzl88ve, EU-RO-1; FRP-v5-S2 superseded FRP-v5-S; S2 addendum P1)",
+      "pinned_from": {
+        "train_result": "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v5s2-20261009/train/arm-C/seed-47/result.json",
+        "result_sha256": "f81ea5b881a0925cdd65681c14d23094abc8c314911df84312f5e433e9ff2a80",
+        "train_commit": "d1432123ea596cae67c15397e0100ccec11cbfa4",
+        "train_ratification_sha256": "90c5fd506b2523a6604ce0b7ac5779491674c87ca70c303a3a9488ad6377fb77",
+        "verify_run_ok": true
+      }
     }
   ]
 }
