@@ -110,3 +110,21 @@ The README's "Governance" section is the binding text; this file is the decision
 - Recorded in its own commit before the implementing code commit, which needs a new
   ratification. Unchanged: check definitions, banks, thresholds, attempt rule, training configs,
   lanes / caps (G5), pod sizing (G7).
+
+## G9 -- G6 commit-equivalence reinstated, scoped to `fidelity-r2` (OWNER decision, research loop, 2026-10-07)
+
+- Decision: the G6 rule (`fidelity_commit_equivalence.md`) applies again, unchanged, but only to
+  results inside the G8 root `<study>/fidelity-r2/`. Full text:
+  `G9_commit_equivalence_reinstated_fidelity_r2.md` (this directory).
+- Why: the G8 rerun spans two commits: f1-f6 ok at `d1b35ee9`; hazard's first attempt failed
+  there (actor heartbeat stale, no measurement) and its one mechanical recovery passed at
+  `be895ae8` (pod-runtime fixes under `pods/` and `tests/` only); verdict PASS at `be895ae8`.
+  The pre-G6 rule refuses training on that.
+- The old root `<study>/fidelity/`, the pod quarantines and the earlier certificates stay
+  preserved and unused. Replaced by this entry: G8 item 4 ("G6 superseded and unused") and the
+  second sentence of G8 item 3 (pre-G6 rule: a result counts only at the ratified commit); G8's
+  other items, including "preflight reads ONLY `fidelity-r2/`", stand. Nothing else is relaxed (checks, thresholds, attempt rule, verdict, step 0,
+  exclusions, filter, roster mode, KILL rule, configs, lanes / caps, pod sizing).
+- Recorded in its own commit before the implementing code commit, which must itself satisfy G6
+  relative to `d1b35ee9` and `be895ae8` and needs a new ratification plus a certificate
+  (`pods.fidelity_equivalence write`, after b4cap is pulled).
