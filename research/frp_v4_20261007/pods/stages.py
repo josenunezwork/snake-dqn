@@ -43,6 +43,12 @@ PHASER_MAX_RUNTIME_SECONDS = 3 * 3600
 PHASER_B4_MAX_RUNTIME_SECONDS = int(1.5 * 3600)
 PHASER_RUN = "run-v1"
 FORBIDDEN = ("strict", "serving", "qualif", "gate", "promot", "tier2", "tier-2")
+# The checks each fidelity stage runs before its verdict (fidelity.CHECKS / B4_CHECKS).
+FIDELITY_STAGE_CHECKS = {
+    "fidelity": ("f1", "f2", "f3", "f4", "f5", "f6", "hazard"),
+    "fidelity-b4": ("b4cap",),
+}
+FIDELITY_MODES = ("run", "recovery", "skip")
 STAGE_RE = re.compile(r"^(fidelity|fidelity-b4|fetch|train-(r4|b4)-(a|b)|phaser(-b4)?-\d{1,2})$")
 
 
@@ -64,6 +70,7 @@ class Stage:
     shards: Tuple[int, ...] = ()
     shard_total: Optional[int] = None
     attempt: int = 1
+    modes: Tuple[Tuple[str, str], ...] = ()  # fidelity: (check, run|recovery|skip)
     done_grace_seconds: int = 900
     notes: Tuple[str, ...] = field(default_factory=tuple)
 
@@ -88,6 +95,7 @@ class Stage:
             "shards": list(self.shards),
             "shard_total": self.shard_total,
             "attempt": self.attempt,
+            "fidelity_modes": dict(self.modes),
             "notes": list(self.notes),
         }
 
@@ -111,8 +119,49 @@ def _task(
     return row
 
 
-def fidelity_argv(check: str, arm: Optional[str] = None) -> List[str]:
-    return ["-m", f"{MOD}.fidelity", check] + (["--arm", arm] if arm else [])
+def fidelity_argv(check: str, arm: Optional[str] = None, recovery: bool = False) -> List[str]:
+    return (
+        ["-m", f"{MOD}.fidelity", check]
+        + (["--arm", arm] if arm else [])
+        + (["--recovery"] if recovery else [])
+    )
+
+
+def fidelity_modes(name: str, modes: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """Every check of fidelity stage ``name`` -> run | recovery | skip (None = all ``run``: the
+    catalogue). The modes come from the Mac-side study state (``podrun.fidelity_selection``)."""
+    checks = FIDELITY_STAGE_CHECKS[name]
+    if modes is None:
+        return {c: "run" for c in checks}
+    out = {str(k): str(v) for k, v in dict(modes).items()}
+    if set(out) != set(checks):
+        raise StageError(f"{name}: modes must cover exactly {list(checks)}, got {sorted(out)}")
+    bad = {k: v for k, v in out.items() if v not in FIDELITY_MODES}
+    if bad:
+        raise StageError(f"{name}: unknown modes {bad} (allowed {list(FIDELITY_MODES)})")
+    return {c: out[c] for c in checks}
+
+
+def _fidelity_tasks(name: str, modes: Mapping[str, str], rt: int, slots_of) -> List[Dict]:
+    """The checks still to run (an ok one is skipped: nothing to depend on, nothing to pull),
+    then the verdict after them (it reads every check's latest attempt on the volume)."""
+    tasks = [
+        _task(
+            c,
+            fidelity_argv(c, recovery=m == "recovery"),
+            slots_of(c),
+            rt,
+            output=rel_of(spec.FIDELITY_ROOT / c),
+        )
+        for c, m in modes.items()
+        if m != "skip"
+    ]
+    ids = [t["id"] for t in tasks]
+    if name == "fidelity":
+        tasks.append(_task("verdict", fidelity_argv("verdict"), 1, 600, after=ids))
+    else:
+        tasks.append(_task("verdict-b4", fidelity_argv("verdict", spec.ARM_B4), 1, 600, after=ids))
+    return tasks
 
 
 def train_argv(seed: int, arm: str) -> List[str]:
@@ -184,34 +233,33 @@ def stage(
     created: Optional[float] = None,
     attempt: int = 1,
     only: Optional[Sequence[int]] = None,
+    modes: Optional[Mapping[str, str]] = None,
 ) -> Stage:
     """The catalogue entry for ``name`` (phaser stages need ``created`` for the deadline;
-    ``attempt`` > 1 / ``only`` select the recovery dirs / the shards still missing)."""
+    ``attempt`` > 1 / ``only`` select the recovery dirs / the shards still missing; fidelity
+    stages take per-check ``modes``, see :func:`fidelity_modes`)."""
     if not STAGE_RE.match(str(name)):
         raise StageError(f"unknown stage {name!r}")
     if int(attempt) < 1:
         raise StageError("attempt must be >= 1")
     slots_train = int(spec.TRAIN_SLOTS_POD)
-    fid = lambda c: rel_of(spec.FIDELITY_ROOT / c)  # noqa: E731
-    if name == "fidelity":
-        rt = 3 * 3600
-        checks = [
-            _task(c, fidelity_argv(c), 1, rt, output=fid(c))
-            for c in ("f1", "f2", "f3", "f4", "f5", "f6")
-        ]
-        checks.append(
-            _task("hazard", fidelity_argv("hazard"), slots_train, rt, output=fid("hazard"))
+    if name in FIDELITY_STAGE_CHECKS:
+        b4 = name == "fidelity-b4"
+        rt = 2 * 3600 if b4 else 3 * 3600
+        m = fidelity_modes(name, modes)
+        tasks = _fidelity_tasks(name, m, rt, lambda c: slots_train if c == "hazard" else 1)
+        st = Stage(
+            name,
+            spec.ARM_B4 if b4 else spec.ARM_R4,
+            "fidelity",
+            (8, 16) if b4 else (32,),
+            rt,
+            tuple(tasks),
+            attempt=int(attempt),
+            modes=tuple(m.items()),
         )
-        ids = [t["id"] for t in checks]
-        checks.append(_task("verdict", fidelity_argv("verdict"), 1, 600, after=ids))
-        st = Stage(name, spec.ARM_R4, "fidelity", (32,), rt, tuple(checks))
-    elif name == "fidelity-b4":
-        rt = 2 * 3600
-        tasks = [
-            _task("b4cap", fidelity_argv("b4cap"), 1, rt, output=fid("b4cap")),
-            _task("verdict-b4", fidelity_argv("verdict", spec.ARM_B4), 1, 600, after=["b4cap"]),
-        ]
-        st = Stage(name, spec.ARM_B4, "fidelity", (8, 16), rt, tuple(tasks))
+    elif modes is not None:
+        raise StageError(f"{name}: modes apply to fidelity stages only")
     elif name.startswith("train-"):
         arm = spec.ARM_R4 if "-r4-" in name else spec.ARM_B4
         seeds = tuple(spec.SEEDS[:4]) if name.endswith("-a") else (spec.SEEDS[4],)
@@ -477,6 +525,13 @@ def preconditions(
     for path, dest in c.governance or governance_files(commit):
         if not Path(path).is_file():
             out.append(f"governance file missing: {path}")
+    if st.name == "fidelity-b4":  # verdict --arm B4 covers F1-F6 + hazard: R4 must PASS first
+        try:
+            v = c.fidelity_fn()
+        except Exception as exc:  # noqa: BLE001
+            v = f"unreadable: {exc}"
+        if v != "PASS":
+            out.append(f"pulled R4 fidelity verdict is {v}, not PASS (run stage fidelity first)")
     if st.kind == "train":
         try:
             v = c.fidelity_fn()

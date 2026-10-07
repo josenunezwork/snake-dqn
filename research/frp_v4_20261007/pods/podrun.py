@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import hashlib
 import io
 import json
@@ -535,7 +536,12 @@ class StageRunner(rmod.Runner):
 
     def stage_for(self, now: float) -> stages.Stage:
         return stages.stage(
-            self.st.name, shards=self.shards, created=now, attempt=self.attempt, only=self.only
+            self.st.name,
+            shards=self.shards,
+            created=now,
+            attempt=self.attempt,
+            only=self.only,
+            modes=dict(self.st.modes) if self.st.modes else None,
         )
 
     def pod_body_for(self, name, row, token_sha, now, until):
@@ -937,6 +943,7 @@ class Ctx:
         self.runner_kw = dict(kw.get("runner_kw") or {})
         self.gov_files = kw.get("gov_files")
         self.complete_fn = kw.get("complete_fn") or default_complete_fn
+        self.fidelity_mode_fn = kw.get("fidelity_mode_fn") or default_fidelity_mode
 
     @property
     def rp(self):
@@ -979,6 +986,147 @@ def phaser_selection(ctx: Ctx, stage_name: str, commit: str, shards, attempt: in
     if not only:
         return [], [f"{stage_name}: every shard has a complete attempt (nothing to recover)"]
     return only, []
+
+
+def default_fidelity_mode(base: Path) -> str:
+    from research.frp_v4_20261007 import fidelity
+
+    return fidelity.next_run_mode(base)
+
+
+def fidelity_state_dir(dest_root: Path, check: str):
+    """``(dir, problem)``: the Mac-side copy of the volume's ``fidelity/<check>`` tree. An ok
+    check was pulled into the study tree; a check that did not end ok was pulled (the whole
+    volume tree, every attempt) to some pod's quarantine (its own pod's, or a fetch pod's).
+    The volume tree only grows (create-only attempts), so the copy with the most attempts is
+    the newest (ties: one whose latest attempt finished). ``(None, None)`` = no pulled status
+    row shows the check started (a first run); started but no copy anywhere = a problem."""
+    from research.frp_v4_20261007 import common
+
+    rel = stages.rel_of(spec.FIDELITY_ROOT / check)
+    study = Path(dest_root) / rel
+    if study.exists():
+        return study, None
+    started = []
+    for path in sorted((Path(dest_root) / "pods").glob("*/status.json")):
+        try:
+            status = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return None, f"{check}: unreadable pod status {path} (fail closed)"
+        started += [
+            status.get("pod_name") or path.parent.name
+            for row in status.get("tasks") or []
+            if row.get("output") == rel and row.get("started") is not None
+        ]
+    copies = [p for p in sorted((Path(dest_root) / "pods").glob(f"*/quarantine/{rel}"))]
+    if not copies:
+        if started:
+            return None, (
+                f"{check}: started on pod(s) {sorted(set(started))} but no copy of {rel} was "
+                "pulled (pull it first)"
+            )
+        return None, None
+
+    def rank(path: Path):
+        dirs = common.attempt_dirs(path)
+        return (len(dirs), bool(dirs) and (dirs[-1] / "result.json").is_file())
+
+    return max(copies, key=rank), None
+
+
+def unpulled_stage_pods(ctx: Ctx, stage_name: str) -> List[str]:
+    """Pods of ``stage_name`` (lane ledger, created) newer than the newest one whose
+    ``pods/<name>/status.json`` was pulled: their attempts are not in any Mac-side copy."""
+    rows = [
+        r
+        for r in ctx.lanes.read()["pods"].values()
+        if r.get("stage") == stage_name and r.get("id") and r.get("name")
+    ]
+    pulled = [
+        float(r.get("created") or 0)
+        for r in rows
+        if (ctx.dest_root / "pods" / r["name"] / "status.json").is_file()
+    ]
+    newest = max(pulled) if pulled else float("-inf")
+    return sorted(
+        r["name"]
+        for r in rows
+        if float(r.get("created") or 0) > newest
+        and not (ctx.dest_root / "pods" / r["name"] / "status.json").is_file()
+    )
+
+
+def fidelity_selection(ctx: Ctx, stage_name: str):
+    """(modes, problems) for a fidelity stage from the Mac-side study state, by the attempt rule
+    (``fidelity.next_run_mode``): ok -> skip; never run or guard-stopped -> plain run; failed
+    with the recovery unused -> ``--recovery``; recovery used up (KILL), still running or the
+    attempt limit -> a problem (the launch refuses). The verdict task always runs."""
+    from research.frp_v4_20261007 import common
+
+    modes: Dict[str, str] = {}
+    problems: List[str] = []
+    unpulled = unpulled_stage_pods(ctx, stage_name)
+    if unpulled:
+        problems.append(
+            f"{stage_name}: pods {unpulled[:3]} ran after the newest pulled status; pull their "
+            "pods/<name> and outputs first (the volume may hold attempts the Mac has not seen)"
+        )
+    for check in stages.FIDELITY_STAGE_CHECKS[stage_name]:
+        base, why = fidelity_state_dir(ctx.dest_root, check)
+        if why:
+            problems.append(why)
+            modes[check] = "skip"
+            continue
+        if base is None:
+            modes[check] = "run"
+            continue
+        try:
+            modes[check] = ctx.fidelity_mode_fn(base)
+        except common.AttemptRefused as exc:
+            problems.append(f"{check}: {exc}")
+            modes[check] = "skip"
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"{check}: state unreadable at {base}: {exc} (fail closed)")
+            modes[check] = "skip"
+    return modes, problems
+
+
+def job_attempt(ctx: Ctx, st: stages.Stage, commit: str, attempt: int) -> int:
+    """A fidelity stage's job attempt: the next one without a run dir or a lane-ledger pod
+    (attempt 1 = the bare job id, the default: derived); an explicit ``--attempt N`` > 1 must
+    be exactly that next one (no reuse, no gaps)."""
+    lanes = ctx.lanes.read()["pods"]
+
+    def used(n: int) -> bool:
+        jid = job_id_for(st, commit, n)
+        return (ctx.root / "runs" / jid).exists() or any(
+            name.startswith(f"rpf-{jid}--") for name in lanes
+        )
+
+    n = 1
+    while used(n):
+        n += 1
+    if int(attempt) > 1 and int(attempt) != n:
+        raise stages.StageError(
+            f"{st.name}: --attempt {attempt} is not the next job attempt {n} "
+            f"({job_id_for(st, commit, attempt)} already exists or would leave a gap)"
+        )
+    return n
+
+
+def resolve_stage(ctx: Ctx, stage_name: str, commit: str, shards, attempt: int):
+    """(stage, only, attempt, problems): phaser shard selection or fidelity modes + job
+    attempt, else the catalogue entry."""
+    if stage_name.startswith("phaser"):
+        only, problems = phaser_selection(ctx, stage_name, commit, shards, attempt)
+        st = stages.stage(stage_name, shards=shards, attempt=attempt, only=only if only else None)
+        return st, only, attempt, problems
+    if stage_name in stages.FIDELITY_STAGE_CHECKS:
+        modes, problems = fidelity_selection(ctx, stage_name)
+        st = stages.stage(stage_name, modes=modes)
+        attempt = job_attempt(ctx, st, commit, attempt)
+        return dataclasses.replace(st, attempt=attempt), None, attempt, problems
+    return stages.stage(stage_name, shards=shards, attempt=attempt), None, attempt, []
 
 
 def stage_succeeded(ctx: Ctx, st: stages.Stage, commit: str) -> Optional[str]:
@@ -1073,6 +1221,7 @@ def stage_report(
                     created=now,
                     attempt=st.attempt,
                     only=st.shards if st.kind == "phaser" else None,
+                    modes=dict(st.modes) if st.modes else None,
                 ),
                 commit=commit,
                 archive_sha256=seed["archive_sha256"],
@@ -1111,11 +1260,8 @@ def stage_report(
 def cmd_plan(a, ctx: Ctx) -> int:
     """Read-only: with --probe it reads stock and balance and REPORTS a balance stop that
     would trip (it never deletes; launch/poll --confirm and stop enforce)."""
-    only, problems = (None, [])
-    if a.stage.startswith("phaser"):
-        only, problems = phaser_selection(ctx, a.stage, a.commit, a.shards, a.attempt)
-    st = stages.stage(a.stage, shards=a.shards, attempt=a.attempt, only=only if only else None)
-    out = stage_report(ctx, st, a.commit, bool(a.probe), a.attempt)[0]
+    st, _only, attempt, problems = resolve_stage(ctx, a.stage, a.commit, a.shards, a.attempt)
+    out = stage_report(ctx, st, a.commit, bool(a.probe), attempt)[0]
     out["attempt_problems"] = problems
     out["dry_run"] = True
     print(json.dumps(out, indent=1, sort_keys=True, default=str))
@@ -1134,14 +1280,12 @@ def launch(
     review: Optional[str] = None,
     st=None,
 ) -> int:
-    problems: List[str] = []
     only = None
-    if stage_name.startswith("phaser"):
-        only, problems = phaser_selection(ctx, stage_name, commit, shards, attempt)
-    if problems:
-        print("refusing: " + "; ".join(problems), file=sys.stderr)
-        return 2
-    st = st or stages.stage(stage_name, shards=shards, attempt=attempt, only=only)
+    if st is None:
+        st, only, attempt, problems = resolve_stage(ctx, stage_name, commit, shards, attempt)
+        if problems:
+            print("refusing: " + "; ".join(problems), file=sys.stderr)
+            return 2
     if st.kind != "fetch":
         done = stage_succeeded(ctx, st, commit)
         if done:
@@ -1299,9 +1443,15 @@ def cmd_poll(a, ctx: Ctx) -> int:
                     attempt=a.attempt,
                     review=a.lane_stop_reviewed,
                 )
+            rst, _only, attempt, problems = resolve_stage(
+                ctx, st.name, a.commit, a.shards, a.attempt
+            )
+            if problems:
+                print("stock found but refusing: " + "; ".join(problems), file=sys.stderr)
+                return 2
             print(
                 "stock found; launch with: "
-                + stage_report(ctx, st, a.commit, False, a.attempt)[0]["launch_command"]
+                + stage_report(ctx, rst, a.commit, False, attempt)[0]["launch_command"]
             )
             return 0
     print(f"no stock after {a.max_polls} polls: pause and report")

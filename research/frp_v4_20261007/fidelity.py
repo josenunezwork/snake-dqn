@@ -1435,6 +1435,19 @@ def checks_for(arm: str = spec.ARM_R4) -> tuple:
     return CHECKS + (B4_CHECKS if arm == spec.ARM_B4 else ())
 
 
+def next_run_mode(base: Path) -> str:
+    """How a resumed stage runs one check, by the attempt rule (``common.next_attempt_dir``):
+    ``skip`` (its latest attempt is ok), ``run`` (no attempt yet, or the latest was
+    guard-stopped: a plain rerun) or ``recovery`` (the latest failed and the one mechanical
+    recovery is unused: ``--recovery``). Raises :class:`common.AttemptRefused` otherwise (the
+    recovery is used up = KILL, still running, or the attempt limit)."""
+    summary = common.attempt_summary(Path(base), common.check_attempt_status)
+    if summary["latest"] == "ok":
+        return "skip"
+    _out, kind = common.next_attempt_dir(Path(base), common.check_attempt_status, recovery=True)
+    return "recovery" if kind == "recovery" else "run"
+
+
 def verdict_snapshot(root: Path = spec.FIDELITY_ROOT, arm: str = spec.ARM_R4) -> Dict[str, Any]:
     """Every check's attempts and latest result (read-only), and the fidelity verdict.
 

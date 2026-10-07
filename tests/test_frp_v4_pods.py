@@ -2007,3 +2007,208 @@ def test_gov_upload_limit_fits_the_real_training_exclusions():
     )
     if real.is_file():
         assert real.stat().st_size * 2 <= task_agent.GOV_MAX_BYTES
+
+
+# ---------------------------------------------------------------- resumable fidelity stages
+
+
+def _attempt(d: Path, result=None) -> None:
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "intent.json").write_text(json.dumps({"platform": {"pod_id": "elsewhere"}}))
+    if result is not None:
+        (d / "result.json").write_text(json.dumps(result))
+
+
+OK, FAIL, GUARD = {"pass": True}, {"pass": False}, {"pass": False, "guard_stopped": True}
+R4_CHECKS = ("f1", "f2", "f3", "f4", "f5", "f6", "hazard")
+
+
+def _study_ok(dest: Path, checks=R4_CHECKS) -> None:
+    for c in checks:
+        _attempt(dest / "fidelity" / c, OK)
+
+
+def _quarantined(dest: Path, pod: str, check: str, attempts, ended=100.0) -> Path:
+    """A pod status row that started ``check`` and its pulled quarantine copy."""
+    d = dest / "pods" / pod
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / "status.json"
+    status = json.loads(path.read_text()) if path.exists() else {"pod_name": pod, "tasks": []}
+    status["tasks"].append(
+        {
+            "id": check,
+            "output": f"fidelity/{check}",
+            "state": "failed",
+            "started": 1.0,
+            "ended": ended,
+        }
+    )
+    path.write_text(json.dumps(status))
+    base = d / "quarantine" / "fidelity" / check
+    for i, res in enumerate(attempts):
+        _attempt(base if i == 0 else base / f"recovery-{i}", res)
+    return base
+
+
+def _argvs(st):
+    return [t["argv"][2:] for t in st.tasks]
+
+
+def test_fidelity_next_run_mode_follows_the_attempt_rule(tmp_path):
+    from research.frp_v4_20261007 import common, fidelity
+
+    base = tmp_path / "hazard"
+    assert fidelity.next_run_mode(base) == "run"  # never ran
+    _attempt(base, FAIL)
+    assert fidelity.next_run_mode(base) == "recovery"
+    _attempt(base / "recovery-1", GUARD)
+    assert fidelity.next_run_mode(base) == "run"  # guard stop: plain rerun, recovery unused
+    _attempt(base / "recovery-2", OK)
+    assert fidelity.next_run_mode(base) == "skip"
+    used = tmp_path / "f3"
+    _attempt(used, FAIL)
+    _attempt(used / "recovery-1", FAIL)
+    with pytest.raises(common.AttemptRefused, match="KILL"):
+        fidelity.next_run_mode(used)
+    incomplete = tmp_path / "f4"
+    _attempt(incomplete)  # no result.json, driver elsewhere: incomplete = a non-guard failure
+    assert fidelity.next_run_mode(incomplete) == "recovery"
+
+
+def test_fidelity_stage_modes_build_the_task_list():
+    st = stages.stage("fidelity", modes={c: "skip" for c in R4_CHECKS})
+    assert [t["id"] for t in st.tasks] == ["verdict"] and st.tasks[0]["after"] == []
+    assert st.pull == () and st.public()["fidelity_modes"]["hazard"] == "skip"
+    modes = dict({c: "skip" for c in R4_CHECKS}, hazard="recovery", f3="run")
+    st = stages.stage("fidelity", modes=modes)
+    assert _argvs(st) == [["f3"], ["hazard", "--recovery"], ["verdict"]]
+    assert st.tasks[-1]["after"] == ["f3", "hazard"] and st.pull == (
+        "fidelity/f3",
+        "fidelity/hazard",
+    )
+    assert st.tasks[1]["slots"] == spec.TRAIN_SLOTS_POD
+    b4 = stages.stage("fidelity-b4", modes={"b4cap": "skip"})
+    assert _argvs(b4) == [["verdict", "--arm", "B4"]] and b4.tasks[0]["after"] == []
+    b4 = stages.stage("fidelity-b4", modes={"b4cap": "recovery"})
+    assert _argvs(b4) == [["b4cap", "--recovery"], ["verdict", "--arm", "B4"]]
+    assert b4.tasks[1]["after"] == ["b4cap"]
+    # the catalogue (no modes) is unchanged: every check, then the verdict
+    assert _argvs(stages.stage("fidelity")) == [[c] for c in R4_CHECKS] + [["verdict"]]
+    for bad in ({"hazard": "run"}, dict({c: "run" for c in R4_CHECKS}, f1="maybe")):
+        with pytest.raises(stages.StageError):
+            stages.stage("fidelity", modes=bad)
+    with pytest.raises(stages.StageError):
+        stages.stage("train-r4-a", modes={"f1": "run"})
+
+
+def test_fidelity_selection_from_the_mac_study_state(world):
+    dest = world["tmp"] / "dest"
+    ctx = world["ctx"]()
+    # nothing ran yet: every check plain
+    assert podrun.fidelity_selection(ctx, "fidelity") == ({c: "run" for c in R4_CHECKS}, [])
+    # all ok -> verdict only
+    _study_ok(dest)
+    modes, problems = podrun.fidelity_selection(ctx, "fidelity")
+    assert problems == [] and set(modes.values()) == {"skip"}
+    assert _argvs(stages.stage("fidelity", modes=modes)) == [["verdict"]]
+    # hazard failed (quarantined, the live case) -> hazard --recovery + verdict
+    import shutil
+
+    shutil.rmtree(dest / "fidelity" / "hazard")
+    _quarantined(dest, "rpf-old", "hazard", [GUARD], ended=50.0)
+    q = _quarantined(dest, "rpf-new", "hazard", [GUARD, FAIL], ended=None)
+    assert podrun.fidelity_state_dir(dest, "hazard") == (q, None)  # most attempts = newest
+    modes, problems = podrun.fidelity_selection(ctx, "fidelity")
+    assert problems == [] and modes["hazard"] == "recovery"
+    st = stages.stage("fidelity", modes=modes)
+    assert _argvs(st) == [["hazard", "--recovery"], ["verdict"]]
+    assert st.tasks[-1]["after"] == ["hazard"]
+    # guard-stopped recovery -> plain rerun
+    _attempt(q / "recovery-2", GUARD)
+    assert podrun.fidelity_selection(ctx, "fidelity")[0]["hazard"] == "run"
+    # recovery used up -> refused (KILL), fail closed; a fetch pod's copy counts too
+    fetched = dest / "pods" / "rpf-fetch" / "quarantine" / "fidelity" / "hazard"
+    for i, res in enumerate([GUARD, FAIL, GUARD, FAIL]):
+        _attempt(fetched if i == 0 else fetched / f"recovery-{i}", res)
+    assert podrun.fidelity_state_dir(dest, "hazard") == (fetched, None)
+    modes, problems = podrun.fidelity_selection(ctx, "fidelity")
+    assert len(problems) == 1 and "hazard" in problems[0] and "KILL" in problems[0]
+    # a started check with no pulled copy anywhere -> refused
+    bare = world["tmp"] / "bare"
+    _quarantined(bare, "rpf-x", "f2", [])
+    assert "no copy" in podrun.fidelity_state_dir(bare, "f2")[1]
+    # a stage pod newer than the newest pulled status -> refused (its attempts are unseen)
+    name = "rpf-frp4-fidelity-zz--run-2-1"
+    ctx.lanes.reserve("R4", "fidelity", name, 0.96, world["clock"]() + 3600, 40.0)
+    ctx.lanes.bind(name, "pod-z", 0.96)
+    problems = podrun.fidelity_selection(ctx, "fidelity")[1]
+    assert any("ran after the newest pulled status" in p for p in problems)
+    (dest / "pods" / name).mkdir(parents=True)
+    (dest / "pods" / name / "status.json").write_text(json.dumps({"tasks": []}))
+    assert podrun.unpulled_stage_pods(ctx, "fidelity") == []
+    # B4: b4cap ok -> verdict --arm B4 only
+    _attempt(dest / "fidelity" / "b4cap", OK)
+    modes, problems = podrun.fidelity_selection(ctx, "fidelity-b4")
+    assert problems == [] and _argvs(stages.stage("fidelity-b4", modes=modes)) == [
+        ["verdict", "--arm", "B4"]
+    ]
+
+
+def test_fidelity_plan_launch_and_job_attempts(world, capsys, monkeypatch):
+    dest = world["tmp"] / "dest"
+    c = world["commit"]
+    ctx = world["ctx"]()
+    _study_ok(dest, R4_CHECKS[:-1])
+    _quarantined(dest, "rpf-frp4-fidelity-x--run-1", "hazard", [FAIL])
+    assert podrun.main(["plan", "fidelity", "--commit", c], ctx=ctx) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert [t["argv"][2:] for t in out["stage"]["tasks"]] == [
+        ["hazard", "--recovery"],
+        ["verdict"],
+    ]
+    assert out["attempt_problems"] == [] and out["job_id"] == f"frp4-fidelity-{c[:8]}"
+    plan = out["pod_body"]["env"]["FRP4_POD_PLAN_JSON"]
+    plan = json.loads(plan) if isinstance(plan, str) else plan
+    assert [t["id"] for t in plan["tasks"]] == ["hazard", "verdict"]
+    ran = []
+    monkeypatch.setattr(podrun.StageRunner, "run", lambda self: ran.append(self) or 1)
+    assert podrun.main(["launch", "fidelity", "--commit", c, "--confirm"], ctx=ctx) == 1
+    r = ran[0]
+    assert r.job["job_id"] == f"frp4-fidelity-{c[:8]}"
+    assert _argvs(r.stage_for(1_800_000_000)) == [["hazard", "--recovery"], ["verdict"]]
+    # the earlier job's run dir exists: the next launch derives attempt 2 (no collision)
+    (ctx.root / "runs" / r.job["job_id"]).mkdir(parents=True, exist_ok=True)
+    assert podrun.main(["launch", "fidelity", "--commit", c, "--confirm"], ctx=ctx) == 1
+    assert ran[1].job["job_id"] == f"frp4-fidelity-{c[:8]}-a2"
+    capsys.readouterr()
+    assert podrun.main(["plan", "fidelity", "--commit", c, "--attempt", "1"], ctx=ctx) == 0
+    assert json.loads(capsys.readouterr().out)["job_id"].endswith("-a2")
+    # an explicit attempt must be the next one (no reuse, no gap)
+    assert podrun.main(["plan", "fidelity", "--commit", c, "--attempt", "2"], ctx=ctx) == 0
+    (ctx.root / "runs" / f"frp4-fidelity-{c[:8]}-a2").mkdir(parents=True)
+    capsys.readouterr()
+    for n in ("2", "4"):
+        assert podrun.main(["launch", "fidelity", "--commit", c, "--attempt", n], ctx=ctx) == 2
+        assert "not the next job attempt 3" in capsys.readouterr().err
+    # recovery used up: launch refuses (KILL), plan reports it
+    q = dest / "pods" / "rpf-frp4-fidelity-x--run-1" / "quarantine" / "fidelity" / "hazard"
+    _attempt(q / "recovery-1", FAIL)
+    assert podrun.main(["launch", "fidelity", "--commit", c, "--confirm"], ctx=ctx) == 2
+    assert "KILL" in capsys.readouterr().err and len(ran) == 2
+    assert podrun.main(["plan", "fidelity", "--commit", c], ctx=ctx) == 0
+    assert "KILL" in json.loads(capsys.readouterr().out)["attempt_problems"][0]
+
+
+def test_fidelity_b4_needs_the_r4_verdict_pass(tmp_path):
+    gov = tmp_path / "g.json"
+    gov.write_text("{}")
+    kw = dict(
+        repo=tmp_path,
+        git_fn=lambda r: {"head": COMMIT, "dirty": []},
+        governance=[(gov, "ratifications/x.json")],
+    )
+    st = stages.stage("fidelity-b4", modes={"b4cap": "skip"})
+    ok = stages.Checks(fidelity_fn=lambda: "PASS", **kw)
+    assert stages.preconditions(st, COMMIT, ok, balance=40.0) == []
+    no = stages.Checks(fidelity_fn=lambda: "NOT_PASSED", **kw)
+    assert any("R4 fidelity verdict" in p for p in stages.preconditions(st, COMMIT, no, 40.0))
