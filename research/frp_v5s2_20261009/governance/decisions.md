@@ -78,3 +78,14 @@ eval-bank raw index 30 (`2257643422`) is in FRP-v4's fidelity f5 stream (hence a
 and FRP-v5-S's written exclusion files; a 32-bit hash coincidence). Using the protocol's
 pre-declared mechanism (`spec.EVAL_BANK_SKIPPED_INDICES`, as FRP-v5-H's amendment A2), seed 43's
 bank skips raw index 30 and takes index 32. No S2 world was played and no S2 artifact existed.
+
+## 2026-10-07 -- Phase R pods addendum P1 (before any pod code; no spend)
+
+Under the user's approval of pods for FRP-v5-S's Phase R (incl. checkpoint uploads; S2 superseded
+S), the owner pre-registers `governance/P1_phase_r_pods_addendum.md` on branch
+`frp-v5s2-phaser-rp` (from `d143212`): FRP-v5-H's pod path (`research/pod_phaser/`, P'' `0db78ba`)
+with an S2 profile, decision code byte-identical to `d143212`, a blinded Mac <-> pod identity check
+(three S@60000 units), per-hero speed classes over FRP-v5-H's 0.052 s/fw slow-host floor, the
+setup speed probe, lane `V5S2` ($40 reservations, $30 balance-drop stop) and a guard against
+overlapping FRP-v5-H's pods. Pending user confirmation: the >= 4x waiver and the lane (which does
+not fit the account's project headroom while FRP-v5-H's $60 lane holds its reservations).
