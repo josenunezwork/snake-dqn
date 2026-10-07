@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """FRP-v4 fidelity commit-equivalence (governance: ``governance/fidelity_commit_equivalence.md``).
 
+SUPERSEDED by G8 (``governance/G8_fidelity_infrastructure_restart.md``, 2026-10-07) and unused:
+the fidelity stage reruns at one commit in ``spec.FIDELITY_ROOT``; ``fidelity.fidelity_problems``
+no longer calls this module and no stage uploads its certificate. Kept for the record.
+
 A fidelity check result produced at commit ``X`` counts at the ratified commit ``Y`` iff
 
 1. ``X`` is an ancestor of ``Y`` and both are on ``frp-v4``;

@@ -1525,30 +1525,12 @@ def fidelity_problems(
     exclusion file, and (for the checks that build the world) the ratified exploration filter
     and the mixed-roster mode.
 
-    The one exception (``governance/fidelity_commit_equivalence.md``, prospective): a result
-    produced at an earlier commit ``X`` counts at the ratified ``Y`` iff the commit-equivalence
-    certificate of ``Y`` holds a record for that very result and ``pods.fidelity_equivalence``
-    re-verifies it here (fail closed: ancestry, a diff limited to the allowed paths, identical
-    source of every unit reachable from the check entry points, ``X``'s ratification equal to
-    ``Y``'s but for commit / time / allowed package files). Every other comparison is unchanged.
-    The accepted records are added to ``snapshot["commit_equivalence"]`` (the run intent records
-    the snapshot as ``fidelity_verdict``).
+    G8 (``governance/G8_fidelity_infrastructure_restart.md``): the fidelity stage reruns from
+    scratch at one commit in ``spec.FIDELITY_ROOT`` (``fidelity-r2``), so there is no exception
+    for results of an earlier commit. The G6 commit-equivalence rule
+    (``pods.fidelity_equivalence``) is superseded and no longer consulted.
     """
     problems = []
-    accepted: Dict[str, Any] = {}
-    refused: Dict[str, str] = {}
-    if ratification.get("commit"):
-        try:
-            from research.frp_v4_20261007.pods import fidelity_equivalence
-
-            accepted, refused = fidelity_equivalence.verify_rows(snapshot, ratification)
-        except Exception as exc:  # noqa: BLE001 - any failure refuses every earlier result
-            refused = {"*": f"commit equivalence unverifiable: {exc}"}
-    if isinstance(snapshot, dict):
-        snapshot["commit_equivalence"] = {"accepted": accepted, "refused": refused}
-    elif accepted:
-        problems.append("cannot record the commit-equivalence records (read-only snapshot)")
-        accepted = {}
     step0_sha = step0["checkpoint"]["sha256"]
     exclusions_sha = namespace_report["training_exclusions"]["sha256"]
     ratified_commit = ratification.get("commit")
@@ -1565,25 +1547,14 @@ def fidelity_problems(
         if intent is None:
             problems.append(f"{check}: no intent")
             continue
-        equivalent = (
-            bool(ratified_commit)
-            and intent.get("commit") != ratified_commit
-            and check in accepted
-            and accepted[check].get("x") == intent.get("commit")
-            and accepted[check].get("y") == ratified_commit
-        )
-        if not equivalent:
-            if not ratified_commit or intent.get("commit") != ratified_commit:
-                why = refused.get(check) or refused.get("*")
-                problems.append(
-                    f"{check}: ran at commit {intent.get('commit')!r}, not the ratified "
-                    f"{ratified_commit!r} (rerun it on this commit"
-                    + (f"; commit equivalence refused: {why}" if why else "")
-                    + ")"
-                )
-            recorded = (intent.get("ratification") or {}).get("sha256")
-            if not ratified_sha or recorded != ratified_sha:
-                problems.append(f"{check}: ran under another ratification file")
+        if not ratified_commit or intent.get("commit") != ratified_commit:
+            problems.append(
+                f"{check}: ran at commit {intent.get('commit')!r}, not the ratified "
+                f"{ratified_commit!r} (rerun it on this commit)"
+            )
+        recorded = (intent.get("ratification") or {}).get("sha256")
+        if not ratified_sha or recorded != ratified_sha:
+            problems.append(f"{check}: ran under another ratification file")
         if intent.get("step0_sha256") != step0_sha:
             problems.append(f"{check}: ran on another step-0 checkpoint")
         if intent.get("training_exclusions_sha256") != exclusions_sha:

@@ -30,17 +30,61 @@ from research.runpod_fanout import jobspec, serverless
 from research.runpod_fanout.rp_client import RpClient, RunPodError
 
 COMMIT = "ab" * 20
+FR = spec.FIDELITY_RUN  # the fidelity results root (G8: fidelity-r2)
 RID = "0123456789abcdef"
 CHEAP_PROBE = "import json;print(json.dumps({'torch':'2.9.1+cpu','numpy':'1.26.4'}))"
-# The overlay probe without importing torch: reports numpy / torch files under the venv the
-# agent linked (first PATH entry is <MAC_VENV>/bin) and one TensorBoard event written.
+# The overlay probe against the fake runtime (``FAKE_RUNTIME``): imports numpy / torch /
+# tensorboard through the venv wrapper and reports versions, files, prefix and sys.path.
 CHEAP_VERIFY = (
-    "import json,os\n"
-    "v=os.path.realpath(os.environ['PATH'].split(':')[0]+'/..')\n"
-    "print(json.dumps({'torch':'2.9.1+cpu','numpy':'1.26.4','tensorboard':'2.20.0','events':1,"
-    "'files':{'numpy':v+'/lib/numpy/__init__.py','torch':v+'/lib/torch/__init__.py',"
-    "'tensorboard':'x'}}))"
+    "import json,sys,numpy,torch,tensorboard\n"
+    "f={k:sys.modules[k].__file__ for k in ('numpy','torch','tensorboard')}\n"
+    "r={'torch':torch.__version__,'numpy':numpy.__version__,'tensorboard':tensorboard.__version__,"
+    "'events':1,'prefix':sys.prefix,'path':sys.path,'files':f}\n"
+    "print(json.dumps(r))"
 )
+# Stand-ins installed into the fake runtime venv's site-packages: like the real runtime, torch's
+# tensorboard bridge needs a ``tensorboard`` distribution (absent unless runtime_tb=True).
+FAKE_RUNTIME = {
+    "numpy/__init__.py": "__version__ = '1.26.4'\n",
+    "torch/__init__.py": "__version__ = '2.9.1+cpu'\n",
+    "torch/utils/__init__.py": "",
+    "torch/utils/tensorboard/__init__.py": (
+        "import os\nimport tensorboard  # noqa: F401 (as torch.utils.tensorboard does)\n\n\n"
+        "class SummaryWriter:\n"
+        "    def __init__(self, log_dir):\n        self.d = log_dir\n\n"
+        "    def add_scalar(self, *args):\n        pass\n\n"
+        "    def close(self):\n        open(os.path.join(self.d, 'events.out.fake'), 'w').close()\n"
+    ),
+    "fakepresent-1.0.dist-info/METADATA": "Name: fakepresent\nVersion: 1.0\n",
+}
+FAKE_TENSORBOARD = {"tensorboard/__init__.py": "__version__ = '2.20.0'\n"}
+# The fake repo's study modules the real ``pods/setup_probe.py`` imports (``spec`` and
+# ``supervise.child_env`` with the real semantics: PYTHONPATH = the repo only).
+FAKE_SPEC = """from pathlib import Path
+REPO = Path(__file__).resolve().parents[2]
+PYTHON = Path({python!r})
+"""
+FAKE_SUPERVISE = """import os
+from research.frp_v4_20261007 import spec
+CHILD_THREAD_ENV = {"OMP_NUM_THREADS": "1", "SNAKE_DQN_DEVICE": "cpu"}
+def child_env(base=None):
+    env = dict(os.environ if base is None else base)
+    env.update(CHILD_THREAD_ENV)
+    env["PYTHONPATH"] = str(spec.REPO)
+    return env
+"""
+# A stand-in for the hazard / training launch: the task re-launches spec.PYTHON with
+# supervise.child_env() (as run_supervised does) and the child imports the training stack.
+HAZARD_STUB = """import json, subprocess, sys
+from research.frp_v4_20261007 import spec
+from research.frp_v4_20261007.supervise import child_env
+r = subprocess.run([str(spec.PYTHON), "-c", "import src.training.apex_learner, tensorboard;"
+                    "print(tensorboard.__file__)"], env=child_env(), cwd=str(spec.REPO),
+                   capture_output=True, text=True)
+with open(sys.argv[1], "w") as fh:
+    json.dump({"rc": r.returncode, "out": r.stdout, "err": r.stderr[-500:]}, fh)
+sys.exit(r.returncode)
+"""
 # A stand-in for ``<venv>/bin/python -m pip``: ``install`` logs its argv and writes one
 # dist-info per requirement line (+ the names in fakepip.json "extra"); ``freeze`` lists them.
 FAKE_PIP = """import json, os, sys
@@ -59,6 +103,9 @@ if args[0] == "install":
     rows = [line.split()[0].split("==") for line in open(opt("-r")) if line.strip()]
     for name in cfg.get("bare_dirs", []):
         os.makedirs(os.path.join(target, name))
+    for rel, text in cfg.get("files", {}).items():
+        os.makedirs(os.path.dirname(os.path.join(target, rel)), exist_ok=True)
+        open(os.path.join(target, rel), "w").write(text)
     for name, version in rows + [r.split("==") for r in cfg.get("extra", [])]:
         d = os.path.join(target, f"{name.replace('-', '_')}-{version}.dist-info")
         os.makedirs(d)
@@ -85,7 +132,7 @@ FIDELITY_STUB = """import json, os, sys
 here = os.path.dirname(__file__)
 paths = json.load(open(os.path.join(here, "_test_paths.json")))
 check = sys.argv[1]
-d = os.path.join(paths["artifacts"], "frp-v4-20261007", "fidelity", check)
+d = os.path.join(paths["artifacts"], "frp-v4-20261007", paths["fidelity_run"], check)
 os.makedirs(d, exist_ok=True)
 with open(os.path.join(d, "result.json"), "w") as fh:
     json.dump({"check": check, "argv": sys.argv[1:], "platform": os.environ["FRP_V4_PLATFORM"]}, fh)
@@ -136,18 +183,35 @@ def tar_bytes(files):
     return buf.getvalue()
 
 
-def make_volume(tmp, extra_files=None, fail=()):
+def make_volume(tmp, extra_files=None, fail=(), runtime_tb=True):
     tmp = Path(tmp)
     mac = tmp / "mac"
+    probe = Path(__file__).resolve().parents[1] / "research/frp_v4_20261007/pods/setup_probe.py"
     files = {
         "research/__init__.py": "",
         "research/frp_v4_20261007/__init__.py": "",
         "research/frp_v4_20261007/stubtask.py": STUB,
         "research/frp_v4_20261007/fidelity.py": FIDELITY_STUB,
         "research/frp_v4_20261007/_test_paths.json": json.dumps(
-            {"artifacts": str(mac / "artifacts"), "fail": list(fail)}
+            {
+                "artifacts": str(mac / "artifacts"),
+                "fail": list(fail),
+                "fidelity_run": spec.FIDELITY_RUN,
+            }
         ),
+        "research/frp_v4_20261007/spec.py": FAKE_SPEC.format(python=str(mac / "venv/bin/python")),
+        "research/frp_v4_20261007/supervise.py": FAKE_SUPERVISE,
+        "research/frp_v4_20261007/hazardstub.py": HAZARD_STUB,
+        "research/frp_v4_20261007/pods/__init__.py": "",
+        "research/frp_v4_20261007/pods/setup_probe.py": probe.read_text(),
+        "src/__init__.py": "",
         "src/x.py": "X = 1\n",
+        "src/training/__init__.py": "",
+        "src/training/apex_learner.py": "from torch.utils.tensorboard import SummaryWriter  # noqa\n",
+        "src/scripts/apex_train.py": (
+            "import argparse\nimport torch  # noqa: F401\n"
+            "argparse.ArgumentParser().parse_args()\n"
+        ),
     }
     files.update(extra_files or {})
     blob = tar_bytes(files)
@@ -155,10 +219,12 @@ def make_volume(tmp, extra_files=None, fail=()):
     (vol / "commits" / COMMIT).mkdir(parents=True)
     (vol / "commits" / COMMIT / "repo.tar.gz").write_bytes(blob)
     rdir = vol / "runtime" / RID
-    (rdir / "evenv" / "bin").mkdir(parents=True)
-    py = rdir / "evenv" / "bin" / "python"
-    py.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
-    py.chmod(0o755)
+    # a real (empty) venv as the shared runtime, with stand-in packages (see FAKE_RUNTIME)
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(rdir / "evenv")], check=True)
+    rsp = task_agent.runtime_site_packages(rdir / "evenv")
+    for rel, text in {**FAKE_RUNTIME, **(FAKE_TENSORBOARD if runtime_tb else {})}.items():
+        (rsp / rel).parent.mkdir(parents=True, exist_ok=True)
+        (rsp / rel).write_text(text)
     (rdir / "READY.json").write_text(json.dumps({"torch": "2.9.1+cpu", "numpy": "1.26.4"}))
     (vol / "ckpt").mkdir()
     ck = b"hero-weights"
@@ -336,9 +402,7 @@ def test_stage_catalogue_tasks_shards_and_deadlines():
         ]
     assert by_id["hazard"]["slots"] == spec.TRAIN_SLOTS_POD
     assert set(by_id["verdict"]["after"]) == {"f1", "f2", "f3", "f4", "f5", "f6", "hazard"}
-    assert fid.pull == tuple(
-        f"fidelity/{c}" for c in ("f1", "f2", "f3", "f4", "f5", "f6", "hazard")
-    )
+    assert fid.pull == tuple(f"{FR}/{c}" for c in ("f1", "f2", "f3", "f4", "f5", "f6", "hazard"))
     assert "output" not in by_id["verdict"]
     # hazard --recovery alone (the live state): 4 slots -> 8 vCPU first, 16 / 32 accepted
     only_hazard = {c: "skip" for c in ("f1", "f2", "f3", "f4", "f5", "f6")}
@@ -730,8 +794,25 @@ def test_task_agent_setup_tasks_slots_env_and_status(tmp_path):
         n: hashlib.sha256(t.encode()).hexdigest() for n, t in v["files"].items()
     }
     assert not os.stat(tmp_path / "work/repo/src/x.py").st_mode & stat.S_IWUSR
-    # (b) venv symlink, (c) checkpoints copied + verified, (d) artifacts symlink
-    assert os.readlink(v["mac"] / "venv") == str(v["vol"] / "runtime" / RID / "evenv")
+    # (b) the venv wrapper: runtime site-packages, then the overlay; b3 the supervise probe
+    evenv = v["vol"] / "runtime" / RID / "evenv"
+    wrapper = v["mac"] / "venv"
+    assert (
+        not wrapper.is_symlink()
+        and (wrapper / "pyvenv.cfg").read_bytes() == (evenv / "pyvenv.cfg").read_bytes()
+    )
+    pth = (wrapper / "lib" / task_agent.runtime_site_packages(evenv).parent.name).glob("*/*.pth")
+    assert [p.read_text() for p in pth] == [
+        task_agent.wrapper_pth_text(
+            task_agent.runtime_site_packages(evenv), tmp_path / "work/overlay"
+        )
+    ]
+    probe = agent.setup["steps"]["supervise_probe"]["report"]
+    assert probe["python"] == str(wrapper / "bin/python")
+    assert probe["child_pythonpath"] == str(tmp_path / "work/repo")
+    assert probe["import"]["rc"] == 0 and probe["apex_help"]["rc"] == 0
+    assert probe["import"]["report"]["files"]["torch"].startswith(str(evenv))
+    # (c) checkpoints copied + verified, (d) artifacts symlink
     assert (v["mac"] / "saved_snakes" / "hero.pth").read_bytes() == b"hero-weights"
     assert os.readlink(v["mac"] / "artifacts") == str(v["vol"] / "frp-v4" / "artifacts")
     # tasks wait for governance
@@ -763,7 +844,7 @@ def test_task_agent_setup_tasks_slots_env_and_status(tmp_path):
     assert env["FRP_V4_TASK_ID"] == "a"
     assert json.loads(outs["d"].read_text())["FRP_V4_TASK_ID"] == "d"
     assert env["FRP_V4_COMMIT"] == COMMIT and env["FRP_V4_SLOT_POOL"] == "2"
-    assert env["PYTHONPATH"] == f"{tmp_path / 'work/repo'}{os.pathsep}{tmp_path / 'work/overlay'}"
+    assert env["PYTHONPATH"] == str(tmp_path / "work/repo")  # the overlay comes from the .pth
     assert env["SNAKE_DQN_DEVICE"] == "cpu"
     assert env["OMP_NUM_THREADS"] == env["MKL_NUM_THREADS"] == env["OPENBLAS_NUM_THREADS"] == "2"
     assert all(env[k] == val for k, val in podenv.NUMERICS_ENV.items())
@@ -861,11 +942,9 @@ def fake_pip(tmp_path, **cfg):
 
 
 def test_task_agent_overlay_installs_missing_pins_and_records(tmp_path):
-    import importlib.metadata as md
-
     v = make_volume(tmp_path)
     pip_cmd, calls = fake_pip(tmp_path)
-    present = ("pytest", md.version("pytest"), ("c" * 64,))  # the runtime venv has it: skipped
+    present = ("fakepresent", "0.9", ("c" * 64,))  # the runtime venv has 1.0: skipped
     pins = [("fake-tb", "2.20.0", ("a" * 64,)), present, ("fake-grpc", "1.0", ("b" * 64,))]
     agent = make_agent(
         v, make_plan(v, [stub("a", out=tmp_path / "env.json")]), overlay_pins=pins, pip_cmd=pip_cmd
@@ -874,7 +953,7 @@ def test_task_agent_overlay_installs_missing_pins_and_records(tmp_path):
     assert agent.setup["state"] == "waiting_gov", agent.setup
     ov = agent.setup["steps"]["overlay"]
     assert ov["pins"] == ["fake-tb==2.20.0", "fake-grpc==1.0"]
-    assert ov["skipped_present"] == {"pytest": {"runtime": md.version("pytest"), "pin": present[1]}}
+    assert ov["skipped_present"] == {"fakepresent": {"runtime": "1.0", "pin": "0.9"}}
     assert ov["top_level"] == ["fake_grpc", "fake_tb"] and ov["seconds"] >= 0
     assert ov["freeze"].splitlines() == ["fake_grpc==1.0", "fake_tb==2.20.0"]
     assert ov["freeze_sha256"] == hashlib.sha256(ov["freeze"].encode()).hexdigest()
@@ -883,7 +962,7 @@ def test_task_agent_overlay_installs_missing_pins_and_records(tmp_path):
     assert not os.stat(overlay).st_mode & stat.S_IWUSR  # read-only after install
     req = (tmp_path / "work" / "overlay.requirements.txt").read_text()
     assert ov["requirements_sha256"] == hashlib.sha256(req.encode()).hexdigest()
-    assert "pytest" not in req and f"fake-tb==2.20.0 --hash=sha256:{'a' * 64}" in req
+    assert "fakepresent" not in req and f"fake-tb==2.20.0 --hash=sha256:{'a' * 64}" in req
     argv = [json.loads(line) for line in calls.read_text().splitlines()]
     assert len(argv) == 1 and argv[0][0] == "install" and "--no-deps" in argv[0]
     assert argv[0][argv[0].index("--target") + 1] == str(overlay)
@@ -892,14 +971,18 @@ def test_task_agent_overlay_installs_missing_pins_and_records(tmp_path):
     pod_dir = v["vol"] / "frp-v4/artifacts" / spec.STUDY_ID / "pods" / agent.pod_name
     st = json.loads((pod_dir / "status.json").read_text())
     assert st["setup"]["steps"]["overlay"]["freeze_sha256"] == ov["freeze_sha256"]
-    # tasks get the overlay on PYTHONPATH after the repo
+    # tasks get the repo on PYTHONPATH; the wrapper's .pth adds the runtime, then the overlay
     assert agent.place_gov(v["gov_sha"], v["gov"])[0] == 200
     drive(agent)
     env = json.loads((tmp_path / "env.json").read_text())
-    assert env["PYTHONPATH"].split(os.pathsep) == [str(tmp_path / "work/repo"), str(overlay)]
+    assert env["PYTHONPATH"] == str(tmp_path / "work/repo")
+    assert ov["venv_wrapper"]["overlay"] == str(overlay)
     # a second setup on the same worker rebuilds the overlay from scratch (identical tree)
     again = make_agent(
-        v, make_plan(v, [], name="rpf-frp4-test--run-2"), overlay_pins=pins, pip_cmd=pip_cmd
+        v,
+        make_plan(v, [stub("b")], name="rpf-frp4-test--run-2"),
+        overlay_pins=pins,
+        pip_cmd=pip_cmd,
     )
     again.run_setup()
     assert again.setup["state"] == "ready", again.setup
@@ -908,27 +991,38 @@ def test_task_agent_overlay_installs_missing_pins_and_records(tmp_path):
 
 def test_task_agent_overlay_fails_closed(tmp_path):
     pins = [("fake-tb", "2.20.0", ("a" * 64,))]
-    venv_lib = "os.path.realpath(os.environ['PATH'].split(':')[0]+'/..')"
+
+    def edit(old, new):
+        assert old in CHEAP_VERIFY
+        return CHEAP_VERIFY.replace(old, new)
+
+    from_overlay = "f['numpy']=[p for p in sys.path if p.endswith('/overlay')][0]+'/numpy/x.py'\n"
     cases = {
         "pip-rc": ({"rc": 2}, CHEAP_VERIFY, "overlay pip install rc=2"),
         "extra-dist": ({"extra": ["numpy==2.0.0"]}, CHEAP_VERIFY, "overlay freeze"),
-        "torch-version": ({}, CHEAP_VERIFY.replace("'2.9.1+cpu'", "'2.10.0'"), "torch"),
+        "torch-version": ({}, edit("'torch':torch.__version__", "'torch':'2.10.0'"), "torch"),
         "numpy-from-overlay": (
             {},
-            CHEAP_VERIFY.replace(
-                "v+'/lib/numpy/__init__.py'",
-                "os.environ['PYTHONPATH'].split(':')[1]+'/numpy/__init__.py'",
-            ),
+            edit("r={", from_overlay + "r={"),
             "numpy not imported from the runtime venv",
         ),
-        "tensorboard-version": ({}, CHEAP_VERIFY.replace("'2.20.0'", "'2.19.0'"), "tensorboard"),
-        "no-event": ({}, CHEAP_VERIFY.replace("'events':1", "'events':0"), "tensorboard"),
+        "prefix-not-wrapper": ({}, edit("'prefix':sys.prefix", "'prefix':'/x'"), "not the wrapper"),
+        "overlay-first": (
+            {},
+            edit("'path':sys.path", "'path':sys.path[::-1]"),
+            "runtime-then-overlay",
+        ),
+        "tensorboard-version": (
+            {},
+            edit("'tensorboard':tensorboard.__version__", "'tensorboard':'2.19.0'"),
+            "tensorboard",
+        ),
+        "no-event": ({}, edit("'events':1", "'events':0"), "tensorboard"),
         "freeze-junk": ({"freeze_junk": "-e git+x"}, CHEAP_VERIFY, "freeze line not pinned"),
         "forbidden-dir": ({"bare_dirs": ["numpy.libs"]}, CHEAP_VERIFY, "numpy / torch"),
         "shadows-runtime": ({"bare_dirs": ["json"]}, CHEAP_VERIFY, "shadow runtime modules"),
         "probe-crash": ({}, "import tensorboard_missing_xyz", "overlay probe rc=1"),
     }
-    assert venv_lib in CHEAP_VERIFY
     for name, (cfg, verify, needle) in cases.items():
         v = make_volume(tmp_path / name)
         pip_cmd, _ = fake_pip(tmp_path / name, **cfg)
@@ -949,6 +1043,167 @@ def test_task_agent_overlay_fails_closed(tmp_path):
     v = make_volume(tmp_path / "forbidden")
     with pytest.raises(task_agent.PlanError):
         make_agent(v, make_plan(v, []), overlay_pins=[("numpy", "1.26.4", ("a" * 64,))])
+
+
+def test_supervise_children_see_the_overlay_and_the_probe_fails_closed(tmp_path):
+    """Live failure 2026-10-07: hazard's apex_train child (``supervise.child_env``: PYTHONPATH =
+    the repo only) could not import TensorBoard, which only the overlay has. With the venv
+    wrapper a child launched like run_supervised imports it from the overlay; the setup probe
+    proves it before any task, and fails closed when the overlay is not visible."""
+    v = make_volume(tmp_path, runtime_tb=False)
+    pip_cmd, _ = fake_pip(tmp_path, files=FAKE_TENSORBOARD)
+    out = tmp_path / "hazard.json"
+    task = {
+        "id": "hazard",
+        "argv": ["-m", "research.frp_v4_20261007.hazardstub", str(out)],
+        "slots": 1,
+        "after": [],
+        "timeout_seconds": 60,
+    }
+    agent = make_agent(
+        v,
+        make_plan(v, [task]),
+        overlay_pins=[("tensorboard", "2.20.0", ("a" * 64,))],
+        pip_cmd=pip_cmd,
+        overlay_verify_code=task_agent.OVERLAY_VERIFY_CODE,  # the real probe code
+    )
+    agent.run_setup()
+    assert agent.setup["state"] == "waiting_gov", agent.setup
+    overlay, evenv = tmp_path / "work/overlay", v["vol"] / "runtime" / RID / "evenv"
+    report = agent.setup["steps"]["supervise_probe"]["report"]["import"]["report"]
+    assert report["files"]["tensorboard"].startswith(str(overlay))
+    assert report["files"]["torch"].startswith(str(evenv))
+    assert report["env_pythonpath"] == str(tmp_path / "work/repo") and report["apex_learner"]
+    assert agent.place_gov(v["gov_sha"], v["gov"])[0] == 200
+    drive(agent)
+    assert agent.tasks["hazard"]["state"] == "ok"
+    got = json.loads(out.read_text())
+    assert got["rc"] == 0 and got["out"].strip().startswith(str(overlay))
+    # the pre-fix layout (overlay only on the agent's PYTHONPATH, not in the venv): the
+    # supervise child fails exactly as live, and the setup probe refuses it
+    task_agent.build_venv_wrapper(v["mac"] / "venv", evenv)
+    env = dict(agent.task_env(), PYTHONPATH=f"{tmp_path / 'work/repo'}{os.pathsep}{overlay}")
+    neg = tmp_path / "neg.json"
+    r = subprocess.run(
+        [str(v["mac"] / "venv/bin/python"), "-m", "research.frp_v4_20261007.hazardstub", str(neg)],
+        env=env,
+        cwd=str(tmp_path / "work/repo"),
+        capture_output=True,
+        text=True,
+    )
+    got = json.loads(neg.read_text())
+    assert r.returncode == got["rc"] == 1
+    assert "No module named 'tensorboard'" in got["err"]
+    with pytest.raises(RuntimeError, match="(?s)supervise probe import rc=1.*tensorboard"):
+        agent.setup_supervise_probe()
+
+
+def test_supervise_probe_refuses_a_child_env_it_does_not_recognise(tmp_path):
+    keep = FAKE_SUPERVISE.replace("str(spec.REPO)", "str(spec.REPO) + ':/elsewhere'")
+    v = make_volume(tmp_path, extra_files={"research/frp_v4_20261007/supervise.py": keep})
+    agent = make_agent(v, make_plan(v, [stub("a")]))
+    agent.run_setup()
+    assert agent.setup["state"] == "failed" and "child PYTHONPATH" in agent.setup["error"]
+    assert "supervise_probe" not in agent.setup["steps"]
+    agent.schedule_once()
+    assert agent.tasks["a"]["state"] == "not-started-setup-failed"
+
+
+def test_setup_skips_overlay_on_fetch_pods_and_refuses_sitecustomize(tmp_path):
+    v = make_volume(tmp_path)
+    fetch = make_agent(v, make_plan(v, []))
+    fetch.run_setup()
+    assert fetch.setup["state"] == "waiting_gov", fetch.setup
+    assert fetch.setup["steps"]["overlay"]["status"] == "skipped"
+    assert fetch.setup["steps"]["supervise_probe"]["status"] == "skipped"
+    v2 = make_volume(tmp_path / "sc")
+    pip_cmd, _ = fake_pip(tmp_path / "sc", bare_dirs=["sitecustomize"])
+    a = make_agent(
+        v2, make_plan(v2, [stub("a")]), overlay_pins=[("x", "1", ("a" * 64,))], pip_cmd=pip_cmd
+    )
+    a.run_setup()
+    assert a.setup["state"] == "failed" and "sitecustomize" in a.setup["error"]
+
+
+def test_supervise_probe_timeout_executable_and_setup_budget(tmp_path, monkeypatch):
+    hang = (
+        "import subprocess, sys, time\n"
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "time.sleep(60)\n"
+    )
+    exe = 'import json\nprint(json.dumps({"python": "x"}))\n'
+    v = make_volume(
+        tmp_path,
+        extra_files={
+            "research/frp_v4_20261007/hang.py": hang,
+            "research/frp_v4_20261007/badexe.py": exe,
+        },
+    )
+    agent = make_agent(
+        v, make_plan(v, [stub("a")]), supervise_probe_argv=["-m", "research.frp_v4_20261007.hang"]
+    )
+    monkeypatch.setattr(task_agent, "SUPERVISE_PROBE_TIMEOUT", 2)
+    t0 = time.monotonic()
+    agent.run_setup()
+    assert agent.setup["state"] == "failed" and "timed out" in agent.setup["error"]
+    assert time.monotonic() - t0 < 30  # the probe and its child were killed as a group
+    b = make_agent(
+        v,
+        make_plan(v, [stub("a")]),
+        work="w2",
+        supervise_probe_argv=["-m", "research.frp_v4_20261007.badexe"],
+    )
+    b.run_setup()
+    assert b.setup["state"] == "failed" and "supervise probe python x" in b.setup["error"]
+    # one budget for every setup subprocess
+    monkeypatch.setattr(task_agent, "SETUP_BUDGET", 3)
+    c = make_agent(v, make_plan(v, [stub("a")]), work="w3")
+    c.run_setup()
+    assert c.setup["state"] == "failed" and "budget" in c.setup["error"]
+
+
+def test_venv_wrapper_runtime_first_never_shadowed_and_runtime_untouched(tmp_path):
+    v = make_volume(tmp_path)
+    evenv = v["vol"] / "runtime" / RID / "evenv"
+    before = task_agent.tree_sha256(evenv)
+    overlay = tmp_path / "overlay"
+    (overlay / "numpy").mkdir(parents=True)
+    (overlay / "numpy/__init__.py").write_text("raise ImportError('overlay shadowed numpy')\n")
+    (overlay / "onlyoverlay").mkdir()
+    (overlay / "onlyoverlay/__init__.py").write_text("X = 1\n")
+    wrapper = tmp_path / "mac/venv"
+    wrapper.parent.mkdir(parents=True)
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    wrapper.symlink_to(target)  # the pre-2026-10-07 layout: replaced, the target untouched
+    info = task_agent.build_venv_wrapper(wrapper, evenv, overlay)
+    assert not wrapper.is_symlink() and target.is_dir() and not list(target.iterdir())
+    assert info["runtime_site_packages"] == str(task_agent.runtime_site_packages(evenv))
+    code = (
+        "import json,sys,numpy,onlyoverlay;print(json.dumps({'numpy':numpy.__file__,"
+        "'prefix':sys.prefix,'base':sys.base_prefix}))"
+    )
+    for pythonpath in ("", str(tmp_path)):  # whatever PYTHONPATH says
+        r = subprocess.run(
+            [str(wrapper / "bin/python"), "-c", code],
+            env={"PATH": "/usr/bin:/bin", "PYTHONPATH": pythonpath, "PYTHONDONTWRITEBYTECODE": "1"},
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+        )
+        assert r.returncode == 0, r.stderr
+        got = json.loads(r.stdout)
+        assert got["numpy"].startswith(str(evenv)) and got["prefix"] == str(wrapper)
+    assert task_agent.tree_sha256(evenv) == before  # the shared runtime is only read
+    assert not os.stat(wrapper).st_mode & stat.S_IWUSR
+    # rebuilt from scratch (read-only tree handled); a foreign directory is refused
+    assert task_agent.build_venv_wrapper(wrapper, evenv)["overlay"] is None
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    with pytest.raises(RuntimeError, match="not an FRP-v4 venv wrapper"):
+        task_agent.build_venv_wrapper(foreign, evenv)
+    with pytest.raises(RuntimeError, match="pyvenv.cfg"):
+        task_agent.build_venv_wrapper(tmp_path / "w2", tmp_path)
 
 
 def test_task_agent_stop_flag_deadline_kill_and_self_delete(tmp_path):
@@ -1055,7 +1310,9 @@ def test_task_agent_http_index_tar_auth_and_pull(tmp_path):
 
 def test_pod_body_and_docker_start_cmd(tmp_path):
     fp, sp = jobspec.load_policy(), serverless.load_sls_policy()
-    assert task_agent.__file__ and Path(task_agent.__file__).stat().st_size < 60_000
+    assert (
+        task_agent.__file__ and Path(task_agent.__file__).stat().st_size < 72_000
+    )  # proxy; the binding limits: body / start cmd below
     vol = {"id": "vol1", "dataCenterId": "EU-RO-1"}
     rows = stages.plan_checkpoints(jobspec.load_allowlist())
     gov = [{"sha256": "3" * 64, "dest": f"ratifications/{COMMIT}.json"}]
@@ -1546,9 +1803,9 @@ def test_stage_runner_end_to_end_fidelity_pull_and_delete(world):
     plan = json.loads(body["env"]["FRP4_POD_PLAN_JSON"])
     assert plan["pod_name"] == body["name"] and body["name"].startswith("rpf-frp4-fidelity-")
     dest = world["tmp"] / "macdest"
-    assert not (dest / "fidelity" / "verdict").exists()  # no declared output: not pulled
+    assert not (dest / FR / "verdict").exists()  # no declared output: not pulled
     for check in ("f1", "f2", "f3", "f4", "f5", "f6", "hazard"):
-        res = json.loads((dest / "fidelity" / check / "result.json").read_text())
+        res = json.loads((dest / FR / check / "result.json").read_text())
         assert res["check"] == check and res["platform"] == "runpod-pod"
     status = json.loads((dest / "pods" / body["name"] / "status.json").read_text())
     assert all(t["state"] == "ok" for t in status["tasks"])
@@ -1998,12 +2255,12 @@ def test_failed_task_outputs_are_quarantined(world):
         rp.close()
     dest = world["tmp"] / "macdest"
     name = rp.created[0]["name"]
-    assert not (dest / "fidelity" / "f3").exists()
-    q = dest / "pods" / name / "quarantine" / "fidelity" / "f3" / "result.json"
+    assert not (dest / FR / "f3").exists()
+    q = dest / "pods" / name / "quarantine" / FR / "f3" / "result.json"
     assert json.loads(q.read_text())["check"] == "f3"
-    assert (dest / "fidelity" / "f1" / "result.json").exists()
+    assert (dest / FR / "f1" / "result.json").exists()
     receipt = json.loads((r.run_dir / "receipt.json").read_text())
-    assert receipt["quarantined"] == ["fidelity/f3"]
+    assert receipt["quarantined"] == [f"{FR}/f3"]
     states = {t["id"]: t["state"] for t in receipt["tasks"]}
     assert states["f3"] == "failed" and states["verdict"] == "skipped"
 
@@ -2200,7 +2457,7 @@ R4_CHECKS = ("f1", "f2", "f3", "f4", "f5", "f6", "hazard")
 
 def _study_ok(dest: Path, checks=R4_CHECKS) -> None:
     for c in checks:
-        _attempt(dest / "fidelity" / c, OK)
+        _attempt(dest / FR / c, OK)
 
 
 def _quarantined(dest: Path, pod: str, check: str, attempts, ended=100.0) -> Path:
@@ -2212,14 +2469,14 @@ def _quarantined(dest: Path, pod: str, check: str, attempts, ended=100.0) -> Pat
     status["tasks"].append(
         {
             "id": check,
-            "output": f"fidelity/{check}",
+            "output": f"{FR}/{check}",
             "state": "failed",
             "started": 1.0,
             "ended": ended,
         }
     )
     path.write_text(json.dumps(status))
-    base = d / "quarantine" / "fidelity" / check
+    base = d / "quarantine" / FR / check
     for i, res in enumerate(attempts):
         _attempt(base if i == 0 else base / f"recovery-{i}", res)
     return base
@@ -2258,8 +2515,8 @@ def test_fidelity_stage_modes_build_the_task_list():
     st = stages.stage("fidelity", modes=modes)
     assert _argvs(st) == [["f3"], ["hazard", "--recovery"], ["verdict"]]
     assert st.tasks[-1]["after"] == ["f3", "hazard"] and st.pull == (
-        "fidelity/f3",
-        "fidelity/hazard",
+        f"{FR}/f3",
+        f"{FR}/hazard",
     )
     assert st.tasks[1]["slots"] == spec.TRAIN_SLOTS_POD
     b4 = stages.stage("fidelity-b4", modes={"b4cap": "skip"})
@@ -2281,6 +2538,27 @@ def test_fidelity_selection_from_the_mac_study_state(world):
     ctx = world["ctx"]()
     # nothing ran yet: every check plain
     assert podrun.fidelity_selection(ctx, "fidelity") == ({c: "run" for c in R4_CHECKS}, [])
+    # G8: the superseded root (study tree, pod quarantines, status rows) is never read
+    old = spec.FIDELITY_ROOT_SUPERSEDED.name
+    for c in R4_CHECKS:
+        _attempt(dest / old / c, OK)
+        q = dest / "pods" / "rpf-old" / "quarantine" / old / c
+        _attempt(q, FAIL)
+        _attempt(q / "recovery-1", FAIL)
+    (dest / "pods/rpf-old/status.json").write_text(
+        json.dumps(
+            {
+                "pod_name": "rpf-old",
+                "tasks": [
+                    {"id": c, "output": f"{old}/{c}", "state": "failed", "started": 1.0}
+                    for c in R4_CHECKS
+                ],
+            }
+        )
+    )
+    assert podrun.fidelity_selection(ctx, "fidelity") == ({c: "run" for c in R4_CHECKS}, [])
+    for c in R4_CHECKS:
+        assert podrun.fidelity_state_dir(dest, c) == (None, None)
     # all ok -> verdict only
     _study_ok(dest)
     modes, problems = podrun.fidelity_selection(ctx, "fidelity")
@@ -2289,7 +2567,7 @@ def test_fidelity_selection_from_the_mac_study_state(world):
     # hazard failed (quarantined, the live case) -> hazard --recovery + verdict
     import shutil
 
-    shutil.rmtree(dest / "fidelity" / "hazard")
+    shutil.rmtree(dest / FR / "hazard")
     _quarantined(dest, "rpf-old", "hazard", [GUARD], ended=50.0)
     q = _quarantined(dest, "rpf-new", "hazard", [GUARD, FAIL], ended=None)
     assert podrun.fidelity_state_dir(dest, "hazard") == (q, None)  # most attempts = newest
@@ -2302,7 +2580,7 @@ def test_fidelity_selection_from_the_mac_study_state(world):
     _attempt(q / "recovery-2", GUARD)
     assert podrun.fidelity_selection(ctx, "fidelity")[0]["hazard"] == "run"
     # recovery used up -> refused (KILL), fail closed; a fetch pod's copy counts too
-    fetched = dest / "pods" / "rpf-fetch" / "quarantine" / "fidelity" / "hazard"
+    fetched = dest / "pods" / "rpf-fetch" / "quarantine" / FR / "hazard"
     for i, res in enumerate([GUARD, FAIL, GUARD, FAIL]):
         _attempt(fetched if i == 0 else fetched / f"recovery-{i}", res)
     assert podrun.fidelity_state_dir(dest, "hazard") == (fetched, None)
@@ -2322,7 +2600,7 @@ def test_fidelity_selection_from_the_mac_study_state(world):
     (dest / "pods" / name / "status.json").write_text(json.dumps({"tasks": []}))
     assert podrun.unpulled_stage_pods(ctx, "fidelity") == []
     # B4: b4cap ok -> verdict --arm B4 only
-    _attempt(dest / "fidelity" / "b4cap", OK)
+    _attempt(dest / FR / "b4cap", OK)
     modes, problems = podrun.fidelity_selection(ctx, "fidelity-b4")
     assert problems == [] and _argvs(stages.stage("fidelity-b4", modes=modes)) == [
         ["verdict", "--arm", "B4"]
@@ -2366,7 +2644,7 @@ def test_fidelity_plan_launch_and_job_attempts(world, capsys, monkeypatch):
         assert podrun.main(["launch", "fidelity", "--commit", c, "--attempt", n], ctx=ctx) == 2
         assert "not the next job attempt 3" in capsys.readouterr().err
     # recovery used up: launch refuses (KILL), plan reports it
-    q = dest / "pods" / "rpf-frp4-fidelity-x--run-1" / "quarantine" / "fidelity" / "hazard"
+    q = dest / "pods" / "rpf-frp4-fidelity-x--run-1" / "quarantine" / FR / "hazard"
     _attempt(q / "recovery-1", FAIL)
     assert podrun.main(["launch", "fidelity", "--commit", c, "--confirm"], ctx=ctx) == 2
     assert "KILL" in capsys.readouterr().err and len(ran) == 2
@@ -2748,7 +3026,9 @@ def test_equivalence_ratification_fields_must_match(tmp_path, monkeypatch):
         assert any(field in p for p in fe.ratification_problems(x_doc, changed))
 
 
-def test_fidelity_problems_uses_the_equivalence_records(monkeypatch):
+def test_fidelity_problems_never_accepts_another_commit_g8(monkeypatch):
+    """G8: the G6 commit-equivalence rule is superseded; a result counts only at the ratified
+    commit and ratification, whatever the (unused) equivalence module would say."""
     from research.frp_v4_20261007 import fidelity
 
     snapshot = {
@@ -2773,31 +3053,24 @@ def test_fidelity_problems_uses_the_equivalence_records(monkeypatch):
         {"training_exclusions": {"sha256": "e"}},
         {"commit": "y", "sha256": "ry", "exploration_filter": "route"},
     )
-    monkeypatch.setattr(fe, "verify_rows", lambda s, r: ({"f1": {"x": "x", "y": "y"}}, {}))
+
+    def never(*_a, **_k):
+        raise AssertionError("G6 consulted")
+
+    monkeypatch.setattr(fe, "verify_rows", never)
+    problems = fidelity.fidelity_problems(snapshot, *args)
+    assert problems == [
+        "f1: ran at commit 'x', not the ratified 'y' (rerun it on this commit)",
+        "f1: ran under another ratification file",
+    ]
+    assert "commit_equivalence" not in snapshot
+    snapshot["checks"]["f1"]["intent"].update(commit="y", ratification={"sha256": "ry"})
     assert fidelity.fidelity_problems(snapshot, *args) == []
-    assert snapshot["commit_equivalence"]["accepted"]["f1"]["x"] == "x"
-    monkeypatch.setattr(fe, "verify_rows", lambda s, r: ({}, {"f1": "no certificate"}))
-    problems = fidelity.fidelity_problems(snapshot, *args)
-    assert len(problems) == 2 and "no certificate" in problems[0]
-    assert "another ratification file" in problems[1]
-
-    def boom(s, r):
-        raise RuntimeError("x")
-
-    monkeypatch.setattr(fe, "verify_rows", boom)
-    assert any("unverifiable" in p for p in fidelity.fidelity_problems(snapshot, *args))
-    # An accepted record for another X does not count.
-    monkeypatch.setattr(fe, "verify_rows", lambda s, r: ({"f1": {"x": "z", "y": "y"}}, {}))
-    problems = fidelity.fidelity_problems(snapshot, *args)
-    assert len(problems) == 2 and problems[0].startswith("f1: ran at commit 'x'")
-    # A snapshot the gate cannot annotate never accepts.
-    from types import MappingProxyType
-
-    monkeypatch.setattr(fe, "verify_rows", lambda s, r: ({"f1": {"x": "x", "y": "y"}}, {}))
-    frozen = MappingProxyType(json.loads(json.dumps({**snapshot, "commit_equivalence": None})))
-    problems = fidelity.fidelity_problems(frozen, *args)
-    assert any("read-only snapshot" in p for p in problems)
-    assert any(p.startswith("f1: ran at commit") for p in problems)
+    # the gate reads only the G8 root
+    assert spec.FIDELITY_ROOT == spec.ARTIFACT_ROOT / "fidelity-r2"
+    assert spec.FIDELITY_ROOT != spec.FIDELITY_ROOT_SUPERSEDED
+    for fn in (fidelity.verdict_snapshot, fidelity.verdict):
+        assert fn.__defaults__[0] == spec.FIDELITY_ROOT
 
 
 def test_fidelity_problems_and_helpers_are_unreachable_from_the_checks():
@@ -2849,10 +3122,10 @@ def test_no_code_reads_the_governance_markdown():
     assert fe.path_allowed(rel + "decisions.md") and not fe.path_allowed(rel + "x.json")
 
 
-def test_train_stages_upload_and_require_the_certificate():
+def test_train_stages_no_longer_upload_the_g6_certificate():
     dests = [d for _, d in stages.governance_files(COMMIT, "train")]
-    assert dests[0] == fe.certificate_dest(COMMIT) and len(dests) == 4
-    assert len(stages.governance_files(COMMIT, "fidelity")) == 3
+    assert fe.certificate_dest(COMMIT) not in dests and len(dests) == 3
+    assert stages.governance_files(COMMIT, "fidelity") == stages.governance_files(COMMIT, "train")
     st = stages.stage("train-r4-s20", created=1_800_000_000)
     checks = stages.Checks(
         git_fn=lambda r: {"head": COMMIT, "dirty": []},
@@ -2863,7 +3136,7 @@ def test_train_stages_upload_and_require_the_certificate():
         train_fidelity_fn=lambda commit, arm: [],
     )
     problems = stages.preconditions(st, COMMIT, checks)
-    assert any("fidelity_equivalence" in p and "missing" in p for p in problems)
+    assert not any("fidelity_equivalence" in p for p in problems)
     # The Mac-side gate (fidelity_problems with the full git re-verification) blocks launches.
     seen = []
     checks.train_fidelity_fn = lambda commit, arm: seen.append((commit, arm)) or ["f1: refused"]

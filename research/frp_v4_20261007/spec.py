@@ -41,7 +41,12 @@ ARTIFACT_ROOT = ARTIFACTS / STUDY_ID
 NAMESPACE_DIR = ARTIFACT_ROOT / "namespaces"
 EXCLUSIONS_NAME = "training_exclusions.json"
 NAMESPACE_REPORT_NAME = "namespace_report.json"
-FIDELITY_ROOT = ARTIFACT_ROOT / "fidelity"
+# G8 (governance/G8_fidelity_infrastructure_restart.md): the fidelity stage restarted from
+# scratch at one commit in a fresh root. The earlier root ARTIFACT_ROOT / "fidelity" stays
+# preserved untouched and is never read (FIDELITY_ROOT_SUPERSEDED: recorded, not used).
+FIDELITY_RUN = "fidelity-r2"
+FIDELITY_ROOT = ARTIFACT_ROOT / FIDELITY_RUN
+FIDELITY_ROOT_SUPERSEDED = ARTIFACT_ROOT / "fidelity"
 TRAIN_ROOT = ARTIFACT_ROOT / "train"
 PHASE_R_ROOT = ARTIFACT_ROOT / "phaseR"
 PODS_ROOT = ARTIFACT_ROOT / "pods"

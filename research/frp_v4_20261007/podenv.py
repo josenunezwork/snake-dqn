@@ -10,8 +10,11 @@ paths**:
 * ``/Users/josenunez/Projects/ml/snake-dqn-artifacts`` is a symlink to the study's artifact tree
   on the private network volume, so outputs land at the Mac's absolute paths and pull back 1:1;
 * ``/Users/josenunez/Projects/ml/snake-dqn/saved_snakes/<name>`` are copies of the volume's
-  content-addressed checkpoints (sha256-verified), ``.../snake-dqn/venv`` a symlink to the seeded
-  runtime venv (so ``spec.PYTHON`` and ``dev_screen.DEFAULT_CHECKPOINT_DIR`` resolve).
+  content-addressed checkpoints (sha256-verified), ``.../snake-dqn/venv`` a pod-local venv
+  wrapper of the seeded runtime venv whose site-packages adds the runtime's, then the FRP-v4
+  overlay's, packages for every process whatever its ``PYTHONPATH`` (so ``spec.PYTHON`` and
+  ``dev_screen.DEFAULT_CHECKPOINT_DIR`` resolve, and ``supervise.child_env`` children see
+  TensorBoard).
 
 What changes on a pod (``common`` asks this module):
 

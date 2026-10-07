@@ -12,17 +12,33 @@ Setup (background thread, fail closed, state in ``/health``):
 a. ``<root>/commits/<commit>/repo.tar.gz`` must hash to the plan's archive sha256; it is
    extracted to ``/r/repo`` (tar filter "data"), ``/r/tree_manifest.json`` lists every regular
    member's sha256, then the tree is made read-only;
-b. ``<root>/runtime/<rid>/READY.json`` must exist; ``podenv.MAC_VENV`` becomes a symlink to that
-   runtime's ``evenv``; torch / numpy versions are probed and must match READY.json;
+b. ``<root>/runtime/<rid>/READY.json`` must exist; ``podenv.MAC_VENV`` becomes a pod-local venv
+   *wrapper* of that runtime's ``evenv`` (``build_venv_wrapper``: the evenv's own
+   ``pyvenv.cfg`` and base interpreter, an otherwise empty site-packages whose one ``.pth``
+   file adds the shared runtime site-packages -- with its own ``.pth`` files -- and, after b2,
+   the overlay AFTER it). Every Python process started with ``<MAC_VENV>/bin/python`` therefore
+   sees runtime first, overlay second, whatever its ``PYTHONPATH`` (``supervise.child_env``
+   replaces it with the repo: live failure 2026-10-07). The shared runtime on the volume is
+   only read, never modified. torch / numpy versions are probed and must match READY.json;
 b2. FRP-v4-only pinned overlay (the shared runtime lacks TensorBoard, which apex training
    uses): every ``OVERLAY_PINS`` row whose distribution the runtime venv does not already have
    is installed from PyPI with ``pip install --isolated --no-deps --require-hashes
    --only-binary=:all: --target /r/overlay`` (never numpy / torch); ``pip freeze --path`` must
    list exactly those pins and no overlay top-level name may already be importable from the
-   runtime (PYTHONPATH precedes site-packages); the overlay goes on PYTHONPATH after the repo,
-   and a probe with the task env must import torch / numpy from the runtime venv at the probed
-   versions and write a TensorBoard event file. One ``OVERLAY_TIMEOUT`` budget covers the step.
-   Pins, freeze and sha256s (tree hash taken at setup) are recorded in ``setup.steps.overlay``;
+   runtime (it would be unreachable: the runtime precedes the overlay); the overlay is added to
+   the wrapper's ``.pth`` after the runtime, and a probe with the task env must import torch /
+   numpy from the runtime venv at the probed versions (prefix = the wrapper, runtime before
+   overlay on sys.path) and write a TensorBoard event file. One ``OVERLAY_TIMEOUT`` budget
+   covers the step; no ``sitecustomize`` / ``usercustomize`` in the overlay. Pins, freeze and
+   sha256s (tree hash taken at setup) are recorded in ``setup.steps.overlay``;
+b3. the supervise probe (``SUPERVISE_PROBE_ARGV`` = ``pods/setup_probe.py`` of the extracted
+   repo, task env, cwd ``/r/repo``) starts children exactly as hazard / training do
+   (``spec.PYTHON``, ``cwd=spec.REPO``, ``env=supervise.child_env()``): one imports numpy,
+   torch, tensorboard, ``torch.utils.tensorboard`` (writes an event) and
+   ``src.training.apex_learner``; one runs ``apex_train.py --help``. Both must exit 0 with the
+   overlay / runtime layout above, else setup fails closed (``setup.steps.supervise_probe``;
+   its own session, killed as a group on timeout). b2 and b3 are skipped on a task-less fetch
+   pod. Every setup subprocess draws on one ``SETUP_BUDGET`` (< the runner's setup deadline);
 c. ``<root>/ckpt/<sha>.pth`` -> ``saved_snakes/<name>`` copies, re-hashed;
 d. ``podenv.MAC_ARTIFACTS`` becomes a symlink to ``<root>/frp-v4/artifacts`` (the volume);
 e. governance files arrive by ``PUT /in/gov/<sha256>`` (declared shas only, bytes must hash to
@@ -156,7 +172,11 @@ OVERLAY_PINS = (
 OVERLAY_FORBIDDEN = ("numpy", "torch")
 OVERLAY_TENSORBOARD = "2.20.0"
 PYPI_INDEX = "https://pypi.org/simple"
-OVERLAY_TIMEOUT = 600  # one budget for the whole overlay step (< the runner's 900 s)
+OVERLAY_TIMEOUT = 600  # the overlay step's own budget (within SETUP_BUDGET)
+# One budget for every setup subprocess (runtime probe, overlay, supervise probe): each gets
+# what is left of it, so setup ends before the runner's SETUP_DEADLINE_SECONDS (900 s after
+# the first /health) declares the pod not setup-ready.
+SETUP_BUDGET = 840
 DISTS_CODE = (
     "import json,importlib.metadata as m;print(json.dumps({d.metadata['Name']:d.version"
     " for d in m.distributions() if d.metadata['Name']}))"
@@ -171,9 +191,15 @@ OVERLAY_VERIFY_CODE = (
     "d=tempfile.mkdtemp();w=SummaryWriter(log_dir=d);w.add_scalar('x',1.0,0);w.close()\n"
     "n=len(os.listdir(d));shutil.rmtree(d,ignore_errors=True)\n"
     "print(json.dumps({'torch':torch.__version__,'numpy':numpy.__version__,"
-    "'tensorboard':tensorboard.__version__,'events':n,"
+    "'tensorboard':tensorboard.__version__,'events':n,'prefix':sys.prefix,'path':sys.path,"
     "'files':{k:sys.modules[k].__file__ for k in ('numpy','torch','tensorboard')}}))"
 )
+# b3: run from the extracted repo with the task env (see the module docstring).
+SUPERVISE_PROBE_ARGV = ("-m", "research.frp_v4_20261007.pods.setup_probe")
+SUPERVISE_PROBE_TIMEOUT = 600
+WRAPPER_PTH = "frp4_runtime_then_overlay.pth"
+WRAPPER_MARKER = ".frp4-venv-wrapper"
+PYTHON_NAME_RE = re.compile(r"^python(3(\.[0-9]+)?)?$")
 FINAL = ("ok", "failed", "timeout", "killed-deadline", "skipped")  # + "not-started-*"
 
 
@@ -457,6 +483,74 @@ def ensure_symlink(link, target):
     return "created"
 
 
+def runtime_site_packages(evenv):
+    """The one ``lib/python3.*/site-packages`` of a runtime venv (fail closed otherwise)."""
+    found = sorted(Path(evenv).glob("lib/python3*/site-packages"))
+    if len(found) != 1 or not found[0].is_dir():
+        raise RuntimeError(f"runtime venv {evenv}: expected one site-packages, found {found}")
+    return found[0]
+
+
+def wrapper_pth_text(runtime_sp, overlay=None):
+    """The wrapper's ``.pth``: the shared runtime site-packages first (``site.addsitedir``, so its
+    own ``.pth`` files are processed exactly as in the runtime venv), then the overlay."""
+    lines = [f"import site; site.addsitedir({str(runtime_sp)!r})"]
+    if overlay is not None:
+        lines.append(str(overlay))
+    return "\n".join(lines) + "\n"
+
+
+def build_venv_wrapper(wrapper, evenv, overlay=None):
+    """A pod-local venv at ``wrapper`` that runs the runtime ``evenv``'s base interpreter with
+    the runtime's packages, then ``overlay``'s, on ``sys.path`` (regardless of PYTHONPATH).
+
+    Layout: ``pyvenv.cfg`` = the evenv's bytes (same ``home`` / version / no system site),
+    ``bin/python*`` = symlinks to the evenv's resolved base interpreter (Python finds
+    ``pyvenv.cfg`` from the unresolved ``bin/`` path, so ``sys.prefix`` is the wrapper),
+    ``lib/<pyver>/site-packages/`` = only ``WRAPPER_PTH``. Rebuilt from scratch each call; an
+    existing entry that is not a wrapper this function built is refused (a symlink -- the
+    pre-2026-10-07 layout -- is only unlinked, never followed). ``evenv`` is only read."""
+    wrapper, evenv = Path(wrapper), Path(evenv)
+    cfg = evenv / "pyvenv.cfg"
+    if not cfg.is_file():
+        raise RuntimeError(f"runtime venv {evenv} has no pyvenv.cfg")
+    sp = runtime_site_packages(evenv)
+    names = sorted(p.name for p in (evenv / "bin").iterdir() if PYTHON_NAME_RE.match(p.name))
+    if "python" not in names:
+        raise RuntimeError(f"runtime venv {evenv} has no bin/python")
+    if wrapper.is_symlink():
+        wrapper.unlink()
+    elif wrapper.exists():
+        if not (wrapper / WRAPPER_MARKER).is_file():
+            raise RuntimeError(f"{wrapper} exists and is not an FRP-v4 venv wrapper")
+        make_writable(wrapper)
+        shutil.rmtree(wrapper)
+    own_sp = wrapper / "lib" / sp.parent.name / "site-packages"
+    own_sp.mkdir(parents=True)
+    (wrapper / WRAPPER_MARKER).write_text(f"{evenv}\n")  # first: a partial build is rebuildable
+    (wrapper / "bin").mkdir()
+    (wrapper / "pyvenv.cfg").write_bytes(cfg.read_bytes())
+    for name in names:
+        os.symlink(os.path.realpath(evenv / "bin" / name), wrapper / "bin" / name)
+    pth = wrapper_pth_text(sp, overlay)
+    (own_sp / WRAPPER_PTH).write_text(pth)
+    make_readonly(wrapper)
+    return {
+        "dir": str(wrapper),
+        "runtime_venv": str(evenv),
+        "runtime_site_packages": str(sp),
+        "overlay": None if overlay is None else str(overlay),
+        "pth": pth,
+        "pth_sha256": hashlib.sha256(pth.encode()).hexdigest(),
+        "interpreters": names,
+    }
+
+
+def under(path, root):
+    """``path`` resolves inside ``root`` (both resolved)."""
+    return os.path.realpath(str(path)).startswith(os.path.realpath(str(root)) + os.sep)
+
+
 def make_readonly(root):
     for dirpath, dirnames, filenames in os.walk(root, topdown=False):
         for name in filenames:
@@ -514,6 +608,7 @@ class Agent:
         overlay_pins=OVERLAY_PINS,
         pip_cmd=None,
         overlay_verify_code=OVERLAY_VERIFY_CODE,
+        supervise_probe_argv=SUPERVISE_PROBE_ARGV,
         env=None,
         clock=time.time,
         self_delete_fn=None,
@@ -543,6 +638,10 @@ class Agent:
         self.pip_cmd = list(pip_cmd or [*self.python_cmd, "-m", "pip"])
         self.overlay_verify_code = overlay_verify_code
         self.overlay = self.work / "overlay"
+        self.supervise_probe_argv = list(supervise_probe_argv)
+        self.evenv = None  # the runtime venv (set by setup_runtime)
+        self.overlay_want = []  # the pins b2 installed into the overlay
+        self.setup_deadline = time.monotonic() + SETUP_BUDGET  # reset by run_setup
         self.clock = clock
         self.self_delete_fn = self_delete_fn
         self.pool = self.plan["vcpu"] // 2
@@ -617,13 +716,27 @@ class Agent:
             self.log(f"status write failed: {exc}")
 
     # ------------------------------------------------------------ setup
+    def setup_left(self, what):
+        """Seconds left of the single setup budget (fail closed when nearly spent)."""
+        left = self.setup_deadline - time.monotonic()
+        if left <= 5:
+            raise RuntimeError(f"setup budget {SETUP_BUDGET}s exhausted before {what}")
+        return left
+
     def run_setup(self):
+        self.setup_deadline = time.monotonic() + SETUP_BUDGET
         try:
             with self.lock:
                 self.setup["state"] = "running"
             self.setup["steps"]["archive"] = self.setup_archive()
             self.setup["steps"]["runtime"] = self.setup_runtime()
-            self.setup["steps"]["overlay"] = self.setup_overlay()
+            if self.order:
+                self.setup["steps"]["overlay"] = self.setup_overlay()
+                self.setup["steps"]["supervise_probe"] = self.setup_supervise_probe()
+            else:  # a fetch pod runs no Python task: nothing needs the overlay
+                skipped = {"status": "skipped", "why": "no tasks (fetch pod)"}
+                self.setup["steps"]["overlay"] = dict(skipped)
+                self.setup["steps"]["supervise_probe"] = dict(skipped)
             self.setup["steps"]["checkpoints"] = self.setup_checkpoints()
             self.setup["steps"]["artifacts"] = self.setup_artifacts()
             self.slot_root.mkdir(parents=True, exist_ok=True)
@@ -685,13 +798,14 @@ class Agent:
         ready = json.loads(ready_path.read_text())
         if not (rdir / "evenv").is_dir():
             raise RuntimeError(f"runtime {rid} has no evenv")
-        link = ensure_symlink(self.mac_venv, rdir / "evenv")
+        self.evenv = rdir / "evenv"
+        wrapper = build_venv_wrapper(self.mac_venv, self.evenv)  # runtime only until b2
         r = subprocess.run(
             [*self.python_cmd, "-c", self.probe_code],
             capture_output=True,
             text=True,
             env=self.base_env(),
-            timeout=300,
+            timeout=min(300, self.setup_left("runtime probe")),
         )
         if r.returncode != 0:
             raise RuntimeError(f"runtime probe rc={r.returncode}: {r.stderr[-300:]}")
@@ -700,7 +814,7 @@ class Agent:
             if ready.get(k) and versions.get(k) != ready.get(k):
                 raise RuntimeError(f"{k} {versions.get(k)} != READY {ready.get(k)}")
         self.versions = versions
-        return {"status": "ok", "venv_link": link, "versions": versions, "runtime_id": rid}
+        return {"status": "ok", "venv_wrapper": wrapper, "versions": versions, "runtime_id": rid}
 
     def _run(self, cmd, env, what, deadline):
         """One overlay subprocess: cwd = an empty dir (``-c`` / ``-m`` prepend the cwd to
@@ -721,7 +835,7 @@ class Agent:
     def setup_overlay(self):
         """b2: the pinned TensorBoard overlay (fail closed; see the module docstring)."""
         t0 = time.monotonic()
-        deadline = t0 + OVERLAY_TIMEOUT
+        deadline = min(t0 + OVERLAY_TIMEOUT, self.setup_deadline)
         present = self._run_json(
             [*self.python_cmd, "-c", DISTS_CODE], self.base_env(), "runtime dist listing", deadline
         )
@@ -760,7 +874,9 @@ class Agent:
         entries = sorted(os.listdir(self.overlay))
         if {norm_dist(re.split(r"[-.]", n)[0]) for n in entries} & set(OVERLAY_FORBIDDEN):
             raise RuntimeError(f"overlay contains numpy / torch: {entries}")
-        if tops:  # the overlay precedes site-packages: nothing in it may shadow the runtime
+        if {"sitecustomize", "usercustomize"} & set(tops):  # would run at interpreter start
+            raise RuntimeError(f"overlay contains sitecustomize / usercustomize: {tops}")
+        if tops:  # the runtime precedes the overlay: a clash would leave the overlay copy unused
             shadow = self._run_json(
                 [*self.python_cmd, "-c", SHADOW_CODE, *tops],
                 self.base_env(),
@@ -771,22 +887,15 @@ class Agent:
                 raise RuntimeError(f"overlay would shadow runtime modules: {shadow}")
         make_readonly(self.overlay)
         tree = tree_sha256(self.overlay)
+        wrapper = build_venv_wrapper(self.mac_venv, self.evenv, self.overlay)
         info = self._run_json(
             [*self.python_cmd, "-c", self.overlay_verify_code],
             self.task_env(),
             "overlay probe",
             deadline,
         )
-        venv_real = os.path.realpath(self.mac_venv) + os.sep
-        overlay_real = os.path.realpath(self.overlay) + os.sep
-        for k in ("torch", "numpy"):
-            if info.get(k) != (self.versions or {}).get(k):
-                raise RuntimeError(f"overlay probe {k} {info.get(k)} != runtime {self.versions}")
-            path = os.path.realpath(str((info.get("files") or {}).get(k)))
-            if not path.startswith(venv_real) or path.startswith(overlay_real):
-                raise RuntimeError(f"{k} not imported from the runtime venv: {path}")
-        if info.get("tensorboard") != OVERLAY_TENSORBOARD or not info.get("events"):
-            raise RuntimeError(f"overlay probe tensorboard failed: {info}")
+        self.overlay_want = list(want)
+        self.check_layout(info, "overlay probe")
         return {
             "status": "ok",
             "dir": str(self.overlay),
@@ -801,8 +910,85 @@ class Agent:
             "tree_sha256": tree,
             "top_level": tops,
             "probe": info,
+            "venv_wrapper": wrapper,
             "seconds": round(time.monotonic() - t0, 3),
         }
+
+    def check_layout(self, info, what):
+        """A probe child's report must show the runtime / overlay layout (fail closed): prefix =
+        the wrapper, numpy / torch from the runtime venv at the probed versions (never the
+        overlay), the runtime site-packages before the overlay on sys.path, TensorBoard at the
+        pinned version from the overlay when b2 installed it (else the runtime), an event
+        written."""
+        sp = runtime_site_packages(self.evenv)
+        if os.path.realpath(str(info.get("prefix"))) != os.path.realpath(self.mac_venv):
+            raise RuntimeError(f"{what}: sys.prefix {info.get('prefix')} is not the wrapper")
+        files = info.get("files") or {}
+        for k in ("torch", "numpy"):
+            if info.get(k) != (self.versions or {}).get(k):
+                raise RuntimeError(f"{what}: {k} {info.get(k)} != runtime {self.versions}")
+            if not under(files.get(k), self.evenv) or under(files.get(k), self.overlay):
+                raise RuntimeError(f"{what}: {k} not imported from the runtime venv: {files}")
+        path = [os.path.realpath(str(p)) for p in info.get("path") or []]
+        rsp, ovl = os.path.realpath(sp), os.path.realpath(self.overlay)
+        if rsp not in path or ovl not in path or path.index(rsp) > path.index(ovl):
+            raise RuntimeError(f"{what}: sys.path lacks runtime-then-overlay: {path}")
+        tb_in_overlay = any(norm_dist(n) == "tensorboard" for n, _v, _h in self.overlay_want)
+        if not under(files.get("tensorboard"), self.overlay if tb_in_overlay else self.evenv):
+            raise RuntimeError(f"{what}: tensorboard imported from {files.get('tensorboard')}")
+        if info.get("tensorboard") != OVERLAY_TENSORBOARD or not info.get("events"):
+            raise RuntimeError(f"{what}: tensorboard failed: {info}")
+
+    def setup_supervise_probe(self):
+        """b3: children launched exactly like hazard / training (``supervise.child_env``) must
+        import the training stack and run ``apex_train.py --help`` (fail closed)."""
+        t0 = time.monotonic()
+        timeout = min(SUPERVISE_PROBE_TIMEOUT, self.setup_left("supervise probe"))
+        proc = subprocess.Popen(
+            [*self.python_cmd, *self.supervise_probe_argv],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            env=self.task_env(),
+            cwd=str(self.repo),
+            start_new_session=True,  # its children share the group: one killpg ends them all
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            proc.communicate()
+            raise RuntimeError(f"supervise probe timed out after {timeout:.0f}s")
+        if proc.returncode != 0:
+            raise RuntimeError(f"supervise probe rc={proc.returncode}: {stderr[-400:]}")
+        out = json.loads(stdout.strip().splitlines()[-1])
+        want_py = str(self.mac_venv / "bin" / "python")
+        if out.get("python") != want_py:
+            raise RuntimeError(f"supervise probe python {out.get('python')} != {want_py}")
+        if os.path.realpath(str(out.get("child_pythonpath"))) != os.path.realpath(self.repo):
+            raise RuntimeError(f"supervise probe child PYTHONPATH {out.get('child_pythonpath')}")
+        for name in ("import", "apex_help"):
+            child = out.get(name) or {}
+            if child.get("rc") != 0:
+                raise RuntimeError(
+                    f"supervise probe {name} rc={child.get('rc')}: "
+                    f"{str(child.get('stderr_tail'))[-300:]}"
+                )
+        if "usage:" not in str(out["apex_help"].get("stdout_head")):
+            raise RuntimeError("supervise probe: apex_train.py --help printed no usage")
+        info = out["import"].get("report") or {}
+        if info.get("executable") != want_py:
+            raise RuntimeError(f"supervise probe child executable {info.get('executable')}")
+        if os.path.realpath(str(info.get("env_pythonpath"))) != os.path.realpath(self.repo):
+            raise RuntimeError(f"supervise probe import child saw PYTHONPATH {info}")
+        if not info.get("apex_learner"):
+            raise RuntimeError("supervise probe: src.training.apex_learner not imported")
+        self.check_layout(info, "supervise probe")
+        return {"status": "ok", "report": out, "seconds": round(time.monotonic() - t0, 3)}
 
     def setup_checkpoints(self):
         out = []
@@ -889,8 +1075,9 @@ class Agent:
                 "OMP_NUM_THREADS": THREADS,
                 "MKL_NUM_THREADS": THREADS,
                 "OPENBLAS_NUM_THREADS": THREADS,
-                # repo first, then the FRP-v4 overlay; the venv site-packages follow
-                "PYTHONPATH": f"{self.repo}{os.pathsep}{self.overlay}",
+                # the repo only (as supervise.child_env): the wrapper venv's .pth puts the
+                # runtime, then the overlay, on sys.path for every process
+                "PYTHONPATH": str(self.repo),
             }
         )
         env.update(NUMERICS_ENV)
