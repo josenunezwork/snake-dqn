@@ -31,6 +31,7 @@ from src.core.runtime_contract import (
 )
 from src.data.score_store import compute_score
 from src.game.game_state import GameState
+from src.game.sight_features import SIGHT_INPUT_SIZE
 from src.model.obs_spec import DEFAULT_OBS_SPEC, RASTER31V2, RASTER31V3, VECTOR61
 from src.training.apex_policy import ApexPolicy
 from web.backend.checkpoints import resolve_checkpoint_name
@@ -569,9 +570,16 @@ class GameSession:
         if obs_spec in (RASTER31V2, RASTER31V3) and mode == MODE_TRAIN:
             mode = MODE_WATCH
             self.last_error = "Raster checkpoints are served forward-only; dropped to watch mode."
+        input_size = _input_size_from_blob(checkpoint_blob) if checkpoint_blob else 61
+        # A 67-D sight checkpoint (FRP-v5-S) is served forward-only on the 61-D arena
+        # config: its snakes build the 67-D state themselves (per-snake layout,
+        # src/game/sight_features.py). Online training would need a 67-D learner config.
+        sight = obs_spec == VECTOR61 and input_size == SIGHT_INPUT_SIZE
+        if sight and mode == MODE_TRAIN:
+            mode = MODE_WATCH
+            self.last_error = "Sight (67-D) checkpoints are served forward-only; dropped to watch."
         training = mode == MODE_TRAIN
         human = mode == MODE_PLAY
-        input_size = _input_size_from_blob(checkpoint_blob) if checkpoint_blob else 61
         config_path = _config_for(input_size)
         if v3_metadata is not None:
             world = EffectiveWorldConfig(**v3_metadata["effective_world"])
@@ -602,7 +610,7 @@ class GameSession:
             )
         else:
             policy = ApexPolicy(
-                input_size=GameConfig.INPUT_SIZE,
+                input_size=SIGHT_INPUT_SIZE if sight else GameConfig.INPUT_SIZE,
                 hidden_size=GameConfig.HIDDEN_SIZE,
                 output_size=GameConfig.OUTPUT_SIZE,
                 training=training,

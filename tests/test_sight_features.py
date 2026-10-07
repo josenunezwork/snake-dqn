@@ -559,3 +559,45 @@ def test_runtime_rejects_inconsistent_sight_masks():
     expected = np.asarray(sf.sight_features_for_sim_row(sim, 0, 0)).astype(np.float32)
     assert np.array_equal(states[0, 61:].view(np.uint32), expected.view(np.uint32))
     assert not states[1, 61:].any()
+
+
+# ---------------------------------------------------------------------------
+# Web serving: 61-D unchanged, 67-D served forward-only
+# ---------------------------------------------------------------------------
+def test_web_session_serves_a_67d_checkpoint_forward_only(tmp_path, monkeypatch):
+    from src.core import game_config
+    from src.scripts.widen_input import widen_checkpoint_for_sight
+    from web.backend import session as session_mod
+
+    prev = game_config._current_config
+    saved = tmp_path / "saved_snakes"
+    saved.mkdir()
+    monkeypatch.setattr(session_mod, "REPO_ROOT", str(tmp_path))
+    monkeypatch.setattr(session_mod, "SAVED_DIR", str(saved))
+    try:
+        ck = _synthetic_checkpoint(5)
+        torch.save(dict(ck), saved / "plain61.pth")
+        widen_checkpoint_for_sight(ck)
+        torch.save(ck, saved / "sight67.pth")
+        session = session_mod.GameSession()
+        session.load_checkpoint("plain61.pth")
+        assert session.last_error is None
+        hero = session.game.snakes[0]
+        assert hero.policy.input_size == 61
+        assert hero.get_state(session.game.snakes, session.game.food).shape == (61,)
+        session.load_checkpoint("sight67.pth")
+        assert session.last_error is None, session.last_error
+        hero = session.game.snakes[0]
+        assert hero.policy.input_size == 67
+        for _ in range(5):
+            session.step()
+        state = hero.get_state(session.game.snakes, session.game.food, update_enemy_memory=False)
+        assert state.shape == (67,)
+        from web.backend.serialize import _inspector_groups
+
+        groups = _inspector_groups(67, "vector61")
+        assert groups[-1]["start"] == 61 and groups[-1]["end"] == 67
+        session.set_mode("train")
+        assert session.mode == "watch"  # never trains a 67-D net on the 61-D web learner
+    finally:
+        game_config._current_config = prev

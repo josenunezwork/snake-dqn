@@ -32,11 +32,20 @@ FREE_SPACE_GROUP: Dict[str, object] = {
 }
 
 
+SIGHT_GROUP: Dict[str, object] = {
+    "name": "Sight (log L, moves L/S/R, tail, own space)",
+    "start": 61,
+    "end": 67,
+}
+
+
 def state_groups(input_size: int) -> List[Dict[str, object]]:
-    """Return the inspector groups for the active state size (58 or 61)."""
+    """Return the inspector groups for the active state size (58, 61 or 67)."""
     groups = list(STATE_GROUPS_58)
     if input_size >= 61:
         groups.append(dict(FREE_SPACE_GROUP))
+    if input_size >= 67:
+        groups.append(dict(SIGHT_GROUP))
     return groups
 
 
