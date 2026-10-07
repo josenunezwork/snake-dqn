@@ -37,6 +37,7 @@ from torch.multiprocessing import Queue
 from src.core.game_config import GameConfig, StateIndices
 from src.core.seeding import derive_seed, initialize_run_seed
 from src.game.game_state import GameState
+from src.game.sight_features import SIGHT_FEATURE_COUNT
 from src.model.apex_network import ApexNetwork
 from src.model.inference_agent import InferenceAgent
 from src.training.action_mask import has_valid_actions, mask_invalid_q_values
@@ -787,7 +788,12 @@ class ApexActor(mp.Process):
         policy = self._frozen_policies.get(checkpoint_path)
         if policy is None:
             agent = InferenceAgent.from_checkpoint(checkpoint_path, device=torch.device("cpu"))
-            if agent.input_size != GameConfig.INPUT_SIZE:
+            # Sight runs (network.use_sight) keep 61-D opponents unchanged: the state
+            # layout is per snake (src/game/sight_features.py), so their base width fits.
+            allowed = {GameConfig.INPUT_SIZE}
+            if GameConfig.USE_SIGHT:
+                allowed.add(GameConfig.INPUT_SIZE - SIGHT_FEATURE_COUNT)
+            if agent.input_size not in allowed:
                 raise ValueError(
                     f"Opponent pool checkpoint {checkpoint_path} has input size "
                     f"{agent.input_size}, but this run uses {GameConfig.INPUT_SIZE}. "

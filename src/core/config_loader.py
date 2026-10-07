@@ -97,6 +97,7 @@ class NetworkSettingsSchema(_StrictModel):
     vision_cone_radius: int = Field(default=80, ge=10)
     vision_cone_opacity: int = Field(default=100, ge=0, le=255)
     use_free_space: bool = Field(default=False)
+    use_sight: bool = Field(default=False)
 
     @model_validator(mode="after")
     def _check_state_mode(self) -> "NetworkSettingsSchema":
@@ -110,6 +111,7 @@ class NetworkSettingsSchema(_StrictModel):
             NetworkSettings(
                 input_size=self.input_size,
                 use_free_space=self.use_free_space,
+                use_sight=self.use_sight,
             )
         )
         return self
@@ -340,6 +342,7 @@ def validate_config_invariants(schema: ConfigSchema) -> None:
         NetworkSettings(
             input_size=schema.network.input_size,
             use_free_space=schema.network.use_free_space,
+            use_sight=schema.network.use_sight,
         )
     )
     if schema.network.output_size != 6:

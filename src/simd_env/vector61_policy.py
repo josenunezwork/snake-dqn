@@ -65,6 +65,13 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from src.game.sight_features import (
+    SIGHT_BASE_SIZE,
+    SIGHT_FEATURE_COUNT,
+    SIGHT_INPUT_SIZE,
+    SIGHT_START,
+    sight_features_for_sim_row,
+)
 from src.simd_env.batch_sim import CARDINAL, BatchSim
 from src.simd_env.vector61_featurizer import (
     FREE_SPACE_BFS_CAP,
@@ -543,8 +550,16 @@ class Vector61Runtime:
         self.carried_rows = 0
 
     # ------------------------------------------------------------------
-    def bind(self, sim: BatchSim, controlled: np.ndarray) -> None:
-        """Attach to a freshly built sim; ``controlled`` is the ``(E, S)`` row mask."""
+    def bind(
+        self, sim: BatchSim, controlled: np.ndarray, sight: Optional[np.ndarray] = None
+    ) -> None:
+        """Attach to a freshly built sim; ``controlled`` is the ``(E, S)`` row mask.
+
+        ``sight`` (optional ``(E, S)`` mask, a subset of ``controlled``) marks rows driven
+        by a 67-D sight policy: their states get E0's six inputs as columns 61-66
+        (``src.game.sight_features``); every other row keeps its exact 61 columns (and
+        zeros beyond, never read: a 61-D policy reads columns 0-60 only).
+        """
         from dataclasses import replace
 
         params = self._params or Vector61Params.from_game_config(sim.cfg)
@@ -559,8 +574,17 @@ class Vector61Runtime:
         if controlled.shape != (E, S):
             raise ValueError(f"controlled must have shape {(E, S)}, got {controlled.shape}")
         self.controlled = controlled.copy()
+        sight_rows = np.zeros((E, S), dtype=bool) if sight is None else np.asarray(sight, bool)
+        if sight_rows.shape != (E, S):
+            raise ValueError(f"sight must have shape {(E, S)}, got {sight_rows.shape}")
+        if np.any(sight_rows & ~controlled):
+            raise ValueError("sight rows must be vector61-controlled rows")
+        if sight_rows.any() and self.featurizer.input_size != SIGHT_BASE_SIZE:
+            raise ValueError("sight rows need the 61-D free-space featurizer")
+        self.sight = sight_rows.copy()
         self.memory = Vector61Memory(E, S)
-        width = self.featurizer.input_size
+        width = self.featurizer.input_size + (SIGHT_FEATURE_COUNT if self.sight.any() else 0)
+        self.width = width
         self._carry_state = np.zeros((E, S, width), dtype=np.float32)
         self._carry_mask = np.zeros((E, S, NUM_ACTIONS), dtype=bool)
         self._carry_valid = np.zeros((E, S), dtype=bool)
@@ -590,7 +614,7 @@ class Vector61Runtime:
         self.sel_mask[carried] = self._carry_mask[carried]
         rows = np.argwhere(fresh)
         if len(rows):
-            states = self.featurizer.featurize(sim, rows, self.memory, update_memory=True)
+            states = self._featurize(sim, rows)
             self.sel_state[rows[:, 0], rows[:, 1]] = states
             self.sel_mask[fresh] = sim.get_advisory_action_mask()[fresh]
         self._carry_valid[:] = False
@@ -620,11 +644,25 @@ class Vector61Runtime:
         capture = self.controlled & alive
         rows = np.argwhere(capture)
         if len(rows):
-            states = self.featurizer.featurize(sim, rows, self.memory, update_memory=True)
+            states = self._featurize(sim, rows)
             self._carry_state[rows[:, 0], rows[:, 1]] = states
             self._carry_mask[capture] = sim.get_advisory_action_mask()[capture]
         self._carry_valid = capture
         self._alive_post = alive
+
+    def _featurize(self, sim: BatchSim, rows: np.ndarray) -> np.ndarray:
+        """``(N, width)`` float32 states of ``rows`` (memory updated), sight rows widened."""
+        states = self.featurizer.featurize(sim, rows, self.memory, update_memory=True)
+        if self.width == states.shape[1]:
+            return states
+        out = np.zeros((len(rows), self.width), dtype=np.float32)
+        out[:, : states.shape[1]] = states
+        for i, (env, slot) in enumerate(rows.tolist()):
+            if self.sight[env, slot]:
+                out[i, SIGHT_START:] = np.asarray(
+                    sight_features_for_sim_row(sim, env, slot), dtype=np.float64
+                ).astype(np.float32)
+        return out
 
     def selection(self, slots: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Return ``(states, exact_masks)`` prepared for ``(N, 2)`` rows."""
@@ -751,6 +789,13 @@ class Vector61SimdPolicy:
         torch = self._torch
         slots = np.asarray(slots, dtype=np.int64).reshape(-1, 2)
         states, exact = self.runtime.selection(slots)
+        if self.input_size == SIGHT_INPUT_SIZE and not np.all(
+            self.runtime.sight[slots[:, 0], slots[:, 1]]
+        ):
+            raise ValueError("a 67-D sight policy row was prepared without its sight inputs")
+        if states.shape[1] > self.input_size and self.input_size == SIGHT_BASE_SIZE:
+            # A 61-D policy in a run with sight rows: its own exact 61 columns.
+            states = states[:, : self.input_size]
         if states.shape[1] != self.input_size:
             raise ValueError(
                 f"checkpoint input_size={self.input_size} does not match the active "

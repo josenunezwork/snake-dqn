@@ -15,6 +15,9 @@ re-warm in a few steps and the replay buffer refills on resume.
 Usage:
   python src/scripts/widen_input.py SRC DST [--base 58] [--extra 3]
 
+For the 67-D sight layout (61 -> 67, FRP-v5-S) use :func:`widen_checkpoint_for_sight`, which
+keeps the reward contract and records the state layout (the study's step0.py calls it).
+
 Then point a use_free_space=true config at DST via ``--load DST``. If you are
 also changing the reward shaping, run rebase_checkpoint.py on DST afterwards so
 the reward contract matches the new config.
@@ -86,6 +89,57 @@ def strip_reward_contract(ck: dict) -> int:
                     del blob[key]
                     removed += 1
     return removed
+
+
+STATE_DICT_KEYS = (
+    "dqn_state_dict",
+    "target_dqn_state_dict",
+    "model_state_dict",
+    "target_state_dict",
+)
+
+
+def widen_checkpoint_for_sight(ck: dict) -> dict:
+    """Widen a 61-D vector61 checkpoint to the 67-D sight layout (FRP-v5-S), in place.
+
+    Appends :data:`~src.game.sight_features.SIGHT_FEATURE_COUNT` (6) ZERO columns to every
+    first-layer weight (online and target), so the widened network's Q on a 67-D state equals
+    the source's Q on its first 61 columns (every other tensor is untouched; the zero products
+    add exact zeros). Sets ``input_size`` 67 in every contract location and records the state
+    layout; drops optimizer state and bundled memories (a weights-only resume seed). Unlike
+    :func:`main`, the reward contract is KEPT: the sight fine-tune keeps its parent's reward.
+
+    Returns a summary dict. Raises ValueError unless every first layer is exactly 61 wide.
+    """
+    from src.game.sight_features import (
+        SIGHT_BASE_SIZE,
+        SIGHT_FEATURE_COUNT,
+        SIGHT_INPUT_SIZE,
+        SIGHT_STATE_LAYOUT,
+    )
+
+    widths = {
+        key: tuple(sd[k].shape)
+        for key in STATE_DICT_KEYS
+        if isinstance(sd := ck.get(key), dict)
+        for k in sd
+        if k.endswith(FIRST_LAYER_SUFFIX)
+    }
+    if not widths or any(shape[1] != SIGHT_BASE_SIZE for shape in widths.values()):
+        raise ValueError(f"expected 61-wide first layers, got {widths}")
+    if int(ck.get("input_size", SIGHT_BASE_SIZE)) != SIGHT_BASE_SIZE:
+        raise ValueError(f"checkpoint input_size {ck.get('input_size')} is not 61")
+    padded = 0
+    for key in STATE_DICT_KEYS:
+        sd = ck.get(key)
+        if isinstance(sd, dict):
+            padded += widen_state_dict(sd, SIGHT_BASE_SIZE, SIGHT_FEATURE_COUNT)
+    dropped = [stale for stale in ("optimizer_state_dict", "memories") if stale in ck]
+    for stale in dropped:
+        del ck[stale]
+    set_input_size(ck, SIGHT_INPUT_SIZE)
+    ck["state_layout"] = SIGHT_STATE_LAYOUT
+    return {"padded_tensors": padded, "dropped": dropped, "input_size": SIGHT_INPUT_SIZE}
 
 
 def main(argv) -> int:

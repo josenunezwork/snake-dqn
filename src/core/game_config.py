@@ -76,6 +76,11 @@ class NetworkSettings:
     # compatibility: False keeps the 58-D state; True makes get_state emit 61-D
     # (set input_size: 61 to match). See StateIndices.FREE_SPACE_*.
     use_free_space: bool = False
+    # Append E0's 6 length-aware "sight" features (src/game/sight_features.py) for snakes
+    # whose policy network is 67 wide. Opt-in (FRP-v5-S): requires use_free_space and
+    # input_size 67 (the learner / replay width). The state layout is per snake: a snake
+    # driven by a 61-D network keeps its exact 61-D state. See StateIndices.SIGHT_*.
+    use_sight: bool = False
 
 
 @dataclass(frozen=True)
@@ -550,13 +555,27 @@ class StateIndices:
     FREE_SPACE_RIGHT = 60
     FREE_SPACE_END = 61  # 3 values
 
+    # Sight (E0's length-aware inputs, FRP-v5-S): appended after the free-space block,
+    # only for snakes whose policy network is 67 wide (network.use_sight sets the
+    # learner width). Names: src.game.sight_features.SIGHT_FEATURE_NAMES.
+    SIGHT_START = 61
+    SIGHT_LOG_LENGTH = 61
+    SIGHT_MOVE_LEFT = 62
+    SIGHT_MOVE_STRAIGHT = 63
+    SIGHT_MOVE_RIGHT = 64
+    SIGHT_TAIL_REACHABLE = 65
+    SIGHT_OWN_FREE = 66
+    SIGHT_END = 67  # 6 values
+
 
 def expected_input_size(network: NetworkSettings) -> int:
     """Authoritative input_size for the active state mode.
 
-    Free-space adds 3 features to the 58-D base (61); otherwise the 58-D base
-    contract applies.
+    Free-space adds 3 features to the 58-D base (61); sight adds 6 more (67, requires
+    free-space); otherwise the 58-D base contract applies.
     """
+    if getattr(network, "use_sight", False):
+        return 67
     return 61 if network.use_free_space else 58
 
 
@@ -569,11 +588,14 @@ def validate_network_contract(network: NetworkSettings) -> None:
     Raises:
         ValueError: If the invariant is violated.
     """
+    if getattr(network, "use_sight", False) and not network.use_free_space:
+        raise ValueError("network.use_sight requires network.use_free_space (sight extends 61-D)")
     expected = expected_input_size(network)
     if network.input_size != expected:
         raise ValueError(
             f"network.input_size must be {expected} "
-            f"(use_free_space={network.use_free_space}); "
+            f"(use_free_space={network.use_free_space}, "
+            f"use_sight={getattr(network, 'use_sight', False)}); "
             f"got {network.input_size}"
         )
 
@@ -679,6 +701,10 @@ class GameConfig:
     @property
     def USE_FREE_SPACE(self) -> bool:
         return get_config().network.use_free_space
+
+    @property
+    def USE_SIGHT(self) -> bool:
+        return bool(getattr(get_config().network, "use_sight", False))
 
     @property
     def HIDDEN_SIZE(self) -> int:

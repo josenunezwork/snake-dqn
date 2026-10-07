@@ -359,7 +359,11 @@ class ApexRecipe:
                 **dict(replay_geometry),
             },
             observation_contract={
-                "spec": "vector61" if input_size == 61 else "vector58",
+                "spec": (
+                    "vector61+sight6"
+                    if input_size == 67
+                    else ("vector61" if input_size == 61 else "vector58")
+                ),
                 "input_size": input_size,
                 "output_size": output_size,
                 "layout": "relative6_vector",

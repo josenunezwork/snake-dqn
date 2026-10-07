@@ -12,6 +12,12 @@ import torch
 
 from src.core.game_config import GameConfig
 from src.game.game_logic import GameLogic, exact_radius_sq
+from src.game.sight_features import (
+    SIGHT_BASE_SIZE,
+    SIGHT_FEATURE_COUNT,
+    policy_wants_sight,
+    sight_features_for_snake,
+)
 from src.game.snake_geometry import SnakeGeometry, geometry_for, near_obstacle_min_d2
 
 if TYPE_CHECKING:  # avoid a runtime import cycle (Snake composes this mixin)
@@ -133,10 +139,21 @@ class SnakeStateMixin:
         if GameConfig.USE_FREE_SPACE:
             state.extend(self._get_free_space_features(other_snakes))
 
-        if len(state) != GameConfig.INPUT_SIZE:
-            raise ValueError(
-                f"State dimension mismatch. Expected {GameConfig.INPUT_SIZE}, got {len(state)}"
-            )
+        # Sight inputs (E0's six length-aware features, FRP-v5-S) — per snake: only a
+        # snake whose policy network is 67 wide gets them; every other snake keeps its
+        # exact 61-D (or 58-D) state. network.use_sight only widens the learner config.
+        base_size = GameConfig.INPUT_SIZE - (SIGHT_FEATURE_COUNT if GameConfig.USE_SIGHT else 0)
+        sight = self._uses_sight_inputs()
+        if sight:
+            if not GameConfig.USE_FREE_SPACE or base_size != SIGHT_BASE_SIZE:
+                raise ValueError(
+                    "sight inputs extend the 61-D free-space state; this config's base "
+                    f"state is {base_size}-D"
+                )
+            state.extend(self._get_sight_features(other_snakes, food))
+        expected = base_size + (SIGHT_FEATURE_COUNT if sight else 0)
+        if len(state) != expected:
+            raise ValueError(f"State dimension mismatch. Expected {expected}, got {len(state)}")
 
         return torch.tensor(state, dtype=torch.float32, device=self.device)
 
@@ -664,6 +681,22 @@ class SnakeStateMixin:
         """Get boost availability (1.0 if can boost, 0.0 if not)."""
         can_boost = 1.0 if self.length >= GameConfig.MIN_BOOST_LENGTH else 0.0
         return [can_boost]
+
+    def _uses_sight_inputs(self) -> bool:
+        """Whether this snake's state carries the 6 sight inputs (its policy is 67 wide).
+
+        An explicit ``sight_inputs`` attribute (True/False) overrides the policy width.
+        """
+        explicit = getattr(self, "sight_inputs", None)
+        if explicit is not None:
+            return bool(explicit)
+        return policy_wants_sight(getattr(self, "policy", None))
+
+    def _get_sight_features(
+        self, other_snakes: List["Snake"], food: List[Tuple[int, int]]
+    ) -> List[float]:
+        """E0's six length-aware inputs (src/game/sight_features.py), float64 values."""
+        return sight_features_for_snake(self, other_snakes, food)
 
     def _get_free_space_features(self, other_snakes: List["Snake"]) -> List[float]:
         """Reachable open area per relative action (left/straight/right).

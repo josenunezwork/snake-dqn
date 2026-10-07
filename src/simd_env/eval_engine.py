@@ -56,6 +56,7 @@ from src.evaluation.protocol import (
     SOLO_WATCH_DIAGNOSTIC_V1,
     EvaluationProfile,
 )
+from src.game.sight_features import policy_wants_sight
 from src.simd_env.batch_sim import (
     CARDINAL,
     DEATH_BODY,
@@ -843,11 +844,14 @@ def run_simd_eval(
         opp_policies.append(row)
     if vector61_runtime is not None:
         controlled = np.zeros((E, num_snakes), dtype=bool)
+        sight = np.zeros((E, num_snakes), dtype=bool)
         for env in range(E):
-            controlled[env, 0] = isinstance(hero_policies[env], Vector61SimdPolicy)
-            for slot, policy in enumerate(opp_policies[env], start=1):
+            row_policies = [hero_policies[env], *opp_policies[env]]
+            for slot, policy in enumerate(row_policies):
                 controlled[env, slot] = isinstance(policy, Vector61SimdPolicy)
-        vector61_runtime.bind(sim, controlled)
+                # A 67-D sight checkpoint's rows get E0's six inputs (per-row layout).
+                sight[env, slot] = controlled[env, slot] and policy_wants_sight(policy)
+        vector61_runtime.bind(sim, controlled, sight=sight)
 
     # The profile path consumes only exact BatchSim transition facts.  Preserve
     # the named legacy diagnostic accounting below until E2 retires it.
