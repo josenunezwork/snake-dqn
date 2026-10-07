@@ -465,6 +465,7 @@ def test_preconditions_fail_closed(tmp_path):
         b4_verdict_fn=lambda: "PASS",
         train_status_fn=lambda seed, arm: "ok",
         cap_fn=lambda: [],
+        train_fidelity_fn=lambda commit, arm: [],
         governance=[(gov, "ratifications/x.json")],
     )
     c = stages.Checks(**good)
@@ -1206,6 +1207,7 @@ def world(tmp_path):
         b4_verdict_fn=lambda: "PASS",
         train_status_fn=lambda s, a: "ok",
         cap_fn=lambda: [],
+        train_fidelity_fn=lambda commit, arm: [],
         governance=govs,
     )
     clock = Clock(1_800_000_000.0)
@@ -2212,3 +2214,618 @@ def test_fidelity_b4_needs_the_r4_verdict_pass(tmp_path):
     assert stages.preconditions(st, COMMIT, ok, balance=40.0) == []
     no = stages.Checks(fidelity_fn=lambda: "NOT_PASSED", **kw)
     assert any("R4 fidelity verdict" in p for p in stages.preconditions(st, COMMIT, no, 40.0))
+
+
+# ---------------------------------------------------------------- fidelity commit-equivalence
+from research.frp_v4_20261007.pods import fidelity_equivalence as fe  # noqa: E402
+
+_GIT_ENV = dict(
+    os.environ,
+    GIT_AUTHOR_NAME="t",
+    GIT_AUTHOR_EMAIL="t@t",
+    GIT_COMMITTER_NAME="t",
+    GIT_COMMITTER_EMAIL="t@t",
+)
+_FID = """\"\"\"fidelity stand-in.\"\"\"
+from research.frp_v4_20261007 import common
+
+LIMIT = 3
+
+
+def helper():
+    return LIMIT
+
+
+def run_f1(out):
+    return helper() + common.util()
+
+
+def run_f2(out):
+    return 0
+
+
+def run_f3(out):
+    return 0
+
+
+def run_f4(out):
+    return 0
+
+
+def run_f5(out):
+    return 0
+
+
+def run_f6(out):
+    return 0
+
+
+def run_hazard(out):
+    return 0
+
+
+def run_b4cap(out):
+    return 0
+
+
+def verdict():
+    return 0
+
+
+def gate_fn():
+    return 1
+
+
+def fidelity_problems():
+    return []
+
+
+def main():
+    return run_f1(None)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+_COMMON = """def util():
+    return 1
+
+
+def via_callback():
+    from research.frp_v4_20261007.fidelity import gate_fn
+
+    return gate_fn()
+"""
+
+
+def _git(repo, *args):
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True, env=_GIT_ENV
+    ).stdout.strip()
+
+
+def _commit(repo, files, msg="c"):
+    for rel, text in files.items():
+        p = Path(repo) / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", msg)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def eq_repo(tmp_path):
+    repo = tmp_path / "eqrepo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "frp-v4")
+    x = _commit(
+        repo,
+        {
+            "research/frp_v4_20261007/__init__.py": "",
+            "research/frp_v4_20261007/fidelity.py": _FID,
+            "research/frp_v4_20261007/common.py": _COMMON,
+            "research/frp_v4_20261007/pods/__init__.py": "",
+            "research/frp_v4_20261007/pods/stages.py": "A = 1\n",
+            "research/frp_v4_20261007/governance/decisions.md": "# d\n",
+            "src/game.py": "SPEED = 1\n",
+            "configs/arm.yaml": "a: 1\n",
+        },
+        "x",
+    )
+    return repo, x
+
+
+def _certify(repo, x, y):
+    return fe.certify_pair(repo, x, y, branch="refs/heads/frp-v4")
+
+
+def test_equivalence_accepts_a_pod_only_diff(tmp_path):
+    repo, x = eq_repo(tmp_path)
+    fid = _FID.replace(
+        "def main():", "def next_run_mode(base):\n    return 'skip'\n\n\ndef main():"
+    ).replace("def fidelity_problems():\n    return []", "def fidelity_problems():\n    return [1]")
+    y = _commit(
+        repo,
+        {
+            "research/frp_v4_20261007/pods/stages.py": "A = 2\n",
+            "research/frp_v4_20261007/pods/new.py": "B = 1\n",
+            "research/frp_v4_20261007/fidelity.py": fid,
+            "research/frp_v4_20261007/governance/g6.md": "# rule\n",
+            "tests/test_x.py": "\n",
+            "docs/n.md": "n\n",
+        },
+    )
+    rec = _certify(repo, x, y)
+    assert rec["x"] == x and rec["y"] == y
+    assert "research/frp_v4_20261007/pods/stages.py" in rec["diff_names"]
+    units = {k.split("::")[1] for k in rec["reachable_sha256"]}
+    assert {"run_f1", "helper", "main", "<module>", "<main>"} <= units
+    assert "fidelity_problems" not in units and "next_run_mode" not in units
+    assert "research/frp_v4_20261007/common.py::util" in rec["reachable_sha256"]
+
+
+@pytest.mark.parametrize(
+    "files, match",
+    [
+        ({"src/game.py": "SPEED = 2\n"}, "outside the allowed set"),
+        ({"configs/arm.yaml": "a: 2\n"}, "outside the allowed set"),
+        ({"research/frp_v4_20261007/spec.py": "X = 1\n"}, "outside the allowed set"),
+        ({"research/frp_v4_20261007/governance/x.json": "{}"}, "outside the allowed set"),
+        ({"research/frp_v4_20261007/governance/sub/x.md": "x"}, "outside the allowed set"),
+        ({"README.md": "x\n"}, "outside the allowed set"),
+    ],
+)
+def test_equivalence_refuses_protected_paths(tmp_path, files, match):
+    repo, x = eq_repo(tmp_path)
+    y = _commit(repo, files)
+    with pytest.raises(fe.EquivalenceError, match=match):
+        _certify(repo, x, y)
+
+
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        ("    return LIMIT", "    return LIMIT + 1"),  # a callee of run_f1
+        ("LIMIT = 3", "LIMIT = 4"),  # a module-level constant
+        ("def gate_fn():\n    return 1", "def gate_fn():\n    return 2"),  # gate_fn is not reached
+        ("    return 0\n\n\ndef run_f3", "    return 9\n\n\ndef run_f3"),  # run_f2 itself
+        ("    raise SystemExit(main())", "    raise SystemExit(0)"),  # the __main__ block
+    ],
+)
+def test_equivalence_refuses_reachable_fidelity_changes(tmp_path, old, new):
+    repo, x = eq_repo(tmp_path)
+    assert old in _FID
+    y = _commit(repo, {"research/frp_v4_20261007/fidelity.py": _FID.replace(old, new)})
+    if "gate_fn" in old:  # unreachable from the checks: accepted
+        assert _certify(repo, x, y)["y"] == y
+        return
+    with pytest.raises(fe.EquivalenceError, match="reachable from the checks differs"):
+        _certify(repo, x, y)
+
+
+def test_equivalence_follows_callbacks_through_protected_modules(tmp_path):
+    repo, x0 = eq_repo(tmp_path)
+    # run_f1 reaches common.via_callback, which imports fidelity.gate_fn: gate_fn is reachable.
+    x = _commit(
+        repo,
+        {
+            "research/frp_v4_20261007/common.py": _COMMON.replace(
+                "def util():\n    return 1", "def util():\n    return via_callback()"
+            )
+        },
+    )
+    y = _commit(
+        repo,
+        {
+            "research/frp_v4_20261007/fidelity.py": _FID.replace(
+                "def gate_fn():\n    return 1", "def gate_fn():\n    return 2"
+            )
+        },
+    )
+    with pytest.raises(fe.EquivalenceError, match="gate_fn"):
+        _certify(repo, x, y)
+
+
+def test_equivalence_refuses_dynamic_and_string_module_references(tmp_path):
+    repo, x = eq_repo(tmp_path)
+    y = _commit(
+        repo,
+        {
+            "research/frp_v4_20261007/fidelity.py": _FID.replace(
+                "    return 0\n\n\ndef run_f3",
+                "    return ['-m', 'research.frp_v4_20261007.pods.stages']\n\n\ndef run_f3",
+            )
+        },
+    )
+    with pytest.raises(fe.EquivalenceError, match="string names"):
+        _certify(repo, x, y)
+    files = {}
+    for code in ("globals()['helper']()", "__import__('os')"):
+        files["research/frp_v4_20261007/fidelity.py"] = _FID.replace(
+            "    return LIMIT", f"    {code}\n    return LIMIT"
+        )
+        with pytest.raises(fe.EquivalenceError, match="cannot follow"):
+            fe.reachable_hashes({k: v.encode() for k, v in _pkg_files(repo, files).items()})
+
+
+def _pkg_files(repo, overrides):
+    out = {
+        str(p.relative_to(repo)): p.read_text()
+        for p in (Path(repo) / "research/frp_v4_20261007").rglob("*.py")
+    }
+    out.update(overrides)
+    return out
+
+
+def test_equivalence_refuses_when_x_is_not_an_ancestor(tmp_path):
+    repo, x = eq_repo(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "side")
+    side = _commit(repo, {"research/frp_v4_20261007/pods/stages.py": "A = 3\n"})
+    _git(repo, "checkout", "-q", "frp-v4")
+    y = _commit(repo, {"research/frp_v4_20261007/pods/stages.py": "A = 2\n"})
+    with pytest.raises(fe.EquivalenceError, match="not an ancestor"):
+        _certify(repo, side, y)
+    _git(repo, "checkout", "-q", "side")  # Y off the frp-v4 branch
+    with pytest.raises(fe.EquivalenceError, match="not on"):
+        _certify(repo, x, side)
+
+
+def _ratification(commit, package, **over):
+    doc = {
+        "schema": "s",
+        "study": spec.STUDY_ID,
+        "by": "owner",
+        "exploration_filter": "route",
+        "acknowledgements": {"a": "t"},
+        "protocol_sha256": "p",
+        "decision_rule_sha256": "d",
+        "time_box_end_utc": "t",
+        "note": None,
+        "commit": commit,
+        "created_utc": commit[:6],
+        "package": package,
+    }
+    doc.update(over)
+    return doc
+
+
+def _equivalence_world(tmp_path, monkeypatch):
+    """Repo with X (results) and Y (pods-only change, HEAD), X's ratification file, a snapshot
+    with f1 ok at X and the certificate written for Y."""
+    from research.frp_v4_20261007 import common, ratify
+
+    repo, x = eq_repo(tmp_path)
+    y = _commit(repo, {"research/frp_v4_20261007/pods/stages.py": "A = 2\n"})
+    rat_dir = tmp_path / "rats"
+    rat_dir.mkdir()
+    pkg_x = {"research/frp_v4_20261007/pods/stages.py": "1", "research/frp_v4_20261007/a.py": "k"}
+    pkg_y = {**pkg_x, "research/frp_v4_20261007/pods/stages.py": "2"}
+    (rat_dir / f"{x}.json").write_text(json.dumps(_ratification(x, pkg_x)))
+    monkeypatch.setattr(ratify, "ratification_path", lambda c, root=None: rat_dir / f"{c}.json")
+    monkeypatch.setattr(common, "git_state", lambda: {"commit": y})
+    (tmp_path / "f1").mkdir()
+    result = tmp_path / "f1" / "result.json"
+    result.write_text('{"pass": true}')
+    (tmp_path / "f1" / "intent.json").write_text("{}")
+    snapshot = {
+        "arm": "R4",
+        "checks": {
+            "f1": {
+                "status": "ok",
+                "result": {"path": str(result), "sha256": common.sha256_file(result)},
+                "intent": {
+                    "commit": x,
+                    "ratification": {
+                        "path": str(rat_dir / f"{x}.json"),
+                        "sha256": common.sha256_file(rat_dir / f"{x}.json"),
+                        "commit": x,
+                    },
+                },
+            },
+            "f2": {"status": "ok", "intent": {"commit": y}},
+        },
+    }
+    y_rat = {**_ratification(y, pkg_y), "sha256": "e" * 64}
+    monkeypatch.chdir(repo)
+    cert = fe.build_certificate(snapshot, y_rat, repo=repo, branch="refs/heads/frp-v4")
+    assert set(cert["records"]) == {"f1"}
+    cert_root = tmp_path / "gov"
+    path = fe.certificate_path(y, cert_root)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(cert))
+    kw = dict(repo=repo, cert_root=cert_root, branch="refs/heads/frp-v4")
+    return repo, x, y, snapshot, y_rat, kw, path
+
+
+def test_equivalence_certificate_verifies_on_mac_and_pod(tmp_path, monkeypatch):
+    repo, x, y, snapshot, y_rat, kw, path = _equivalence_world(tmp_path, monkeypatch)
+    accepted, refused = fe.verify_rows(snapshot, y_rat, on_cloud=False, **kw)
+    assert not refused and accepted["f1"]["x"] == x and accepted["f1"]["y"] == y
+    manifest = tmp_path / "manifest.json"
+    files = _git(repo, "ls-files").split("\n")
+    manifest.write_text(json.dumps({"files": {f: "-" for f in files}}))
+    monkeypatch.setenv(podenv.MANIFEST_ENV, str(manifest))
+    accepted, refused = fe.verify_rows(snapshot, y_rat, on_cloud=True, **kw)
+    assert not refused and set(accepted) == {"f1"}
+    # A protected file differing on the pod's disk refuses every earlier result.
+    (repo / "src/game.py").write_text("SPEED = 9\n")
+    accepted, refused = fe.verify_rows(snapshot, y_rat, on_cloud=True, **kw)
+    assert not accepted and "protected files" in refused["f1"]
+    (repo / "src/game.py").write_text("SPEED = 1\n")
+    # Another result file / another Y ratification / a changed ratified field refuse.
+    other = json.loads(json.dumps(snapshot))
+    other["checks"]["f1"]["result"]["sha256"] = "0" * 64
+    assert "another result file" in fe.verify_rows(other, y_rat, on_cloud=False, **kw)[1]["f1"]
+    bad = {**y_rat, "sha256": "f" * 64}
+    assert "another ratification" in fe.verify_rows(snapshot, bad, on_cloud=False, **kw)[1]["f1"]
+    path.write_text("{}")  # a certificate that is not one
+    assert "schema" in fe.verify_rows(snapshot, y_rat, on_cloud=False, **kw)[1]["f1"]
+
+
+def test_equivalence_ratification_fields_must_match(tmp_path, monkeypatch):
+    pkg = {"research/frp_v4_20261007/fidelity.py": "1", "research/frp_v4_20261007/spec.py": "s"}
+    x_doc, y_doc = _ratification("x" * 40, pkg), _ratification("y" * 40, dict(pkg))
+    assert fe.ratification_problems(x_doc, y_doc) == []
+    y_doc["package"]["research/frp_v4_20261007/fidelity.py"] = "2"
+    assert fe.ratification_problems(x_doc, y_doc) == []
+    y_doc["package"]["research/frp_v4_20261007/spec.py"] = "t"
+    assert "outside the allowed paths" in fe.ratification_problems(x_doc, y_doc)[0]
+    for field in ("exploration_filter", "protocol_sha256", "by", "acknowledgements"):
+        changed = _ratification("y" * 40, pkg, **{field: "other"})
+        assert any(field in p for p in fe.ratification_problems(x_doc, changed))
+
+
+def test_fidelity_problems_uses_the_equivalence_records(monkeypatch):
+    from research.frp_v4_20261007 import fidelity
+
+    snapshot = {
+        "arm": "R4",
+        "checks": {
+            c: {
+                "status": "ok",
+                "intent": {
+                    "commit": "x" if c == "f1" else "y",
+                    "ratification": {"sha256": "rx" if c == "f1" else "ry"},
+                    "step0_sha256": spec.STEP0_SHA256,
+                    "training_exclusions_sha256": "e",
+                    "exploration_filter": "route",
+                    "roster_mode": spec.ROSTER_MODE,
+                },
+            }
+            for c in fidelity.CHECKS
+        },
+    }
+    args = (
+        {"checkpoint": {"sha256": spec.STEP0_SHA256}},
+        {"training_exclusions": {"sha256": "e"}},
+        {"commit": "y", "sha256": "ry", "exploration_filter": "route"},
+    )
+    monkeypatch.setattr(fe, "verify_rows", lambda s, r: ({"f1": {"x": "x", "y": "y"}}, {}))
+    assert fidelity.fidelity_problems(snapshot, *args) == []
+    assert snapshot["commit_equivalence"]["accepted"]["f1"]["x"] == "x"
+    monkeypatch.setattr(fe, "verify_rows", lambda s, r: ({}, {"f1": "no certificate"}))
+    problems = fidelity.fidelity_problems(snapshot, *args)
+    assert len(problems) == 2 and "no certificate" in problems[0]
+    assert "another ratification file" in problems[1]
+
+    def boom(s, r):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(fe, "verify_rows", boom)
+    assert any("unverifiable" in p for p in fidelity.fidelity_problems(snapshot, *args))
+    # An accepted record for another X does not count.
+    monkeypatch.setattr(fe, "verify_rows", lambda s, r: ({"f1": {"x": "z", "y": "y"}}, {}))
+    problems = fidelity.fidelity_problems(snapshot, *args)
+    assert len(problems) == 2 and problems[0].startswith("f1: ran at commit 'x'")
+    # A snapshot the gate cannot annotate never accepts.
+    from types import MappingProxyType
+
+    monkeypatch.setattr(fe, "verify_rows", lambda s, r: ({"f1": {"x": "x", "y": "y"}}, {}))
+    frozen = MappingProxyType(json.loads(json.dumps({**snapshot, "commit_equivalence": None})))
+    problems = fidelity.fidelity_problems(frozen, *args)
+    assert any("read-only snapshot" in p for p in problems)
+    assert any(p.startswith("f1: ran at commit") for p in problems)
+
+
+def test_fidelity_problems_and_helpers_are_unreachable_from_the_checks():
+    files = {
+        str(p.relative_to(spec.REPO)): p.read_bytes()
+        for p in (spec.REPO / "research/frp_v4_20261007").rglob("*.py")
+        if "__pycache__" not in p.parts
+    }
+    units = {k.split("::")[1] for k in fe.reachable_hashes(files) if "fidelity.py::" in k}
+    assert {"run_f1", "run_hazard", "run_b4cap", "verdict", "main"} <= units
+    assert not units & {"fidelity_problems", "next_run_mode"}
+    reached = {k.split("::")[0] for k in fe.reachable_hashes(files)}
+    assert not any("/pods/" in r for r in reached)
+
+
+def test_no_code_reads_the_governance_markdown():
+    """``governance/*.md`` is an allowed equivalence path only because no code reads it: no
+    string in research/ or src/ names that directory or one of its markdown files (the rule
+    module's own RULE_DOC is recorded, never opened)."""
+    import ast
+
+    gov = spec.REPO / "research/frp_v4_20261007/governance"
+    names = {p.name for p in gov.glob("*.md")}
+    assert "fidelity_commit_equivalence.md" in names and "decisions.md" in names
+    hits = []
+    for root in ("research", "src"):
+        for p in (spec.REPO / root).rglob("*.py"):
+            if "__pycache__" in p.parts:
+                continue
+            tree = ast.parse(p.read_text(encoding="utf-8"))
+            docs = {
+                id(n.body[0].value)
+                for n in ast.walk(tree)
+                if isinstance(n, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                and n.body
+                and isinstance(n.body[0], ast.Expr)
+            }
+            for n in ast.walk(tree):
+                if not (isinstance(n, ast.Constant) and isinstance(n.value, str)):
+                    continue
+                if id(n) in docs:
+                    continue
+                v = n.value
+                named = any(v == m or v.endswith("/" + m) for m in names)
+                if "frp_v4_20261007/governance" in v or named:
+                    hits.append((str(p.relative_to(spec.REPO)), v))
+    assert hits == [("research/frp_v4_20261007/pods/fidelity_equivalence.py", fe.RULE_DOC)]
+    rel = "research/frp_v4_20261007/governance/"
+    assert fe.path_allowed(rel + "decisions.md") and not fe.path_allowed(rel + "x.json")
+
+
+def test_train_stages_upload_and_require_the_certificate():
+    dests = [d for _, d in stages.governance_files(COMMIT, "train")]
+    assert dests[0] == fe.certificate_dest(COMMIT) and len(dests) == 4
+    assert len(stages.governance_files(COMMIT, "fidelity")) == 3
+    st = stages.stage("train-r4-a", created=1_800_000_000)
+    checks = stages.Checks(
+        git_fn=lambda r: {"head": COMMIT, "dirty": []},
+        fidelity_fn=lambda: "PASS",
+        b4_verdict_fn=lambda: "PASS",
+        train_status_fn=lambda s, a: "ok",
+        cap_fn=lambda: [],
+        train_fidelity_fn=lambda commit, arm: [],
+    )
+    problems = stages.preconditions(st, COMMIT, checks)
+    assert any("fidelity_equivalence" in p and "missing" in p for p in problems)
+    # The Mac-side gate (fidelity_problems with the full git re-verification) blocks launches.
+    seen = []
+    checks.train_fidelity_fn = lambda commit, arm: seen.append((commit, arm)) or ["f1: refused"]
+    problems = stages.preconditions(st, COMMIT, checks)
+    assert seen == [(COMMIT, "R4")] and "fidelity gate: f1: refused" in problems
+
+    def boom(commit, arm):
+        raise RuntimeError("no ratification")
+
+    checks.train_fidelity_fn = boom
+    assert any("fidelity gate unreadable" in p for p in stages.preconditions(st, COMMIT, checks))
+    phaser = stages.preconditions(stages.stage("fidelity", created=1_800_000_000), COMMIT, checks)
+    assert not any("fidelity gate" in p for p in phaser)
+
+
+@pytest.mark.parametrize(
+    "addition",
+    [
+        "def _u(_x=common.util()):\n    pass\n",  # a default argument evaluated on import
+        "@helper\ndef _u():\n    pass\n",  # a decorator runs on import
+        "def _u(x: common.util()):\n    pass\n",  # an annotation call
+        "def _u() -> helper():\n    pass\n",
+    ],
+)
+def test_equivalence_refuses_import_time_code_in_unreached_defs(tmp_path, addition):
+    repo, x = eq_repo(tmp_path)
+    fid = _FID.replace("def main():", addition + "\n\ndef main():")
+    y = _commit(repo, {"research/frp_v4_20261007/fidelity.py": fid})
+    with pytest.raises(fe.EquivalenceError, match="cannot follow"):
+        _certify(repo, x, y)
+
+
+@pytest.mark.parametrize(
+    "addition",
+    [
+        "class _Patch:\n    common.util = None\n",  # a class body runs on import
+        "class _M(type):\n    pass\n",
+        "def __getattr__(name):\n    return helper\n",  # PEP 562 hook
+    ],
+)
+def test_equivalence_roots_classes_and_module_hooks(tmp_path, addition):
+    repo, x = eq_repo(tmp_path)
+    fid = _FID.replace("def main():", addition + "\n\ndef main():")
+    y = _commit(repo, {"research/frp_v4_20261007/fidelity.py": fid})
+    with pytest.raises(fe.EquivalenceError, match="differs"):
+        _certify(repo, x, y)
+
+
+def test_equivalence_accepts_inert_heads_of_unreached_defs(tmp_path):
+    repo, x = eq_repo(tmp_path)
+    added = (
+        "def _u(a: int = LIMIT, *, b: 'str' = common.util, c=(1, -2)) -> list | None:\n    pass\n"
+    )
+    y = _commit(
+        repo,
+        {
+            "research/frp_v4_20261007/fidelity.py": _FID.replace(
+                "def main():", added + "\n\ndef main():"
+            )
+        },
+    )
+    assert _certify(repo, x, y)["y"] == y
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "import research\n",
+        "from research import frp_v4_20261007 as P\n",
+        "from importlib import import_module as im\n",
+        "import runpy\n",
+        "import research.runpod_fanout\n",
+        "from operator import attrgetter\n",
+    ],
+)
+def test_equivalence_refuses_unfollowable_imports(tmp_path, line):
+    repo, x = eq_repo(tmp_path)
+    files = _pkg_files(
+        repo,
+        {
+            "research/frp_v4_20261007/fidelity.py": _FID.replace(
+                "    return helper() + common.util()",
+                f"    {line.strip()}\n    return helper() + common.util()",
+            )
+        },
+    )
+    with pytest.raises(fe.EquivalenceError, match="not analysed|cannot follow"):
+        fe.reachable_hashes({k: v.encode() for k, v in files.items()})
+
+
+def test_equivalence_refuses_changed_data_files_that_code_names(tmp_path):
+    repo, x0 = eq_repo(tmp_path)
+    x = _commit(
+        repo,
+        {
+            "src/reader.py": "PATH = 'docs/amendment.md'\nDIR = 'docs/globbed'\n",
+            "docs/globbed/a.md": "v1\n",
+            "docs/amendment.md": "v1\n",
+            "docs/free.md": "v1\n",
+        },
+    )
+    y = _commit(repo, {"docs/free.md": "v2\n"})
+    assert _certify(repo, x, y)["y"] == y  # nothing names docs/free.md
+    w = _commit(repo, {"research/frp_v4_20261007/governance/decisions.md": "# d2\n"})
+    assert _certify(repo, x, w)["y"] == w
+    g = _commit(repo, {"docs/globbed/b.md": "new\n"})  # its directory is named
+    with pytest.raises(fe.EquivalenceError, match="code names"):
+        _certify(repo, x, g)
+    z = _commit(repo, {"docs/amendment.md": "v2\n"})
+    with pytest.raises(fe.EquivalenceError, match="code names"):
+        _certify(repo, x, z)
+
+
+def test_equivalence_verify_rows_fails_closed(tmp_path, monkeypatch):
+    from research.frp_v4_20261007 import common, ratify
+
+    repo, x, y, snapshot, y_rat, kw, path = _equivalence_world(tmp_path, monkeypatch)
+    assert set(fe.verify_rows(snapshot, y_rat, on_cloud=False, **kw)[0]) == {"f1"}
+    # HEAD is not the ratified commit.
+    monkeypatch.setattr(common, "git_state", lambda: {"commit": x})
+    assert "not the ratified" in fe.verify_rows(snapshot, y_rat, on_cloud=False, **kw)[1]["f1"]
+    monkeypatch.setattr(common, "git_state", lambda: {"commit": y})
+    # The intent of the certified attempt changed after certification.
+    intent = Path(snapshot["checks"]["f1"]["result"]["path"]).parent / "intent.json"
+    intent.write_text('{"changed": 1}')
+    assert "intent file changed" in fe.verify_rows(snapshot, y_rat, on_cloud=False, **kw)[1]["f1"]
+    intent.write_text("{}")
+    # X's ratification file edited on the Mac (its sha no longer matches the check's record).
+    rat_x = Path(snapshot["checks"]["f1"]["intent"]["ratification"]["path"])
+    original = rat_x.read_text()
+    rat_x.write_text(original.replace('"route"', '"other"'))
+    assert "ratification" in fe.verify_rows(snapshot, y_rat, on_cloud=False, **kw)[1]["f1"]
+    rat_x.write_text(original)
+    assert set(fe.verify_rows(snapshot, y_rat, on_cloud=False, **kw)[0]) == {"f1"}
+    # No certificate at all.
+    path.unlink()
+    assert "no commit-equivalence" in fe.verify_rows(snapshot, y_rat, on_cloud=False, **kw)[1]["f1"]
+    assert ratify  # imported for the monkeypatched world

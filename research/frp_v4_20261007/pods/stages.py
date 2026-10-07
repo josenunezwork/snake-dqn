@@ -365,9 +365,23 @@ def all_stage_names(shards: int = DEFAULT_PHASER_SHARDS, b4_shards: int = DEFAUL
 # ---------------------------------------------------------------- pins
 
 
-def governance_files(commit: str) -> List[Tuple[Path, str]]:
-    """(Mac path, destination relative to the study artifact root) of every governance file."""
-    return [
+def governance_files(commit: str, kind: Optional[str] = None) -> List[Tuple[Path, str]]:
+    """(Mac path, destination relative to the study artifact root) of every governance file.
+    A train stage also needs the commit-equivalence certificate of ``commit`` (written on the
+    Mac by ``pods.fidelity_equivalence write``; the pod's preflight re-verifies it)."""
+    from research.frp_v4_20261007.pods import fidelity_equivalence
+
+    extra = (
+        [
+            (
+                fidelity_equivalence.certificate_path(commit),
+                fidelity_equivalence.certificate_dest(commit),
+            )
+        ]
+        if kind == "train"
+        else []
+    )
+    return extra + [
         (spec.RATIFICATION_DIR / f"{commit}.json", f"ratifications/{commit}.json"),
         (
             spec.NAMESPACE_DIR / spec.NAMESPACE_REPORT_NAME,
@@ -377,10 +391,12 @@ def governance_files(commit: str) -> List[Tuple[Path, str]]:
     ]
 
 
-def governance_pins(commit: str, files=None) -> Tuple[List[Dict[str, str]], Dict[str, bytes]]:
+def governance_pins(
+    commit: str, files=None, kind: Optional[str] = None
+) -> Tuple[List[Dict[str, str]], Dict[str, bytes]]:
     """Plan rows ``{sha256, dest}`` and ``sha -> bytes`` (read on the Mac; missing = error)."""
     rows, blobs = [], {}
-    for path, dest in files or governance_files(commit):
+    for path, dest in files or governance_files(commit, kind):
         data = Path(path).read_bytes()
         sha = hashlib.sha256(data).hexdigest()
         rows.append({"sha256": sha, "dest": dest})
@@ -491,6 +507,28 @@ def default_cap_problems() -> List[str]:
     return list(fn())
 
 
+def default_train_fidelity_problems(commit: str, arm: str) -> List[str]:
+    """``train_driver.preflight``'s fidelity gate, run on the Mac before a train launch: the
+    pulled verdict matched against this commit's ratification, step 0 and exclusions, with the
+    commit-equivalence certificate fully re-verified with git (the pod can only re-check it
+    partially). [] = ok."""
+    from research.frp_v4_20261007.fidelity import fidelity_problems, verdict_snapshot
+    from research.frp_v4_20261007.namespaces import load_namespace_report
+    from research.frp_v4_20261007.ratify import load_ratification
+    from research.frp_v4_20261007.step0 import load_step0
+
+    ratification = load_ratification()
+    if ratification.get("commit") != commit:
+        return [f"ratified commit {ratification.get('commit')} != {commit}"]
+    snapshot = verdict_snapshot(spec.FIDELITY_ROOT, arm=arm)
+    problems = fidelity_problems(
+        snapshot, load_step0(), load_namespace_report(), ratification, arm=arm
+    )
+    if snapshot["stage0_fidelity"] != "PASS":
+        problems.append(f"verdict {snapshot['stage0_fidelity']}")
+    return problems
+
+
 @dataclass
 class Checks:
     repo: Path = spec.REPO
@@ -498,6 +536,7 @@ class Checks:
     fidelity_fn: Callable[[], str] = default_fidelity_verdict
     b4_verdict_fn: Callable[[], str] = default_b4_verdict
     train_status_fn: Callable[[int, str], Optional[str]] = default_train_status
+    train_fidelity_fn: Callable[[str, str], List[str]] = default_train_fidelity_problems
     cap_fn: Callable[[], List[str]] = default_cap_problems
     governance: Optional[Sequence[Tuple[Path, str]]] = None
 
@@ -522,7 +561,7 @@ def preconditions(
             out.append(f"tracked files modified: {g['dirty'][:5]}")
     except Exception as exc:  # noqa: BLE001
         out.append(f"git state unreadable: {exc}")
-    for path, dest in c.governance or governance_files(commit):
+    for path, dest in c.governance or governance_files(commit, st.kind):
         if not Path(path).is_file():
             out.append(f"governance file missing: {path}")
     if st.name == "fidelity-b4":  # verdict --arm B4 covers F1-F6 + hazard: R4 must PASS first
@@ -539,6 +578,10 @@ def preconditions(
             v = f"unreadable: {exc}"
         if v != "PASS":
             out.append(f"pulled fidelity verdict is {v}, not PASS")
+        try:
+            out += [f"fidelity gate: {p}" for p in c.train_fidelity_fn(commit, st.arm)]
+        except Exception as exc:  # noqa: BLE001
+            out.append(f"fidelity gate unreadable: {exc}")
         if st.arm == spec.ARM_B4:
             try:
                 v4 = c.b4_verdict_fn()

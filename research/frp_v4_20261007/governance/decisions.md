@@ -48,3 +48,23 @@ The README's "Governance" section is the binding text; this file is the decision
   create, per-pod hard runtime caps, balance-delta stop, detached watchdog, pod self-delete).
 - Account balance when this was written: $26.95 (read-only `rp.py account`, 2026-10-06), i.e.
   the top-up had not landed yet: **B4 cannot launch at this balance.**
+
+## G6 -- fidelity commit-equivalence (OWNER decision, research loop, 2026-10-07)
+
+- Decision: adopted, prospective and mechanically checked. Full text:
+  `fidelity_commit_equivalence.md` (this directory).
+- Why: fixes to the pod-runner infrastructure landed partway through the fidelity stage, so the
+  fidelity results span several commits (f1, f3-f6 and b4cap at `d2c3dcc7`; f2 at `cc91be22`; the
+  hazard recovery runs at the next ratified commit). `fidelity_problems` used to require every
+  ok check at the ratified commit.
+- Rule (summary): a result from commit X counts at the ratified commit Y only when all of the
+  following hold. X is an ancestor of Y on `frp-v4`. `git diff --name-only X Y` touches only
+  `research/frp_v4_20261007/pods/`, `tests/`, `docs/`, `research/frp_v4_20261007/fidelity.py`
+  and `research/frp_v4_20261007/governance/*.md`. Every unit reachable from the check entry
+  points has byte-identical source (AST, sha256 per unit). X's ratification equals Y's except for
+  the commit, the creation time and the package hashes of allowed paths. Nothing else is
+  relaxed.
+- Enforced by `pods/fidelity_equivalence.py`, called from `fidelity.fidelity_problems`, which
+  `train_driver.preflight` calls (fail closed). It uses a create-only certificate,
+  `<ARTIFACT_ROOT>/governance/fidelity_equivalence/<Y>.json`. The certificate is written on the
+  Mac after Y is ratified, uploaded with every train stage, and re-verified on the pod.
