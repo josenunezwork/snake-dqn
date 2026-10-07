@@ -613,7 +613,7 @@ def test_each_seed_plays_its_own_worlds_and_groups_never_split():
 
 def test_plan_digest_is_fixed_before_phase_r():
     assert evaluate.plan_digest(evaluate.build_units()) == (
-        "e272ada2047cecab342615d82579c620437e61f89396951865041e4d77f052b3"
+        "6704b0b8a8fc44266c2fc43cdabf73bb9f676be70a7f4b850dfc98ab75adafc4"
     )
 
 
@@ -734,3 +734,18 @@ def test_guarded_slots_rereads_the_guard_after_the_slot_wait(monkeypatch):
 def test_frp_v4_smoke_banks_are_excluded(tmp_path):
     names = set(namespaces.frp_v4_exclusions(tmp_path)["sets"])
     assert {"frp-v4 smoke R/seed20", "frp-v4 smoke R/seed21"} <= names
+
+
+def test_amendment_a2_skips_the_one_colliding_eval_index():
+    from research.apex_safety_20260926 import dev_screen
+
+    assert spec.EVAL_BANK_SKIPPED_INDICES == {35: (30,)}
+    raw = dev_screen.screen_seeds(33, spec.EVAL_DOMAIN, "seed35")
+    assert raw[30] == 290125039
+    assert namespaces.eval_bank(35) == raw[:30] + raw[31:33]
+    for seed in spec.SEEDS:
+        if seed != 35:
+            assert namespaces.eval_bank(seed) == dev_screen.screen_seeds(
+                32, spec.EVAL_DOMAIN, f"seed{seed}"
+            )
+    assert spec.NAMESPACE_DIR.name == "namespaces-r2"

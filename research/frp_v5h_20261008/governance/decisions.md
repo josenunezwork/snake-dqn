@@ -32,3 +32,6 @@ very good very fast"). Each entry is dated; later entries never rewrite earlier 
 * Nits fixed: actor-count check, FRP-v4 smoke banks, guard re-read after the slot wait, clamp
   split by sign, post-start error message, stale step-0 metadata recorded. Disclosed: 7 processes
   per run, Phase R between-unit guard on the Mac, KILL-H with failed controls is qualified.
+* **A2 (owner, before ratification).** The first namespace preflight failed closed on one seed
+  (seed 35 eval index 30 = 290125039, a v5 web-serving smoke seed). Seed 35's bank skips that raw
+  index; the rerun writes `namespaces-r2`; the first report is preserved, never read.

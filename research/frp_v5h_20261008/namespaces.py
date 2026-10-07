@@ -113,12 +113,18 @@ def bank(domain: str, purpose: str, count: int) -> List[int]:
 
 
 def eval_bank(seed: int, worlds: Optional[int] = None) -> List[int]:
-    """Training seed ``k``'s own Phase R world bank (32 worlds, each played in all 3 mixes)."""
-    return bank(
-        spec.EVAL_DOMAIN,
-        f"seed{int(seed)}",
-        spec.EVAL_WORLDS_PER_MIX if worlds is None else worlds,
-    )
+    """Training seed ``k``'s own Phase R world bank (32 worlds, each played in all 3 mixes): the
+    ``dev_screen.screen_seeds`` recipe over raw indices 0, 1, ... minus the pre-declared
+    collision skips of amendment A2 (``spec.EVAL_BANK_SKIPPED_INDICES``)."""
+    from research.apex_safety_20260926 import dev_screen
+
+    count = spec.EVAL_WORLDS_PER_MIX if worlds is None else int(worlds)
+    skip = set(spec.EVAL_BANK_SKIPPED_INDICES.get(int(seed), ()))
+    indices = [i for i in range(count + len(skip)) if i not in skip][:count]
+    seeds = [dev_screen.uint32_seed(spec.EVAL_DOMAIN, f"seed{int(seed)}", i) for i in indices]
+    if len(set(seeds)) != len(seeds):
+        raise ValueError("eval bank seed collision inside the namespace; stop, no repair")
+    return seeds
 
 
 def eval_banks() -> Dict[str, List[int]]:

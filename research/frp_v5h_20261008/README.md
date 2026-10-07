@@ -337,3 +337,14 @@ caffeinate -dimsu $P -m $M.fidelity all && caffeinate -dimsu $P -m $M.train_driv
 $P -m $M.train_driver status ; $P -m $M.fidelity verdict
 ```
 Commit nothing in the run worktree after ratification (every check and run binds to that commit).
+
+## Amendment A2 (2026-10-07, before ratification and before any episode): one eval-bank collision
+
+The first fail-closed namespace preflight (`frp-v5h-20261008/namespaces/`, preserved and never
+read) reported one overlap: raw index 30 of seed 35's eval bank (`apex-frp-v5h-eval-v1|seed35|30`
+= 290125039) equals a seed of the v5 web-serving smoke `watch` lane (also in the FRP-v2/v3/v4
+exclusion files). Every other bank was disjoint. Fix (outcome-blind; nothing had been played):
+an eval bank skips pre-declared colliding raw indices (`spec.EVAL_BANK_SKIPPED_INDICES = {35:
+(30,)}`), so seed 35's bank is raw indices 0-29 and 31-32; all other banks are unchanged. The
+preflight reruns into `namespaces-r2` (`spec.NAMESPACE_DIR`). The Phase R plan digest changes
+accordingly (pinned by a test).

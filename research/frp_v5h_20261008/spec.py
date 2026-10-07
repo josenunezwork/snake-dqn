@@ -36,7 +36,10 @@ MEMO = {
 # ----------------------------------------------------------------- locations
 ARTIFACTS = Path("/Users/josenunez/Projects/ml/snake-dqn-artifacts")
 ARTIFACT_ROOT = ARTIFACTS / STUDY_ID
-NAMESPACE_DIR = ARTIFACT_ROOT / "namespaces"
+# Amendment A2 (README): the first preflight (``namespaces``, preserved, never read) failed closed
+# on one eval-bank collision; the report and exclusion file live in ``namespaces-r2``.
+NAMESPACE_DIR = ARTIFACT_ROOT / "namespaces-r2"
+NAMESPACE_DIR_SUPERSEDED = ARTIFACT_ROOT / "namespaces"
 EXCLUSIONS_NAME = "training_exclusions.json"
 NAMESPACE_REPORT_NAME = "namespace_report.json"
 STEP0_DIR = ARTIFACT_ROOT / "step0"  # the H5 step-0 checkpoint (create-only, step0.py)
@@ -186,6 +189,11 @@ def hazard_purpose() -> str:
 
 
 EVAL_WORLDS_PER_MIX = 32
+# Amendment A2: raw stream indices skipped in an eval bank because their seed collides with an
+# earlier bank (found by the fail-closed preflight before any episode; outcome-blind). Seed 35's
+# index 30 = 290125039 (the v5 web-serving smoke 'watch' lane and the FRP-v2/v3/v4 exclusion
+# files); the bank takes index 32 instead.
+EVAL_BANK_SKIPPED_INDICES: Dict[int, Tuple[int, ...]] = {35: (30,)}
 F1_WORLDS_PER_MIX = 4
 F4_WORLDS = 3
 F4_FRAMES = 500
