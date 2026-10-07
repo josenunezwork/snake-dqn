@@ -1,0 +1,26 @@
+== frp3: self-death windows 100
+ length-aware CLOSED already 120 decisions before death (all legal moves -> region < L): 46
+ never open in window: 44
+ with a length-aware open moment in window: 56; frames before death median 26.0, IQR [ 7. 62.]
+   at last open moment: hero's own move closed it (alt open): 8 (capped view also ranked it lower: 2); hero move open, closed later: 48
+   capped(160) counts all full at last open moment: 48; of those length-aware distinguished moves: 13
+ best-move region/L at window start: median 1.00, q25 0.48, q75 1.00; frac <0.5: 0.29, frac <0.9: 0.46
+ L at death median 1068.5; L at start closed median 1158.0, open median 934.5
+ mean fraction of window decisions with some length-aware open move: 0.37
+== champion: self-death windows 89
+ length-aware CLOSED already 120 decisions before death (all legal moves -> region < L): 42
+ never open in window: 41
+ with a length-aware open moment in window: 48; frames before death median 39.0, IQR [ 7. 81.]
+   at last open moment: hero's own move closed it (alt open): 15 (capped view also ranked it lower: 0); hero move open, closed later: 33
+   capped(160) counts all full at last open moment: 39; of those length-aware distinguished moves: 15
+ best-move region/L at window start: median 1.00, q25 0.52, q75 1.00; frac <0.5: 0.24, frac <0.9: 0.45
+ L at death median 964.0; L at start closed median 1067.0, open median 816.0
+ mean fraction of window decisions with some length-aware open move: 0.32
+frp3 late {'n': 56, 'closed_start': 31, 'has_open': 25, 'own_entry': 3, 'later': 22, 'blind': 23, 'la_info': 6, 'own_entry_capped_saw': 0} pnr median 16.0
+frp3 early {'n': 44, 'closed_start': 15, 'has_open': 31, 'own_entry': 5, 'later': 26, 'blind': 25, 'la_info': 7, 'own_entry_capped_saw': 2} pnr median 30.0
+champion late {'n': 58, 'closed_start': 33, 'has_open': 26, 'own_entry': 11, 'later': 15, 'blind': 20, 'la_info': 9, 'own_entry_capped_saw': 0} pnr median 45.5
+champion early {'n': 31, 'closed_start': 9, 'has_open': 22, 'own_entry': 4, 'later': 18, 'blind': 19, 'la_info': 6, 'own_entry_capped_saw': 0} pnr median 22.0
+
+# la_window_normal_speed.py (review fix S1)
+frp3 with open moment 56 | blind and normal-speed length-aware counts separate 4 | only a boost move open 0
+champion with open moment 48 | blind and normal-speed length-aware counts separate 11 | only a boost move open 1
