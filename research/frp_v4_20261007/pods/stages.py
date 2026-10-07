@@ -511,10 +511,22 @@ def all_stage_names(shards: int = DEFAULT_PHASER_SHARDS, b4_shards: int = DEFAUL
 
 def governance_files(commit: str, kind: Optional[str] = None) -> List[Tuple[Path, str]]:
     """(Mac path, destination relative to the study artifact root) of every governance file.
-    The same three for every stage kind: since G8 no stage uploads the (superseded, unused) G6
-    commit-equivalence certificate; ``kind`` is kept for the callers."""
-    del kind
-    return [
+    A train stage also needs the commit-equivalence certificate of ``commit`` (G6, reinstated by
+    G9 for ``fidelity-r2`` results; written on the Mac by ``pods.fidelity_equivalence write``;
+    the pod's preflight re-verifies it)."""
+    from research.frp_v4_20261007.pods import fidelity_equivalence
+
+    extra = (
+        [
+            (
+                fidelity_equivalence.certificate_path(commit),
+                fidelity_equivalence.certificate_dest(commit),
+            )
+        ]
+        if kind == "train"
+        else []
+    )
+    return extra + [
         (spec.RATIFICATION_DIR / f"{commit}.json", f"ratifications/{commit}.json"),
         (
             spec.NAMESPACE_DIR / spec.NAMESPACE_REPORT_NAME,
@@ -643,7 +655,9 @@ def default_cap_problems() -> List[str]:
 def default_train_fidelity_problems(commit: str, arm: str) -> List[str]:
     """``train_driver.preflight``'s fidelity gate, run on the Mac before a train launch: the
     pulled verdict (``spec.FIDELITY_ROOT`` = ``fidelity-r2`` only, G8) matched against this
-    commit's ratification, step 0 and exclusions. [] = ok."""
+    commit's ratification, step 0 and exclusions, with the commit-equivalence certificate (G6,
+    reinstated by G9 for ``fidelity-r2`` results) fully re-verified with git (the pod can only
+    re-check it partially). [] = ok."""
     from research.frp_v4_20261007.fidelity import fidelity_problems, verdict_snapshot
     from research.frp_v4_20261007.namespaces import load_namespace_report
     from research.frp_v4_20261007.ratify import load_ratification

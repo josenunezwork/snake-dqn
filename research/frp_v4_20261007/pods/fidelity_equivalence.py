@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """FRP-v4 fidelity commit-equivalence (governance: ``governance/fidelity_commit_equivalence.md``).
 
-SUPERSEDED by G8 (``governance/G8_fidelity_infrastructure_restart.md``, 2026-10-07) and unused:
-the fidelity stage reruns at one commit in ``spec.FIDELITY_ROOT``; ``fidelity.fidelity_problems``
-no longer calls this module and no stage uploads its certificate. Kept for the record.
+Superseded by G8 (``governance/G8_fidelity_infrastructure_restart.md``) and REINSTATED unchanged
+by G9 (``governance/G9_commit_equivalence_reinstated_fidelity_r2.md``, 2026-10-07), scoped to
+results inside the G8 root ``spec.FIDELITY_ROOT`` (``fidelity-r2``) only: a snapshot read from
+another root, or a row whose result file lies outside ``fidelity-r2/<check>/``, is never certified
+or accepted, and the certificate records ``fidelity_run`` (verification refuses any other).
 
 A fidelity check result produced at commit ``X`` counts at the ratified commit ``Y`` iff
 
@@ -732,6 +734,21 @@ def certify_pair(repo: Path, x: str, y: str, branch: str = BRANCH) -> Dict[str, 
     return {"x": x, "y": y, "diff_names": names, "reachable_sha256": hashes[y]}
 
 
+def scope_problem(snapshot: Mapping[str, Any], check: str, row: Mapping[str, Any]) -> Optional[str]:
+    """G9: why a row is outside the scope (``spec.FIDELITY_ROOT`` = ``fidelity-r2``), or None."""
+    root = Path(spec.FIDELITY_ROOT)
+    if str(snapshot.get("root") or "") != str(root):
+        return f"snapshot root {snapshot.get('root')!r} is not the G9 scope {root}"
+    path = (row.get("result") or {}).get("path")
+    if not path:
+        return "no result file"
+    try:
+        Path(path).resolve().relative_to((root / check).resolve())
+    except ValueError:
+        return f"result {path} lies outside the G9 scope {root / check}"
+    return None
+
+
 def _needed(snapshot: Mapping[str, Any], y: str) -> Dict[str, Mapping[str, Any]]:
     return {
         c: row
@@ -756,6 +773,9 @@ def build_certificate(
     records, problems = {}, []
     for check, row in sorted(_needed(snapshot, y).items()):
         try:
+            scope = scope_problem(snapshot, check, row)
+            if scope:
+                raise EquivalenceError(scope)
             rec = certify_pair(repo, row["intent"]["commit"], y, branch)
             xr = _x_ratification(row["intent"], rec["x"])
             rat = ratification_problems({**xr["fields"], "package": xr["package"]}, y_ratification)
@@ -783,6 +803,7 @@ def build_certificate(
         "schema": SCHEMA,
         "study": spec.STUDY_ID,
         "rule": RULE_DOC,
+        "fidelity_run": spec.FIDELITY_RUN,
         "y": y,
         "y_ratification_sha256": y_ratification.get("sha256"),
         "reachable_sha256": reachable_hashes(package_files(blobs, git_source(repo, y))),
@@ -834,6 +855,8 @@ def verify_rows(
         cert = common.read_json(path)
         if cert.get("schema") != SCHEMA or cert.get("y") != y:
             return refuse_all("certificate schema / commit mismatch")
+        if cert.get("fidelity_run") != spec.FIDELITY_RUN:
+            return refuse_all(f"certificate is not for the G9 scope {spec.FIDELITY_RUN}")
         if cert.get("y_ratification_sha256") != ratification.get("sha256"):
             return refuse_all("certificate was built under another ratification file")
         blobs = _disk_tree_blobs(repo, cloud)
@@ -850,6 +873,9 @@ def verify_rows(
         rec = (cert.get("records") or {}).get(check)
         intent, result = row["intent"], row.get("result") or {}
         try:
+            scope = scope_problem(snapshot, check, row)
+            if scope:
+                raise EquivalenceError(scope)
             if not rec:
                 raise EquivalenceError("not in the certificate")
             if rec.get("x") != intent.get("commit") or rec.get("y") != y:

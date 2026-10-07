@@ -5,8 +5,8 @@ One stage = ONE volume-mounted CPU pod (cpu3c, then cpu5c; SECURE; EU-RO-1, the 
 of the private network volume ``rpf-sls-eu-ro-1``) running the stage's fixed task list with
 ``task_agent.py`` (shipped in the start command). Code, checkpoints and the runtime venv are
 already on the volume (``python -m research.runpod_fanout.serverless seed --commit C``);
-the runner only uploads the three sha-pinned governance JSON files (G8: no stage uploads
-the superseded G6 commit-equivalence certificate). Outputs land on the
+the runner only uploads the sha-pinned governance JSON files (train stages add the G6
+commit-equivalence certificate, reinstated by G9 for ``fidelity-r2``). Outputs land on the
 volume and are pulled create-only (sha-verified against the pod's index) to the Mac::
 
     podrun.py plan   STAGE --commit C [--shards S] [--probe]   # read-only (--probe: stock, $/hr)

@@ -3120,11 +3120,14 @@ def _equivalence_world(tmp_path, monkeypatch):
     (rat_dir / f"{x}.json").write_text(json.dumps(_ratification(x, pkg_x)))
     monkeypatch.setattr(ratify, "ratification_path", lambda c, root=None: rat_dir / f"{c}.json")
     monkeypatch.setattr(common, "git_state", lambda: {"commit": y})
-    (tmp_path / "f1").mkdir()
-    result = tmp_path / "f1" / "result.json"
+    froot = tmp_path / spec.FIDELITY_RUN  # G9: only results inside the G8 root are in scope
+    monkeypatch.setattr(spec, "FIDELITY_ROOT", froot)
+    (froot / "f1").mkdir(parents=True)
+    result = froot / "f1" / "result.json"
     result.write_text('{"pass": true}')
-    (tmp_path / "f1" / "intent.json").write_text("{}")
+    (froot / "f1" / "intent.json").write_text("{}")
     snapshot = {
+        "root": str(froot),
         "arm": "R4",
         "checks": {
             "f1": {
@@ -3145,7 +3148,7 @@ def _equivalence_world(tmp_path, monkeypatch):
     y_rat = {**_ratification(y, pkg_y), "sha256": "e" * 64}
     monkeypatch.chdir(repo)
     cert = fe.build_certificate(snapshot, y_rat, repo=repo, branch="refs/heads/frp-v4")
-    assert set(cert["records"]) == {"f1"}
+    assert set(cert["records"]) == {"f1"} and cert["fidelity_run"] == "fidelity-r2"
     cert_root = tmp_path / "gov"
     path = fe.certificate_path(y, cert_root)
     path.parent.mkdir(parents=True)
@@ -3192,9 +3195,9 @@ def test_equivalence_ratification_fields_must_match(tmp_path, monkeypatch):
         assert any(field in p for p in fe.ratification_problems(x_doc, changed))
 
 
-def test_fidelity_problems_never_accepts_another_commit_g8(monkeypatch):
-    """G8: the G6 commit-equivalence rule is superseded; a result counts only at the ratified
-    commit and ratification, whatever the (unused) equivalence module would say."""
+def test_fidelity_problems_uses_the_equivalence_records(monkeypatch):
+    """G9 reinstates G6 (unchanged): an earlier-commit result counts only through a verified
+    certificate record; the gate still reads only the G8 root."""
     from research.frp_v4_20261007 import fidelity
 
     snapshot = {
@@ -3219,24 +3222,80 @@ def test_fidelity_problems_never_accepts_another_commit_g8(monkeypatch):
         {"training_exclusions": {"sha256": "e"}},
         {"commit": "y", "sha256": "ry", "exploration_filter": "route"},
     )
-
-    def never(*_a, **_k):
-        raise AssertionError("G6 consulted")
-
-    monkeypatch.setattr(fe, "verify_rows", never)
-    problems = fidelity.fidelity_problems(snapshot, *args)
-    assert problems == [
-        "f1: ran at commit 'x', not the ratified 'y' (rerun it on this commit)",
-        "f1: ran under another ratification file",
-    ]
-    assert "commit_equivalence" not in snapshot
-    snapshot["checks"]["f1"]["intent"].update(commit="y", ratification={"sha256": "ry"})
+    monkeypatch.setattr(fe, "verify_rows", lambda s, r: ({"f1": {"x": "x", "y": "y"}}, {}))
     assert fidelity.fidelity_problems(snapshot, *args) == []
+    assert snapshot["commit_equivalence"]["accepted"]["f1"]["x"] == "x"
+    monkeypatch.setattr(fe, "verify_rows", lambda s, r: ({}, {"f1": "no certificate"}))
+    problems = fidelity.fidelity_problems(snapshot, *args)
+    assert len(problems) == 2 and "no certificate" in problems[0]
+    assert "another ratification file" in problems[1]
+
+    def boom(s, r):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(fe, "verify_rows", boom)
+    assert any("unverifiable" in p for p in fidelity.fidelity_problems(snapshot, *args))
+    # An accepted record for another X does not count.
+    monkeypatch.setattr(fe, "verify_rows", lambda s, r: ({"f1": {"x": "z", "y": "y"}}, {}))
+    problems = fidelity.fidelity_problems(snapshot, *args)
+    assert len(problems) == 2 and problems[0].startswith("f1: ran at commit 'x'")
+    # A snapshot the gate cannot annotate never accepts.
+    from types import MappingProxyType
+
+    monkeypatch.setattr(fe, "verify_rows", lambda s, r: ({"f1": {"x": "x", "y": "y"}}, {}))
+    frozen = MappingProxyType(json.loads(json.dumps({**snapshot, "commit_equivalence": None})))
+    problems = fidelity.fidelity_problems(frozen, *args)
+    assert any("read-only snapshot" in p for p in problems)
+    assert any(p.startswith("f1: ran at commit") for p in problems)
     # the gate reads only the G8 root
     assert spec.FIDELITY_ROOT == spec.ARTIFACT_ROOT / "fidelity-r2"
     assert spec.FIDELITY_ROOT != spec.FIDELITY_ROOT_SUPERSEDED
     for fn in (fidelity.verdict_snapshot, fidelity.verdict):
         assert fn.__defaults__[0] == spec.FIDELITY_ROOT
+    # the certificate builder reads the G8 root (B4's superset of checks)
+    from research.frp_v4_20261007 import ratify
+
+    seen = []
+    monkeypatch.setattr(fidelity, "verdict_snapshot", lambda root, arm: seen.append((root, arm)))
+    monkeypatch.setattr(ratify, "load_ratification", lambda: {})
+    fe._inputs(spec.ARM_B4)
+    assert seen == [(spec.ARTIFACT_ROOT / "fidelity-r2", spec.ARM_B4)]
+
+
+def test_equivalence_scope_is_the_g8_root_only_g9(tmp_path, monkeypatch):
+    """G9: rows of a snapshot read from another root, or whose result lies outside
+    ``fidelity-r2/<check>/`` (e.g. the old ``fidelity/`` root), are never certified or accepted,
+    and a certificate without the G9 scope is refused."""
+    from research.frp_v4_20261007 import common
+
+    repo, x, y, snapshot, y_rat, kw, path = _equivalence_world(tmp_path, monkeypatch)
+    assert set(fe.verify_rows(snapshot, y_rat, on_cloud=False, **kw)[0]) == {"f1"}
+    # A snapshot read from the superseded root.
+    old = json.loads(json.dumps(snapshot))
+    old["root"] = str(tmp_path / "fidelity")
+    assert "G9 scope" in fe.verify_rows(old, y_rat, on_cloud=False, **kw)[1]["f1"]
+    with pytest.raises(fe.EquivalenceError, match="G9 scope"):
+        fe.build_certificate(old, y_rat, repo=repo, branch="refs/heads/frp-v4")
+    # A result file outside fidelity-r2/<check>/ (same bytes, old root).
+    stray = tmp_path / "fidelity" / "f1"
+    stray.mkdir(parents=True)
+    src = Path(snapshot["checks"]["f1"]["result"]["path"])
+    (stray / "result.json").write_bytes(src.read_bytes())
+    (stray / "intent.json").write_text("{}")
+    moved = json.loads(json.dumps(snapshot))
+    moved["checks"]["f1"]["result"] = {
+        "path": str(stray / "result.json"),
+        "sha256": common.sha256_file(stray / "result.json"),
+    }
+    assert "outside the G9 scope" in fe.verify_rows(moved, y_rat, on_cloud=False, **kw)[1]["f1"]
+    with pytest.raises(fe.EquivalenceError, match="outside the G9 scope"):
+        fe.build_certificate(moved, y_rat, repo=repo, branch="refs/heads/frp-v4")
+    # A certificate built without the G9 scope (e.g. a pre-G8 one) is refused.
+    cert = json.loads(path.read_text())
+    path.write_text(json.dumps({k: v for k, v in cert.items() if k != "fidelity_run"}))
+    assert "G9 scope" in fe.verify_rows(snapshot, y_rat, on_cloud=False, **kw)[1]["f1"]
+    path.write_text(json.dumps(cert))
+    assert set(fe.verify_rows(snapshot, y_rat, on_cloud=False, **kw)[0]) == {"f1"}
 
 
 def test_fidelity_problems_and_helpers_are_unreachable_from_the_checks():
@@ -3288,10 +3347,11 @@ def test_no_code_reads_the_governance_markdown():
     assert fe.path_allowed(rel + "decisions.md") and not fe.path_allowed(rel + "x.json")
 
 
-def test_train_stages_no_longer_upload_the_g6_certificate():
+def test_train_stages_upload_and_require_the_certificate():
+    """G9 reinstates the G6 certificate upload for train stages (only)."""
     dests = [d for _, d in stages.governance_files(COMMIT, "train")]
-    assert fe.certificate_dest(COMMIT) not in dests and len(dests) == 3
-    assert stages.governance_files(COMMIT, "fidelity") == stages.governance_files(COMMIT, "train")
+    assert dests[0] == fe.certificate_dest(COMMIT) and len(dests) == 4
+    assert len(stages.governance_files(COMMIT, "fidelity")) == 3
     st = stages.stage("train-r4-s20", created=1_800_000_000)
     checks = stages.Checks(
         git_fn=lambda r: {"head": COMMIT, "dirty": []},
@@ -3302,7 +3362,7 @@ def test_train_stages_no_longer_upload_the_g6_certificate():
         train_fidelity_fn=lambda commit, arm: [],
     )
     problems = stages.preconditions(st, COMMIT, checks)
-    assert not any("fidelity_equivalence" in p for p in problems)
+    assert any("fidelity_equivalence" in p and "missing" in p for p in problems)
     # The Mac-side gate (fidelity_problems with the full git re-verification) blocks launches.
     seen = []
     checks.train_fidelity_fn = lambda commit, arm: seen.append((commit, arm)) or ["f1: refused"]
