@@ -208,9 +208,11 @@ def make_volume(tmp, extra_files=None, fail=(), runtime_tb=True):
         "src/x.py": "X = 1\n",
         "src/training/__init__.py": "",
         "src/training/apex_learner.py": "from torch.utils.tensorboard import SummaryWriter  # noqa\n",
+        "src/training/apex_actor.py": "import torch  # noqa: F401\n",
+        "src/training/gate_world.py": "import numpy  # noqa: F401\n",
         "src/scripts/apex_train.py": (
             "import argparse\nimport torch  # noqa: F401\n"
-            "argparse.ArgumentParser().parse_args()\n"
+            "if __name__ == '__main__':\n    argparse.ArgumentParser().parse_args()\n"
         ),
     }
     files.update(extra_files or {})
@@ -280,6 +282,7 @@ def make_agent(v, plan, work="work", **kw):
     kw.setdefault("probe_code", CHEAP_PROBE)
     kw.setdefault("overlay_pins", ())
     kw.setdefault("overlay_verify_code", CHEAP_VERIFY)
+    kw.setdefault("spawn_children", 2)  # the b3 spawn check, small (the real count: own test)
     return task_agent.Agent(
         plan,
         volume_root=v["vol"],
@@ -794,8 +797,14 @@ def test_task_agent_setup_tasks_slots_env_and_status(tmp_path):
         n: hashlib.sha256(t.encode()).hexdigest() for n, t in v["files"].items()
     }
     assert not os.stat(tmp_path / "work/repo/src/x.py").st_mode & stat.S_IWUSR
-    # (b) the venv wrapper: runtime site-packages, then the overlay; b3 the supervise probe
+    # (b) the venv wrapper: the b0 local copy of the runtime site-packages, then the overlay;
+    # b3 the supervise probe
     evenv = v["vol"] / "runtime" / RID / "evenv"
+    local = tmp_path / "work/runtime-local/site-packages"
+    copy = agent.setup["steps"]["runtime"]["local_copy"]
+    assert copy["dir"] == str(local) and copy["files"] == len(FAKE_RUNTIME) + len(FAKE_TENSORBOARD)
+    assert copy["tree_sha256"] == task_agent.tree_sha256(task_agent.runtime_site_packages(evenv))
+    assert task_agent.tree_sha256(local) == copy["tree_sha256"]
     wrapper = v["mac"] / "venv"
     assert (
         not wrapper.is_symlink()
@@ -803,15 +812,16 @@ def test_task_agent_setup_tasks_slots_env_and_status(tmp_path):
     )
     pth = (wrapper / "lib" / task_agent.runtime_site_packages(evenv).parent.name).glob("*/*.pth")
     assert [p.read_text() for p in pth] == [
-        task_agent.wrapper_pth_text(
-            task_agent.runtime_site_packages(evenv), tmp_path / "work/overlay"
-        )
+        task_agent.wrapper_pth_text(local, tmp_path / "work/overlay")
     ]
     probe = agent.setup["steps"]["supervise_probe"]["report"]
     assert probe["python"] == str(wrapper / "bin/python")
     assert probe["child_pythonpath"] == str(tmp_path / "work/repo")
     assert probe["import"]["rc"] == 0 and probe["apex_help"]["rc"] == 0
-    assert probe["import"]["report"]["files"]["torch"].startswith(str(evenv))
+    assert probe["import"]["report"]["files"]["torch"].startswith(str(local))
+    spawn = agent.setup["steps"]["supervise_probe"]["spawn"]
+    assert spawn["children"] == 2 and len(spawn["latencies"]) == 2
+    assert spawn["max_latency_seconds"] <= task_agent.SPAWN_FIRST_ANSWER_LIMIT
     # (c) checkpoints copied + verified, (d) artifacts symlink
     assert (v["mac"] / "saved_snakes" / "hero.pth").read_bytes() == b"hero-weights"
     assert os.readlink(v["mac"] / "artifacts") == str(v["vol"] / "frp-v4" / "artifacts")
@@ -996,6 +1006,10 @@ def test_task_agent_overlay_fails_closed(tmp_path):
         assert old in CHEAP_VERIFY
         return CHEAP_VERIFY.replace(old, new)
 
+    def vol_numpy(v):  # numpy/__init__.py of the runtime evenv on the (fake) network volume
+        evenv = v["vol"] / "runtime" / RID / "evenv"
+        return str(task_agent.runtime_site_packages(evenv) / "numpy/__init__.py")
+
     from_overlay = "f['numpy']=[p for p in sys.path if p.endswith('/overlay')][0]+'/numpy/x.py'\n"
     cases = {
         "pip-rc": ({"rc": 2}, CHEAP_VERIFY, "overlay pip install rc=2"),
@@ -1004,7 +1018,12 @@ def test_task_agent_overlay_fails_closed(tmp_path):
         "numpy-from-overlay": (
             {},
             edit("r={", from_overlay + "r={"),
-            "numpy not imported from the runtime venv",
+            "numpy not imported from the local runtime",
+        ),
+        "numpy-from-volume": (  # the pre-b0 layout: the shared runtime on the network volume
+            {},
+            lambda v: edit("r={", f"f['numpy']={vol_numpy(v)!r}\n" + "r={"),
+            "numpy not imported from the local runtime",
         ),
         "prefix-not-wrapper": ({}, edit("'prefix':sys.prefix", "'prefix':'/x'"), "not the wrapper"),
         "overlay-first": (
@@ -1031,7 +1050,7 @@ def test_task_agent_overlay_fails_closed(tmp_path):
             make_plan(v, [stub("a")]),
             overlay_pins=pins,
             pip_cmd=pip_cmd,
-            overlay_verify_code=verify,
+            overlay_verify_code=verify(v) if callable(verify) else verify,
         )
         agent.run_setup()
         assert agent.setup["state"] == "failed", (name, agent.setup)
@@ -1070,9 +1089,10 @@ def test_supervise_children_see_the_overlay_and_the_probe_fails_closed(tmp_path)
     agent.run_setup()
     assert agent.setup["state"] == "waiting_gov", agent.setup
     overlay, evenv = tmp_path / "work/overlay", v["vol"] / "runtime" / RID / "evenv"
+    local = tmp_path / "work/runtime-local/site-packages"
     report = agent.setup["steps"]["supervise_probe"]["report"]["import"]["report"]
     assert report["files"]["tensorboard"].startswith(str(overlay))
-    assert report["files"]["torch"].startswith(str(evenv))
+    assert report["files"]["torch"].startswith(str(local))
     assert report["env_pythonpath"] == str(tmp_path / "work/repo") and report["apex_learner"]
     assert agent.place_gov(v["gov_sha"], v["gov"])[0] == 200
     drive(agent)
@@ -1081,7 +1101,7 @@ def test_supervise_children_see_the_overlay_and_the_probe_fails_closed(tmp_path)
     assert got["rc"] == 0 and got["out"].strip().startswith(str(overlay))
     # the pre-fix layout (overlay only on the agent's PYTHONPATH, not in the venv): the
     # supervise child fails exactly as live, and the setup probe refuses it
-    task_agent.build_venv_wrapper(v["mac"] / "venv", evenv)
+    task_agent.build_venv_wrapper(v["mac"] / "venv", evenv, site_packages=local)
     env = dict(agent.task_env(), PYTHONPATH=f"{tmp_path / 'work/repo'}{os.pathsep}{overlay}")
     neg = tmp_path / "neg.json"
     r = subprocess.run(
@@ -1160,6 +1180,145 @@ def test_supervise_probe_timeout_executable_and_setup_budget(tmp_path, monkeypat
     c = make_agent(v, make_plan(v, [stub("a")]), work="w3")
     c.run_setup()
     assert c.setup["state"] == "failed" and "budget" in c.setup["error"]
+
+
+def test_localize_runtime_copies_verifies_and_fails_closed(tmp_path, monkeypatch):
+    """Live failure #4 2026-10-07: imports from the network volume took ~40 s per process. b0
+    copies the runtime site-packages to the container disk: byte-identical (re-hashed), mode
+    and mtime kept (so the runtime's ``__pycache__`` stays valid), read-only, the source only
+    read; escaping symlinks, special files and a too-small disk are refused."""
+    src = tmp_path / "src"
+    (src / "pkg/__pycache__").mkdir(parents=True)
+    (src / "pkg/__init__.py").write_text("X = 1\n")
+    (src / "pkg/__pycache__/__init__.cpython-312.pyc").write_bytes(b"\x00pyc")
+    (src / "pkg/lib.so").write_bytes(b"\x7fELF" * 1000)
+    os.chmod(src / "pkg/lib.so", 0o755)
+    os.utime(src / "pkg/__init__.py", ns=(1_600_000_000_123_456_789, 1_600_000_000_123_456_789))
+    (src / "pkg/alias.py").symlink_to("__init__.py")  # relative, inside: kept as a symlink
+    (src / "pkgdir").symlink_to("pkg")
+    before = task_agent.tree_sha256(src)
+    dest = tmp_path / "work/runtime-local/site-packages"
+    info = task_agent.localize_runtime(src, dest, workers=3)
+    assert info["files"] == 3 and info["symlinks"] == 2 and info["status"] == "ok"
+    assert task_agent.tree_sha256(dest) == task_agent.tree_sha256(src) == before
+    assert (dest / "pkg/lib.so").read_bytes() == (src / "pkg/lib.so").read_bytes()
+    assert os.stat(dest / "pkg/__init__.py").st_mtime_ns == 1_600_000_000_123_456_789
+    assert stat.S_IMODE(os.stat(dest / "pkg/lib.so").st_mode) == 0o555  # exec kept, no write
+    assert not os.stat(dest / "pkg").st_mode & stat.S_IWUSR
+    assert os.readlink(dest / "pkg/alias.py") == "__init__.py"
+    assert os.readlink(dest / "pkgdir") == "pkg"
+    again = task_agent.localize_runtime(src, dest)  # a read-only earlier copy is replaced
+    keep = tmp_path / "keep"
+    keep.mkdir()
+    (keep / "f").write_text("x")
+    elsewhere = tmp_path / "linked-dest"
+    elsewhere.symlink_to(keep)  # a symlinked destination is unlinked, its target untouched
+    task_agent.localize_runtime(src, elsewhere)
+    assert not elsewhere.is_symlink() and (keep / "f").read_text() == "x"
+    assert stat.S_IMODE(os.stat(keep / "f").st_mode) & stat.S_IWUSR
+    assert again["tree_sha256"] == info["tree_sha256"]
+    assert task_agent.tree_sha256(src) == before  # the source is only read
+    # fail closed
+    (src / "bad").symlink_to("/etc/hosts")
+    with pytest.raises(RuntimeError, match="leaves the runtime"):
+        task_agent.localize_runtime(src, dest)
+    (src / "bad").unlink()
+    (src / "up").symlink_to("../elsewhere")
+    with pytest.raises(RuntimeError, match="leaves the runtime"):
+        task_agent.localize_runtime(src, dest)
+    (src / "up").unlink()
+    os.mkfifo(src / "fifo")
+    with pytest.raises(RuntimeError, match="not a file, directory or symlink"):
+        task_agent.localize_runtime(src, dest)
+    (src / "fifo").unlink()
+    monkeypatch.setattr(task_agent, "RUNTIME_COPY_HEADROOM", 1 << 60)
+    with pytest.raises(RuntimeError, match="container disk"):
+        task_agent.localize_runtime(src, dest)
+    monkeypatch.setattr(task_agent, "RUNTIME_COPY_HEADROOM", 0)
+    with pytest.raises(RuntimeError, match="budget"):
+        task_agent.localize_runtime(src, dest, deadline=time.monotonic() - 1)
+    real_sha = task_agent.sha_file
+    monkeypatch.setattr(  # a local copy that does not hash like the bytes read
+        task_agent, "sha_file", lambda p: "0" * 64 if str(p).endswith("lib.so") else real_sha(p)
+    )
+    with pytest.raises(RuntimeError, match="differs from the bytes read"):
+        task_agent.localize_runtime(src, dest)
+
+
+def test_spawn_check_counts_latency_and_volume_imports_fail_closed(tmp_path, monkeypatch):
+    """b3 spawn check: actor-like children started together as apex_train starts its actors
+    must each import the training stack from the local runtime copy (nothing from the volume)
+    within SPAWN_FIRST_ANSWER_LIMIT of launch (apex heartbeat limit 30 s)."""
+    v = make_volume(tmp_path / "count")
+    for vcpu, want in ((4, 6), (16, 8), (32, 16), (64, 16)):
+        a = make_agent(v, make_plan(v, [stub("a")], vcpu=vcpu), spawn_children=None)
+        assert a.spawn_children() == want
+    assert make_agent(v, make_plan(v, [stub("a")]), spawn_children=3).spawn_children() == 3
+    # the real count (6 on a 4-vCPU plan) passes end to end on the fake runtime
+    agent = make_agent(v, make_plan(v, [stub("a")]), spawn_children=None)
+    agent.run_setup()
+    assert agent.setup["state"] == "waiting_gov", agent.setup
+    spawn = agent.setup["steps"]["supervise_probe"]["spawn"]
+    assert spawn["children"] == 6 and len(spawn["latencies"]) == 6
+    report = agent.setup["steps"]["supervise_probe"]["report"]["spawn"]["report"]
+    local = str(tmp_path / "count/work/runtime-local/site-packages")
+    assert all(r["torch"].startswith(local) and r["forbidden_count"] == 0 for r in report["rows"])
+    assert report["exitcodes"] == [0] * 6
+    # a child that imports anything from the volume
+    vol = tmp_path / "vol/vol/rpf"  # make_volume(tmp_path / "vol") puts the volume here
+    gate = f"import sys\nsys.path.insert(0, {str(vol / 'pyvol')!r})\nimport volmod  # noqa\n"
+    v2 = make_volume(tmp_path / "vol", extra_files={"src/training/gate_world.py": gate})
+    assert v2["vol"] == vol
+    (vol / "pyvol").mkdir()
+    (vol / "pyvol/volmod.py").write_text("X = 1\n")
+    b = make_agent(v2, make_plan(v2, [stub("a")]))
+    b.run_setup()
+    assert b.setup["state"] == "failed" and "imported from the volume" in b.setup["error"]
+    assert "volmod.py" in b.setup["error"]
+    b.schedule_once()
+    assert b.tasks["a"]["state"] == "not-started-setup-failed"
+    # too slow (the live failure: no answer within the limit)
+    monkeypatch.setattr(task_agent, "SPAWN_FIRST_ANSWER_LIMIT", 0.0)
+    c = make_agent(v, make_plan(v, [stub("a")]), work="slow")
+    c.run_setup()
+    assert c.setup["state"] == "failed" and "slowest of 2" in c.setup["error"]
+    # a child that cannot import the stack
+    v3 = make_volume(
+        tmp_path / "broken", extra_files={"src/training/apex_actor.py": "import nonexistent_x\n"}
+    )
+    d = make_agent(v3, make_plan(v3, [stub("a")]))
+    d.run_setup()
+    assert d.setup["state"] == "failed" and "nonexistent_x" in d.setup["error"]
+    # a child that dies before answering fails at once (not after the probe's long wait)
+    v4 = make_volume(
+        tmp_path / "dies", extra_files={"src/training/apex_actor.py": "import os\nos._exit(3)\n"}
+    )
+    e = make_agent(v4, make_plan(v4, [stub("a")]))
+    t0 = time.monotonic()
+    e.run_setup()
+    assert e.setup["state"] == "failed" and "0/2 answered" in e.setup["error"]
+    assert time.monotonic() - t0 < 60
+    rep = e.setup["steps"]  # the failing step is not recorded; the probe's own error is
+    assert "supervise_probe" not in rep
+    # report shapes the agent refuses
+    monkeypatch.setattr(task_agent, "SPAWN_FIRST_ANSWER_LIMIT", 10.0)
+    ok = {"ok": True, "forbidden_count": 0, "torch": f"{agent.runtime_sp}/torch/__init__.py"}
+    rows6 = [dict(ok, latency_seconds=1.0) for _ in range(6)]
+    good = {"rc": 0, "report": {"children": 6, "answered": 6, "rows": rows6}}
+    assert agent.check_spawn(good)["max_latency_seconds"] == 1.0
+    bad = [
+        ({"rc": 1, "stderr_tail": "boom"}, "spawn rc=1"),
+        (None, "spawn rc=None"),
+        ({"rc": 0, "report": dict(good["report"], answered=5)}, "5/6 answered"),
+        ({"rc": 0, "report": dict(good["report"], rows=rows6[:5])}, "6/6 answered"),
+        (
+            {"rc": 0, "report": dict(good["report"], rows=[dict(ok, torch="/x/torch.py")] * 6)},
+            "torch from /x",
+        ),
+    ]
+    for row, needle in bad:
+        with pytest.raises(RuntimeError, match=needle):
+            agent.check_spawn(row)
 
 
 def test_venv_wrapper_runtime_first_never_shadowed_and_runtime_untouched(tmp_path):
@@ -1311,7 +1470,7 @@ def test_task_agent_http_index_tar_auth_and_pull(tmp_path):
 def test_pod_body_and_docker_start_cmd(tmp_path):
     fp, sp = jobspec.load_policy(), serverless.load_sls_policy()
     assert (
-        task_agent.__file__ and Path(task_agent.__file__).stat().st_size < 72_000
+        task_agent.__file__ and Path(task_agent.__file__).stat().st_size < 80_000
     )  # proxy; the binding limits: body / start cmd below
     vol = {"id": "vol1", "dataCenterId": "EU-RO-1"}
     rows = stages.plan_checkpoints(jobspec.load_allowlist())
@@ -1828,7 +1987,14 @@ def test_stage_runner_balance_stop_raises_stop_flag_and_deletes(world):
         world["tmp"] / "bs",
         extra_files={"research/frp_v4_20261007/train_driver.py": "import time\ntime.sleep(5)\n"},
     )
-    rp = PodRp(v, balance_after_create=25.0)  # $15 drop > R4 $14
+
+    def setup_done():  # the GUARD_STOP marker needs the artifact tree (setup step d)
+        t0 = time.time()
+        while rp.agents["pod1"].setup["steps"].get("artifacts") is None:
+            assert time.time() - t0 < 60, rp.agents["pod1"].setup
+            time.sleep(0.05)
+
+    rp = PodRp(v, balance_after_create=25.0, on_create=setup_done)  # $15 drop > R4 $14
     st = stages.stage("train-r4-s24")
     try:
         r = stage_runner(world, v, rp, st)

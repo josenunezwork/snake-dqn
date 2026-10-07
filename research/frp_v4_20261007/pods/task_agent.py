@@ -12,13 +12,18 @@ Setup (background thread, fail closed, state in ``/health``):
 a. ``<root>/commits/<commit>/repo.tar.gz`` must hash to the plan's archive sha256; it is
    extracted to ``/r/repo`` (tar filter "data"), ``/r/tree_manifest.json`` lists every regular
    member's sha256, then the tree is made read-only;
-b. ``<root>/runtime/<rid>/READY.json`` must exist; ``podenv.MAC_VENV`` becomes a pod-local venv
-   *wrapper* of that runtime's ``evenv`` (``build_venv_wrapper``: the evenv's own
-   ``pyvenv.cfg`` and base interpreter, an otherwise empty site-packages whose one ``.pth``
-   file adds the shared runtime site-packages -- with its own ``.pth`` files -- and, after b2,
-   the overlay AFTER it). Every Python process started with ``<MAC_VENV>/bin/python`` therefore
-   sees runtime first, overlay second, whatever its ``PYTHONPATH`` (``supervise.child_env``
-   replaces it with the repo: live failure 2026-10-07). The shared runtime on the volume is
+b. ``<root>/runtime/<rid>/READY.json`` must exist; b0: the runtime evenv's site-packages is
+   copied to the container disk (``<work>/runtime-local/site-packages``, ``localize_runtime``:
+   parallel reads, mode / mtime kept so its ``__pycache__`` stays valid, every file re-hashed
+   locally against the bytes read, free-disk check, read-only; live failure #4 2026-10-07:
+   imports from the network volume took ~40 s per process, apex actors missed the 30 s
+   heartbeat limit); ``podenv.MAC_VENV`` becomes a pod-local venv *wrapper* of that runtime's
+   ``evenv`` (``build_venv_wrapper``: the evenv's own ``pyvenv.cfg`` and base interpreter, an
+   otherwise empty site-packages whose one ``.pth`` file adds the LOCAL runtime copy -- with
+   its own ``.pth`` files -- and, after b2, the overlay AFTER it). Every Python process
+   started with ``<MAC_VENV>/bin/python`` therefore sees runtime first, overlay second,
+   whatever its ``PYTHONPATH`` (``supervise.child_env`` replaces it with the repo: live failure
+   2026-10-07). The shared runtime on the volume is
    only read, never modified. torch / numpy versions are probed and must match READY.json;
 b2. FRP-v4-only pinned overlay (the shared runtime lacks TensorBoard, which apex training
    uses): every ``OVERLAY_PINS`` row whose distribution the runtime venv does not already have
@@ -35,10 +40,14 @@ b3. the supervise probe (``SUPERVISE_PROBE_ARGV`` = ``pods/setup_probe.py`` of t
    repo, task env, cwd ``/r/repo``) starts children exactly as hazard / training do
    (``spec.PYTHON``, ``cwd=spec.REPO``, ``env=supervise.child_env()``): one imports numpy,
    torch, tensorboard, ``torch.utils.tensorboard`` (writes an event) and
-   ``src.training.apex_learner``; one runs ``apex_train.py --help``. Both must exit 0 with the
-   overlay / runtime layout above, else setup fails closed (``setup.steps.supervise_probe``;
-   its own session, killed as a group on timeout). b2 and b3 are skipped on a task-less fetch
-   pod. Every setup subprocess draws on one ``SETUP_BUDGET`` (< the runner's setup deadline);
+   ``src.training.apex_learner``; one runs ``apex_train.py --help``; one starts
+   ``spawn_children()`` actor-like children together (spawn start method, apex_train's 0.5 s
+   stagger) that import the training stack: each must answer within
+   ``SPAWN_FIRST_ANSWER_LIMIT`` of its launch with nothing imported from the volume. All must
+   pass with the overlay / runtime layout above, else setup fails closed
+   (``setup.steps.supervise_probe``; its own session, killed as a group on timeout). b2 and
+   b3 are skipped on a task-less fetch pod. Every setup subprocess draws on one
+   ``SETUP_BUDGET`` (< the runner's setup deadline);
 c. ``<root>/ckpt/<sha>.pth`` -> ``saved_snakes/<name>`` copies, re-hashed;
 d. ``podenv.MAC_ARTIFACTS`` becomes a symlink to ``<root>/frp-v4/artifacts`` (the volume);
 e. governance files arrive by ``PUT /in/gov/<sha256>`` (declared shas only, bytes must hash to
@@ -80,11 +89,13 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import tarfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -197,6 +208,19 @@ OVERLAY_VERIFY_CODE = (
 # b3: run from the extracted repo with the task env (see the module docstring).
 SUPERVISE_PROBE_ARGV = ("-m", "research.frp_v4_20261007.pods.setup_probe")
 SUPERVISE_PROBE_TIMEOUT = 600
+# b0: the shared runtime's site-packages is copied to the container disk (``<work>/runtime-local``)
+# and every process imports from that copy. Live failure #4 2026-10-07: importing torch from the
+# network volume took ~40 s per process on an idle pod (setup probe: 2 children 87.6 s; Mac
+# 1.6 s), so 5 apex actors booting together gave no heartbeat within apex_train's 30 s limit.
+LOCAL_RUNTIME = "runtime-local"
+RUNTIME_COPY_WORKERS = 16  # parallel reads hide the volume's per-file latency
+RUNTIME_COPY_HEADROOM = 1 << 30  # free container disk left after the copy
+# b3 spawn check: actor-like children started together (spawn, apex_train's stagger) must each
+# have imported the training stack -- none of it from the volume -- well within the 30 s
+# heartbeat limit. Count: one run's actors + buffer process, or the pod's slot pool if larger.
+SPAWN_PROBE_MIN_CHILDREN = 6
+SPAWN_PROBE_MAX_CHILDREN = 16
+SPAWN_FIRST_ANSWER_LIMIT = 10.0
 WRAPPER_PTH = "frp4_runtime_then_overlay.pth"
 WRAPPER_MARKER = ".frp4-venv-wrapper"
 PYTHON_NAME_RE = re.compile(r"^python(3(\.[0-9]+)?)?$")
@@ -491,6 +515,99 @@ def runtime_site_packages(evenv):
     return found[0]
 
 
+def _copy_hashed(src, dst, deadline):
+    """Copy one regular file (sha256 of the bytes read; mode and mtime kept so the runtime's
+    ``__pycache__`` stays valid for its sources); the copy is left read-only."""
+    if deadline is not None and time.monotonic() > deadline:
+        raise RuntimeError("setup budget exhausted while copying the runtime")
+    st = os.lstat(src)
+    h = hashlib.sha256()
+    with open(src, "rb") as fi, open(dst, "xb") as fo:
+        for block in iter(lambda: fi.read(1 << 20), b""):
+            h.update(block)
+            fo.write(block)
+    os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.chmod(dst, stat.S_IMODE(st.st_mode) & ~0o222)
+    return h.hexdigest()
+
+
+def localize_runtime(src_sp, dest, deadline=None, workers=RUNTIME_COPY_WORKERS):
+    """b0: copy the shared runtime site-packages ``src_sp`` (only read) to ``dest`` on the
+    container disk, fail closed: regular files and directories only, plus relative symlinks that
+    stay inside the tree; enough free disk; every copied file re-hashed from the local disk must
+    equal the bytes read from the volume. ``tree_sha256`` uses ``tree_sha256``'s file rows (and
+    ``rel -> target`` rows for symlinks), so it equals ``tree_sha256(src_sp)`` without them."""
+    t0 = time.monotonic()
+    src_sp, dest = Path(src_sp), Path(dest)
+    real_src = os.path.realpath(src_sp)
+    dirs, files, links, total = [], [], {}, 0
+    for dirpath, dirnames, filenames in os.walk(src_sp):
+        rel_dir = Path(dirpath).relative_to(src_sp)
+        dirs.append(rel_dir)
+        for name in list(dirnames) + list(filenames):
+            p = Path(dirpath) / name
+            st = os.lstat(p)
+            rel = (rel_dir / name).as_posix()
+            if stat.S_ISLNK(st.st_mode):
+                target = os.readlink(p)
+                resolved = os.path.realpath(p)
+                if os.path.isabs(target) or not resolved.startswith(real_src + os.sep):
+                    raise RuntimeError(f"runtime symlink {rel} -> {target} leaves the runtime")
+                links[rel] = target
+                if name in dirnames:
+                    dirnames.remove(name)  # never descended into (os.walk does not follow)
+            elif stat.S_ISREG(st.st_mode):
+                files.append(rel)
+                total += st.st_size
+            elif not stat.S_ISDIR(st.st_mode):
+                raise RuntimeError(f"runtime entry {rel} is not a file, directory or symlink")
+    if dest.is_symlink():  # never followed (make_writable would chmod its target)
+        dest.unlink()
+    elif dest.exists():
+        make_writable(dest)
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    free = shutil.disk_usage(dest).free
+    if free < total + RUNTIME_COPY_HEADROOM:
+        raise RuntimeError(f"container disk: {free} bytes free < runtime {total} + headroom")
+    for rel_dir in sorted(dirs):
+        (dest / rel_dir).mkdir(parents=True, exist_ok=True)
+    with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
+        read = dict(
+            zip(files, pool.map(lambda r: _copy_hashed(src_sp / r, dest / r, deadline), files))
+        )
+        local = dict(zip(files, pool.map(lambda r: sha_file(dest / r), files)))
+    if local != read:
+        bad = sorted(r for r in files if local.get(r) != read.get(r))[:5]
+        raise RuntimeError(f"runtime copy differs from the bytes read: {bad}")
+    for rel, target in links.items():
+        os.symlink(target, dest / rel)
+    got = sorted(
+        (Path(dp) / n).relative_to(dest).as_posix()
+        for dp, dn, fn in os.walk(dest)
+        for n in fn + [d for d in dn if (Path(dp) / d).is_symlink()]
+    )
+    if got != sorted(files + list(links)):
+        raise RuntimeError("runtime copy: the local tree has other entries than the source")
+    for dirpath, _dn, _fn in os.walk(dest, topdown=False):
+        os.chmod(dirpath, 0o555)
+    h = hashlib.sha256()
+    rows = [(r, read[r]) for r in files] + [(r, f"-> {t}") for r, t in links.items()]
+    for rel, digest in sorted(rows, key=lambda row: Path(row[0])):  # tree_sha256 order
+        h.update(f"{rel}\0{digest}\n".encode())
+    return {
+        "status": "ok",
+        "source": str(src_sp),
+        "dir": str(dest),
+        "files": len(files),
+        "symlinks": len(links),
+        "bytes": total,
+        "tree_sha256": h.hexdigest(),
+        "workers": int(workers),
+        "seconds": round(time.monotonic() - t0, 3),
+    }
+
+
 def wrapper_pth_text(runtime_sp, overlay=None):
     """The wrapper's ``.pth``: the shared runtime site-packages first (``site.addsitedir``, so its
     own ``.pth`` files are processed exactly as in the runtime venv), then the overlay."""
@@ -500,9 +617,10 @@ def wrapper_pth_text(runtime_sp, overlay=None):
     return "\n".join(lines) + "\n"
 
 
-def build_venv_wrapper(wrapper, evenv, overlay=None):
+def build_venv_wrapper(wrapper, evenv, overlay=None, site_packages=None):
     """A pod-local venv at ``wrapper`` that runs the runtime ``evenv``'s base interpreter with
     the runtime's packages, then ``overlay``'s, on ``sys.path`` (regardless of PYTHONPATH).
+    ``site_packages`` (the b0 container-disk copy) replaces the evenv's own on that path.
 
     Layout: ``pyvenv.cfg`` = the evenv's bytes (same ``home`` / version / no system site),
     ``bin/python*`` = symlinks to the evenv's resolved base interpreter (Python finds
@@ -532,13 +650,15 @@ def build_venv_wrapper(wrapper, evenv, overlay=None):
     (wrapper / "pyvenv.cfg").write_bytes(cfg.read_bytes())
     for name in names:
         os.symlink(os.path.realpath(evenv / "bin" / name), wrapper / "bin" / name)
-    pth = wrapper_pth_text(sp, overlay)
+    used_sp = Path(site_packages) if site_packages is not None else sp
+    pth = wrapper_pth_text(used_sp, overlay)
     (own_sp / WRAPPER_PTH).write_text(pth)
     make_readonly(wrapper)
     return {
         "dir": str(wrapper),
         "runtime_venv": str(evenv),
-        "runtime_site_packages": str(sp),
+        "runtime_site_packages": str(used_sp),
+        "runtime_site_packages_source": str(sp),
         "overlay": None if overlay is None else str(overlay),
         "pth": pth,
         "pth_sha256": hashlib.sha256(pth.encode()).hexdigest(),
@@ -609,6 +729,7 @@ class Agent:
         pip_cmd=None,
         overlay_verify_code=OVERLAY_VERIFY_CODE,
         supervise_probe_argv=SUPERVISE_PROBE_ARGV,
+        spawn_children=None,
         env=None,
         clock=time.time,
         self_delete_fn=None,
@@ -639,7 +760,10 @@ class Agent:
         self.overlay_verify_code = overlay_verify_code
         self.overlay = self.work / "overlay"
         self.supervise_probe_argv = list(supervise_probe_argv)
-        self.evenv = None  # the runtime venv (set by setup_runtime)
+        self.spawn_children_override = spawn_children  # tests only; None = spawn_children()
+        self.evenv = None  # the runtime venv on the volume (set by setup_runtime)
+        self.runtime_local = self.work / LOCAL_RUNTIME  # b0: its site-packages, local copy
+        self.runtime_sp = None  # the site-packages every process imports (set by setup_runtime)
         self.overlay_want = []  # the pins b2 installed into the overlay
         self.setup_deadline = time.monotonic() + SETUP_BUDGET  # reset by run_setup
         self.clock = clock
@@ -799,7 +923,15 @@ class Agent:
         if not (rdir / "evenv").is_dir():
             raise RuntimeError(f"runtime {rid} has no evenv")
         self.evenv = rdir / "evenv"
-        wrapper = build_venv_wrapper(self.mac_venv, self.evenv)  # runtime only until b2
+        local = localize_runtime(
+            runtime_site_packages(self.evenv),
+            self.runtime_local / "site-packages",
+            deadline=self.setup_deadline,
+        )
+        self.runtime_sp = Path(local["dir"])
+        wrapper = build_venv_wrapper(  # runtime only until b2
+            self.mac_venv, self.evenv, site_packages=self.runtime_sp
+        )
         r = subprocess.run(
             [*self.python_cmd, "-c", self.probe_code],
             capture_output=True,
@@ -814,7 +946,13 @@ class Agent:
             if ready.get(k) and versions.get(k) != ready.get(k):
                 raise RuntimeError(f"{k} {versions.get(k)} != READY {ready.get(k)}")
         self.versions = versions
-        return {"status": "ok", "venv_wrapper": wrapper, "versions": versions, "runtime_id": rid}
+        return {
+            "status": "ok",
+            "venv_wrapper": wrapper,
+            "versions": versions,
+            "runtime_id": rid,
+            "local_copy": local,
+        }
 
     def _run(self, cmd, env, what, deadline):
         """One overlay subprocess: cwd = an empty dir (``-c`` / ``-m`` prepend the cwd to
@@ -887,7 +1025,9 @@ class Agent:
                 raise RuntimeError(f"overlay would shadow runtime modules: {shadow}")
         make_readonly(self.overlay)
         tree = tree_sha256(self.overlay)
-        wrapper = build_venv_wrapper(self.mac_venv, self.evenv, self.overlay)
+        wrapper = build_venv_wrapper(
+            self.mac_venv, self.evenv, self.overlay, site_packages=self.runtime_sp
+        )
         info = self._run_json(
             [*self.python_cmd, "-c", self.overlay_verify_code],
             self.task_env(),
@@ -916,25 +1056,29 @@ class Agent:
 
     def check_layout(self, info, what):
         """A probe child's report must show the runtime / overlay layout (fail closed): prefix =
-        the wrapper, numpy / torch from the runtime venv at the probed versions (never the
-        overlay), the runtime site-packages before the overlay on sys.path, TensorBoard at the
-        pinned version from the overlay when b2 installed it (else the runtime), an event
-        written."""
-        sp = runtime_site_packages(self.evenv)
+        the wrapper, numpy / torch from the b0 local runtime copy at the probed versions (never
+        the overlay, never the volume), that copy before the overlay on sys.path, TensorBoard at
+        the pinned version from the overlay when b2 installed it (else the runtime copy), an
+        event written."""
+        sp = self.runtime_sp
         if os.path.realpath(str(info.get("prefix"))) != os.path.realpath(self.mac_venv):
             raise RuntimeError(f"{what}: sys.prefix {info.get('prefix')} is not the wrapper")
         files = info.get("files") or {}
         for k in ("torch", "numpy"):
             if info.get(k) != (self.versions or {}).get(k):
                 raise RuntimeError(f"{what}: {k} {info.get(k)} != runtime {self.versions}")
-            if not under(files.get(k), self.evenv) or under(files.get(k), self.overlay):
-                raise RuntimeError(f"{what}: {k} not imported from the runtime venv: {files}")
+            if (
+                not under(files.get(k), self.runtime_sp)
+                or under(files.get(k), self.overlay)
+                or under(files.get(k), self.root)
+            ):
+                raise RuntimeError(f"{what}: {k} not imported from the local runtime: {files}")
         path = [os.path.realpath(str(p)) for p in info.get("path") or []]
         rsp, ovl = os.path.realpath(sp), os.path.realpath(self.overlay)
         if rsp not in path or ovl not in path or path.index(rsp) > path.index(ovl):
             raise RuntimeError(f"{what}: sys.path lacks runtime-then-overlay: {path}")
         tb_in_overlay = any(norm_dist(n) == "tensorboard" for n, _v, _h in self.overlay_want)
-        if not under(files.get("tensorboard"), self.overlay if tb_in_overlay else self.evenv):
+        if not under(files.get("tensorboard"), self.overlay if tb_in_overlay else self.runtime_sp):
             raise RuntimeError(f"{what}: tensorboard imported from {files.get('tensorboard')}")
         if info.get("tensorboard") != OVERLAY_TENSORBOARD or not info.get("events"):
             raise RuntimeError(f"{what}: tensorboard failed: {info}")
@@ -945,7 +1089,7 @@ class Agent:
         t0 = time.monotonic()
         timeout = min(SUPERVISE_PROBE_TIMEOUT, self.setup_left("supervise probe"))
         proc = subprocess.Popen(
-            [*self.python_cmd, *self.supervise_probe_argv],
+            [*self.python_cmd, *self.supervise_probe_argv, *self.spawn_probe_args()],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
@@ -988,7 +1132,63 @@ class Agent:
         if not info.get("apex_learner"):
             raise RuntimeError("supervise probe: src.training.apex_learner not imported")
         self.check_layout(info, "supervise probe")
-        return {"status": "ok", "report": out, "seconds": round(time.monotonic() - t0, 3)}
+        spawn = self.check_spawn(out.get("spawn"))
+        return {
+            "status": "ok",
+            "report": out,
+            "spawn": spawn,
+            "seconds": round(time.monotonic() - t0, 3),
+        }
+
+    def spawn_children(self):
+        """Actor-like children of the b3 spawn check: one run's actors + buffer process, or the
+        pod's slot pool when larger (capped)."""
+        if self.spawn_children_override is not None:
+            return int(self.spawn_children_override)
+        return max(SPAWN_PROBE_MIN_CHILDREN, min(self.pool, SPAWN_PROBE_MAX_CHILDREN))
+
+    def spawn_probe_args(self):
+        return [
+            "--spawn-children",
+            str(self.spawn_children()),
+            "--forbid-prefix",
+            os.path.realpath(self.root),
+        ]
+
+    def check_spawn(self, row):
+        """b3 spawn check (fail closed): every actor-like child answered, none imported anything
+        from the volume, the slowest answered within ``SPAWN_FIRST_ANSWER_LIMIT``."""
+        row = row or {}
+        if row.get("rc") != 0:
+            raise RuntimeError(
+                f"supervise probe spawn rc={row.get('rc')}: {str(row.get('stderr_tail'))[-300:]}"
+            )
+        rep = row.get("report") or {}
+        n = self.spawn_children()
+        rows = rep.get("rows") or []
+        if rep.get("children") != n or rep.get("answered") != n or len(rows) != n:
+            raise RuntimeError(f"supervise probe spawn: {rep.get('answered')}/{n} answered")
+        for r in rows:
+            if not r.get("ok"):
+                raise RuntimeError(f"supervise probe spawn child failed: {r.get('error')}")
+            if r.get("forbidden_count"):
+                raise RuntimeError(
+                    f"supervise probe spawn child imported from the volume: {r.get('forbidden')}"
+                )
+            if not under(r.get("torch"), self.runtime_sp):
+                raise RuntimeError(f"supervise probe spawn child torch from {r.get('torch')}")
+        worst = max(float(r["latency_seconds"]) for r in rows)
+        if worst > SPAWN_FIRST_ANSWER_LIMIT:
+            raise RuntimeError(
+                f"supervise probe spawn: slowest of {n} actor-like children answered after "
+                f"{worst:.1f}s > {SPAWN_FIRST_ANSWER_LIMIT:.0f}s (apex heartbeat limit 30s)"
+            )
+        return {
+            "children": n,
+            "max_latency_seconds": worst,
+            "limit_seconds": SPAWN_FIRST_ANSWER_LIMIT,
+            "latencies": [r["latency_seconds"] for r in rows],
+        }
 
     def setup_checkpoints(self):
         out = []
