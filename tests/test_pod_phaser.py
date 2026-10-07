@@ -1842,14 +1842,18 @@ def test_e4_speed_reference_reads_the_identity_pod_status(tmp_path):
     assert podrun.speed_reference(P5, "cd" * 20, tmp_path) is None
 
 
-@pytest.mark.parametrize("need,refused", [(1 << 60, True), (1, False)])
-def test_s2_e3_volume_space_gate_before_go(tmp_path, monkeypatch, need, refused):
+@pytest.mark.parametrize(
+    "need,refused,free_none", [(1 << 60, True, False), (1, False, False), (1, True, True)]
+)
+def test_s2_e3_volume_space_gate_before_go(tmp_path, monkeypatch, need, refused, free_none):
     """S2 addendum P1 E3 (the shared runner): a Phase R pod gets its /go only if the network
     volume reports at least the profile's need free; else it is deleted before any task and its
     attempt is not spent."""
     v = make_volume(tmp_path / "vol")
     monkeypatch.setattr(task_agent, "MAC_ARTIFACTS", str(v["mac"] / "artifacts"))
     monkeypatch.setattr(profile.StudyProfile, "volume_need_bytes", lambda self, n: need)
+    if free_none:  # an unreadable volume is refused (fail closed)
+        monkeypatch.setattr(task_agent, "volume_free_bytes", lambda root: None)
     st = block_stage(tmp_path, "phaser-8-11")
     monkeypatch.setattr(podrun.StageRunner, "stage_for", lambda self, now: st)
     rp = PodRp(v, speed_code=speed_code(1.0))
@@ -1859,7 +1863,7 @@ def test_s2_e3_volume_space_gate_before_go(tmp_path, monkeypatch, need, refused)
     finally:
         rp.close()
     agent = rp.agents["pod1"]
-    assert agent.health()["volume_free_bytes"] > 0
+    assert free_none or agent.health()["volume_free_bytes"] > 0
     if refused:
         assert rc == 3 and "network volume free" in r.stop_reason
         assert agent.go_at is None

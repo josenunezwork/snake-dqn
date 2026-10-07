@@ -257,3 +257,8 @@ Phase R pod gets the runner's `/go` only if free >= its block's shards x 128 MiB
 (recorded `cpu_rejected`, reason `volume free ...`), exactly like the speed-probe refusal. A
 shortfall stops the wave cheaply; the owner frees space or reports to the user. FRP-v5-H's
 profile has no gate (unchanged behaviour). Nothing else changes.
+
+*E3 review (read-only, GO):* the gate is per pod, so pods passing it at the same moment could jointly
+overrun the volume. Disclosed rather than coded: all 96 shards' snapshots total ~5 GB (96 x ~50
+MB) against the 30 GB volume, so this only matters if other files fill it; a pod whose volume
+reads as unreadable (`None`) is refused (fail closed).
