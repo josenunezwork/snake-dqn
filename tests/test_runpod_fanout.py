@@ -190,6 +190,12 @@ def test_allowlist_is_exactly_the_approved_four():
     assert set(four) <= set(allow)
     for sha in set(allow) - set(four):
         row = allow[sha]
+        if row["path"].startswith("frp-v5h-20261008/train/"):  # FRP-v5-H pins (addendum P1)
+            assert row["root"] == "artifacts_root" and row["role"].endswith("(Phase R hero)")
+            assert row["pinned_from"]["train_commit"] == "9bb2e11b36e9b80fdade44fa048e00407d844f0d"
+            assert row["pinned_from"]["verify_run_ok"] is True
+            assert row["approved"].startswith("user chat 2026-10-07 (FRP-v5-H")
+            continue
         assert row["root"] == "artifacts_root" and row["path"].startswith("frp-v3-20261005/train/")
         assert row["role"].startswith("FRP-v3 M3@") and row["approved"]
         assert row["pinned_from"]["train_commit"] == "41a160840231ff059965a6ba47e24f2382a46fc4"
@@ -217,7 +223,9 @@ def test_policy_is_cpu3c_secure():
     p = jobspec.load_policy()
     assert p["flavor"] == "cpu3c" and p["cloud"] == "SECURE"
     assert p["vcpu_sizes_desc"] == [32, 16, 8, 4, 2]
-    assert p["global_floor_usd"] == 5.0 and p["project_cap_usd"] == 77.47  # +$50 from 2026-10-06
+    assert (
+        p["global_floor_usd"] == 5.0 and p["project_cap_usd"] == 100.0
+    )  # 2026-10-07: FRP-v5-H pods
 
 
 def test_deterministic_bytes_drop_timing_and_stamps():
@@ -726,7 +734,7 @@ def test_cli_run_refuses_without_budget(tmp_path, monkeypatch, capsys):
     jf.write_text(json.dumps(job()))
     assert runner.main(["run", str(jf), "--confirm"]) == 2
     assert runner.main(["run", str(jf), "--budget", "0.5"]) == 2
-    assert runner.main(["run", str(jf), "--budget", "80", "--confirm"]) == 2  # > cap
+    assert runner.main(["run", str(jf), "--budget", "120", "--confirm"]) == 2  # > cap
 
 
 def test_agent_rejects_bad_token_and_unlisted_uploads(tmp_path):

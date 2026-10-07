@@ -211,3 +211,19 @@ attempts run on the Mac at `P` from that same split (one world group per machine
   from the volume when its tasks finish, never pulled back).
 * No secrets, no other artifacts. Outputs come back create-only and sha-verified; outputs of a
   task that did not end ok go to `pods/<pod>/quarantine/`, never the study tree.
+
+## Erratum E1 (during the build, before any pod, seeding, ratification of `P` or Phase R episode)
+
+Section 7's "Expected" figures, recomputed with the built code (`stages.phaser_runtime_seconds`,
+`rule4x.projected_block_seconds`; 24 blocks on 8 vCPU at $0.24/h): worst-case reservations of all
+24 blocks at the floor are **$48.9 / $58.7 / $63.8 / $68.7** for `r_S` 1.0 / 1.3 / 1.45 / 1.6
+(largest block 10.3 / 11.9 / 12.8 / 13.7 h, so `r_S` above ~1.65 makes the largest blocks
+recorded refusals); a single block's worst case is $2.5-3.4. The **expected** spend of all 24
+blocks is ~$8 at FRP-v5-H's fast P' host speed (~0.008 s/fw, `r_S` 1.45), ~$17 at the 3x
+probe limit, and **$30-35 if every host ran at the 0.052 floor** (not ~$40 as written above);
+with the identity pod (<= $1.27 reserved) and seeding (~$0.2), the floor case still exceeds
+the $30 stop - $2 margin, so section 7's consequence stands: launches stop at ~$28 projected and
+the remaining shards complete on the Mac. Implemented as written otherwise (the stop margin counts
+the attributed drop, every live pod's expected remaining life and this block's; FRP-v5-H's
+one-wave check is off for S2; the overlap guard lists `GET /pods` at every identity / Phase R
+launch, fetch pods exempt).
