@@ -238,3 +238,22 @@ confirmation" items of this addendum (sections 6 and 7) are thereby resolved. In
 and recorded at every block launch; stock, the window fit, the headroom and the $30 stop margin
 still gate every launch). The overlap guard stays: S2's identity and Phase R pods launch only
 after FRP-v5-H's `rpf-frp5h-*` pods are gone. Nothing else changes.
+
+## Erratum E3 (2026-10-07; before the pin commit `P`, any S2 pod or episode)
+
+**What happened (FRP-v5-H, not S2).** FRP-v5-H's Phase R wave failed because the shared network
+volume `9ybxzl88ve` (10 GB) filled up: every Phase R shard snapshots its checkpoints (~7 MB each,
+6-8 per shard, ~50 MB) onto the volume at start, on top of older studies' files.
+
+**User decision** (chat, 2026-10-07): resize the volume 10 -> 30 GB (~+$1.40/month) for S2's
+Phase R pods. Done by the owner (`PATCH /networkvolumes/9ybxzl88ve {"size": 30}`, increase-only
+per the API; no pod attached was required; `GET` now reports size 30, EU-RO-1 unchanged).
+
+**Volume free-space gate (code, in `P`).** Every pod agent reports the volume's free bytes in its
+`/health` (`shutil.disk_usage` of the volume root; also logged at the pod's first health). A
+Phase R pod gets the runner's `/go` only if free >= its block's shards x 128 MiB + 1 GiB
+(`profile.volume_shard_bytes`, ~2.5x the measured ~50 MB per shard, + margin; 1.5 GiB for a
+4-shard block); otherwise it is deleted before any task starts and its attempt is not spent
+(recorded `cpu_rejected`, reason `volume free ...`), exactly like the speed-probe refusal. A
+shortfall stops the wave cheaply; the owner frees space or reports to the user. FRP-v5-H's
+profile has no gate (unchanged behaviour). Nothing else changes.

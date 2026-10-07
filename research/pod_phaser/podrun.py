@@ -835,6 +835,7 @@ class StageRunner(rmod.Runner):
                 cpu_model=pod.cpu_model,
                 setup=h.get("setup", {}).get("state"),
                 self_delete_capable=h.get("self_delete_capable"),
+                volume_free_bytes=h.get("volume_free_bytes"),
             )
             if self.require_self_delete and not h.get("self_delete_capable"):
                 raise rmod.Abort(
@@ -849,6 +850,20 @@ class StageRunner(rmod.Runner):
                 raise rmod.Abort(
                     f"pod CPU {pod.cpu_model!r} is not one the identity check verified "
                     f"({self.allowed_cpus}): deleting it before any task starts (P1 E2)"
+                )
+        need = self.profile.volume_need_bytes(len(self.st.shards)) if self.st.shards else None
+        if h.get("await_go") and not h.get("go_epoch") and need is not None:
+            free = h.get("volume_free_bytes")
+            if free is None or int(free) < need:  # S2 P1 E3: the volume must hold the snapshots
+                tasks = h.get("tasks") or []
+                if all(t.get("started") is None for t in tasks):
+                    self.lanes.mark_cpu_rejected(
+                        pod.name, pod.cpu_model, reason=f"volume free {free} < {need} bytes"
+                    )
+                raise rmod.Abort(
+                    f"network volume free {free} bytes < {need} needed for "
+                    f"{len(self.st.shards)} shard(s): deleting the pod before any task starts "
+                    "(S2 P1 E3; free space on the volume first)"
                 )
         probe_ok = True
         if h.get("await_go") and not h.get("go_epoch") and self.speed_reference is not None:

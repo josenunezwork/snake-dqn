@@ -83,6 +83,16 @@ class StudyProfile:
     switch_bound: bool = False
     # the spec attribute names of the incumbent checkpoint (name, sha256) the pods need
     incumbent_attrs: Tuple[str, str] = ("STEP0_NAME", "STEP0_SHA256")
+    # S2 P1 E3: a Phase R pod gets its /go only if the network volume has at least
+    # shards x volume_shard_bytes + volume_margin_bytes free (each shard snapshots its ~7 MB
+    # checkpoints, 6-8 of them, onto the volume at start); None = no check (FRP-v5-H)
+    volume_shard_bytes: Optional[int] = None
+    volume_margin_bytes: int = 1 << 30
+
+    def volume_need_bytes(self, shards: int) -> Optional[int]:
+        if not self.volume_shard_bytes:
+            return None
+        return int(shards) * int(self.volume_shard_bytes) + int(self.volume_margin_bytes)
 
     # ------------------------------------------------------------ study modules
     def mod(self, name: str) -> Any:
@@ -277,6 +287,7 @@ FRP_V5S2 = StudyProfile(
     exclusive_pod_prefixes=("rpf-frp5h-",),
     switch_bound=True,
     incumbent_attrs=("FRP3_NAME", "FRP3_SHA256"),
+    volume_shard_bytes=128 << 20,  # S2 P1 E3: ~50 MB measured need per shard, x2.5
 )
 
 PROFILES: Dict[str, StudyProfile] = {FRP_V5H.study_id: FRP_V5H, FRP_V5S2.study_id: FRP_V5S2}

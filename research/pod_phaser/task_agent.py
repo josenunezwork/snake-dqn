@@ -171,6 +171,14 @@ class PlanError(ValueError):
 GOV_MAX_BYTES = 64 << 20
 
 
+def volume_free_bytes(root):
+    """Free bytes of the filesystem holding ``root`` (None if unreadable)."""
+    try:
+        return int(shutil.disk_usage(str(root)).free)
+    except OSError:
+        return None
+
+
 def study_row(study_id):
     row = STUDIES.get(str(study_id))
     if row is None:
@@ -1219,6 +1227,8 @@ class Agent:
             return {
                 **self.status(),
                 "now": self.clock(),
+                # S2 P1 E3: the volume's free bytes now (the runner refuses /go below its need)
+                "volume_free_bytes": volume_free_bytes(self.root),
                 "hard_deadline_epoch": self.hard,
                 "soft_deadline_epoch": self.soft,
                 "self_delete_epoch": self.self_delete_at,

@@ -528,3 +528,10 @@ def test_s2_pin_refuses_a_mark_that_does_not_hash(pin_world):
     mark.write_bytes(b"tampered")
     with pytest.raises(pin.PinRefused, match="does not hash"):
         pin.training_entries(S2, artifacts_root=pin_world["art"])
+
+
+def test_s2_volume_need_and_agent_free_bytes(tmp_path):
+    assert P5.volume_need_bytes(4) is None  # FRP-v5-H: no gate
+    assert S2.volume_need_bytes(4) == 4 * (128 << 20) + (1 << 30)
+    assert task_agent.volume_free_bytes(tmp_path) > 0
+    assert task_agent.volume_free_bytes(tmp_path / "missing") is None
