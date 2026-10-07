@@ -1573,6 +1573,8 @@ class ApexActor(mp.Process):
             "heartbeat_monotonic": heartbeat_monotonic,
             "agent_transitions": self.agent_transition_count,
             "epsilon": self.epsilon,
+            "gamma": self.gamma,  # runtime horizon contract (FRP-v5-H): the n-step accumulator's
+            "n_step": self.n_step,
             "sent_experience_count": self.sent_experience_count,
             "sent_action_counts": list(self.sent_action_counts),
             "sent_active_action_count": active_action_count,

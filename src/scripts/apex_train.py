@@ -296,6 +296,11 @@ def summarize_gate_world_actor_stats(actor_stats: Sequence[dict]) -> Dict[str, A
         for stats in actor_stats
         if isinstance(stats.get("gate_world"), dict)
     ]
+    contract = {
+        stats.get("actor_id"): {"gamma": stats.get("gamma"), "n_step": stats.get("n_step")}
+        for stats in actor_stats
+        if isinstance(stats.get("gate_world"), dict)
+    }
     merged = merge_gate_stats([row[2] for row in rows])
     out = {
         "actors": len(rows),
@@ -308,6 +313,7 @@ def summarize_gate_world_actor_stats(actor_stats: Sequence[dict]) -> Dict[str, A
                 "epsilon": epsilon,
                 "hazard": hazard_summary(row),
                 "exploration": exploration_summary(epsilon, row),
+                "actor_contract": contract.get(actor_id),
                 **row,
             }
             for actor_id, epsilon, row in sorted(rows, key=lambda r: (r[0] is None, r[0]))
@@ -1940,6 +1946,8 @@ def train_apex(
             )
             sha = write_once_checkpoint(path, state)
             saved_marks[int(mark)] = {"path": path, "sha256": sha}
+            if hasattr(learner, "td_clamp_stats"):
+                saved_marks[int(mark)]["td_target_clamp"] = learner.td_clamp_stats()
             pending_marks.discard(int(mark))
             print(f"  Mark checkpoint saved: {path} ({sha[:12]})")
 
@@ -2451,6 +2459,15 @@ def train_apex(
                     else None
                 ),
                 "checkpoint_metadata": checkpoint_metadata,
+                "learner_contract": {
+                    "gamma": float(learner.config.gamma),
+                    "n_step": int(learner.config.n_step),
+                    "target_update_freq": int(learner.config.target_update_freq),
+                    "q_value_clip": float(learner.config.q_value_clip),
+                },
+                "td_target_clamp": (
+                    learner.td_clamp_stats() if hasattr(learner, "td_clamp_stats") else None
+                ),
             }
             try:
                 write_run_summary(run_summary_out, summary)
