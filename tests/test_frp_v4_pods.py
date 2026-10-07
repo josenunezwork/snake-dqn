@@ -31,6 +31,47 @@ from research.runpod_fanout.rp_client import RpClient, RunPodError
 COMMIT = "ab" * 20
 RID = "0123456789abcdef"
 CHEAP_PROBE = "import json;print(json.dumps({'torch':'2.9.1+cpu','numpy':'1.26.4'}))"
+# The overlay probe without importing torch: reports numpy / torch files under the venv the
+# agent linked (first PATH entry is <MAC_VENV>/bin) and one TensorBoard event written.
+CHEAP_VERIFY = (
+    "import json,os\n"
+    "v=os.path.realpath(os.environ['PATH'].split(':')[0]+'/..')\n"
+    "print(json.dumps({'torch':'2.9.1+cpu','numpy':'1.26.4','tensorboard':'2.20.0','events':1,"
+    "'files':{'numpy':v+'/lib/numpy/__init__.py','torch':v+'/lib/torch/__init__.py',"
+    "'tensorboard':'x'}}))"
+)
+# A stand-in for ``<venv>/bin/python -m pip``: ``install`` logs its argv and writes one
+# dist-info per requirement line (+ the names in fakepip.json "extra"); ``freeze`` lists them.
+FAKE_PIP = """import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+cfg = json.load(open(os.path.join(here, "fakepip.json")))
+args = sys.argv[1:]
+def opt(name):
+    return args[args.index(name) + 1]
+if args[0] == "install":
+    with open(os.path.join(here, "fakepip.calls.json"), "a") as fh:
+        fh.write(json.dumps(args) + "\\n")
+    if cfg.get("rc"):
+        sys.stderr.write("boom")
+        sys.exit(cfg["rc"])
+    target = opt("--target")
+    rows = [line.split()[0].split("==") for line in open(opt("-r")) if line.strip()]
+    for name in cfg.get("bare_dirs", []):
+        os.makedirs(os.path.join(target, name))
+    for name, version in rows + [r.split("==") for r in cfg.get("extra", [])]:
+        d = os.path.join(target, f"{name.replace('-', '_')}-{version}.dist-info")
+        os.makedirs(d)
+        open(os.path.join(d, "METADATA"), "w").write(f"Name: {name}\\nVersion: {version}\\n")
+        os.makedirs(os.path.join(target, name.replace("-", "_")), exist_ok=True)
+elif args[0] == "freeze":
+    path = opt("--path")
+    if cfg.get("freeze_junk"):
+        print(cfg["freeze_junk"])
+    for d in sorted(os.listdir(path)):
+        if d.endswith(".dist-info"):
+            name, version = d[: -len(".dist-info")].rsplit("-", 1)
+            print(f"{name}=={version}")
+"""
 STUB = """import json, os, sys, time
 args = dict(a.split("=", 1) for a in sys.argv[1:])
 if "out" in args:
@@ -170,6 +211,8 @@ def make_agent(v, plan, work="work", **kw):
         },
     )
     kw.setdefault("probe_code", CHEAP_PROBE)
+    kw.setdefault("overlay_pins", ())
+    kw.setdefault("overlay_verify_code", CHEAP_VERIFY)
     return task_agent.Agent(
         plan,
         volume_root=v["vol"],
@@ -683,7 +726,8 @@ def test_task_agent_setup_tasks_slots_env_and_status(tmp_path):
     assert env["FRP_V4_TASK_ID"] == "a"
     assert json.loads(outs["d"].read_text())["FRP_V4_TASK_ID"] == "d"
     assert env["FRP_V4_COMMIT"] == COMMIT and env["FRP_V4_SLOT_POOL"] == "2"
-    assert env["PYTHONPATH"] == str(tmp_path / "work/repo") and env["SNAKE_DQN_DEVICE"] == "cpu"
+    assert env["PYTHONPATH"] == f"{tmp_path / 'work/repo'}{os.pathsep}{tmp_path / 'work/overlay'}"
+    assert env["SNAKE_DQN_DEVICE"] == "cpu"
     assert env["OMP_NUM_THREADS"] == env["MKL_NUM_THREADS"] == env["OPENBLAS_NUM_THREADS"] == "2"
     assert all(env[k] == val for k, val in podenv.NUMERICS_ENV.items())
     assert env["PYTHONDONTWRITEBYTECODE"] == "1" and "FRP_V4_STOP_FILE" in env
@@ -726,6 +770,148 @@ def test_task_agent_setup_fails_closed(tmp_path):
     a4 = make_agent(v4, make_plan(v4, []), probe_code=CHEAP_PROBE.replace("1.26.4", "2.0.0"))
     a4.run_setup()
     assert a4.setup["state"] == "failed" and "numpy" in a4.setup["error"]
+
+
+def test_overlay_pins_command_and_requirements():
+    pins = task_agent.validate_overlay_pins(task_agent.OVERLAY_PINS)
+    names = {task_agent.norm_dist(n): v for n, v, _ in pins}
+    assert names["tensorboard"] == task_agent.OVERLAY_TENSORBOARD == "2.20.0"
+    assert not set(names) & {"numpy", "torch"}
+    # tensorboard's whole Requires-Dist closure (minus numpy, which the runtime provides)
+    assert {"absl-py", "grpcio", "markdown", "packaging", "pillow", "protobuf"} <= set(names)
+    assert {"setuptools", "tensorboard-data-server", "werkzeug", "markupsafe"} <= set(names)
+    # versions = the Mac venv (when this interpreter has them installed)
+    import importlib.metadata as md
+
+    assert md.version("tensorboard") == "2.20.0"  # the Mac venv the pins were taken from
+    for name, version in names.items():
+        try:
+            assert md.version(name) == version, name
+        except md.PackageNotFoundError:
+            pass
+    for bad in (
+        [("numpy", "1.26.4", ("a" * 64,))],
+        [("Torch", "2.9.1", ("a" * 64,))],
+        [("absl-py", "2.3.1", ())],
+        [("absl-py", "2.3.1", ("xyz",))],
+        [("absl-py", ">=2", ("a" * 64,))],
+        [("absl-py", "2.3.1", ("a" * 64,)), ("absl_py", "2.3.1", ("b" * 64,))],
+    ):
+        with pytest.raises(task_agent.PlanError):
+            task_agent.validate_overlay_pins(bad)
+    req = task_agent.overlay_requirements([("absl-py", "2.3.1", ("a" * 64, "b" * 64))])
+    assert req == f"absl-py==2.3.1 --hash=sha256:{'a' * 64} --hash=sha256:{'b' * 64}\n"
+    cmd = task_agent.overlay_install_cmd(["/v/bin/python", "-m", "pip"], "/r/overlay", "/r/req")
+    assert cmd[:4] == ["/v/bin/python", "-m", "pip", "install"]
+    for flag in ("--isolated", "--no-deps", "--no-cache-dir", "--require-hashes"):
+        assert flag in cmd
+    assert "--only-binary=:all:" in cmd and "--no-compile" in cmd
+    assert cmd[cmd.index("--index-url") + 1] == "https://pypi.org/simple"
+    assert cmd[cmd.index("--target") + 1] == "/r/overlay" and cmd[-2:] == ["-r", "/r/req"]
+    assert not [a for a in cmd if "numpy" in a or "torch" in a]
+    compile(task_agent.OVERLAY_VERIFY_CODE, "<verify>", "exec")
+    compile(task_agent.DISTS_CODE, "<dists>", "exec")
+    # the production agent defaults to the real pins and the venv's own pip
+    assert task_agent.Agent.__init__.__kwdefaults__["overlay_pins"] is task_agent.OVERLAY_PINS
+
+
+def fake_pip(tmp_path, **cfg):
+    d = tmp_path / "fakepip"
+    d.mkdir(exist_ok=True)
+    (d / "fakepip.py").write_text(FAKE_PIP)
+    (d / "fakepip.json").write_text(json.dumps(cfg))
+    return [sys.executable, str(d / "fakepip.py")], d / "fakepip.calls.json"
+
+
+def test_task_agent_overlay_installs_missing_pins_and_records(tmp_path):
+    import importlib.metadata as md
+
+    v = make_volume(tmp_path)
+    pip_cmd, calls = fake_pip(tmp_path)
+    present = ("pytest", md.version("pytest"), ("c" * 64,))  # the runtime venv has it: skipped
+    pins = [("fake-tb", "2.20.0", ("a" * 64,)), present, ("fake-grpc", "1.0", ("b" * 64,))]
+    agent = make_agent(
+        v, make_plan(v, [stub("a", out=tmp_path / "env.json")]), overlay_pins=pins, pip_cmd=pip_cmd
+    )
+    agent.run_setup()
+    assert agent.setup["state"] == "waiting_gov", agent.setup
+    ov = agent.setup["steps"]["overlay"]
+    assert ov["pins"] == ["fake-tb==2.20.0", "fake-grpc==1.0"]
+    assert ov["skipped_present"] == {"pytest": {"runtime": md.version("pytest"), "pin": present[1]}}
+    assert ov["top_level"] == ["fake_grpc", "fake_tb"] and ov["seconds"] >= 0
+    assert ov["freeze"].splitlines() == ["fake_grpc==1.0", "fake_tb==2.20.0"]
+    assert ov["freeze_sha256"] == hashlib.sha256(ov["freeze"].encode()).hexdigest()
+    overlay = tmp_path / "work" / "overlay"
+    assert ov["tree_sha256"] == task_agent.tree_sha256(overlay) and ov["dir"] == str(overlay)
+    assert not os.stat(overlay).st_mode & stat.S_IWUSR  # read-only after install
+    req = (tmp_path / "work" / "overlay.requirements.txt").read_text()
+    assert ov["requirements_sha256"] == hashlib.sha256(req.encode()).hexdigest()
+    assert "pytest" not in req and f"fake-tb==2.20.0 --hash=sha256:{'a' * 64}" in req
+    argv = [json.loads(line) for line in calls.read_text().splitlines()]
+    assert len(argv) == 1 and argv[0][0] == "install" and "--no-deps" in argv[0]
+    assert argv[0][argv[0].index("--target") + 1] == str(overlay)
+    # recorded in /health, status.json (pulled) and the runner's unit summary source
+    assert agent.health()["setup"]["steps"]["overlay"]["tree_sha256"] == ov["tree_sha256"]
+    pod_dir = v["vol"] / "frp-v4/artifacts" / spec.STUDY_ID / "pods" / agent.pod_name
+    st = json.loads((pod_dir / "status.json").read_text())
+    assert st["setup"]["steps"]["overlay"]["freeze_sha256"] == ov["freeze_sha256"]
+    # tasks get the overlay on PYTHONPATH after the repo
+    assert agent.place_gov(v["gov_sha"], v["gov"])[0] == 200
+    drive(agent)
+    env = json.loads((tmp_path / "env.json").read_text())
+    assert env["PYTHONPATH"].split(os.pathsep) == [str(tmp_path / "work/repo"), str(overlay)]
+    # a second setup on the same worker rebuilds the overlay from scratch (identical tree)
+    again = make_agent(
+        v, make_plan(v, [], name="rpf-frp4-test--run-2"), overlay_pins=pins, pip_cmd=pip_cmd
+    )
+    again.run_setup()
+    assert again.setup["state"] == "ready", again.setup
+    assert again.setup["steps"]["overlay"]["tree_sha256"] == ov["tree_sha256"]
+
+
+def test_task_agent_overlay_fails_closed(tmp_path):
+    pins = [("fake-tb", "2.20.0", ("a" * 64,))]
+    venv_lib = "os.path.realpath(os.environ['PATH'].split(':')[0]+'/..')"
+    cases = {
+        "pip-rc": ({"rc": 2}, CHEAP_VERIFY, "overlay pip install rc=2"),
+        "extra-dist": ({"extra": ["numpy==2.0.0"]}, CHEAP_VERIFY, "overlay freeze"),
+        "torch-version": ({}, CHEAP_VERIFY.replace("'2.9.1+cpu'", "'2.10.0'"), "torch"),
+        "numpy-from-overlay": (
+            {},
+            CHEAP_VERIFY.replace(
+                "v+'/lib/numpy/__init__.py'",
+                "os.environ['PYTHONPATH'].split(':')[1]+'/numpy/__init__.py'",
+            ),
+            "numpy not imported from the runtime venv",
+        ),
+        "tensorboard-version": ({}, CHEAP_VERIFY.replace("'2.20.0'", "'2.19.0'"), "tensorboard"),
+        "no-event": ({}, CHEAP_VERIFY.replace("'events':1", "'events':0"), "tensorboard"),
+        "freeze-junk": ({"freeze_junk": "-e git+x"}, CHEAP_VERIFY, "freeze line not pinned"),
+        "forbidden-dir": ({"bare_dirs": ["numpy.libs"]}, CHEAP_VERIFY, "numpy / torch"),
+        "shadows-runtime": ({"bare_dirs": ["json"]}, CHEAP_VERIFY, "shadow runtime modules"),
+        "probe-crash": ({}, "import tensorboard_missing_xyz", "overlay probe rc=1"),
+    }
+    assert venv_lib in CHEAP_VERIFY
+    for name, (cfg, verify, needle) in cases.items():
+        v = make_volume(tmp_path / name)
+        pip_cmd, _ = fake_pip(tmp_path / name, **cfg)
+        agent = make_agent(
+            v,
+            make_plan(v, [stub("a")]),
+            overlay_pins=pins,
+            pip_cmd=pip_cmd,
+            overlay_verify_code=verify,
+        )
+        agent.run_setup()
+        assert agent.setup["state"] == "failed", (name, agent.setup)
+        assert needle in agent.setup["error"], (name, agent.setup["error"])
+        assert "overlay" not in agent.setup["steps"]
+        agent.schedule_once()
+        assert agent.tasks["a"]["state"] == "not-started-setup-failed"
+    # a numpy / torch pin can never reach pip: the agent refuses it at construction
+    v = make_volume(tmp_path / "forbidden")
+    with pytest.raises(task_agent.PlanError):
+        make_agent(v, make_plan(v, []), overlay_pins=[("numpy", "1.26.4", ("a" * 64,))])
 
 
 def test_task_agent_stop_flag_deadline_kill_and_self_delete(tmp_path):

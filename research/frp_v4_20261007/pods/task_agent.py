@@ -14,6 +14,15 @@ a. ``<root>/commits/<commit>/repo.tar.gz`` must hash to the plan's archive sha25
    member's sha256, then the tree is made read-only;
 b. ``<root>/runtime/<rid>/READY.json`` must exist; ``podenv.MAC_VENV`` becomes a symlink to that
    runtime's ``evenv``; torch / numpy versions are probed and must match READY.json;
+b2. FRP-v4-only pinned overlay (the shared runtime lacks TensorBoard, which apex training
+   uses): every ``OVERLAY_PINS`` row whose distribution the runtime venv does not already have
+   is installed from PyPI with ``pip install --isolated --no-deps --require-hashes
+   --only-binary=:all: --target /r/overlay`` (never numpy / torch); ``pip freeze --path`` must
+   list exactly those pins and no overlay top-level name may already be importable from the
+   runtime (PYTHONPATH precedes site-packages); the overlay goes on PYTHONPATH after the repo,
+   and a probe with the task env must import torch / numpy from the runtime venv at the probed
+   versions and write a TensorBoard event file. One ``OVERLAY_TIMEOUT`` budget covers the step.
+   Pins, freeze and sha256s (tree hash taken at setup) are recorded in ``setup.steps.overlay``;
 c. ``<root>/ckpt/<sha>.pth`` -> ``saved_snakes/<name>`` copies, re-hashed;
 d. ``podenv.MAC_ARTIFACTS`` becomes a symlink to ``<root>/frp-v4/artifacts`` (the volume);
 e. governance files arrive by ``PUT /in/gov/<sha256>`` (declared shas only, bytes must hash to
@@ -96,6 +105,74 @@ SECRET_MARKERS = ("TOKEN", "RUNPOD", "SECRET", "PASSWORD", "API_KEY", "AWS_")
 PROBE_CODE = (
     "import json,sys,numpy,torch;print(json.dumps({'torch':torch.__version__,"
     "'numpy':numpy.__version__,'python':sys.version.split()[0]}))"
+)
+# FRP-v4-only overlay on top of the shared Tier-1 runtime (whose pip_pins lack TensorBoard):
+# tensorboard 2.20.0 and its runtime requirement closure, versions = the Mac venv; sha256s of
+# the PyPI wheels a linux x86_64 cp312 pod can pick. Rows the runtime venv already has are
+# skipped (the runtime's copy wins); numpy / torch are never installed (OVERLAY_FORBIDDEN).
+OVERLAY_PINS = (
+    (
+        "tensorboard",
+        "2.20.0",
+        ("9dc9f978cb84c0723acf9a345d96c184f0293d18f166bb8d59ee098e6cfaaba6",),
+    ),
+    ("absl-py", "2.3.1", ("eeecf07f0c2a93ace0772c92e596ace6d3d3996c042b2128459aaae2a76de11d",)),
+    ("grpcio", "1.76.0", ("980a846182ce88c4f2f7e2c22c56aefd515daeb36149d1c897f83cf57999e0b6",)),
+    ("markdown", "3.10", ("b5b99d6951e2e4948d939255596523444c0e677c669700b1d17aa4a8a464cb7c",)),
+    ("packaging", "25.0", ("29572ef2b1f17581046b3a2227d5c611fb25ec70ca1ba8554b24b0e69331a484",)),
+    (
+        "pillow",
+        "12.0.0",
+        (
+            "82240051c6ca513c616f7f9da06e871f61bfd7805f566275841af15015b8f98d",
+            "b87843e225e74576437fd5b6a4c2205d422754f84a06942cfaf1dc32243e45a8",
+        ),
+    ),
+    (
+        "protobuf",
+        "6.33.1",
+        (
+            "8fd7d5e0eb08cd5b87fd3df49bc193f5cfd778701f47e11d127d0afc6c39f1d1",
+            "d595a9fd694fdeb061a62fbe10eb039cc1e444df81ec9bb70c7fc59ebcb1eafa",
+        ),
+    ),
+    (
+        "tensorboard-data-server",
+        "0.7.2",
+        (
+            "7e0610d205889588983836ec05dc098e80f97b7e7bbff7e994ebb78f578d0ddb",
+            "ef687163c24185ae9754ed5650eb5bc4d84ff257aabdc33f0cc6f74d8ba54530",
+        ),
+    ),
+    ("werkzeug", "3.1.3", ("54b78bf3716d19a65be4fceccc0d1d7b89e608834989dfae50ea87564639213e",)),
+    ("markupsafe", "3.0.3", ("d6dd0be5b5b189d31db7cda48b91d7e0a9795f31430b7f271219ab30f1d3ac9d",)),
+    ("setuptools", "80.9.0", ("062d34222ad13e0cc312a4c02d73f059e86a4acbfbdea8f8f76b28c99f306922",)),
+    (
+        "typing-extensions",
+        "4.15.0",
+        ("f0fa19c6845758ab08074a0cfa8b7aecb71c999ca73d62883bc25cc018c4e548",),
+    ),
+)
+OVERLAY_FORBIDDEN = ("numpy", "torch")
+OVERLAY_TENSORBOARD = "2.20.0"
+PYPI_INDEX = "https://pypi.org/simple"
+OVERLAY_TIMEOUT = 600  # one budget for the whole overlay step (< the runner's 900 s)
+DISTS_CODE = (
+    "import json,importlib.metadata as m;print(json.dumps({d.metadata['Name']:d.version"
+    " for d in m.distributions() if d.metadata['Name']}))"
+)
+SHADOW_CODE = (
+    "import json,sys,importlib.util as u;print(json.dumps([n for n in sys.argv[1:]"
+    " if u.find_spec(n)]))"
+)
+OVERLAY_VERIFY_CODE = (
+    "import json,os,shutil,sys,tempfile,numpy,torch,tensorboard\n"
+    "from torch.utils.tensorboard import SummaryWriter\n"
+    "d=tempfile.mkdtemp();w=SummaryWriter(log_dir=d);w.add_scalar('x',1.0,0);w.close()\n"
+    "n=len(os.listdir(d));shutil.rmtree(d,ignore_errors=True)\n"
+    "print(json.dumps({'torch':torch.__version__,'numpy':numpy.__version__,"
+    "'tensorboard':tensorboard.__version__,'events':n,"
+    "'files':{k:sys.modules[k].__file__ for k in ('numpy','torch','tensorboard')}}))"
 )
 FINAL = ("ok", "failed", "timeout", "killed-deadline", "skipped")  # + "not-started-*"
 
@@ -235,6 +312,81 @@ def validate_plan(plan):
     return out
 
 
+def norm_dist(name):
+    """PEP 503 normalised distribution name."""
+    return re.sub(r"[-_.]+", "-", str(name)).lower()
+
+
+def validate_overlay_pins(pins):
+    """Exact ``==`` pins, >= 1 sha256 each, unique names, never numpy / torch."""
+    seen = set()
+    for row in pins:
+        name, version, hashes = row
+        key = norm_dist(name)
+        if key in OVERLAY_FORBIDDEN or key in seen:
+            raise PlanError(f"overlay pin {name!r} forbidden or duplicate")
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", name) or not re.match(
+            r"^[0-9][0-9A-Za-z.+]*$", version
+        ):
+            raise PlanError(f"bad overlay pin {name}=={version}")
+        if not hashes or any(not SHA_RE.match(h) for h in hashes):
+            raise PlanError(f"overlay pin {name} needs sha256 hashes")
+        seen.add(key)
+    return [(n, v, tuple(h)) for n, v, h in pins]
+
+
+def overlay_requirements(pins):
+    """requirements.txt text: ``name==version --hash=sha256:...`` per pin."""
+    lines = []
+    for name, version, hashes in pins:
+        lines.append(" ".join([f"{name}=={version}", *(f"--hash=sha256:{h}" for h in hashes)]))
+    return "\n".join(lines) + "\n"
+
+
+def overlay_install_cmd(pip_cmd, target, requirements):
+    """The only pip invocation the agent makes (PyPI only, hashes required, no deps)."""
+    return [
+        *pip_cmd,
+        "install",
+        "--isolated",
+        "--disable-pip-version-check",
+        "--no-input",
+        "--no-deps",
+        "--no-cache-dir",
+        "--no-compile",
+        "--only-binary=:all:",
+        "--require-hashes",
+        "--index-url",
+        PYPI_INDEX,
+        "--target",
+        str(target),
+        "-r",
+        str(requirements),
+    ]
+
+
+def overlay_top_level(root):
+    """Importable top-level names pip put in the overlay (packages, modules, extensions)."""
+    names = set()
+    for p in Path(root).iterdir():
+        n = p.name
+        if p.is_dir() and n.isidentifier():
+            names.add(n)
+        elif p.is_file() and n.endswith((".py", ".so")) and n.split(".")[0].isidentifier():
+            names.add(n.split(".")[0])
+    return sorted(names - {"bin"})
+
+
+def tree_sha256(root):
+    """sha256 over (relative path, file sha256) of every regular file, sorted."""
+    h = hashlib.sha256()
+    root = Path(root)
+    for p in sorted(root.rglob("*")):
+        if p.is_file() and not p.is_symlink():
+            h.update(f"{p.relative_to(root).as_posix()}\0{sha_file(p)}\n".encode())
+    return h.hexdigest()
+
+
 def plan_digest(plan):
     return hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
 
@@ -359,6 +511,9 @@ class Agent:
         token_sha="",
         python_cmd=None,
         probe_code=PROBE_CODE,
+        overlay_pins=OVERLAY_PINS,
+        pip_cmd=None,
+        overlay_verify_code=OVERLAY_VERIFY_CODE,
         env=None,
         clock=time.time,
         self_delete_fn=None,
@@ -384,6 +539,10 @@ class Agent:
         self.token_sha = token_sha
         self.python_cmd = list(python_cmd or [str(self.mac_venv / "bin" / "python")])
         self.probe_code = probe_code
+        self.overlay_pins = validate_overlay_pins(overlay_pins)
+        self.pip_cmd = list(pip_cmd or [*self.python_cmd, "-m", "pip"])
+        self.overlay_verify_code = overlay_verify_code
+        self.overlay = self.work / "overlay"
         self.clock = clock
         self.self_delete_fn = self_delete_fn
         self.pool = self.plan["vcpu"] // 2
@@ -464,6 +623,7 @@ class Agent:
                 self.setup["state"] = "running"
             self.setup["steps"]["archive"] = self.setup_archive()
             self.setup["steps"]["runtime"] = self.setup_runtime()
+            self.setup["steps"]["overlay"] = self.setup_overlay()
             self.setup["steps"]["checkpoints"] = self.setup_checkpoints()
             self.setup["steps"]["artifacts"] = self.setup_artifacts()
             self.slot_root.mkdir(parents=True, exist_ok=True)
@@ -542,6 +702,108 @@ class Agent:
         self.versions = versions
         return {"status": "ok", "venv_link": link, "versions": versions, "runtime_id": rid}
 
+    def _run(self, cmd, env, what, deadline):
+        """One overlay subprocess: cwd = an empty dir (``-c`` / ``-m`` prepend the cwd to
+        sys.path), timeout = what is left of the overlay's single time budget."""
+        left = deadline - time.monotonic()
+        if left <= 5:
+            raise RuntimeError(f"overlay budget {OVERLAY_TIMEOUT}s exhausted before {what}")
+        cwd = self.work / "cwd"
+        cwd.mkdir(exist_ok=True)
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=left, cwd=str(cwd))
+        if r.returncode != 0:
+            raise RuntimeError(f"{what} rc={r.returncode}: {r.stderr[-300:]}")
+        return r.stdout
+
+    def _run_json(self, cmd, env, what, deadline):
+        return json.loads(self._run(cmd, env, what, deadline).strip().splitlines()[-1])
+
+    def setup_overlay(self):
+        """b2: the pinned TensorBoard overlay (fail closed; see the module docstring)."""
+        t0 = time.monotonic()
+        deadline = t0 + OVERLAY_TIMEOUT
+        present = self._run_json(
+            [*self.python_cmd, "-c", DISTS_CODE], self.base_env(), "runtime dist listing", deadline
+        )
+        present = {norm_dist(k): v for k, v in present.items()}
+        want = [row for row in self.overlay_pins if norm_dist(row[0]) not in present]
+        skipped = {
+            n: {"runtime": present[norm_dist(n)], "pin": v}
+            for n, v, _ in self.overlay_pins
+            if norm_dist(n) in present
+        }
+        if self.overlay.exists():
+            make_writable(self.overlay)
+            shutil.rmtree(self.overlay)
+        self.overlay.mkdir(parents=True)
+        req = self.work / "overlay.requirements.txt"
+        req.write_text(overlay_requirements(want))
+        freeze = ""
+        if want:
+            cmd = overlay_install_cmd(self.pip_cmd, self.overlay, req)
+            self._run(cmd, self.base_env(), "overlay pip install", deadline)
+            cmd = [*self.pip_cmd, "freeze", "--isolated", "--all", "--path", str(self.overlay)]
+            freeze = self._run(cmd, self.base_env(), "overlay pip freeze", deadline)
+        got = {}
+        for line in freeze.splitlines():
+            if line.strip():
+                name, sep, version = line.strip().partition("==")
+                if not sep:
+                    raise RuntimeError(f"overlay freeze line not pinned: {line[:120]!r}")
+                got[norm_dist(name)] = version
+        expect = {norm_dist(n): v for n, v, _ in want}
+        if got != expect:
+            raise RuntimeError(
+                f"overlay freeze {sorted(got.items())} != pins {sorted(expect.items())}"
+            )
+        tops = overlay_top_level(self.overlay)
+        entries = sorted(os.listdir(self.overlay))
+        if {norm_dist(re.split(r"[-.]", n)[0]) for n in entries} & set(OVERLAY_FORBIDDEN):
+            raise RuntimeError(f"overlay contains numpy / torch: {entries}")
+        if tops:  # the overlay precedes site-packages: nothing in it may shadow the runtime
+            shadow = self._run_json(
+                [*self.python_cmd, "-c", SHADOW_CODE, *tops],
+                self.base_env(),
+                "overlay shadow check",
+                deadline,
+            )
+            if shadow:
+                raise RuntimeError(f"overlay would shadow runtime modules: {shadow}")
+        make_readonly(self.overlay)
+        tree = tree_sha256(self.overlay)
+        info = self._run_json(
+            [*self.python_cmd, "-c", self.overlay_verify_code],
+            self.task_env(),
+            "overlay probe",
+            deadline,
+        )
+        venv_real = os.path.realpath(self.mac_venv) + os.sep
+        overlay_real = os.path.realpath(self.overlay) + os.sep
+        for k in ("torch", "numpy"):
+            if info.get(k) != (self.versions or {}).get(k):
+                raise RuntimeError(f"overlay probe {k} {info.get(k)} != runtime {self.versions}")
+            path = os.path.realpath(str((info.get("files") or {}).get(k)))
+            if not path.startswith(venv_real) or path.startswith(overlay_real):
+                raise RuntimeError(f"{k} not imported from the runtime venv: {path}")
+        if info.get("tensorboard") != OVERLAY_TENSORBOARD or not info.get("events"):
+            raise RuntimeError(f"overlay probe tensorboard failed: {info}")
+        return {
+            "status": "ok",
+            "dir": str(self.overlay),
+            "pins": [f"{n}=={v}" for n, v, _ in want],
+            "all_pins_sha256": hashlib.sha256(
+                overlay_requirements(self.overlay_pins).encode()
+            ).hexdigest(),
+            "requirements_sha256": sha_file(req),
+            "skipped_present": skipped,
+            "freeze": freeze,
+            "freeze_sha256": hashlib.sha256(freeze.encode()).hexdigest(),
+            "tree_sha256": tree,
+            "top_level": tops,
+            "probe": info,
+            "seconds": round(time.monotonic() - t0, 3),
+        }
+
     def setup_checkpoints(self):
         out = []
         self.mac_ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -601,6 +863,7 @@ class Agent:
             "PATH": f"{self.mac_venv}/bin:/usr/local/bin:/usr/bin:/bin",
             "HOME": self.env.get("HOME") or "/root",
             "LANG": "C.UTF-8",
+            "PYTHONDONTWRITEBYTECODE": "1",  # never write into the shared runtime evenv
         }
 
     def task_env(self, tid=None):
@@ -626,7 +889,8 @@ class Agent:
                 "OMP_NUM_THREADS": THREADS,
                 "MKL_NUM_THREADS": THREADS,
                 "OPENBLAS_NUM_THREADS": THREADS,
-                "PYTHONPATH": str(self.repo),
+                # repo first, then the FRP-v4 overlay; the venv site-packages follow
+                "PYTHONPATH": f"{self.repo}{os.pathsep}{self.overlay}",
             }
         )
         env.update(NUMERICS_ENV)
