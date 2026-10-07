@@ -271,7 +271,7 @@ def horizon_contract_problems(
         if learner.get(key) is None or float(learner[key]) != float(value):
             problems.append(f"learner {key}={learner.get(key)!r} (expected {value})")
     actors = (summary.get("gate_world") or {}).get("per_actor") or []
-    ids = sorted(int(r.get("actor_id", -1)) for r in actors)
+    ids = sorted(int(r["actor_id"]) if isinstance(r.get("actor_id"), int) else -1 for r in actors)
     if ids != list(range(int(actors_expected))):
         problems.append(f"per-actor rows for actors {ids}, expected 0..{int(actors_expected) - 1}")
     for row in actors:
