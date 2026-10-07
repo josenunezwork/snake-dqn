@@ -43,7 +43,11 @@ NAMESPACE_DIR_SUPERSEDED = ARTIFACT_ROOT / "namespaces"
 EXCLUSIONS_NAME = "training_exclusions.json"
 NAMESPACE_REPORT_NAME = "namespace_report.json"
 STEP0_DIR = ARTIFACT_ROOT / "step0"  # the H5 step-0 checkpoint (create-only, step0.py)
-FIDELITY_ROOT = ARTIFACT_ROOT / "fidelity"
+# Amendment A3 (README): main's byte-identical perf-sim speed-up was merged before any training
+# run; every fidelity check reruns at the new ratified commit in a fresh root. The first root
+# (checks F1'-F7 at a050e91, all PASS, hazard never started) is preserved and never read.
+FIDELITY_ROOT = ARTIFACT_ROOT / "fidelity-r2"
+FIDELITY_ROOT_SUPERSEDED = ARTIFACT_ROOT / "fidelity"
 TRAIN_ROOT = ARTIFACT_ROOT / "train"
 PHASE_R_ROOT = ARTIFACT_ROOT / "phaseR"
 PODS_ROOT = ARTIFACT_ROOT / "pods"  # unused unless a pod addendum is ratified (O3)

@@ -348,3 +348,15 @@ an eval bank skips pre-declared colliding raw indices (`spec.EVAL_BANK_SKIPPED_I
 (30,)}`), so seed 35's bank is raw indices 0-29 and 31-32; all other banks are unchanged. The
 preflight reruns into `namespaces-r2` (`spec.NAMESPACE_DIR`). The Phase R plan digest changes
 accordingly (pinned by a test).
+
+## Amendment A3 (2026-10-07, before any training run): merge of main's perf-sim speed-up
+
+Owner update: local main `68c0efe` merged perf-sim (byte-identical 2.1-2.4x faster live-sim
+geometry; 80/80 identical episodes including the gate-world actor). It is merged into `frp-v5h`
+before any training run so both arms train on the faster actors (shared code: the H5 - C
+comparison is unaffected). Because every check and run binds to the ratified commit, the first
+fidelity pass (at `a050e91`: F1', F2, F3, F3h5, F4, F5, F6, F7 all PASS; the hazard check never
+started) is preserved in `fidelity/` and never read; the whole fidelity stage reruns at the new
+ratified commit in `fidelity-r2` (`spec.FIDELITY_ROOT`). Namespaces (`namespaces-r2`) and the H5
+step 0 are code-independent and stay. The training wall-time projection comes from the rerun
+hazard check.

@@ -35,3 +35,6 @@ very good very fast"). Each entry is dated; later entries never rewrite earlier 
 * **A2 (owner, before ratification).** The first namespace preflight failed closed on one seed
   (seed 35 eval index 30 = 290125039, a v5 web-serving smoke seed). Seed 35's bank skips that raw
   index; the rerun writes `namespaces-r2`; the first report is preserved, never read.
+* **A3 (owner, before any training run).** Merged main 68c0efe (perf-sim, byte-identical speed-up)
+  per the coordinator's owner update; fidelity reruns in `fidelity-r2` at the new ratified
+  commit; the first pass at a050e91 (all PASS except the never-started hazard) is preserved.
