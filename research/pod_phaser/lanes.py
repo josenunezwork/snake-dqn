@@ -59,10 +59,20 @@ def overlap_hours(start: float, end: float, lo: float, hi: float) -> float:
 
 
 def shared_ledger_others(
-    policy: Mapping[str, Any], prefixes: Sequence[str]
+    policy: Mapping[str, Any],
+    prefixes: Sequence[str],
+    listing_fn: Optional[Callable[[], Optional[set]]] = None,
 ) -> Callable[[float, float], float]:
-    """``others(since, now)``: what pods of runs whose job id starts with ``prefixes`` accrued in
-    ``[since, now]`` (shared ledger, read-only; rate x overlap, no margin)."""
+    """``others(since, now)``: a LOWER bound on what pods of runs whose job id starts with
+    ``prefixes`` cost in ``[since, now]`` (shared ledger, read-only), so this lane's attributed
+    drop is never under-counted:
+
+    * only rows bound to a real pod id (a create that never surfaced costs nothing here);
+    * a deleted row counts its recorded ``cost`` pro rata to the overlap (never more than
+      ``rate x overlap``; no cost recorded = 0);
+    * a live row counts ``rate x overlap`` only while its pod id is in the current ``GET /pods``
+      listing (``listing_fn``; no listing = live rows count 0). A dead runner's row or a late
+      reconcile therefore never inflates the subtraction."""
 
     def others(since: float, now: float) -> float:
         if not prefixes:
@@ -74,17 +84,31 @@ def shared_ledger_others(
 
         with SharedLedger(policy).locked(write=False) as state:
             runs = json.loads(json.dumps(state.get("runs") or {}))
+        listed: Optional[set] = None
         total = 0.0
         for run in runs.values():
             if not str(run.get("job_id", "")).startswith(tuple(prefixes)):
                 continue
             for pod in (run.get("pods") or {}).values():
-                if pod.get("kind") == "serverless":
-                    continue  # not a pod; never subtracted (fail safe)
+                if pod.get("kind") == "serverless" or not pod.get("pod_id"):
+                    continue  # not a pod / never bound: never subtracted (fail safe)
                 created = float(pod.get("created") or now)
-                end = pod.get("deleted")
-                end = min(float(end) if end is not None else now, float(pod["until"]))
-                total += float(pod["rate"]) * overlap_hours(created, end, since, now)
+                rate = float(pod["rate"])
+                if pod.get("deleted") is not None:
+                    end = min(float(pod["deleted"]), float(pod["until"]))
+                    span = max(end - created, 1.0) / 3600.0
+                    hours = overlap_hours(created, end, since, now)
+                    cost = float(pod.get("cost") or 0.0)
+                    total += min(rate * hours, cost * hours / span)
+                    continue
+                if listed is None:
+                    try:
+                        listed = set(listing_fn() or ()) if listing_fn is not None else set()
+                    except Exception:  # noqa: BLE001 - no listing: live rows count 0
+                        listed = set()
+                if str(pod["pod_id"]) in listed:
+                    end = min(float(now), float(pod["until"]))
+                    total += rate * overlap_hours(created, end, since, now)
         return total
 
     return others
@@ -232,6 +256,8 @@ class Lanes:
                 f"lane {self.lane} is stopped ({state['stopped'].get('reason')}); "
                 '--lane-stop-reviewed "<note>" --confirm needed'
             )
+        if state.get("baseline_balance") is None:
+            return "no lane baseline (podrun baseline --confirm, BEFORE seeding)"
         t = self.totals(state, now)
         new = reservation(rate, now, until)
         if t["committed_usd"] + new > self.cap + EPS:
@@ -239,16 +265,15 @@ class Lanes:
                 f"lane {self.lane} cap: committed {t['committed_usd']:.3f} + new {new:.3f} > "
                 f"cap {self.cap:.2f}"
             )
-        if state.get("baseline_balance") is not None:
-            topup = self.topup_problem(state, balance, now)
-            if topup:
-                return topup
-            attr = self.attributed(state, balance, now)
-            if attr + t["live_remaining_usd"] + new > self.cap + EPS:
-                return (
-                    f"lane {self.lane} balance check: attributed drop {attr:.3f} + remaining "
-                    f"live {t['live_remaining_usd']:.3f} + new {new:.3f} > cap {self.cap:.2f}"
-                )
+        topup = self.topup_problem(state, balance, now)
+        if topup:
+            return topup
+        attr = self.attributed(state, balance, now)
+        if attr + t["live_remaining_usd"] + new > self.cap + EPS:
+            return (
+                f"lane {self.lane} balance check: attributed drop {attr:.3f} + remaining "
+                f"live {t['live_remaining_usd']:.3f} + new {new:.3f} > cap {self.cap:.2f}"
+            )
         return None
 
     def headroom_for_new(self, balance: Optional[float], now: Optional[float] = None) -> float:
@@ -308,8 +333,8 @@ class Lanes:
         confirm: bool = True,
         claims: Optional[Mapping[str, Sequence[str]]] = None,
     ) -> Optional[str]:
-        """Atomically check and reserve a pod; a refusal reason or None. The first confirmed
-        reservation fixes the baseline when none was set (``podrun baseline`` sets it earlier)."""
+        """Atomically check and reserve a pod; a refusal reason or None (no baseline = refused:
+        ``podrun baseline`` sets it before seeding)."""
         now = self.clock()
         with self.locked() as state:
             if name in state["pods"]:
@@ -317,9 +342,6 @@ class Lanes:
             why = self.claim_conflict(state, claims) or self.check(state, rate, until, balance, now)
             if why or not confirm:
                 return why
-            if state.get("baseline_balance") is None:
-                state["baseline_balance"] = float(balance)
-                state["baseline_utc"], state["baseline_epoch"] = utc(now), now
             state["pods"][name] = {
                 "balance_at_reserve": float(balance),
                 "name": name,
@@ -375,6 +397,12 @@ class Lanes:
             raise ValueError("rebaseline needs the user's top-up note")
         now = self.clock()
         with self.locked() as state:
+            topup = self.topup_problem(state, balance, now)
+            if not topup:
+                raise ValueError(
+                    "no top-up detected (balance is not above baseline - accounted spend + $1): "
+                    "a rebaseline would forgive spend; refused"
+                )
             accrued = self.totals(state, now)["accrued_usd"]
             old = state.get("baseline_balance")
             new = round(float(balance) + accrued, 5)
@@ -386,6 +414,7 @@ class Lanes:
                 "balance": float(balance),
                 "accrued_usd": accrued,
                 "note": str(note),
+                "topup_detected": topup,
                 "utc": utc(now),
             }
             state.setdefault("rebaselines", []).append(row)

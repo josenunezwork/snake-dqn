@@ -1,7 +1,8 @@
 """The per-step >= 4x rule for Phase R on pods (README O3; addendum P1 section 6).
 
 Measured, not assumed: ``s_mac`` and ``s_pod`` (seconds per frame-world) come from the identity
-check's two halves, which played the SAME units (``identity`` verdict ``timing``).
+check's two halves, which played the SAME units; ``s_pod`` is then x 1.25 (``CONTENTION_FACTOR``,
+P1 E2: a Phase R pod runs every slot, the identity pod does not; ``identity`` verdict ``timing``).
 
 * Mac projection = the study's own Mac platform: ``max_k cost(evaluate.shard_units(tier, M)[k])
   x s_mac`` (M = ``profile.mac_shards``, one slot each).
@@ -31,6 +32,9 @@ from research.pod_phaser.profile import StudyProfile
 
 MIN_SPEEDUP = 4.0
 TAIL_FACTOR = 1.29  # FRP-v3's measured one-wave tail (p90/median of H10000 episodes)
+# P1 E2: the identity pod measures s_pod with 6 tasks on a pool of >= 8 slots; a Phase R pod runs
+# every slot (both hyperthreads of each core busy). Pre-declared, not measured.
+CONTENTION_FACTOR = 1.25
 STOCK_WAIT_SECONDS = 900.0
 PULL_TEARDOWN_SECONDS = 300.0
 SETUP_FLOOR_SECONDS = 600.0
@@ -83,10 +87,10 @@ def shard_fit(
     return {"fits": bool(worst) and not worst.get("stops_before"), "worst": worst}
 
 
-def seed_seconds(commit: str, fp: Mapping[str, Any]) -> Dict[str, Any]:
-    """The longest successful seed run of ``commit`` (its receipts), else the default."""
+def _seed_rows(commit: str, fp: Mapping[str, Any]) -> List[tuple]:
+    """``(start epoch, finish epoch)`` of every successful seed run of ``commit``."""
     root = Path(fp["artifacts_root"]) / "runpod-fanout"
-    walls = []
+    rows = []
     for receipt in sorted(root.glob("seed-*/seed-*/receipt.json")):
         try:
             rec = json.loads(receipt.read_text())
@@ -97,11 +101,23 @@ def seed_seconds(commit: str, fp: Mapping[str, Any]) -> Dict[str, Any]:
             continue
         try:
             start = datetime.strptime(receipt.parent.name[len("seed-") :], "%Y%m%dT%H%M%SZ")
-            end = datetime.fromisoformat(rec["finished_utc"])
             start = start.replace(tzinfo=timezone.utc)
-            walls.append((end - start).total_seconds())
+            end = datetime.fromisoformat(rec["finished_utc"])
+            rows.append((start.timestamp(), end.timestamp()))
         except (KeyError, ValueError):
             continue
+    return rows
+
+
+def seed_finishes(commit: str, fp: Mapping[str, Any]) -> List[float]:
+    """Start epochs of every successful seed run of ``commit`` (a seed that STARTED before the
+    lane baseline spent outside the lane)."""
+    return [start for start, _end in _seed_rows(commit, fp)]
+
+
+def seed_seconds(commit: str, fp: Mapping[str, Any]) -> Dict[str, Any]:
+    """The longest successful seed run of ``commit`` (its receipts), else the default."""
+    walls = [end - start for start, end in _seed_rows(commit, fp)]
     if walls:
         return {"seconds": max(walls), "source": "seed receipts", "n": len(walls)}
     return {"seconds": SEED_DEFAULT_SECONDS, "source": "default (no seed receipt of the commit)"}
@@ -233,18 +249,21 @@ def check(
         "waves": waves,
         "window_seconds": window,
         "tail_factor": TAIL_FACTOR,
+        "contention_factor": CONTENTION_FACTOR,
         "stock_wait_seconds": STOCK_WAIT_SECONDS,
         "pull_teardown_seconds": PULL_TEARDOWN_SECONDS,
     }
     if problems:
         result = {"pass": False, "reasons": problems}
     else:
-        fit = shard_fit(profile, float(s_pod), setup["seconds"], window)
+        s_eff = float(s_pod) * CONTENTION_FACTOR
+        inputs["s_pod_effective"] = s_eff
+        fit = shard_fit(profile, s_eff, setup["seconds"], window)
         inputs["shard_fit"] = fit
         result = evaluate_rule(
             fits=fit["fits"],
             s_mac=float(s_mac),
-            s_pod=float(s_pod),
+            s_pod=s_eff,
             mac_shard_cost=inputs["mac_shard_cost"],
             pod_shard_cost=inputs["pod_shard_cost"],
             seed_s=seed["seconds"],

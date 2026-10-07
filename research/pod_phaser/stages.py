@@ -485,6 +485,11 @@ def build_plan(
         "checkpoints": [dict(c) for c in checkpoints],
         "artifact_checkpoints": [dict(c) for c in artifact_checkpoints],
         "governance": [dict(g) for g in governance],
+        "discard_after_finish": [
+            g["dest"]
+            for g in governance
+            if st.kind == "identity" and g["dest"].endswith("/key.json")
+        ],
         "tasks": [dict(t) for t in (st.tasks if tasks is None else tasks)],
         "vcpu": int(vcpu),
         "lane": st.lane,

@@ -248,6 +248,9 @@ def validate_plan(plan):
         dests.add(dest)
         shas.add(sha)
         gov.append({"sha256": sha, "dest": dest})
+    discard = [validate_rel(d, allow_empty=False) for d in plan.get("discard_after_finish") or []]
+    if any(d not in dests for d in discard):
+        raise PlanError("discard_after_finish must name declared governance destinations")
     tasks, ids = [], []
     raw_tasks = plan.get("tasks") or []
     if not isinstance(raw_tasks, list) or len(raw_tasks) > MAX_TASKS:
@@ -281,6 +284,7 @@ def validate_plan(plan):
     out.update(
         checkpoints=ckpts,
         artifact_checkpoints=arts,
+        discard_after_finish=discard,
         governance=gov,
         tasks=tasks,
         platform=plan.get("platform", "runpod-pod"),
@@ -622,6 +626,7 @@ class Agent:
         self.setup_ready_at = None
         self.gov = {g["sha256"]: g["dest"] for g in self.plan["governance"]}
         self.gov_placed = {}
+        self.discarded = []
         self.tasks = {}
         for t in self.plan["tasks"]:
             self.tasks[t["id"]] = dict(
@@ -667,7 +672,11 @@ class Agent:
                 "boot_id": self.boot,
                 "updated_epoch": self.clock(),
                 "setup": json.loads(json.dumps(self.setup)),
-                "governance": {"declared": dict(self.gov), "placed": dict(self.gov_placed)},
+                "governance": {
+                    "declared": dict(self.gov),
+                    "placed": dict(self.gov_placed),
+                    "discarded": list(self.discarded),
+                },
                 "tasks": [dict(self.tasks[i]) for i in self.order],
                 "all_finished_epoch": self.all_finished_at,
                 "cpu_model": self.cpu,
@@ -871,6 +880,19 @@ class Agent:
             out.append({"dest": row["dest"], "status": "copied"})
         return out
 
+    def discard_governance(self):
+        """Delete the plan's ``discard_after_finish`` governance files from the volume once every
+        task finished (the identity key: it must not outlive its pod half). Never raises."""
+        for dest in self.plan.get("discard_after_finish") or []:
+            try:
+                path = self.study_path(dest)
+                if path.is_file():
+                    path.unlink()
+                    self.discarded.append(dest)
+                    self.log(f"discarded {dest}")
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"discard of {dest} failed: {exc!r}")
+
     def gov_complete(self):
         return set(self.gov_placed) == set(self.gov)
 
@@ -1058,6 +1080,7 @@ class Agent:
                 self.all_finished_at = now
                 changed = True
                 self.log("all tasks finished")
+                self.discard_governance()
             if changed:  # inside the lock: /health never shows a state status.json lacks
                 self.persist()
         return changed

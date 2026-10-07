@@ -125,7 +125,7 @@ FRP_V5H = StudyProfile(
     allowed_diff=(
         "research/pod_phaser/*",
         "tests/test_pod_phaser*.py",
-        "research/frp_v5h_20261008/governance/*",
+        "research/frp_v5h_20261008/governance/*.md",
         "research/runpod_fanout/checkpoint_allowlist.json",
         "docs/research/e0_sight_premise_result_2026-10-07.md",
     ),

@@ -131,7 +131,13 @@ def _safe_parts(name: str) -> List[str]:
         raise PullError(f"unsafe path {name!r}: {exc}") from exc
 
 
-def apply_pull(rel: str, index: Sequence[Mapping[str, Any]], blob: bytes, dest_root: Path):
+def apply_pull(
+    rel: str,
+    index: Sequence[Mapping[str, Any]],
+    blob: bytes,
+    dest_root: Path,
+    exclude: Sequence[str] = (),
+):
     """Verify a pulled tar.gz against the pod's index, then write it create-only under
     ``dest_root/rel``. Nothing is written unless every member verifies. A differing existing
     file is a conflict (never overwritten); an identical one is fine."""
@@ -167,8 +173,16 @@ def apply_pull(rel: str, index: Sequence[Mapping[str, Any]], blob: bytes, dest_r
         raise PullError("; ".join(problems))
     dest_root = Path(dest_root)
     base_parts = rel.split("/") if rel else []
-    out = {"rel": rel, "files": len(got), "written": [], "identical": [], "conflicts": []}
-    for name in sorted(got):
+    skipped = sorted(n for n in got if any(n == e or n.startswith(e + "/") for e in exclude))
+    out = {
+        "rel": rel,
+        "files": len(got) - len(skipped),
+        "written": [],
+        "identical": [],
+        "conflicts": [],
+        "excluded": len(skipped),
+    }
+    for name in sorted(set(got) - set(skipped)):
         parts = base_parts + name.split("/")
         cur = dest_root
         for part in parts[:-1]:
@@ -182,14 +196,16 @@ def apply_pull(rel: str, index: Sequence[Mapping[str, Any]], blob: bytes, dest_r
     return out
 
 
-def pull_subtree(agent: Any, rel: str, dest_root: Path) -> Dict[str, Any]:
+def pull_subtree(
+    agent: Any, rel: str, dest_root: Path, exclude: Sequence[str] = ()
+) -> Dict[str, Any]:
     rel = task_agent.validate_rel(rel)
     q = urllib.parse.quote(rel, safe="")
     index = agent.get_json(f"/index?rel={q}")
     if not isinstance(index, list):
         raise PullError(f"bad index for {rel!r}")
     blob = agent.get_bytes_long(f"/tar?rel={q}")
-    return apply_pull(rel, index, blob, dest_root)
+    return apply_pull(rel, index, blob, dest_root, exclude)
 
 
 # ---------------------------------------------------------------- pod body / probe
@@ -469,9 +485,11 @@ class StageRunner(rmod.Runner):
         stop_root: Optional[Path] = None,
         job_id: Optional[str] = None,
         require_self_delete: bool = True,
+        allowed_cpus: Optional[Sequence[str]] = None,
         **kw: Any,
     ):
         self.profile = profile
+        self.allowed_cpus = None if allowed_cpus is None else sorted(set(allowed_cpus))
         self.st, self.sp, self.fp = st, sp, fp
         self.commit, self.seed = commit, dict(seed)
         self.governance = [dict(g) for g in governance]
@@ -740,9 +758,9 @@ class StageRunner(rmod.Runner):
             self.abort_for_lane(f"balance stop on lane {self.lanes.lane}")
 
     # ------------------------------------------------------------ pulls
-    def pull_one(self, agent, rel: str, dest: Path, label: str) -> bool:
+    def pull_one(self, agent, rel: str, dest: Path, label: str, exclude=()) -> bool:
         try:
-            out = pull_subtree(agent, rel, dest)
+            out = pull_subtree(agent, rel, dest, exclude)
             row = dict(out, written=len(out["written"]), identical=len(out["identical"]))
             row["dest"] = label
             self.pulls.append(row)
@@ -766,8 +784,8 @@ class StageRunner(rmod.Runner):
         except rmod.NET_ERRORS as exc:
             self.log("hold_failed", detail=str(exc)[:160])
         quarantine = quarantine_root(self.dest_root, pod.name)
-        if self.extra_pull:  # fetch pod: status files first, then route
-            self.pull_one(agent, "pods", self.dest_root, "study")
+        if self.extra_pull:  # fetch pod: status files first (never the identity key / snapshots)
+            self.pull_one(agent, "pods", self.dest_root, "study", exclude=("identity",))
             latest = latest_task_rows(self.dest_root)
             for rel in self.extra_pull:
                 row = latest.get(rel)
@@ -806,6 +824,11 @@ class StageRunner(rmod.Runner):
             if self.require_self_delete and not h.get("self_delete_capable"):
                 raise rmod.Abort(
                     "pod cannot delete itself (no pod-scoped RunPod key): deleting it now"
+                )
+            if self.allowed_cpus is not None and pod.cpu_model not in self.allowed_cpus:
+                raise rmod.Abort(
+                    f"pod CPU {pod.cpu_model!r} is not one the identity check verified "
+                    f"({self.allowed_cpus}): deleting it before any task starts (P1 E2)"
                 )
         setup = (h.get("setup") or {}).get("state")
         if setup == "failed":
@@ -938,7 +961,9 @@ class Ctx:
             self.profile,
             clock=self.clock,
             others_fn=lanes_mod.shared_ledger_others(
-                self.fp, self.profile.other_study_job_prefixes
+                self.fp,
+                self.profile.other_study_job_prefixes,
+                listing_fn=lambda: {str(p.get("id")) for p in self.rp.list_pods()},
             ),
         )
         self.repo = Path(kw.get("repo") or REPO)
@@ -1362,8 +1387,27 @@ def launch(
     topup = ctx.lanes.topup_problem(state, balance)
     if topup:
         problems.append(topup)
-    if st.kind != "fetch" and state.get("baseline_balance") is None:
+    if state.get("baseline_balance") is None:
         problems.append("no lane baseline yet: run 'podrun baseline --confirm' BEFORE seeding")
+    else:
+        early = [
+            e
+            for e in rule4x.seed_finishes(commit, ctx.fp)
+            if e < float(state.get("baseline_epoch") or 0)
+        ]
+        if early:
+            problems.append(
+                "the commit was seeded before the lane baseline (the seeding spend would not "
+                "count against the lane): owner decision needed (P1 section 7)"
+            )
+    allowed_cpus = None
+    if st.kind == "phaser":
+        from research.pod_phaser import identity
+
+        verdict = identity.load_verdict(ctx.profile, commit) or {}
+        allowed_cpus = ((verdict.get("timing") or {}).get("pod") or {}).get("cpu_models")
+        if not allowed_cpus:
+            problems.append("the identity verdict names no verified pod CPU model")
     rows = usable(probe_stock(ctx.rp, st, ctx.fp, ctx.sp["data_center"]))
     rule = None
     if st.kind == "phaser" and attempt == 1 and not problems:
@@ -1424,6 +1468,7 @@ def launch(
         extra_pull=extra_pull,
         stop_root=ctx.root,
         job_id=jid,
+        allowed_cpus=allowed_cpus,
         rp=ctx.rp,
         budget=st.worst_case_usd(top) + 0.01,
         confirm=True,

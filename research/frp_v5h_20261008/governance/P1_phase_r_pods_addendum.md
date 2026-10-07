@@ -185,3 +185,25 @@ check and 4x record, its ratification and the user's upload approval.
   reach its last unit inside the window when each unit takes its frame-worlds x `s_pod` x 1.29,
   starting `setup` into the window (`rule4x.shard_fit`), instead of "slowest shard + setup <=
   window".
+
+## Erratum E2 (after the independent review, GO-with-fixes; before any pod, seeding or episode)
+
+* **Other studies' spend is subtracted only as a lower bound** (section 7): only shared-ledger
+  rows bound to a pod id; a deleted row at its recorded cost pro rata; a live row only while its
+  pod is in the current `GET /pods` listing. A dead runner's stale row can no longer delay V5H's
+  balance stop.
+* **The baseline is mandatory and precedes seeding:** every reservation is refused without a
+  baseline (none is set implicitly), and every launch is refused when a seed run of `P` started
+  before the baseline. A rebaseline is refused unless a top-up is detected.
+* **The identity key does not outlive its pod half:** the identity pod deletes its volume copy
+  once its tasks finished, and pulls of the study's `pods/` tree exclude `pods/identity/`.
+* **CPU models:** a Phase R pod whose CPU model is not one the identity pod ran on is deleted at
+  its first health, before any task starts (the identity check vouches only for verified models).
+* **Contention:** the identity pod runs 6 tasks on >= 8 slots, Phase R pods run every slot; the
+  4x rule multiplies `s_pod` by a pre-declared 1.25 (in the shard-window replay and the pod wall).
+* **Allowed diff:** only `*.md` under the study's `governance/`.
+* **Disclosed (not fixable here):** pod self-delete with the pod-scoped key is unverified live;
+  the Mac runner, its watchdog and the account ledger horizon are the other backstops, so Phase
+  R pods run only while the Mac is attended, on AC, lid open (`caffeinate`). With the $10 cap
+  six 32-vCPU blocks barely fit one wave at the cpu3c list price; if the headroom forces two
+  waves the 4x rule may fail and Phase R then runs on the Mac (section 4).

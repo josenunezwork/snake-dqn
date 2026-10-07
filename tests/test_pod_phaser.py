@@ -551,6 +551,8 @@ def test_lane_claims_once_and_reconcile(tmp_path):
     lanes = lanes_mod.Lanes(P5, tmp_path / "ledger.json", clock=clock)
     st = stages.stage(P5, "phaser-0-3")
     until = clock() + 6000
+    assert "no lane baseline" in lanes.reserve(st.name, "z", 0.24, until, 40.0)
+    lanes.set_baseline(40.0, "before seeding")
     assert lanes.reserve(st.name, "a", 0.24, until, 40.0, claims=st.claims()) is None
     assert "claim conflict" in lanes.reserve(st.name, "b", 0.24, until, 40.0, claims=st.claims())
     lanes.bind("a", "pod-a", 0.24)
@@ -582,7 +584,30 @@ def test_shared_ledger_others_subtracts_only_other_study_pods(tmp_path):
         "runs": {
             "r1": {
                 "job_id": "frp4-phaser-0-15-afc68eb5",
-                "pods": {"p": {"rate": 0.96, "created": t0, "until": t0 + 7200, "deleted": None}},
+                "pods": {
+                    "p": {
+                        "pod_id": "v4a",
+                        "rate": 0.96,
+                        "created": t0,
+                        "until": t0 + 7200,
+                        "deleted": None,
+                    },
+                    "gone": {  # deleted early: its recorded cost, pro rata
+                        "pod_id": "v4b",
+                        "rate": 0.96,
+                        "created": t0,
+                        "until": t0 + 7200,
+                        "deleted": t0 + 3600,
+                        "cost": 0.5,
+                    },
+                    "never": {  # a create that never surfaced: never subtracted
+                        "pod_id": None,
+                        "rate": 0.96,
+                        "created": t0,
+                        "until": t0 + 7200,
+                        "deleted": None,
+                    },
+                },
             },
             "r2": {
                 "job_id": "seed-1234",
@@ -595,9 +620,14 @@ def test_shared_ledger_others_subtracts_only_other_study_pods(tmp_path):
         },
     }
     (root / "ledger-v2.json").write_text(json.dumps(state))
-    others = lanes_mod.shared_ledger_others(fp, ("frp4-",))
-    # since the baseline 30 min after the pod started, 1 h later: 1 h at 0.96
-    assert others(t0 + 1800, t0 + 5400) == pytest.approx(0.96)
+    listed = {"ids": {"v4a"}}
+    others = lanes_mod.shared_ledger_others(fp, ("frp4-",), listing_fn=lambda: listed["ids"])
+    # baseline 30 min after the pods started, now 1 h later: the live listed pod 1 h at 0.96;
+    # the deleted one half of its recorded $0.5 (its overlap is the 2nd half hour of its hour)
+    assert others(t0 + 1800, t0 + 5400) == pytest.approx(0.96 + 0.25)
+    listed["ids"] = set()  # a dead runner's row whose pod is gone: not subtracted
+    assert others(t0 + 1800, t0 + 5400) == pytest.approx(0.25)
+    assert lanes_mod.shared_ledger_others(fp, ("frp4-",))(t0 + 1800, t0 + 5400) == 0.25
     assert lanes_mod.shared_ledger_others(fp, ())(t0, t0 + 3600) == 0.0
 
 
@@ -1023,7 +1053,9 @@ def runner_for(tmp_path, v, rp, st, clock, lanes=None, **kw):
         "problems": [],
     }
     gov = [{"sha256": v["gov_sha"], "dest": f"ratifications/{COMMIT}.json"}]
-    lanes = lanes or lanes_mod.Lanes(P5, tmp_path / "pods" / "ledger.json", clock=clock)
+    if lanes is None:
+        lanes = lanes_mod.Lanes(P5, tmp_path / "pods" / "ledger.json", clock=clock)
+        lanes.set_baseline(40.0, "test")
     return podrun.StageRunner(
         P5,
         fp,
@@ -1130,7 +1162,6 @@ def test_stage_runner_balance_stop_and_self_delete_refusal(tmp_path, monkeypatch
             rp2,
             st,
             clock,
-            lanes=lanes_mod.Lanes(P5, tmp_path / "b" / "ledger.json", clock=clock),
         )
         assert r2.run() == 3 and "cannot delete itself" in r2.stop_reason
     finally:
@@ -1170,6 +1201,11 @@ def world(tmp_path, tmp_profile):
         state["runtimes"][rid] = {"ready": {"runtime_id": rid}, "template_id": "tpl"}
     gov = tmp_path / "gov.json"
     gov.write_text("{}")
+    vdir = tmp_profile.identity_root(commit)
+    vdir.mkdir(parents=True)
+    (vdir / "verdict.json").write_text(
+        json.dumps({"status": "PASS", "timing": {"pod": {"cpu_models": ["AMD EPYC 9655P"]}}})
+    )
     verdict = {"v": "PASS"}
     checks = stages.Checks(
         repo=repo,
@@ -1259,8 +1295,6 @@ def test_launch_refusals_baseline_identity_and_rule4x(world, capsys):
     assert podrun.main(["launch", "phaser-0-15", "--commit", c], ctx=ctx) == 0
     assert world["rules"][-1]["write"] is False
     # identity: refused once a verdict exists or every unit is pulled
-    (world["tmp"] / "study/pods/identity" / c[:12]).mkdir(parents=True)
-    (world["tmp"] / "study/pods/identity" / c[:12] / "verdict.json").write_text("{}")
     assert podrun.main(["launch", "identity", "--commit", c, "--confirm"], ctx=ctx) == 2
     assert "verdict" in capsys.readouterr().err
 
@@ -1268,6 +1302,7 @@ def test_launch_refusals_baseline_identity_and_rule4x(world, capsys):
 def test_recovery_selection_and_cleanup_only_study_pods(world, capsys):
     ctx = world["ctx"](complete_fn=lambda run_root, k: None)
     clock = world["clock"]
+    ctx.lanes.set_baseline(40.0, "t")
     st = stages.stage(ctx.profile, "phaser-0-3")
     ctx.lanes.reserve(st.name, "rpf-frp5h-x", 0.24, clock() + 6000, 40.0, claims=st.claims())
     ctx.lanes.bind("rpf-frp5h-x", "p1", 0.24)
@@ -1403,3 +1438,75 @@ def test_shard_fit_replays_the_study_stop_rule():
     assert not slow["fits"] and slow["worst"]["stops_before"]
     # the old 70-min window (E1) would stop 4-unit shards at a 2x slower slot
     assert not rule4x.shard_fit(P5, 2.0 * m, 700, 4200)["fits"]
+
+
+def test_review_fixes_rebaseline_seed_order_pull_exclude_discard_and_cpu_gate(
+    tmp_path, world, capsys, monkeypatch
+):
+    # rebaseline without a detected top-up is refused (it would forgive spend)
+    lanes = lanes_mod.Lanes(P5, tmp_path / "l.json", clock=Clock(1_800_000_000.0))
+    lanes.set_baseline(40.0, "t")
+    with pytest.raises(ValueError):
+        lanes.rebaseline(35.0, "not a top-up")
+    assert lanes.rebaseline(50.0, "user top-up $10")["topup_detected"]
+    # a seed run that started before the lane baseline blocks every launch
+    ctx = world["ctx"]()
+    c = world["commit"]
+    assert podrun.main(["baseline", "--confirm", "--note", "t"], ctx=ctx) == 0
+    monkeypatch.setattr(rule4x, "seed_finishes", lambda commit, fp: [0.0])
+    assert podrun.main(["launch", "phaser-0-15", "--commit", c, "--confirm"], ctx=ctx) == 2
+    assert "seeded before the lane baseline" in capsys.readouterr().err
+    # a pull can exclude a subtree (the fetch pod never brings the identity key / snapshots back)
+    blob = io.BytesIO()
+    with tarfile.open(fileobj=blob, mode="w:gz") as tar:
+        for name, data in (("identity/k/key.json", b"{}"), ("pod-1/status.json", b"[]")):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    index = [
+        {"path": "identity/k/key.json", "sha256": hashlib.sha256(b"{}").hexdigest(), "bytes": 2},
+        {"path": "pod-1/status.json", "sha256": hashlib.sha256(b"[]").hexdigest(), "bytes": 2},
+    ]
+    out = podrun.apply_pull("pods", index, blob.getvalue(), tmp_path / "d", exclude=("identity",))
+    assert out["ok"] and out["excluded"] == 1 and out["written"] == ["pod-1/status.json"]
+    assert not (tmp_path / "d/pods/identity").exists()
+    # the identity pod deletes its key once every task finished
+    v = make_volume(tmp_path / "v")
+    key = b'{"key": "x"}'
+    ksha = hashlib.sha256(key).hexdigest()
+    dest = f"pods/identity/{COMMIT[:12]}/key.json"
+    plan = make_plan(
+        v,
+        [eval_task("shard-1", 1, tmp_path / "o1")],
+        governance=[
+            {"sha256": v["gov_sha"], "dest": f"ratifications/{COMMIT}.json"},
+            {"sha256": ksha, "dest": dest},
+        ],
+        discard_after_finish=[dest],
+    )
+    agent = make_agent(v, plan)
+    agent.run_setup()
+    agent.place_gov(v["gov_sha"], v["gov"])
+    agent.place_gov(ksha, key)
+    assert (study_dir(v) / dest).is_file()
+    drive(agent)
+    assert not (study_dir(v) / dest).exists() and agent.discarded == [dest]
+    with pytest.raises(task_agent.PlanError):
+        task_agent.validate_plan(make_plan(v, [], discard_after_finish=["not/declared.json"]))
+
+
+def test_runner_deletes_a_pod_on_an_unverified_cpu(tmp_path, monkeypatch):
+    v = make_volume(tmp_path / "vol")
+    monkeypatch.setattr(task_agent, "MAC_ARTIFACTS", str(v["mac"] / "artifacts"))
+    st = block_stage(tmp_path, "phaser-8-11")
+    monkeypatch.setattr(podrun.StageRunner, "stage_for", lambda self, now: st)
+    clock = Clock()
+    rp = PodRp(v)
+    try:
+        r = runner_for(tmp_path, v, rp, st, clock, allowed_cpus=["AMD EPYC 9655P"])
+        assert r.run() == 3 and "not one the identity check verified" in r.stop_reason
+    finally:
+        rp.close()
+    assert rp.deleted == ["pod1"]
+    agent = rp.agents["pod1"]
+    assert all(t["state"] != "ok" for t in agent.tasks.values())
