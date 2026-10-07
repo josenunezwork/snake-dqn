@@ -88,6 +88,9 @@ class StudyProfile:
     # checkpoints, 6-8 of them, onto the volume at start); None = no check (FRP-v5-H)
     volume_shard_bytes: Optional[int] = None
     volume_margin_bytes: int = 1 << 30
+    # S2 P1 E3 rev: the network volume's size (its quota; statfs does not show it): free =
+    # quota - the bytes the agent counted on the volume at setup
+    volume_quota_bytes: Optional[int] = None
 
     def volume_need_bytes(self, shards: int) -> Optional[int]:
         if not self.volume_shard_bytes:
@@ -288,6 +291,7 @@ FRP_V5S2 = StudyProfile(
     switch_bound=True,
     incumbent_attrs=("FRP3_NAME", "FRP3_SHA256"),
     volume_shard_bytes=128 << 20,  # S2 P1 E3: ~50 MB measured need per shard, x2.5
+    volume_quota_bytes=30 * 10**9,  # S2 P1 E3: 9ybxzl88ve resized to 30 GB (decimal, cautious)
 )
 
 PROFILES: Dict[str, StudyProfile] = {FRP_V5H.study_id: FRP_V5H, FRP_V5S2.study_id: FRP_V5S2}

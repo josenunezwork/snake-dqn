@@ -853,7 +853,7 @@ class StageRunner(rmod.Runner):
                 )
         need = self.profile.volume_need_bytes(len(self.st.shards)) if self.st.shards else None
         if h.get("await_go") and not h.get("go_epoch") and need is not None:
-            free = h.get("volume_free_bytes")
+            free = volume_free_for(self.profile, h)
             if free is None or int(free) < need:  # S2 P1 E3: the volume must hold the snapshots
                 tasks = h.get("tasks") or []
                 if all(t.get("started") is None for t in tasks):
@@ -1336,6 +1336,21 @@ def resolve_meta(ctx: Ctx, rows: Sequence[Mapping[str, Any]]):
             info["row"] = dict(row)
             return stages.phaser_name(block[0], block[-1]), info
     return None, info
+
+
+def volume_free_for(profile: StudyProfile, h: Mapping[str, Any]) -> Optional[int]:
+    """S2 P1 E3 rev: free bytes = min(statfs free, quota - bytes counted on the volume at
+    setup); None (refuse) if the count is missing while a quota is set."""
+    statfs = h.get("volume_free_bytes")
+    quota = getattr(profile, "volume_quota_bytes", None)
+    if not quota:
+        return None if statfs is None else int(statfs)
+    usage = ((h.get("setup") or {}).get("steps") or {}).get("volume_usage") or {}
+    used = usage.get("used_bytes")
+    if used is None:
+        return None
+    free = int(quota) - int(used)
+    return free if statfs is None else min(free, int(statfs))
 
 
 def exclusive_pod_problems(ctx: "Ctx", st: stages.Stage) -> List[str]:

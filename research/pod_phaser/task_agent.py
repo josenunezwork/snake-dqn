@@ -171,6 +171,28 @@ class PlanError(ValueError):
 GOV_MAX_BYTES = 64 << 20
 
 
+def volume_used_bytes(root, budget_s=300.0, clock=time.monotonic):
+    """Bytes of every regular file under ``root`` (no symlinks followed), or None if the walk
+    errs or exceeds ``budget_s`` (S2 P1 E3 rev: a network volume's statfs shows the backing
+    store, not its quota, so free space = quota - this)."""
+    end = clock() + float(budget_s)
+    total = 0
+    try:
+        for dirpath, _dirs, files in os.walk(str(root), followlinks=False):
+            if clock() > end:
+                return None
+            for name in files:
+                try:
+                    st = os.lstat(os.path.join(dirpath, name))
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    total += st.st_size
+    except OSError:
+        return None
+    return total
+
+
 def volume_free_bytes(root):
     """Free bytes of the filesystem holding ``root`` (None if unreadable)."""
     try:
@@ -751,6 +773,8 @@ class Agent:
             self.setup["steps"]["artifacts"] = self.setup_artifacts()
             self.setup["steps"]["artifact_checkpoints"] = self.setup_artifact_checkpoints()
             self.setup["steps"]["speed_probe"] = self.run_speed_probe()
+            used = volume_used_bytes(self.root, min(300.0, self.setup_left("volume usage")))
+            self.setup["steps"]["volume_usage"] = {"used_bytes": used}
             self.slot_root.mkdir(parents=True, exist_ok=True)
             for dest_sha, dest in self.gov.items():  # identical files already on the volume
                 path = self.study / dest

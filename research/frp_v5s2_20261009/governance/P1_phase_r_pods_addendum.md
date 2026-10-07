@@ -262,3 +262,20 @@ profile has no gate (unchanged behaviour). Nothing else changes.
 overrun the volume. Disclosed rather than coded: all 96 shards' snapshots total ~5 GB (96 x ~50
 MB) against the 30 GB volume, so this only matters if other files fill it; a pod whose volume
 reads as unreadable (`None`) is refused (fail closed).
+
+## Erratum E3 revision (2026-10-07 23:40 UTC; before any S2 Phase R or identity pod; supersedes `P` = `fd233ee`)
+
+**Finding.** The first seed attempt at `fd233ee` (aborted on the known transient 404, ~$0.003)
+showed the volume's `statfs` reporting ~662 TB free: a network volume's statfs shows the backing
+store, not its 30 GB quota, so E3's gate as built would always pass. `fd233ee` was pinned and
+ratified but nothing ran on it beyond 4 minutes of the identity Mac half (stopped by the owner;
+no digest written, its key is discarded); it is superseded.
+
+**Fix (in the new `P`).** The pod agent counts the bytes of every regular file on the volume at
+setup (`volume_used_bytes`, symlinks not followed, <= 300 s; recorded in `/health` as
+`setup.steps.volume_usage`), and the runner takes free = min(statfs free, `volume_quota_bytes`
+30 x 10^9 - used); a missing count refuses the pod before `/go` (fail closed, attempt not spent).
+The rule (need = shards x 128 MiB + 1 GiB) is unchanged. `tests/test_runpod_fanout.py` gains
+the S2 pins' clause (the pin commit had made its allow-list test fail). The new `P` is HEAD of
+this branch after this commit (the allow-list pins are already committed); it is ratified
+afresh and gets its own identity check.

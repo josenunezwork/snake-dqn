@@ -1864,6 +1864,7 @@ def test_s2_e3_volume_space_gate_before_go(tmp_path, monkeypatch, need, refused,
         rp.close()
     agent = rp.agents["pod1"]
     assert free_none or agent.health()["volume_free_bytes"] > 0
+    assert agent.setup["steps"]["volume_usage"]["used_bytes"] > 0  # counted at setup
     if refused:
         assert rc == 3 and "network volume free" in r.stop_reason
         assert agent.go_at is None

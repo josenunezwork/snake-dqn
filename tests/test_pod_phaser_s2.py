@@ -535,3 +535,26 @@ def test_s2_volume_need_and_agent_free_bytes(tmp_path):
     assert S2.volume_need_bytes(4) == 4 * (128 << 20) + (1 << 30)
     assert task_agent.volume_free_bytes(tmp_path) > 0
     assert task_agent.volume_free_bytes(tmp_path / "missing") is None
+
+
+def test_s2_volume_free_is_quota_minus_used(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "x.bin").write_bytes(b"x" * 1000)
+    (tmp_path / "y.bin").write_bytes(b"y" * 24)
+    (tmp_path / "link").symlink_to(tmp_path / "a" / "x.bin")
+    assert task_agent.volume_used_bytes(tmp_path) == 1024  # symlinks not counted
+    assert task_agent.volume_used_bytes(tmp_path, budget_s=-1) is None  # over budget
+    q = S2.volume_quota_bytes
+    assert q == 30 * 10**9
+
+    def h(statfs, used):
+        steps = {} if used is None else {"volume_usage": {"used_bytes": used}}
+        return {"volume_free_bytes": statfs, "setup": {"steps": steps}}
+
+    # the statfs of a network volume shows the backing store (~662 TB), not the quota
+    assert podrun.volume_free_for(S2, h(662 * 10**12, 10**9)) == q - 10**9
+    assert podrun.volume_free_for(S2, h(5 * 10**9, 10**9)) == 5 * 10**9  # the smaller one
+    assert podrun.volume_free_for(S2, h(None, 2 * 10**9)) == q - 2 * 10**9
+    assert podrun.volume_free_for(S2, h(662 * 10**12, None)) is None  # no count: refuse
+    assert podrun.volume_free_for(S2, h(662 * 10**12, q)) == 0
+    assert podrun.volume_free_for(P5, h(7, None)) == 7  # no quota: statfs only

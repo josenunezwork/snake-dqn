@@ -196,6 +196,13 @@ def test_allowlist_is_exactly_the_approved_four():
             assert row["pinned_from"]["verify_run_ok"] is True
             assert row["approved"].startswith("user chat 2026-10-07 (FRP-v5-H")
             continue
+        if row["path"].startswith("frp-v5s2-20261009/train/"):  # FRP-v5-S2 pins (S2 P1)
+            assert row["root"] == "artifacts_root" and row["role"].endswith("(Phase R hero)")
+            assert row["pinned_from"]["train_commit"] == "d1432123ea596cae67c15397e0100ccec11cbfa4"
+            assert row["pinned_from"]["verify_run_ok"] is True
+            assert row["approved"].startswith("user chat 2026-10-07 (pods approved for FRP-v5-S")
+            assert "@60000 seed 4" in row["role"]
+            continue
         assert row["root"] == "artifacts_root" and row["path"].startswith("frp-v3-20261005/train/")
         assert row["role"].startswith("FRP-v3 M3@") and row["approved"]
         assert row["pinned_from"]["train_commit"] == "41a160840231ff059965a6ba47e24f2382a46fc4"
