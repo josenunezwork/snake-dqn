@@ -389,3 +389,14 @@ min + 8 S runs x ~25-30 min); Phase R about 10-14 h on 3 slots (I, C and champio
 s per H10000 episode, S episodes ~+20 s). Total about 18-22 Mac hours, or about 8 h plus ~1.5 h
 of pods for Phase R if the >= 4x rule holds at launch (addendum, review and upload approval
 required).
+
+# Addendum A3 -- outcome (2026-10-07; the decision-rule block and its sha256 pin are unchanged)
+
+**FRP-v5-S: fidelity NOT_PASSED (hazard 0.1533), superseded by FRP-v5-S2 per user decision
+2026-10-07.** At the ratified commit `4875413` every fidelity check passed except `hazard`: 46
+hero deaths / 300,000 hero frames = 0.1533 per 1k (rule <= 0.15; scripted 0.258, frozen 0.142,
+mixed 0.087). F1s showed S's step-0 decisions identical to frp3-s12's, so the excess is the
+incumbent's hazard on these worlds. No training run, Phase R shard or spend followed; the hazard
+recovery route was not used; the study's artifacts are kept unchanged. The user decided "Fresh
+version, same rule": FRP-v5-S2 (`research/frp_v5s2_20261009/`) re-registers this protocol with
+fresh world namespaces and every rule unchanged (see its governance record).

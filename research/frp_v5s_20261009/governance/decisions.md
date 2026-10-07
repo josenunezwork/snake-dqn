@@ -30,3 +30,21 @@ no training runs"). Each entry is dated; later entries never rewrite earlier one
 * **D8 namespaces.** Fresh `apex-frp-v5s-*` domains, checked fail-closed against every earlier
   bank: everything FRP-v5-H's preflight enumerates plus FRP-v5-H's own domains, banks and written
   exclusion files (`namespaces`, `namespaces-r2`), and E0's domains.
+
+## 2026-10-07 -- outcome: FRP-v5-S fidelity NOT_PASSED (hazard), superseded by FRP-v5-S2
+
+**FRP-v5-S: fidelity NOT_PASSED (hazard 0.1533), superseded by FRP-v5-S2 per user decision
+2026-10-07.**
+
+* Ratified commit `4875413` (ratification `ratifications/4875413e...json`, switch OFF via
+  `--absent-at-launch`), chain 15:03-15:35 UTC on the Mac. F2, F3, F3s, F4, F4s, F5, F6, F7, F1s
+  and F8 PASSED; **hazard FAILED**: 46 hero deaths in 300,000 hero frames = **0.1533 per 1k**
+  against the pre-registered `<= 0.15` (by mix: scripted 0.258, frozen 0.142, mixed 0.087).
+  F1s proved S's step-0 decisions identical to frp3-s12's, so this is the incumbent's own hazard
+  on these hazard worlds, not a sight defect. No training run started; no Phase R; no money spent.
+* The failure stays on record: nothing in `frp-v5s-20261009/` is relabelled, edited or deleted,
+  the hazard `--recovery` route was **not** used, and no FRP-v5-S result exists beyond the
+  fidelity verdict.
+* **User decision (2026-10-07, in chat): "Fresh version, same rule"** -- re-register as
+  **FRP-v5-S2** with fresh worlds and the identical 0.15 hazard rule and every other rule
+  unchanged. The S2 record is `research/frp_v5s2_20261009/governance/decisions.md`.

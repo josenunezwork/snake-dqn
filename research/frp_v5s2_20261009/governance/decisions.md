@@ -1,0 +1,72 @@
+# FRP-v5-S2 governance decision log
+
+Owner: the research loop owner, under the user's standing authority (2026-10-07, "make this ai
+very good very fast"). Each entry is dated; later entries never rewrite earlier ones. This record
+is committed **before any FRP-v5-S2 code**.
+
+## 2026-10-07 -- re-registration of FRP-v5-S as FRP-v5-S2 (before any code)
+
+### Why
+
+FRP-v5-S (`research/frp_v5s_20261009/`, ratified commit `4875413`, study `frp-v5s-20261009`)
+ended **fidelity NOT_PASSED**: every check passed except `hazard`, 46 hero deaths / 300,000 hero
+frames = **0.1533 per 1k** vs the pre-registered `<= 0.15` (scripted 0.258, frozen 0.142, mixed
+0.087). F1s proved S's step-0 decisions identical to frp3-s12's, so the excess is the incumbent's
+hazard on those particular hazard worlds. **User decision (2026-10-07, in chat): "Fresh version,
+same rule"** -- re-register with fresh worlds and the identical 0.15 hazard rule, every other rule
+unchanged, and keep the FRP-v5-S failure on record (it is: "FRP-v5-S: fidelity NOT_PASSED (hazard
+0.1533), superseded by FRP-v5-S2 per user decision 2026-10-07" in FRP-v5-S's decisions, README
+addendum A3 and the campaign ledger). The hazard `--recovery` route is **not** used. Disclosed: a
+re-draw after a near-miss can pass by chance on the same incumbent; the user accepted that the
+0.15 rule is applied as written to fresh worlds, once.
+
+### What changes (only these)
+
+* **Study id / schema prefix / artifact root:** `frp-v5s2-20261009`, outputs create-only under
+  `snake-dqn-artifacts/frp-v5s2-20261009/`. Package `research/frp_v5s2_20261009/`, a fork of
+  `research/frp_v5s_20261009/` at `4875413` (FRP-v5-S's package stays unchanged as its record).
+* **Fresh seed bank (world namespaces):** `apex-frp-v5s2-{train,hazard,fidelity,eval,smoke}-v1`,
+  registered in the campaign ledger (entry `training_bet_frp_v5s2`) and checked fail-closed
+  against every earlier bank FRP-v5-S's preflight enumerates **plus everything FRP-v5-S defined
+  or played**: FRP-v5-S's evaluation banks (Phase R banks of seeds 40-47, F1, F4), the first
+  `STREAM_PREFIX` indices of every FRP-v5-S training, **hazard** and fidelity stream (recomputed
+  with FRP-v5-S's own functions), its smoke banks, the five `apex-frp-v5s-*` domains' web-purpose
+  prefixes, its written training-exclusion file (sha-verified against its namespace report), and
+  every seed saved under `frp-v5s-20261009/` (the artifact scan, which includes the hazard and
+  fidelity worlds FRP-v5-S actually played).
+* Labels that name the study (log prefixes, ledger entry name, slot-lock owner strings, docs).
+
+### What does not change
+
+* **Every rule**, byte for byte: the decision-rule block (sha256 `a225e5b0...3b06`, pinned in
+  `spec.py` and by a test), the hazard acceptance (`HAZARD_FRAMES` 300,000, `<= 0.15` hero deaths
+  per 1k, arm S's config and step 0, learning off), every fidelity check and its threshold,
+  INVALID_ANALYSIS conditions, the time box (`2026-10-23T07:00:00+00:00`), the ratification
+  acknowledgements, the guard-stop / one-mechanical-recovery rule, D1-D8 and addenda A1-A2.
+* **Arms** S (67-D, decision) and C (61-D, control), their configs (`arm_{S,C,SH,CH}.yaml`, parsed
+  content identical), step 0 (exact zero-column widening of C's step 0; bitwise check before
+  writing), the recipe and dose (60k updates, marks 30k / 60k).
+* **Seeds: 8 per arm, labelled 40-47**, run seeds S `2026100940-947` / C `2026100990-997`. The
+  decision-rule block itself names "seeds 40-47" and "seed 40's 96 episodes", so the protocol ties
+  the seed labels to the rule; relabelling them (e.g. 50-57) would change the rule text. The labels
+  only index streams inside the study's domains: every world (training, hazard, fidelity, eval)
+  comes from the fresh `apex-frp-v5s2-*` domains, so all S2 worlds are fresh. The run seeds drive
+  only actor RNG; no FRP-v5-S training run ever used them.
+* **Analysis and decision code:** byte-identical to FRP-v5-S's except the package import path
+  (a test pins this).
+
+### Horizon switch (D4)
+
+Re-resolved at S2 launch with S2's own create-only record (FRP-v5-S's record is not reused): if a
+valid FRP-v5-H Phase R decision summary exists by then, `switch.py resolve --summary` uses it (ON
+iff GO_H / GO_H_RECIPE); otherwise `--absent-at-launch` records **OFF** ("no FRP-v5-H decision at
+launch"). The switch module refuses `--absent-at-launch` if any valid FRP-v5-H decision exists.
+
+### Launch (as FRP-v5-S)
+
+Mac, detached run worktree at the ratified S2 commit; switch resolve; namespaces preflight (fail
+closed); step-0 write (bitwise check); ratification by the research loop owner; then `fidelity
+all` -> `train_driver run-all` chained in a unique tmux session under caffeinate, stopping on the
+first failure; guard stops are rerun, only crashes get the one mechanical recovery. AC power and
+lid checked; at most 3 CPU slots via the shared slot locks. Nothing from FRP-v5-S (namespaces,
+step 0, fidelity results, ratification) is reused as S2 evidence.
