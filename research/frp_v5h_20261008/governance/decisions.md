@@ -48,3 +48,18 @@ very good very fast"). Each entry is dated; later entries never rewrite earlier 
   commit `P` whose decision code is byte-identical to `9bb2e11` (ratified by the owner), a
   blinded Mac <-> pod identity check first, the >= 4x rule recorded at launch, the Mac fallback
   otherwise.
+
+## 2026-10-07 -- Phase R pods: errata E3-E5, the failed wave, Phase R moves to the Mac
+
+* **E3 (user, option A).** Project cap $100, V5H lane $60 with a $40 balance-drop stop, >= 4x
+  waived, pod lifetimes sized to measured speed (the first identity pod was ~3x slower per slot
+  than the Mac and timed out). P' = `4423a01`.
+* **E4 (owner; the user agreed to the speed test).** ~10x host-to-host speed variance on one CPU
+  model: a sizing floor of 0.052 s/fw and a setup speed probe that refuses hosts > 3x slower. P''
+  = `0db78ba`; identity PASS (54/54).
+* **Incident: the 10 GB network volume filled** (per-shard checkpoint snapshots); every started
+  shard failed on its first write. The wave was stopped with deletion, the lane closed, ~$1.7-2.0
+  spent in the lane. Quarantined outputs are kept and never read.
+* **E5 (user): FRP-v5-H Phase R on the Mac.** Pod attempt 2 is skipped; all 96 shards are
+  completed on the Mac via the addendum's Mac-completion path at P''' (`shard-K.recovery-1`, <= 3
+  shared slots, guard), then the study's merge.

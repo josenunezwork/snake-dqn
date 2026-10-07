@@ -325,3 +325,50 @@ agreed in chat 2026-10-07 to the setup speed test below). A new commit P'' carri
    is relaunched on another host.
 3. **Unchanged:** everything E3 lists as unchanged; the identity sample, comparison and PASS
    rule; the go gate; the money checks (now at the floor).
+
+## Erratum E5 (after the failed pod wave at P'' = `0db78ba`; before any Mac Phase R episode)
+
+**Incident: the network volume filled.** At P'' the identity check PASSED (54/54 salted digests
+equal; Mac 0.0042 s/fw, pod 0.0054 s/fw on a fast EPYC 9655P host, speed-probe reference
+6.54 s). The one wave of 24 four-shard blocks launched 22:43-22:52 UTC. Many hosts were EPYC
+9654 / 9655 (refused by E2 before any task, attempt not spent) and one 9655P host failed the E4
+speed probe (46 s vs a 19.6 s limit). Every shard that started then **failed**. Each shard
+snapshots its ~37 MB of checkpoints onto the shared 10 GB volume `9ybxzl88ve` at start
+(`evaluate.snapshot`, unchanged), so after a dozen blocks the volume was full. The early shards
+died at their first record write after 8-10 min, the later ones within seconds: rc 120, 0-byte
+logs, records and `intent.json`. (That the volume was full is an inference from those writes;
+no usage reading was available.) The owner stopped the lane with deletion (`podrun stop
+--delete`, twice: a stop request does not refuse new launches, so one more block launched
+after the first). No pods remain, the V5H lane is closed (`stopped`), and its spend is
+~$1.7-2.0 of the $60 lane (balance $68.247 -> $66.555). No shard completed. Every failed task's
+outputs were pulled create-only to `pods/<pod>/quarantine/` and are kept, never deleted or
+relabelled, never read for outcomes. The lane ledger counts attempt 1 of all 96 shards as
+spent (every block had a non-refused pod at some point).
+
+**User decision (chat, 2026-10-07): FRP-v5-H Phase R moves to the Mac; no more FRP-v5-H pods.**
+Section 4 makes the platform pods + section 3's Mac completion once a block has launched, and
+section 3 allows the Mac completion only after two pod attempts. This erratum **skips pod attempt
+2**: every one of the 96 tier-1 shards is completed on the Mac through section 3's Mac-completion
+path, with nothing else changed:
+
+* At commit P''' = the commit of this erratum (decision code still byte-identical to `9bb2e11`,
+  `codeid`), ratified by the owner with the same seven acknowledgements and a note citing this
+  file's sha256 and the decision. All 96 shards run at P''', one ratification, so the merge's
+  provenance check holds; no pod shard ever completed.
+* Each shard runs whole, in a fresh attempt directory `phaseR/run-v1/shard-K.recovery-1` (attempt
+  1 is recorded as spent on pods), with exactly section 1's entry point: `evaluate run --tiers 1
+  --shards 96 --shard K --out <phaseR>/run-v1/shard-K.recovery-1`, without `--deadline-utc`. One
+  world group per shard runs on one machine (the per-world rule).
+* At most 3 shards run at once. Each holds one shared CPU slot through the study's own slot lock
+  (`common.acquire_slots`, 2 threads), under the study's AC / lid / thermal guard between units,
+  under `caffeinate`. They start only when the Mac is otherwise free (after FRP-v5-S2's training
+  chain and its identity Mac half). Measured Mac speed (identity at P''): ~102k slot-seconds in
+  all, ~9-10 h on 3 slots.
+* A shard that fails or is stopped by the guard reruns whole in the next fresh directory
+  (`.recovery-2`, ...). The merge takes each shard's first complete attempt by number
+  (`evaluate.complete_shard_attempt`, unchanged). The study's own `evaluate merge --run-root
+  <phaseR>/run-v1` on the Mac at P''' gives the decision.
+* Unchanged: the decision rule and its 8-seed mapping, the plan digest, tier 1 only, the 96
+  world-group shards. The README's original 3-shard Mac plan is not used: blocks were already
+  launched under section 4, and the 96-shard split keeps the per-world rule with the pod-era
+  attempt naming.
