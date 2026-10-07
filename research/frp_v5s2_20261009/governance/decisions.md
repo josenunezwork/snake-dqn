@@ -8,7 +8,7 @@ is committed **before any FRP-v5-S2 code**.
 
 ### Why
 
-FRP-v5-S (`research/frp_v5s2_20261009/`, ratified commit `4875413`, study `frp-v5s-20261009`)
+FRP-v5-S (`research/frp_v5s_20261009/`, ratified commit `4875413`, study `frp-v5s-20261009`)
 ended **fidelity NOT_PASSED**: every check passed except `hazard`, 46 hero deaths / 300,000 hero
 frames = **0.1533 per 1k** vs the pre-registered `<= 0.15` (scripted 0.258, frozen 0.142, mixed
 0.087). F1s proved S's step-0 decisions identical to frp3-s12's, so the excess is the incumbent's
@@ -24,7 +24,7 @@ re-draw after a near-miss can pass by chance on the same incumbent; the user acc
 
 * **Study id / schema prefix / artifact root:** `frp-v5s2-20261009`, outputs create-only under
   `snake-dqn-artifacts/frp-v5s2-20261009/`. Package `research/frp_v5s2_20261009/`, a fork of
-  `research/frp_v5s2_20261009/` at `4875413` (FRP-v5-S's package stays unchanged as its record).
+  `research/frp_v5s_20261009/` at `4875413` (FRP-v5-S's package stays unchanged as its record).
 * **Fresh seed bank (world namespaces):** `apex-frp-v5s2-{train,hazard,fidelity,eval,smoke}-v1`,
   registered in the campaign ledger (entry `training_bet_frp_v5s2`) and checked fail-closed
   against every earlier bank FRP-v5-S's preflight enumerates **plus everything FRP-v5-S defined

@@ -1540,3 +1540,58 @@ def test_s2_preflight_fails_closed_on_a_tampered_frp_v5s_exclusion_file(tmp_path
     path.write_text(json.dumps(values[:-1]), encoding="utf-8")
     with pytest.raises(ValueError, match="does not hash"):
         namespaces.frp_v5s_exclusions(namespace_dir=copy_dir)
+
+
+def _v5s_copy(tmp_path):
+    import shutil
+
+    if not (spec.FRP_V5S_NAMESPACE_DIR / "namespace_report.json").is_file():
+        pytest.skip("FRP-v5-S's written namespaces are not on this machine")
+    if not (spec.FRP_V5S_ROOT / "fidelity" / "hazard" / "result.json").is_file():
+        pytest.skip("FRP-v5-S's hazard result is not on this machine")
+    names = tmp_path / "namespaces"
+    shutil.copytree(spec.FRP_V5S_NAMESPACE_DIR, names)
+    root = tmp_path / "root"
+    (root / "fidelity" / "hazard").mkdir(parents=True)
+    shutil.copy(
+        spec.FRP_V5S_ROOT / "fidelity" / "hazard" / "result.json",
+        root / "fidelity" / "hazard" / "result.json",
+    )
+    return names, root
+
+
+def test_s2_preflight_fails_closed_without_frp_v5s_hazard_result(tmp_path):
+    names, root = _v5s_copy(tmp_path)
+    (root / "fidelity" / "hazard" / "result.json").unlink()
+    with pytest.raises(FileNotFoundError, match="hazard result"):
+        namespaces.frp_v5s_exclusions(namespace_dir=names, root=root)
+
+
+def test_s2_preflight_fails_closed_if_frp_v5s_hazard_outran_the_prefix(tmp_path):
+    names, root = _v5s_copy(tmp_path)
+    path = root / "fidelity" / "hazard" / "result.json"
+    result = json.loads(path.read_text(encoding="utf-8"))
+    result["per_actor"][0]["by_mix"]["episodes"]["frozen"] = spec.STREAM_PREFIX
+    path.write_text(json.dumps(result), encoding="utf-8")
+    with pytest.raises(ValueError, match="usable seeds"):
+        namespaces.frp_v5s_exclusions(namespace_dir=names, root=root)
+
+
+def test_s2_code_names_frp_v5s_only_in_its_exclusion_code():
+    allowed = {"spec.py", "namespaces.py"}
+    for path in sorted(S2_DIR.rglob("*.py")) + sorted((S2_DIR / "configs").glob("*.yaml")):
+        text = path.read_text(encoding="utf-8")
+        for needle in ("frp-v5s-", "frp_v5s_20261009", "FRP_V5S_"):
+            if needle in text:
+                assert path.name in allowed, f"{path.name} names {needle}"
+    for line in (S2_DIR / "spec.py").read_text(encoding="utf-8").splitlines():
+        if "frp-v5s-" in line or "frp_v5s_20261009" in line:
+            assert "FRP_V5S" in line or line.strip().startswith(('"apex-frp-v5s-', "#")), line
+
+
+def test_s2_governance_record_is_unchanged_since_its_commit():
+    committed = _git(
+        "show", f"{spec.S2_REGISTRATION_COMMIT}:research/frp_v5s2_20261009/governance/decisions.md"
+    )
+    now = (spec.HERE / "governance" / "decisions.md").read_text(encoding="utf-8")
+    assert now.startswith(committed)  # later entries only append

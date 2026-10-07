@@ -642,28 +642,35 @@ def frp_v5s_exclusions(
     values = json.loads(exclusions.read_text(encoding="utf-8"))
     sets["frp-v5s training exclusion file"] = [int(v) for v in values]
     excluded = set(int(v) for v in values)
-    hazard = Path(root) / "fidelity" / "hazard" / "result.json"
-    episodes: Dict[str, int] = {}
-    if hazard.is_file():
-        result = common.read_json(hazard)
-        for row in result.get("per_actor") or []:
-            actor = int(row["actor_id"])
-            played = sum(int(v) for v in row["by_mix"]["episodes"].values())
-            purpose = v5sspec.hazard_purpose().format(actor_id=actor)
-            from src.training.gate_world import uint32_seed
+    # FRP-v5-S's hazard check ran (46 deaths / 300k frames): its result must be there (fail
+    # closed). Its other fidelity streams played a handful of worlds each, far inside the
+    # recomputed prefix, and are also covered by the artifact scan of its root.
+    from src.training.gate_world import uint32_seed
 
-            usable = sum(
-                1
-                for i in range(v5sspec.STREAM_PREFIX)
-                if uint32_seed(v5sspec.HAZARD_DOMAIN, purpose, i) not in excluded
+    hazard = Path(root) / "fidelity" / "hazard" / "result.json"
+    if not hazard.is_file():
+        raise FileNotFoundError(f"FRP-v5-S's hazard result {hazard} is missing")
+    result = common.read_json(hazard)
+    rows = result.get("per_actor") or []
+    if len(rows) != v5sspec.NUM_ACTORS:
+        raise ValueError(f"{hazard} has {len(rows)} actors, not {v5sspec.NUM_ACTORS}")
+    episodes: Dict[str, int] = {}
+    for row in rows:
+        actor = int(row["actor_id"])
+        played = sum(int(v) for v in row["by_mix"]["episodes"].values())
+        purpose = v5sspec.hazard_purpose().format(actor_id=actor)
+        usable = sum(
+            1
+            for i in range(v5sspec.STREAM_PREFIX)
+            if uint32_seed(v5sspec.HAZARD_DOMAIN, purpose, i) not in excluded
+        )
+        # +1: an episode cut by the frame budget still drew its world
+        if played + 1 > usable:
+            raise ValueError(
+                f"FRP-v5-S hazard actor {actor} played {played} worlds; the recomputed "
+                f"prefix holds only {usable} usable seeds"
             )
-            # +1: an episode cut by the frame budget still drew its world
-            if played + 1 > usable:
-                raise ValueError(
-                    f"FRP-v5-S hazard actor {actor} played {played} worlds; the recomputed "
-                    f"prefix holds only {usable} usable seeds"
-                )
-            episodes[purpose] = played
+        episodes[purpose] = played
     return {
         "sets": sets,
         "exclusion_file": {"path": str(exclusions), "sha256": recorded, "count": len(values)},
