@@ -171,3 +171,17 @@ parameterised by a study profile). FRP-v5-S reuses it with a thin addendum of it
 (study id, module, `FRP_V5S_` env prefix, lane and cap, training commit, allowed-diff set,
 identity heroes, its extra governance JSON such as the horizon-switch record), its own identity
 check and 4x record, its ratification and the user's upload approval.
+
+## Erratum E1 (during the build, before any pod, seeding or Phase R episode)
+
+* **Shard window: create + 80 min (was 70).** The study's own shard loop (unchanged) starts a
+  nested unit on a pod only if at least max(1500 s, 2 x the slowest unit so far) is left before
+  `--deadline-utc`; replayed on the 96 shards, a 70-min window makes a 4-unit shard stop before
+  its last unit once a pod slot is ~2x slower than the Mac, so it would rerun whole. The soft
+  deadline and `--deadline-utc` are therefore pod create + max runtime - **10** min (1.5 h max
+  runtime unchanged, so every reservation and the $10 cap are unchanged). The kill-at-hard-
+  deadline margin is 10 min.
+* **Section 6's window condition is that replay**: PASS needs every one of the 96 shards to
+  reach its last unit inside the window when each unit takes its frame-worlds x `s_pod` x 1.29,
+  starting `setup` into the window (`rule4x.shard_fit`), instead of "slowest shard + setup <=
+  window".

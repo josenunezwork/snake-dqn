@@ -10,8 +10,9 @@ check's two halves, which played the SAME units (``identity`` verdict ``timing``
   least 10 min) + waves x (max shard cost on ``profile.shards`` shards x ``s_pod`` x 1.29) + 5 min
   pull and teardown; waves = 1 if the lane's headroom covers every block still to launch at the
   current stocked rate (worst-case reservations), else 2. No stock now: no PASS now.
-* PASS iff ``4 x pod <= Mac`` AND the slowest shard (``max shard x s_pod x 1.29``) + setup fits the
-  shard window (Phase R max runtime - 20 min).
+* PASS iff ``4 x pod <= Mac`` AND every pod shard finishes inside the shard window (Phase R max
+  runtime - 10 min) under the study's own unit-budget stop rule, replayed at ``s_pod`` x 1.29
+  from ``setup`` on (``shard_fit``).
 
 Every check is written create-only to ``<study>/pods/rule4x/`` with all its inputs.
 """
@@ -46,6 +47,40 @@ def max_shard_cost(profile: StudyProfile, shards: int) -> int:
     ev = profile.mod("evaluate")
     split = ev.shard_units(tier_units(profile), int(shards))
     return max(sum(u.cost() for u in rows) for rows in split)
+
+
+def shard_fit(
+    profile: StudyProfile, s_pod: float, setup_s: float, window_s: float
+) -> Dict[str, Any]:
+    """Replay the study's own shard deadline rule (``evaluate._run_shard_body`` on a pod: a unit
+    starts only if the time left is >= max(its cloud budget, 2 x the slowest unit so far)) for
+    every pod shard at ``s_pod`` x the tail factor, starting ``setup_s`` into the window. A shard
+    that would stop early does not fit (it would rerun whole)."""
+    ev = profile.mod("evaluate")
+    table = ev.MIN_UNIT_BUDGET_SECONDS_CLOUD
+    worst: Optional[Dict[str, Any]] = None
+    for k, rows in enumerate(ev.shard_units(tier_units(profile), int(profile.shards))):
+        t, walls, stop = float(setup_s), [], None
+        for u in rows:
+            budget = table.get(u.horizon, 240.0) * len(u.worlds) / ev.BATCH_WORLDS
+            budget = max(budget, 2 * max(walls) if walls else 0.0)
+            if float(window_s) - t < budget:
+                stop = u.unit_id
+                break
+            wall = u.cost() * float(s_pod) * TAIL_FACTOR
+            t += wall
+            walls.append(wall)
+        margin = float(window_s) - t
+        row = {
+            "shard": k,
+            "end_seconds": round(t, 1),
+            "margin_seconds": round(margin, 1),
+            "stops_before": stop,
+        }
+        if worst is None or stop or margin < worst["margin_seconds"]:
+            if worst is None or not worst.get("stops_before") or stop:
+                worst = row
+    return {"fits": bool(worst) and not worst.get("stops_before"), "worst": worst}
 
 
 def seed_seconds(commit: str, fp: Mapping[str, Any]) -> Dict[str, Any]:
@@ -108,6 +143,7 @@ def evaluate_rule(
     waves: int,
     stocked: bool,
     window_s: float,
+    fits: Optional[bool] = None,
 ) -> Dict[str, Any]:
     mac_wall = float(mac_shard_cost) * float(s_mac)
     shard_wall = float(pod_shard_cost) * float(s_pod) * TAIL_FACTOR
@@ -119,7 +155,8 @@ def evaluate_rule(
         + PULL_TEARDOWN_SECONDS
     )
     speedup = mac_wall / pod_wall if pod_wall > 0 else math.inf
-    fits = shard_wall + float(setup_s) <= float(window_s)
+    if fits is None:
+        fits = shard_wall + float(setup_s) <= float(window_s)
     reasons = []
     if not stocked:
         reasons.append("no stocked pod for the block now")
@@ -127,7 +164,8 @@ def evaluate_rule(
         reasons.append(f"speed-up {speedup:.2f}x < {MIN_SPEEDUP:.0f}x")
     if not fits:
         reasons.append(
-            f"slowest shard {shard_wall:.0f} s + setup {setup_s:.0f} s > window {window_s:.0f} s"
+            f"a shard would stop before its last unit (slowest {shard_wall:.0f} s + setup "
+            f"{setup_s:.0f} s, window {window_s:.0f} s, the study's own unit budgets)"
         )
     return {
         "mac_wall_seconds": round(mac_wall, 1),
@@ -201,7 +239,10 @@ def check(
     if problems:
         result = {"pass": False, "reasons": problems}
     else:
+        fit = shard_fit(profile, float(s_pod), setup["seconds"], window)
+        inputs["shard_fit"] = fit
         result = evaluate_rule(
+            fits=fit["fits"],
             s_mac=float(s_mac),
             s_pod=float(s_pod),
             mac_shard_cost=inputs["mac_shard_cost"],

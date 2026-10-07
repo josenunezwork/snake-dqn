@@ -460,7 +460,7 @@ def test_stage_catalogue_blocks_deadlines_and_claims():
     assert t["argv"][t["argv"].index("--shards") + 1] == "96"
     assert t["argv"][t["argv"].index("--tiers") + 1] == "1"
     deadline = t["argv"][t["argv"].index("--deadline-utc") + 1]
-    assert deadline == stages.iso_utc(1_800_000_000 + 5400 - 1200)  # create + 70 min
+    assert deadline == stages.iso_utc(1_800_000_000 + 5400 - 600)  # create + 80 min (P1 E1)
     out = t["argv"][t["argv"].index("--out") + 1]
     assert out == str(P5.spec.PHASE_R_ROOT / "run-v1" / "shard-32")
     assert t["output"] == "phaseR/run-v1/shard-32"
@@ -824,7 +824,7 @@ def test_rule4x_math_and_window():
         setup_s=700,
         waves=1,
         stocked=True,
-        window_s=4200,
+        window_s=4800,
     )
     assert ok["pass"] and ok["speedup"] > 4.0
     slow = rule4x.evaluate_rule(
@@ -836,7 +836,7 @@ def test_rule4x_math_and_window():
         setup_s=900,
         waves=1,
         stocked=True,
-        window_s=4200,
+        window_s=4800,
     )
     assert not slow["pass"] and any("4x" in r for r in slow["reasons"])
     assert any("window" in r for r in slow["reasons"])
@@ -849,7 +849,7 @@ def test_rule4x_math_and_window():
         setup_s=700,
         waves=2,
         stocked=False,
-        window_s=4200,
+        window_s=4800,
     )
     assert not two["pass"] and "no stocked pod for the block now" in two["reasons"]
     assert two["pod_wall_seconds"] > ok["pod_wall_seconds"]
@@ -1391,3 +1391,15 @@ def test_real_identity_unit_plumbing_on_the_mac(tmp_profile, monkeypatch):
     assert second["episodes"] == first["episodes"]
     assert "mass" not in json.dumps(first["episodes"])
     assert spec.H10000 == 10000  # the real sample is H10000 (only this test is tiny)
+
+
+def test_shard_fit_replays_the_study_stop_rule():
+    m = 255.0 / 80000  # FRP-v2's measured Mac nested-unit wall per frame-world
+    window = stages.PHASER_MAX_RUNTIME_SECONDS - stages.SOFT_MARGIN_SECONDS
+    assert window == 4800
+    assert rule4x.shard_fit(P5, 1.5 * m, 700, window)["fits"]
+    assert rule4x.shard_fit(P5, 2.0 * m, 700, window)["fits"]
+    slow = rule4x.shard_fit(P5, 3.0 * m, 700, window)
+    assert not slow["fits"] and slow["worst"]["stops_before"]
+    # the old 70-min window (E1) would stop 4-unit shards at a 2x slower slot
+    assert not rule4x.shard_fit(P5, 2.0 * m, 700, 4200)["fits"]

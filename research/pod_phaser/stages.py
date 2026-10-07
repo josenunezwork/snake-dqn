@@ -29,12 +29,12 @@ CLOUD = "SECURE"
 USD_PER_VCPU_HR_MAX = 0.04  # price ceiling per pod: this x vCPU
 CPU3C_USD_PER_VCPU_HR = 0.03
 DELETE_GRACE_SECONDS = 300  # self-delete epoch = hard deadline + this
-SOFT_MARGIN_SECONDS = 1200  # soft deadline (and Phase R --deadline-utc) = hard - 20 min
+SOFT_MARGIN_SECONDS = 600  # soft deadline (and Phase R --deadline-utc) = hard - 10 min (P1 E1)
 BILLING_SLACK_SECONDS = 60
 SAFETY = 1.02
 POD_SIZES = (8, 16, 32)
 PHASER_BLOCKS = (4, 8, 16)
-PHASER_MAX_RUNTIME_SECONDS = 5400  # addendum P1: 1.5 h; shard window = create + 70 min
+PHASER_MAX_RUNTIME_SECONDS = 5400  # addendum P1: 1.5 h; shard window = create + 80 min (E1)
 IDENTITY_MAX_RUNTIME_SECONDS = 4500  # 1.25 h
 FETCH_MAX_RUNTIME_SECONDS = 3600
 MAX_POD_ATTEMPTS_PER_SHARD = 2  # addendum P1 section 3 (then the Mac completion)
@@ -306,7 +306,7 @@ def stage(
             shards=tuple(rng),
             shard_total=total,
             attempt=int(attempt),
-            notes=(f"--deadline-utc {deadline} = created + max runtime - 20 min",),
+            notes=(f"--deadline-utc {deadline} = created + max runtime - 10 min",),
         )
     else:  # fetch
         if int(attempt) != 1 or only is not None:
