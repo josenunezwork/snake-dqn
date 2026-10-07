@@ -68,3 +68,26 @@ The README's "Governance" section is the binding text; this file is the decision
   `train_driver.preflight` calls (fail closed). It uses a create-only certificate,
   `<ARTIFACT_ROOT>/governance/fidelity_equivalence/<Y>.json`. The certificate is written on the
   Mac after Y is ratified, uploaded with every train stage, and re-verified on the pod.
+
+## G7 -- pod sizing (operational, research loop, 2026-10-07)
+
+- Change: stages take the smallest of 8 / 16 / 32 vCPU whose slot pool starts all their
+  independent tasks at once (one wave) and accept the larger ones; training is one seed per pod
+  (`train-r4-s20` .. `train-b4-s24`); Phase R runs aligned blocks of 4 / 8 / 16 shards
+  (`phaser[-b4]-<lo>-<hi>`, or the meta stage `phaser` / `phaser-b4` that picks the next free
+  block for the stocked size). The old `train-*-a/-b` and `phaser[-b4]-<i>` names are refused
+  (none was ever launched). Ledger claims keep one pod per seed / shard at a time and one pod
+  per shard attempt, ever.
+- Why: 32 vCPU is rarely stocked in EU-RO-1 (the volume's DC); 8 vCPU is.
+- Unchanged: every task argv, runtime, deadline, output path, attempt and recovery rule, the
+  per-world single-CPU-model rule, lane caps (R4 $14, B4 $8, B4 floor $36), per-pod worst-case
+  reservations. Under `pods/`, `tests/`, `docs/` and this file only (G6-allowed paths).
+- This overrides the README addendum line "Phase R pods are 32 vCPU only", the platform line's
+  "32 vCPU preferred" and the runbook's stage names. Details:
+  `docs/research/frp_v4_pod_sizing_2026-10-07.md`.
+- Cutover: the old-code `poll fidelity --commit e113fbd ... --confirm` (tmux `frp4-fidelity`)
+  must be stopped (`tmux kill-session -t frp4-fidelity`) before any new-code launch: old code
+  ignores the claims.
+- A second data center (second network volume) is assessed there and NOT adopted: every
+  remaining stage reads study state on the EU-RO-1 volume; mirroring it would change the
+  pre-registered upload list (owner/user decision).

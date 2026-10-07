@@ -5,6 +5,7 @@ directory, its tasks are tiny stub modules from a fake repo archive."""
 from __future__ import annotations
 
 import base64
+import dataclasses
 import gzip
 import hashlib
 import io
@@ -325,6 +326,7 @@ def test_podenv_contract_constants_match_the_agent():
 
 def test_stage_catalogue_tasks_shards_and_deadlines():
     fid = stages.stage("fidelity")
+    # a full fidelity stage (6 one-slot checks + hazard's 4 slots, at once) needs 32 vCPU
     assert fid.lane == "R4" and fid.vcpu_prefs == (32,) and fid.max_runtime_seconds == 3 * 3600
     by_id = {t["id"]: t for t in fid.tasks}
     for c in ("f1", "f2", "f3", "f4", "f5", "f6"):
@@ -338,32 +340,44 @@ def test_stage_catalogue_tasks_shards_and_deadlines():
         f"fidelity/{c}" for c in ("f1", "f2", "f3", "f4", "f5", "f6", "hazard")
     )
     assert "output" not in by_id["verdict"]
+    # hazard --recovery alone (the live state): 4 slots -> 8 vCPU first, 16 / 32 accepted
+    only_hazard = {c: "skip" for c in ("f1", "f2", "f3", "f4", "f5", "f6")}
+    hz = stages.stage("fidelity", modes=dict(only_hazard, hazard="recovery"))
+    assert hz.vcpu_prefs == (8, 16, 32) and hz.max_runtime_seconds == 3 * 3600
+    assert [t["id"] for t in hz.tasks] == ["hazard", "verdict"]
+    assert hz.claims() == {"live": ["fidelity/fidelity"], "once": []}
     b4f = stages.stage("fidelity-b4")
-    assert b4f.lane == "B4" and b4f.vcpu_prefs == (8, 16)
+    assert b4f.lane == "B4" and b4f.vcpu_prefs == (8, 16, 32)
     assert [t["argv"][2:] for t in b4f.tasks] == [["b4cap"], ["verdict", "--arm", "B4"]]
-    ra = stages.stage("train-r4-a")
-    assert ra.vcpu_prefs == (32,) and ra.max_runtime_seconds == int(6.75 * 3600)
-    assert [t["argv"][2:] for t in ra.tasks] == [
-        ["run", "--arm", "R4", "--seed", str(s)] for s in (20, 21, 22, 23)
-    ]
-    assert all(t["slots"] == spec.TRAIN_SLOTS_POD for t in ra.tasks)
-    assert ra.pull == tuple(f"train/arm-R4/seed-{s}" for s in (20, 21, 22, 23))
-    rb = stages.stage("train-r4-b")
-    assert rb.vcpu_prefs == (8, 16, 32) and rb.seeds == (24,)
-    bb = stages.stage("train-b4-b")
-    assert bb.lane == "B4" and bb.tasks[0]["argv"][2:] == ["run", "--arm", "B4", "--seed", "24"]
+    # training: one seed per pod, 8 vCPU (4 slots) first, 16 / 32 accepted
+    for arm in ("R4", "B4"):
+        for s in spec.SEEDS:
+            ts = stages.stage(f"train-{arm.lower()}-s{s}")
+            assert ts.lane == arm and ts.seeds == (s,) and ts.vcpu_prefs == (8, 16, 32)
+            assert ts.max_runtime_seconds == int(6.75 * 3600)
+            assert [t["argv"][2:] for t in ts.tasks] == [["run", "--arm", arm, "--seed", str(s)]]
+            assert ts.tasks[0]["slots"] == spec.TRAIN_SLOTS_POD
+            assert ts.pull == (f"train/arm-{arm}/seed-{s}",)
+            assert ts.claims() == {"live": [f"train/{arm}/seed-{s}"], "once": []}
+    for retired in ("train-r4-a", "train-r4-b", "train-b4-a", "train-b4-b", "phaser-1"):
+        with pytest.raises(stages.StageError, match="retired"):
+            stages.stage(retired)
+    with pytest.raises(stages.StageError, match="seed 25"):
+        stages.stage("train-r4-s25")
     created = 1_800_000_000.0
-    ranges = [stages.stage(f"phaser-{i}", created=created).shards for i in range(4)]
-    assert ranges == [
-        tuple(range(0, 15)),
-        tuple(range(15, 30)),
-        tuple(range(30, 45)),
-        tuple(range(45, 60)),
-    ]
-    with pytest.raises(stages.StageError):
-        stages.stage("phaser-4", created=created)
-    p1 = stages.stage("phaser-1", created=created)
-    t = p1.tasks[0]["argv"]
+    # Phase R: aligned blocks of 4 / 8 / 16 shards; pod size from the block (one wave)
+    b16 = stages.stage("phaser-16-31", created=created)
+    assert b16.shards == tuple(range(16, 32)) and b16.vcpu_prefs == (32,)
+    b8 = stages.stage("phaser-8-15", created=created)
+    assert b8.shards == tuple(range(8, 16)) and b8.vcpu_prefs == (16, 32)
+    b4blk = stages.stage("phaser-12-15", created=created)
+    assert b4blk.vcpu_prefs == (8, 16)  # at most 2x the smallest fitting size
+    assert stages.stage("phaser-48-59", created=created).shards == tuple(range(48, 60))  # clip
+    for bad in ("phaser-2-5", "phaser-0-14", "phaser-48-63", "phaser-60-63", "phaser-0-31"):
+        with pytest.raises(stages.StageError):
+            stages.stage(bad, created=created)
+    p1 = stages.stage("phaser-12-15", created=created)
+    t = p1.tasks[3]["argv"]
     iso = stages.iso_utc(created + 3 * 3600 - 1200)
     assert iso.endswith("+00:00")
     assert t == [
@@ -381,18 +395,20 @@ def test_stage_catalogue_tasks_shards_and_deadlines():
         "--deadline-utc",
         iso,
     ]
-    assert p1.pull[0] == "phaseR/run-v1/shard-15" and p1.lane == "R4"
-    assert p1.vcpu_prefs == (32,) and p1.attempt == 1
-    pb = stages.stage("phaser-b4-3", created=created)
+    assert p1.pull[3] == "phaseR/run-v1/shard-15" and p1.lane == "R4" and p1.attempt == 1
+    assert p1.claims()["live"][0] == "phaser/R4/shard-12"
+    assert p1.claims()["once"][0] == "phaser/R4/shard-12/attempt-1"
+    pb = stages.stage("phaser-b4-48-59", created=created)
     assert pb.lane == "B4" and pb.tasks[-1]["argv"][4] == "3"
     assert pb.tasks[-1]["argv"][10] == str(spec.PHASE_R_ROOT / "run-v1" / "b4-shard-59")
-    assert [
-        stages.stage(f"phaser-{i}", shards=48, created=created).shards[-1] for i in range(4)
-    ] == [14, 29, 44, 47]
+    assert pb.claims()["once"][-1] == "phaser/B4/shard-59/attempt-1"
+    assert stages.stage("phaser-32-47", shards=48, created=created).shards[-1] == 47
+    with pytest.raises(stages.StageError):
+        stages.stage("phaser-48-51", shards=48, created=created)
     fetch = stages.stage("fetch")
     assert fetch.tasks == () and fetch.vcpu_prefs == (2,)
     names = stages.all_stage_names()
-    assert len(names) == 15
+    assert len(names) == 2 + 10 + 15 + 15 + 1
     for n in names:
         st = stages.stage(n, created=created)
         jid = podrun.job_id_for(st, "f" * 40)
@@ -425,7 +441,7 @@ def test_plan_governance_pins_and_checkpoints(tmp_path):
     assert [g["dest"] for g in gov] == [d for _, d in files]
     assert all(hashlib.sha256(blobs[g["sha256"]]).hexdigest() == g["sha256"] for g in gov)
     assert [d for _, d in stages.governance_files(COMMIT)] == [d for _, d in files]
-    st = stages.stage("phaser-0", created=1_800_000_000)
+    st = stages.stage("phaser-0-15", created=1_800_000_000)
     plan = stages.build_plan(
         st,
         commit=COMMIT,
@@ -469,10 +485,27 @@ def test_preconditions_fail_closed(tmp_path):
         governance=[(gov, "ratifications/x.json")],
     )
     c = stages.Checks(**good)
-    for name in ("fidelity", "train-r4-a", "phaser-0", "fetch"):
+    fresh = stages.Checks(**dict(good, train_status_fn=lambda seed, arm: None))
+    for name in ("fidelity", "phaser-0-3", "fetch"):
         assert stages.preconditions(stages.stage(name), COMMIT, c) == []
-    assert stages.preconditions(stages.stage("train-b4-a"), COMMIT, c, balance=36.0) == []
-    bad = stages.preconditions(stages.stage("train-b4-a"), COMMIT, c, balance=35.99)
+    assert stages.preconditions(stages.stage("train-r4-s20"), COMMIT, fresh) == []
+    # a seed whose run is already ok (pulled) is never trained again; unreadable fails closed
+    assert any(
+        "seed 20 is already ok" in p
+        for p in stages.preconditions(stages.stage("train-r4-s20"), COMMIT, c)
+    )
+
+    def unreadable(seed, arm):
+        raise OSError("disk")
+
+    broken = stages.Checks(**dict(good, train_status_fn=unreadable))
+    assert any(
+        "unreadable" in p
+        for p in stages.preconditions(stages.stage("train-r4-s21"), COMMIT, broken)
+    )
+    c = fresh  # the train cases below need a seed that has not run yet
+    assert stages.preconditions(stages.stage("train-b4-s20"), COMMIT, c, balance=36.0) == []
+    bad = stages.preconditions(stages.stage("train-b4-s20"), COMMIT, c, balance=35.99)
     assert any("36" in p for p in bad)
     assert any(
         "not read" in p for p in stages.preconditions(stages.stage("fidelity-b4"), COMMIT, c)
@@ -486,27 +519,30 @@ def test_preconditions_fail_closed(tmp_path):
     )
     out = stages.preconditions(stages.stage("fidelity"), COMMIT, c2)
     assert len(out) == 3
+    good = dict(good, train_status_fn=lambda seed, arm: None)
     c3 = stages.Checks(**dict(good, fidelity_fn=lambda: "NOT_PASSED"))
-    assert stages.preconditions(stages.stage("train-r4-b"), COMMIT, c3)
+    assert stages.preconditions(stages.stage("train-r4-s24"), COMMIT, c3)
     c4 = stages.Checks(**dict(good, b4_verdict_fn=lambda: "KILL"))
-    assert stages.preconditions(stages.stage("train-r4-a"), COMMIT, c4) == []
-    assert stages.preconditions(stages.stage("train-b4-a"), COMMIT, c4, balance=40)
+    assert stages.preconditions(stages.stage("train-r4-s20"), COMMIT, c4) == []
+    assert stages.preconditions(stages.stage("train-b4-s20"), COMMIT, c4, balance=40)
     c5 = stages.Checks(**dict(good, train_status_fn=lambda s, a: "ok" if s != 22 else "failed"))
-    assert any("seed 22" in p for p in stages.preconditions(stages.stage("phaser-1"), COMMIT, c5))
+    assert any(
+        "seed 22" in p for p in stages.preconditions(stages.stage("phaser-16-31"), COMMIT, c5)
+    )
 
     def boom():
         raise FileNotFoundError("no verdict")
 
     c6 = stages.Checks(**dict(good, fidelity_fn=boom))
-    assert stages.preconditions(stages.stage("train-r4-a"), COMMIT, c6)
+    assert stages.preconditions(stages.stage("train-r4-s20"), COMMIT, c6)
     # G: Phase R needs the owner's pre-Phase-R cap decision
     c7 = stages.Checks(**dict(good, cap_fn=lambda: ["no cap decision file"]))
     assert any(
-        "cap decision" in p for p in stages.preconditions(stages.stage("phaser-0"), COMMIT, c7)
+        "cap decision" in p for p in stages.preconditions(stages.stage("phaser-0-3"), COMMIT, c7)
     )
     assert stages.preconditions(stages.stage("fidelity"), COMMIT, c7) == []
     # F: once B4's floor is recorded, the balance no longer gates B4
-    b4 = stages.stage("train-b4-a")
+    b4 = stages.stage("train-b4-s20")
     assert stages.preconditions(b4, COMMIT, c, 20.0, b4_floor_recorded=True) == []
 
 
@@ -1249,10 +1285,10 @@ def world(tmp_path):
 
 def test_plan_dry_run_reports_without_secrets(world, capsys):
     ctx = world["ctx"]()
-    assert podrun.main(["plan", "phaser-2", "--commit", world["commit"]], ctx=ctx) == 0
+    assert podrun.main(["plan", "phaser-32-47", "--commit", world["commit"]], ctx=ctx) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["dry_run"] and out["seed_state"]["problems"] == [] and out["preconditions"] == []
-    assert out["stage"]["shards"] == list(range(30, 45))
+    assert out["stage"]["shards"] == list(range(32, 48)) and out["stage"]["vcpu_prefs"] == [32]
     assert out["pod_body"]["env"]["FANOUT_TOKEN_SHA256"] == "<sha256 of a fresh token>"
     assert out["pod_body"]["networkVolumeId"] == "vol1"
     assert out["sizes"][0]["worst_case_at_max_usd"] == pytest.approx(
@@ -1261,10 +1297,14 @@ def test_plan_dry_run_reports_without_secrets(world, capsys):
     assert out["sizes"][0]["stock"] == "not probed (use --probe)" and world["rp"].stock_calls == 0
     assert out["lanes"]["R4"]["cap_usd"] == 14.0 and out["lanes"]["B4"]["cap_usd"] == 8.0
     assert "--confirm" in out["launch_command"]
-    assert podrun.main(["plan", "phaser-2", "--commit", world["commit"], "--probe"], ctx=ctx) == 0
+    assert (
+        podrun.main(["plan", "phaser-32-47", "--commit", world["commit"], "--probe"], ctx=ctx) == 0
+    )
     out = json.loads(capsys.readouterr().out)
     assert out["sizes"][0]["stock"][0]["usd_per_hr"] == 0.96 and out["balance_usd"] == 40.0
-    assert podrun.main(["plan", "phaser-2", "--commit", "abc"], ctx=ctx) == 2
+    assert podrun.main(["plan", "phaser-32-47", "--commit", "abc"], ctx=ctx) == 2
+    assert podrun.main(["plan", "phaser-2", "--commit", world["commit"]], ctx=ctx) == 2
+    assert "retired" in capsys.readouterr().err
 
 
 def test_launch_refusals_seed_state_and_stopped_lane(world, capsys, monkeypatch):
@@ -1311,10 +1351,17 @@ def test_launch_refusals_seed_state_and_stopped_lane(world, capsys, monkeypatch)
     )
     # B4 needs balance >= 36
     world["rp"].bal = 35.0
+    capsys.readouterr()
+    ctx_new_seed = world["ctx"](
+        checks=dataclasses.replace(ctx.checks, train_status_fn=lambda s, a: None)
+    )
     assert (
-        podrun.main(["launch", "train-b4-b", "--commit", world["commit"], "--confirm"], ctx=ctx)
+        podrun.main(
+            ["launch", "train-b4-s24", "--commit", world["commit"], "--confirm"], ctx=ctx_new_seed
+        )
         == 2
     )
+    assert "36" in capsys.readouterr().err
     # no stock: exit 7, nothing created
     world["rp"].bal, world["rp"].stocked_after = 40.0, 10**6
     assert (
@@ -1328,11 +1375,11 @@ def test_poll_launches_only_with_confirm_and_exhaustion_exits_7(world, capsys, m
     rp = FakeRp(stocked_after=0)  # stocked at the first poll
     ctx = world["ctx"](rp=rp)
     c = world["commit"]
-    assert podrun.main(["poll", "phaser-0", "--commit", c, "--every", "1800"], ctx=ctx) == 0
+    assert podrun.main(["poll", "phaser-32-47", "--commit", c, "--every", "1800"], ctx=ctx) == 0
     assert calls == [] and "launch with" in capsys.readouterr().out
     rp2 = FakeRp(stocked_after=2 * 2)  # 2 probes per poll (32 vCPU x cpu3c, cpu5c): 3rd poll
     ctx2 = world["ctx"](rp=rp2)
-    assert podrun.main(["poll", "phaser-0", "--commit", c, "--confirm"], ctx=ctx2) == 0
+    assert podrun.main(["poll", "phaser-32-47", "--commit", c, "--confirm"], ctx=ctx2) == 0
     assert len(calls) == 1 and calls[0][1]["confirm"] is True
     rows = [json.loads(line) for line in podrun.poll_log_path(ctx.root).read_text().splitlines()]
     assert [r["stocked"] for r in rows] == [True, False, False, True]
@@ -1343,7 +1390,17 @@ def test_poll_launches_only_with_confirm_and_exhaustion_exits_7(world, capsys, m
     t0 = world["clock"]()
     assert (
         podrun.main(
-            ["poll", "phaser-1", "--commit", c, "--every", "1800", "--max-polls", "4", "--confirm"],
+            [
+                "poll",
+                "phaser-16-31",
+                "--commit",
+                c,
+                "--every",
+                "1800",
+                "--max-polls",
+                "4",
+                "--confirm",
+            ],
             ctx=ctx3,
         )
         == 7
@@ -1352,7 +1409,7 @@ def test_poll_launches_only_with_confirm_and_exhaustion_exits_7(world, capsys, m
     assert "no stock after 4 polls: pause and report" in out and "serverless" not in out
     assert len(calls) == 1
     assert world["clock"]() - t0 == pytest.approx(3 * 1800, abs=1)
-    assert podrun.main(["poll", "train-r4-a", "--commit", c, "--max-polls", "2"], ctx=ctx3) == 7
+    assert podrun.main(["poll", "train-r4-s20", "--commit", c, "--max-polls", "2"], ctx=ctx3) == 7
     assert "pause and report" in capsys.readouterr().out
 
 
@@ -1364,7 +1421,7 @@ def test_cleanup_and_stop_touch_only_frp4_pods(world, capsys):
     assert podrun.main(["cleanup", "--confirm"], ctx=ctx) == 0
     assert rp.deleted == ["p1"] and set(rp.pods) == {"p2", "p3"}
     clock = world["clock"]
-    assert ctx.lanes.reserve("B4", "train-b4-a", "rpf-frp4-b", 0.96, clock() + 3600, 40.0) is None
+    assert ctx.lanes.reserve("B4", "train-b4-s20", "rpf-frp4-b", 0.96, clock() + 3600, 40.0) is None
     ctx.lanes.bind("rpf-frp4-b", "p9", 0.96)
     rp.pods["p9"] = "rpf-frp4-b"
     assert podrun.main(["stop", "--lane", "B4", "--reason", "owner"], ctx=ctx) == 0
@@ -1515,7 +1572,7 @@ def test_stage_runner_balance_stop_raises_stop_flag_and_deletes(world):
         extra_files={"research/frp_v4_20261007/train_driver.py": "import time\ntime.sleep(5)\n"},
     )
     rp = PodRp(v, balance_after_create=25.0)  # $15 drop > R4 $14
-    st = stages.stage("train-r4-b")
+    st = stages.stage("train-r4-s24")
     try:
         r = stage_runner(world, v, rp, st)
         assert r.run() == 3
@@ -1637,35 +1694,64 @@ def test_lanes_topup_rebaseline_and_reconcile(tmp_path):
 
 
 def test_stage_pools_cover_task_slots():
+    """One wave on the SMALLEST accepted size: every independent task starts at once."""
     for name in stages.all_stage_names():
-        st = stages.stage(name, created=1_800_000_000)
-        pool = min(st.vcpu_prefs) // 2
-        assert all(t["slots"] <= pool for t in st.tasks), name
-        if st.kind == "phaser":
-            assert st.vcpu_prefs == (32,) and len(st.tasks) <= pool
-    assert stages.stage("train-r4-b").vcpu_prefs == (8, 16, 32) and spec.TRAIN_SLOTS_POD <= 4
+        for n in (4, 8, 16):
+            if name.startswith("phaser"):
+                lo = int(name.rsplit("-", 2)[1]) // n * n
+                name = stages.phaser_name(lo, min(lo + n, 60) - 1, "-b4-" in name)
+            st = stages.stage(name, created=1_800_000_000)
+            pool = min(st.vcpu_prefs) // 2
+            assert all(t["slots"] <= pool for t in st.tasks), name
+            assert stages.one_wave_slots(st.tasks) <= pool, name
+            assert st.vcpu_prefs == tuple(sorted(st.vcpu_prefs)), name
+            if st.kind == "phaser":
+                assert len(st.tasks) <= pool and all(t["slots"] == 1 for t in st.tasks)
+                assert pool // 2 < len(st.tasks) or min(st.vcpu_prefs) == 8  # no idle half
+    assert stages.stage("train-r4-s24").vcpu_prefs == (8, 16, 32) and spec.TRAIN_SLOTS_POD <= 4
+    # a recovery of 2 shards of a 16-block fits 8 vCPU
+    st = stages.stage("phaser-16-31", created=1_800_000_000, attempt=2, only=[17, 30])
+    assert st.vcpu_prefs == (8, 16) and st.shards == (17, 30)
+
+
+def _launched(ctx, stage_name, pod_id, clock, attempt=1, live=False, shards=None):
+    """A ledger row of a pod of ``stage_name`` that was created (bound to an id); deleted
+    unless ``live``."""
+    st = stages.stage(stage_name, shards=shards, attempt=attempt)
+    name = f"rpf-frp4-{stage_name}-x--run-{pod_id}"
+    why = ctx.lanes.reserve(st.lane, st.name, name, 0.96, clock() + 3600, 40.0, claims=st.claims())
+    assert why is None, why
+    ctx.lanes.bind(name, pod_id, 0.96)
+    if not live:
+        ctx.lanes.release(name)
+    return name
 
 
 def test_phaser_recovery_attempts_and_stage_success_refusal(world, capsys, monkeypatch):
-    st = stages.stage("phaser-1", created=1_800_000_000, attempt=2, only=[20, 16])
+    st = stages.stage("phaser-16-31", created=1_800_000_000, attempt=2, only=[20, 16])
     assert [t["id"] for t in st.tasks] == ["shard-16", "shard-20"] and st.shards == (16, 20)
     assert st.pull == ("phaseR/run-v1/shard-16.recovery-1", "phaseR/run-v1/shard-20.recovery-1")
+    assert st.claims()["once"] == ["phaser/R4/shard-16/attempt-2", "phaser/R4/shard-20/attempt-2"]
     argv = st.tasks[0]["argv"]
     assert argv[argv.index("--out") + 1].endswith("phaseR/run-v1/shard-16.recovery-1")
-    b4 = stages.stage("phaser-b4-0", created=1_800_000_000, attempt=3, only=[2])
+    b4 = stages.stage("phaser-b4-0-3", created=1_800_000_000, attempt=3, only=[2])
     assert b4.pull == ("phaseR/run-v1/b4-shard-2.recovery-2",)
     for bad in ([], [3]):
         with pytest.raises(stages.StageError):
-            stages.stage("phaser-1", attempt=2, only=bad)
-    complete = {k for k in range(15, 30)} - {16, 20}
+            stages.stage("phaser-16-31", attempt=2, only=bad)
+    complete = {k for k in range(16, 32)} - {16, 20}
     ctx = world["ctx"](complete_fn=lambda root, k, b4_: (root / f"s{k}") if k in complete else None)
-    c = world["commit"]
-    assert podrun.phaser_selection(ctx, "phaser-1", c, None, 1) == (None, [])
+    c, clock = world["commit"], world["clock"]
+    assert podrun.phaser_selection(ctx, "phaser-16-31", c, None, 1) == (None, [])
     run_root = podrun.phaser_run_root(ctx)
     (run_root / "shard-17").mkdir(parents=True)
     assert (
-        "attempt dirs already exist" in podrun.phaser_selection(ctx, "phaser-1", c, None, 1)[1][0]
+        "attempt dirs already exist"
+        in podrun.phaser_selection(ctx, "phaser-16-31", c, None, 1)[1][0]
     )
+    # an overlapping block of another size sees the same dirs
+    assert podrun.phaser_selection(ctx, "phaser-16-19", c, None, 1)[1]
+    assert podrun.phaser_selection(ctx, "phaser-20-23", c, None, 1) == (None, [])
     (run_root / "shard-17").rmdir()
     q = (
         ctx.dest_root
@@ -1677,35 +1763,52 @@ def test_phaser_recovery_attempts_and_stage_success_refusal(world, capsys, monke
         / "shard-18.recovery-1"
     )
     q.mkdir(parents=True)
-    assert podrun.phaser_selection(ctx, "phaser-1", c, None, 1)[1]
-    assert podrun.main(["launch", "phaser-1", "--commit", c, "--confirm"], ctx=ctx) == 2
-    assert podrun.phaser_selection(ctx, "phaser-1", c, None, 2) == ([16, 20], [])
+    assert podrun.phaser_selection(ctx, "phaser-16-31", c, None, 1)[1]
+    assert podrun.main(["launch", "phaser-16-31", "--commit", c, "--confirm"], ctx=ctx) == 2
+    q.rmdir()
+    # recovery runs only LAUNCHED shards without a complete attempt
+    assert podrun.phaser_selection(ctx, "phaser-16-31", c, None, 2)[1]  # nothing launched yet
+    _launched(ctx, "phaser-16-31", "pod-a1", clock)
+    assert podrun.phaser_selection(ctx, "phaser-16-31", c, None, 1)[1]  # attempt 1 is once
+    assert podrun.phaser_selection(ctx, "phaser-16-23", c, None, 1)[1]  # in any block
+    assert podrun.phaser_selection(ctx, "phaser-16-31", c, None, 2) == ([16, 20], [])
+    assert podrun.phaser_selection(ctx, "phaser-16-19", c, None, 2) == ([16], [])
     ran = []
     monkeypatch.setattr(podrun.StageRunner, "run", lambda self: ran.append(self) or 0)
     capsys.readouterr()
     assert (
-        podrun.main(["launch", "phaser-1", "--commit", c, "--attempt", "2", "--confirm"], ctx=ctx)
+        podrun.main(
+            ["launch", "phaser-16-31", "--commit", c, "--attempt", "2", "--confirm"], ctx=ctx
+        )
         == 0
     )
     r = ran[0]
     assert r.only == (16, 20) and r.job["job_id"].endswith("-a2") and r.attempt == 2
+    assert r.st.vcpu_prefs == (8, 16)  # 2 shards: the smallest pod fits them in one wave
     plan_st = r.stage_for(1_800_000_000)
     assert [t["output"] for t in plan_st.tasks] == list(st.pull)
+    # attempt 2 is once per shard, in any block; a live pod on a shard blocks every attempt
+    _launched(ctx, "phaser-16-31", "pod-a2", clock, attempt=2, shards=None)
+    assert "already had attempt 2" in " ".join(
+        podrun.phaser_selection(ctx, "phaser-16-19", c, None, 2)[1]
+    )
+    live = _launched(ctx, "phaser-16-31", "pod-a3", clock, attempt=3, live=True)
+    assert "held by a live pod" in " ".join(
+        podrun.phaser_selection(ctx, "phaser-16-31", c, None, 4)[1]
+    )
+    ctx.lanes.release(live)
+    assert podrun.phaser_selection(ctx, "phaser-16-31", c, None, 4) == ([16, 20], [])
     everything = world["ctx"](complete_fn=lambda root, k, b4_: root)
     assert (
         podrun.main(
-            ["launch", "phaser-1", "--commit", c, "--attempt", "2", "--confirm"], ctx=everything
+            ["launch", "phaser-16-31", "--commit", c, "--attempt", "5", "--confirm"],
+            ctx=everything,
         )
         == 2
     )
     assert "nothing to recover" in capsys.readouterr().err
-    # attempt 1 refused once its pod was launched (lane ledger row with an id)
-    fresh = world["ctx"](dest_root=world["tmp"] / "dest2")
-    name = f"rpf-{podrun.job_id_for(stages.stage('phaser-2'), c, 1)}--run-1-1"
-    assert fresh.lanes.reserve("R4", "phaser-2", name, 0.96, world["clock"]() + 3600, 40.0) is None
-    fresh.lanes.bind(name, "pod-p2", 0.96)
-    assert podrun.phaser_selection(fresh, "phaser-2", c, None, 1)[1]
     # --attempt refuses once the stage succeeded
+    fresh = world["ctx"](dest_root=world["tmp"] / "dest2")
     jid = podrun.job_id_for(stages.stage("fidelity"), c, 1)
     rdir = fresh.root / "runs" / jid / "run-1"
     rdir.mkdir(parents=True)
@@ -1713,6 +1816,75 @@ def test_phaser_recovery_attempts_and_stage_success_refusal(world, capsys, monke
     capsys.readouterr()
     assert podrun.main(["launch", "fidelity", "--commit", c, "--attempt", "2"], ctx=fresh) == 2
     assert "already succeeded" in capsys.readouterr().err
+
+
+def test_claims_keep_seeds_and_shards_on_one_pod(world):
+    """reserve() refuses a clash under the ledger lock: one pod per seed / shard at a time,
+    one pod per shard attempt ever; a create proven absent holds nothing."""
+    ctx, clock = world["ctx"](), world["clock"]
+    L = ctx.lanes
+    t20 = stages.stage("train-r4-s20")
+    assert L.reserve("R4", t20.name, "a", 0.24, clock() + 3600, 40.0, claims=t20.claims()) is None
+    why = L.reserve("R4", t20.name, "b", 0.24, clock() + 3600, 40.0, claims=t20.claims())
+    assert "claim conflict" in why and "train/R4/seed-20" in why
+    t21 = stages.stage("train-r4-s21")
+    assert L.reserve("R4", t21.name, "c", 0.24, clock() + 3600, 40.0, claims=t21.claims()) is None
+    b20 = stages.stage("train-b4-s20")  # another arm: independent
+    assert L.reserve("B4", b20.name, "d", 0.24, clock() + 3600, 40.0, claims=b20.claims()) is None
+    L.release("a", absent=True)  # proven absent: the seed is free again
+    assert L.reserve("R4", t20.name, "e", 0.24, clock() + 3600, 40.0, claims=t20.claims()) is None
+    L.bind("e", "pod-e", 0.24)
+    L.release("e")  # it ran and was deleted: a new pod may run the seed (next attempt)
+    assert L.reserve("R4", t20.name, "f", 0.24, clock() + 3600, 40.0, claims=t20.claims()) is None
+    # legacy rows (no claims recorded): derived from the stage name
+    with L.locked() as state:
+        state["pods"]["old"] = dict(state["pods"]["c"], name="old", stage="train-r4-a")
+        state["pods"]["old"].pop("claims")
+        state["pods"]["c"]["deleted"] = clock()
+    t22 = stages.stage("train-r4-s22")
+    assert "claim conflict" in L.reserve(
+        "R4", t22.name, "g", 0.24, clock() + 3600, 40.0, claims=t22.claims()
+    )
+    t24 = stages.stage("train-r4-s24")
+    assert L.reserve("R4", t24.name, "h", 0.24, clock() + 3600, 40.0, claims=t24.claims()) is None
+    assert stages.legacy_claims("phaser-1", "rpf-frp4-phaser-1-abcdef12-a2--run-1")["once"][0] == (
+        "phaser/R4/shard-15/attempt-2"
+    )
+    assert stages.legacy_claims("fidelity")["live"] == ["fidelity/fidelity"]
+    # a fidelity stage holds one pod at a time (the live poller's rows carry no claims)
+    with L.locked() as state:
+        state["pods"]["fid-old"] = dict(state["pods"]["c"], name="fid-old", stage="fidelity")
+        state["pods"]["fid-old"].pop("claims")
+        state["pods"]["fid-old"]["deleted"] = None
+    fid = stages.stage("fidelity")
+    assert "fidelity/fidelity" in L.reserve(
+        "R4", "fidelity", "i", 0.24, clock() + 3600, 40.0, claims=fid.claims()
+    )
+
+
+def test_stage_runner_reserves_with_claims(world, monkeypatch):
+    """The runner's reservation carries the stage's claims, so a second runner of the same
+    seed is refused before any create."""
+    v = make_volume(world["tmp"] / "cl")
+    rp = PodRp(v)
+    st = stages.stage("train-r4-s23")
+    try:
+        r = stage_runner(world, v, rp, st)
+        L = r.lanes
+        assert (
+            L.reserve(
+                "R4", st.name, "other", 0.24, world["clock"]() + 3600, 40.0, claims=st.claims()
+            )
+            is None
+        )
+        r.start = world["clock"]()
+        assert (
+            r.create_pod({"flavor": "cpu3c", "vcpu": 8, "usd_per_hr": 0.24, "dc": "EU-RO-1"})
+            is False
+        )
+        assert any("claim conflict" in x for x in r.lane_refusals) and rp.created == []
+    finally:
+        rp.close()
 
 
 def test_b4_floor_once_review_needs_confirm_and_fetch_needs_rel(world, capsys):
@@ -1726,7 +1898,8 @@ def test_b4_floor_once_review_needs_confirm_and_fetch_needs_rel(world, capsys):
     ctx.lanes.bind("b-first", "pod-bf", 0.06)  # its create succeeded: floor recorded
     ctx.lanes.release("b-first")
     rp.bal = 30.0  # below $36, but B4's floor was checked at its first launch
-    assert podrun.main(["launch", "train-b4-b", "--commit", c], ctx=ctx) == 0
+    ctx = world["ctx"](checks=dataclasses.replace(ctx.checks, train_status_fn=lambda s, a: None))
+    assert podrun.main(["launch", "train-b4-s24", "--commit", c], ctx=ctx) == 0
     ctx.lanes.mark_stopped("R4", "x")
     capsys.readouterr()
     assert (
@@ -1893,9 +2066,9 @@ def test_phaser_attempt_dirs_sort_numerically_without_contiguity(tmp_path):
     assert [p.name for p in stages.phaser_attempt_dirs(root, 7, b4=True)] == [
         "b4-shard-7.recovery-3"
     ]
-    assert stages.stage("phaser-b4-0", created=0).max_runtime_seconds == int(1.5 * 3600)
-    assert stages.stage("phaser-0", created=0).max_runtime_seconds == 3 * 3600
-    b4 = stages.stage("phaser-b4-1", created=1_800_000_000)
+    assert stages.stage("phaser-b4-0-3", created=0).max_runtime_seconds == int(1.5 * 3600)
+    assert stages.stage("phaser-0-3", created=0).max_runtime_seconds == 3 * 3600
+    b4 = stages.stage("phaser-b4-4-7", created=1_800_000_000)
     argv = b4.tasks[0]["argv"]
     assert argv[argv.index("--deadline-utc") + 1] == stages.iso_utc(
         1_800_000_000 + 1.5 * 3600 - 1200
@@ -2100,7 +2273,7 @@ def test_fidelity_stage_modes_build_the_task_list():
         with pytest.raises(stages.StageError):
             stages.stage("fidelity", modes=bad)
     with pytest.raises(stages.StageError):
-        stages.stage("train-r4-a", modes={"f1": "run"})
+        stages.stage("train-r4-s20", modes={"f1": "run"})
 
 
 def test_fidelity_selection_from_the_mac_study_state(world):
@@ -2680,7 +2853,7 @@ def test_train_stages_upload_and_require_the_certificate():
     dests = [d for _, d in stages.governance_files(COMMIT, "train")]
     assert dests[0] == fe.certificate_dest(COMMIT) and len(dests) == 4
     assert len(stages.governance_files(COMMIT, "fidelity")) == 3
-    st = stages.stage("train-r4-a", created=1_800_000_000)
+    st = stages.stage("train-r4-s20", created=1_800_000_000)
     checks = stages.Checks(
         git_fn=lambda r: {"head": COMMIT, "dirty": []},
         fidelity_fn=lambda: "PASS",
@@ -2829,3 +3002,173 @@ def test_equivalence_verify_rows_fails_closed(tmp_path, monkeypatch):
     path.unlink()
     assert "no commit-equivalence" in fe.verify_rows(snapshot, y_rat, on_cloud=False, **kw)[1]["f1"]
     assert ratify  # imported for the monkeypatched world
+
+
+# ---------------------------------------------------------------- pod sizing (2026-10-07)
+
+
+class SizedRp(FakeRp):
+    """Stock only at the given vCPU sizes (cpu3c, $0.03/vCPU-hr), any data center."""
+
+    def __init__(self, sizes, dcs=("EU-RO-1",), **kw):
+        super().__init__(**kw)
+        self.sizes, self.dcs, self.probes = set(sizes), set(dcs), []
+
+    def stock(self, flavor, vcpu, ram, dc):
+        self.probes.append((flavor, vcpu, dc))
+        if flavor == "cpu3c" and vcpu in self.sizes and dc in self.dcs:
+            return {"stockStatus": "High", "securePrice": 0.03 * vcpu}
+        return {"stockStatus": None, "securePrice": None}
+
+
+def test_fidelity_hazard_recovery_polls_every_size_smallest_first(world, capsys, monkeypatch):
+    dest = world["tmp"] / "dest"
+    c = world["commit"]
+    _study_ok(dest, R4_CHECKS[:-1])
+    _quarantined(dest, "rpf-frp4-fidelity-x--run-1", "hazard", [FAIL])
+    rp = SizedRp({8, 16})
+    ctx = world["ctx"](rp=rp)
+    assert podrun.main(["plan", "fidelity", "--commit", c, "--probe"], ctx=ctx) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["stage"]["vcpu_prefs"] == [8, 16, 32]
+    assert [s["vcpu"] for s in out["sizes"]] == [8, 16, 32]
+    # per-pod worst case at the price ceiling: 8 vCPU x $0.04 x (3 h + 6 min) x 1.02
+    assert out["sizes"][0]["worst_case_at_max_usd"] == pytest.approx(
+        1.02 * 0.32 * (3 * 3600 + 360) / 3600, abs=1e-3
+    )
+    assert json.loads(json.dumps(out["pod_body"]))["vcpuCount"] == 8
+    calls = []
+    monkeypatch.setattr(podrun, "launch", lambda ctx, *a, **k: calls.append((a, k)) or 0)
+    assert podrun.main(["poll", "fidelity", "--commit", c, "--confirm"], ctx=ctx) == 0
+    assert calls[0][0][0] == "fidelity" and rp.probes[0][1] == 8
+    rows = [json.loads(x) for x in podrun.poll_log_path(ctx.root).read_text().splitlines()]
+    assert rows[-1]["rows"][0]["vcpu"] == 8
+
+
+def test_fidelity_runner_creates_the_smallest_stocked_pod(world, monkeypatch):
+    dest = world["tmp"] / "dest"
+    _study_ok(dest, R4_CHECKS[:-1])
+    _quarantined(dest, "rpf-frp4-fidelity-x--run-1", "hazard", [FAIL])
+    ctx = world["ctx"](rp=SizedRp({16, 32}))
+    st, _only, _attempt, problems = podrun.resolve_stage(ctx, "fidelity", world["commit"], None, 1)
+    assert problems == [] and st.vcpu_prefs == (8, 16, 32)
+    rows = podrun.usable(podrun.probe_stock(ctx.rp, st, ctx.fp, "EU-RO-1"))
+    assert [r["vcpu"] for r in rows] == [16, 32]
+
+
+def test_meta_phaser_picks_the_next_free_block_for_the_stocked_size(world, capsys, monkeypatch):
+    c, clock = world["commit"], world["clock"]
+    calls = []
+    monkeypatch.setattr(podrun, "launch", lambda ctx, *a, **k: calls.append((a, k)) or 0)
+    ctx = world["ctx"](rp=SizedRp({32, 16, 8}))
+    assert podrun.main(["poll", "phaser", "--commit", c, "--confirm"], ctx=ctx) == 0
+    assert calls[-1][0][0] == "phaser-0-15" and calls[-1][1]["attempt"] == 1  # largest first
+    _launched(ctx, "phaser-0-15", "p0", clock, live=True)
+    ctx16 = world["ctx"](rp=SizedRp({16}))
+    assert podrun.main(["poll", "phaser", "--commit", c, "--confirm"], ctx=ctx16) == 0
+    assert calls[-1][0][0] == "phaser-16-23"
+    _launched(ctx, "phaser-16-23", "p1", clock)  # ran and was deleted: still not free
+    ctx8 = world["ctx"](rp=SizedRp({8}))
+    assert podrun.main(["poll", "phaser", "--commit", c, "--confirm"], ctx=ctx8) == 0
+    assert calls[-1][0][0] == "phaser-24-27"
+    # a 32-vCPU pod after fragmentation: the largest free aligned block (16 at 32..47)
+    assert podrun.main(["poll", "phaser", "--commit", c, "--confirm"], ctx=ctx) == 0
+    assert calls[-1][0][0] == "phaser-32-47"
+    # B4 blocks are independent of R4's
+    assert podrun.main(["poll", "phaser-b4", "--commit", c, "--confirm"], ctx=ctx) == 0
+    assert calls[-1][0][0] == "phaser-b4-0-15"
+    # without --confirm: the launch command, nothing launched
+    n = len(calls)
+    capsys.readouterr()
+    assert podrun.main(["poll", "phaser", "--commit", c], ctx=ctx8) == 0
+    assert "launch phaser-24-27" in capsys.readouterr().out and len(calls) == n
+    # plan: free shards and the block per size, read-only
+    assert podrun.main(["plan", "phaser", "--commit", c], ctx=ctx) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["block_by_vcpu"] == {
+        "8": "phaser-24-27",
+        "16": "phaser-24-31",
+        "32": "phaser-32-47",
+    }
+    assert out["free_shards"][:2] == [24, 25] and 0 not in out["free_shards"]
+    # recovery is never meta; every shard launched -> refuse
+    assert podrun.main(["poll", "phaser", "--commit", c, "--attempt", "2"], ctx=ctx) == 2
+    for blk in ("phaser-24-27", "phaser-28-31", "phaser-32-47", "phaser-48-59"):
+        _launched(ctx, blk, f"p-{blk}", clock)
+    capsys.readouterr()
+    assert podrun.main(["launch", "phaser", "--commit", c, "--confirm"], ctx=ctx) == 2
+    assert "every shard was launched" in capsys.readouterr().err
+    # no stock at all: exit 7 after the polls
+    ctx0 = world["ctx"](rp=SizedRp(set()))
+    assert podrun.main(["poll", "phaser-b4", "--commit", c, "--max-polls", "2"], ctx=ctx0) == 7
+
+
+def test_launch_of_a_block_reserves_its_shard_claims(world, monkeypatch):
+    """Two launches of overlapping blocks: the second is refused by the Mac-side selection
+    (and, racing, by reserve under the ledger lock)."""
+    c, clock = world["commit"], world["clock"]
+    ctx = world["ctx"](rp=SizedRp({16}))
+    _launched(ctx, "phaser-8-15", "p8", clock, live=True)
+    assert podrun.main(["launch", "phaser-0-15", "--commit", c, "--confirm"], ctx=ctx) == 2
+    st = stages.stage("phaser-0-7")
+    assert (
+        ctx.lanes.reserve("R4", st.name, "race", 0.48, clock() + 3600, 40.0, claims=st.claims())
+        is None
+    )
+    st2 = stages.stage("phaser-0-3")
+    assert "claim conflict" in ctx.lanes.reserve(
+        "R4", st2.name, "race2", 0.24, clock() + 3600, 40.0, claims=st2.claims()
+    )
+
+
+def test_stock_command_is_read_only_across_dcs(world, capsys):
+    rp = SizedRp({16}, dcs=("US-CA-2", "EU-SE-1"))
+    ctx = world["ctx"](rp=rp)
+    c = world["commit"]
+    assert podrun.main(["stock", "train-r4-s20", "--commit", c], ctx=ctx) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["read_only"] and out["volume_dc"] == "EU-RO-1"
+    assert out["by_dc"]["EU-RO-1"] == [] and out["by_dc"]["US-CA-2"][0]["vcpu"] == 16
+    assert set(out["by_dc"]) == set(podrun.STOCK_DCS)
+    assert rp.created == [] and rp.deleted == []
+    assert podrun.main(["stock", "phaser", "--commit", c, "--dcs", "US-CA-2"], ctx=ctx) == 0
+    assert list(json.loads(capsys.readouterr().out)["by_dc"]) == ["US-CA-2"]
+
+
+def test_recovery_attempt_numbers_follow_time_order(world):
+    """--attempt N must come after every attempt a pod held and every Mac-side attempt dir of
+    each shard it reruns (the merge takes the first complete attempt by number)."""
+    c, clock = world["commit"], world["clock"]
+    ctx = world["ctx"](complete_fn=lambda root, k, b4_: None)
+    _launched(ctx, "phaser-0-3", "a1", clock)
+    _launched(ctx, "phaser-0-3", "a3", clock, attempt=3)
+    only, problems = podrun.phaser_selection(ctx, "phaser-0-3", c, None, 2)
+    assert any("not after shard 0's attempt 3" in p and "--attempt 4" in p for p in problems)
+    assert podrun.phaser_selection(ctx, "phaser-0-3", c, None, 4) == ([0, 1, 2, 3], [])
+    # a Mac-side recovery dir counts too (shard-5.recovery-4 = attempt 5)
+    _launched(ctx, "phaser-4-7", "b1", clock)
+    (podrun.phaser_run_root(ctx) / "shard-5.recovery-4").mkdir(parents=True)
+    problems = podrun.phaser_selection(ctx, "phaser-4-7", c, None, 3)[1]
+    assert any("shard 5's attempt 5" in p for p in problems)
+    assert podrun.dir_attempt("x/shard-5") == 1 and podrun.dir_attempt("shard-5.recovery-4") == 5
+
+
+def test_meta_poll_keeps_polling_when_the_picked_size_vanished(world, monkeypatch):
+    codes = [podrun.EXIT_NO_STOCK, 0]
+    calls = []
+    monkeypatch.setattr(podrun, "launch", lambda ctx, *a, **k: calls.append(a[0]) or codes.pop(0))
+    ctx = world["ctx"](rp=SizedRp({8}))
+    assert podrun.main(["poll", "phaser", "--commit", world["commit"], "--confirm"], ctx=ctx) == 0
+    assert calls == ["phaser-0-3", "phaser-0-3"]  # one pod per invocation, only after a 7
+
+
+def test_meta_never_puts_a_small_block_on_a_mostly_idle_pod():
+    free = list(range(56, 60))  # only the clipped tail is free
+    assert podrun.pick_block(free, 60, 32) is None
+    assert podrun.pick_block(free, 60, 16) == (56, 57, 58, 59)
+    assert podrun.pick_block(list(range(0, 8)), 60, 32) == tuple(range(8))  # half the pool
+
+
+def test_stock_takes_no_confirm():
+    with pytest.raises(SystemExit):
+        podrun.build_parser().parse_args(["stock", "fidelity", "--commit", COMMIT, "--confirm"])

@@ -32,6 +32,10 @@ JSON keys::
   lanes when ``delta`` passed the sum of the caps. The caller raises the pods' stop flag, deletes
   the lane's pods and calls :meth:`mark_stopped`; every runner of a stopped lane aborts (it reads
   the flag every loop) and new pods are refused until the owner records a review.
+* **Claims** (``pods.<name>.claims {live, once}``, from ``stages.Stage.claims``): reserve refuses
+  a pod whose live key is held by a pod that may exist (one pod per fidelity stage, training
+  seed or Phase R shard at a time) or whose once key is held by a pod that may have existed
+  (one pod per Phase R shard attempt, ever). Checked under the ledger lock.
 * Reservations are released only for pods confirmed absent (a definite create refusal, a delete
   the runner confirmed, or :meth:`reconcile`: absent from two GET /pods listings >= 60 s apart).
 """
@@ -44,7 +48,7 @@ import os
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 
 from research.frp_v4_20261007 import spec
 
@@ -267,6 +271,48 @@ class Lanes:
             }
 
     # ------------------------------------------------------------ mutations
+    @staticmethod
+    def row_claims(pod: Mapping[str, Any]) -> Dict[str, List[str]]:
+        """A row's recorded claims; rows written before claims existed derive them from their
+        stage name (``stages.legacy_claims``)."""
+        claims = pod.get("claims")
+        if claims is None:
+            from research.frp_v4_20261007.pods import stages
+
+            claims = stages.legacy_claims(pod.get("stage", ""), pod.get("name", ""))
+        return {"live": list(claims.get("live") or []), "once": list(claims.get("once") or [])}
+
+    @classmethod
+    def held_claims(cls, state: Mapping[str, Any]) -> Dict[str, Dict[str, str]]:
+        """``{"live": {key: pod}, "once": {key: pod}}``: live keys of every pod that may exist
+        (not deleted: live, or an unknown create), once keys of every pod that may have
+        existed (bound to an id, or not deleted). A create proven absent holds nothing."""
+        out: Dict[str, Dict[str, str]] = {"live": {}, "once": {}}
+        for name, pod in state["pods"].items():
+            live = pod.get("deleted") is None
+            existed = live or bool(pod.get("id"))
+            claims = cls.row_claims(pod)
+            if live:
+                out["live"].update({k: name for k in claims["live"]})
+            if existed:
+                out["once"].update({k: name for k in claims["once"]})
+        return out
+
+    def claim_conflict(
+        self, state: Mapping[str, Any], claims: Optional[Mapping[str, Sequence[str]]]
+    ) -> Optional[str]:
+        if not claims:
+            return None
+        held = self.held_claims(state)
+        for kind in ("live", "once"):
+            clash = sorted(k for k in claims.get(kind) or [] if k in held[kind])
+            if clash:
+                return (
+                    f"claim conflict: {clash[:4]} already held by {held[kind][clash[0]]} "
+                    f"({kind}: {'one pod at a time' if kind == 'live' else 'never repeated'})"
+                )
+        return None
+
     def reserve(
         self,
         lane: str,
@@ -276,14 +322,19 @@ class Lanes:
         until: float,
         balance: float,
         confirm: bool = True,
+        claims: Optional[Mapping[str, Sequence[str]]] = None,
     ) -> Optional[str]:
         """Atomically check and reserve a pod; returns a refusal reason or None. The first
-        confirmed reservation fixes the baseline balance (and B4's floor check)."""
+        confirmed reservation fixes the baseline balance (and B4's floor check). ``claims``
+        (``Stage.claims``) are checked against every other row under the same lock, so two
+        runners can never both hold one training seed or one Phase R shard (attempt)."""
         now = self.clock()
         with self.locked() as state:
             if name in state["pods"]:
                 return f"pod name {name} already in the study ledger"
-            why = self.check(state, lane, rate, until, balance, now)
+            why = self.claim_conflict(state, claims) or self.check(
+                state, lane, rate, until, balance, now
+            )
             if why or not confirm:
                 return why
             if state.get("baseline_balance") is None:
@@ -301,6 +352,10 @@ class Lanes:
                 "deleted": None,
                 "settled_usd": None,
                 "missing_since": None,
+                "claims": {
+                    "live": sorted((claims or {}).get("live") or []),
+                    "once": sorted((claims or {}).get("once") or []),
+                },
             }
             return None
 

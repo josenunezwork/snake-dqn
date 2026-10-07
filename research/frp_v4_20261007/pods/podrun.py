@@ -12,10 +12,14 @@ volume and are pulled create-only (sha-verified against the pod's index) to the 
     podrun.py plan   STAGE --commit C [--shards S] [--probe]   # read-only (--probe: stock, $/hr)
     podrun.py launch STAGE --commit C --confirm                # one pod; pull; delete; receipt
     podrun.py poll   STAGE --commit C [--every 1800] [--max-polls 4] [--confirm]
-    podrun.py launch phaser-<i> --commit C --attempt N --confirm   # recovery: shard-K.recovery-
-                                                               #   {N-1} of shards w/o a complete
-                                                               #   attempt
+    podrun.py poll   phaser|phaser-b4 --commit C --confirm     # next free shard block that
+                                                               #   fits the stocked pod size
+    podrun.py launch phaser-<lo>-<hi> --commit C --attempt N --confirm   # recovery: shard-K.
+                                                               #   recovery-{N-1} of the block's
+                                                               #   launched shards w/o a
+                                                               #   complete attempt
     podrun.py status [--offline]                               # reports only (never deletes)
+    podrun.py stock  STAGE --commit C [--dcs A,B]              # read-only stock in other DCs
     podrun.py pull   STAGE --commit C --confirm                # a fetch pod pulls STAGE's trees
     podrun.py fetch  --commit C --rel SUBTREE ... --confirm    # a fetch pod pulls named trees
     podrun.py stop   --lane R4|B4 --reason R --confirm [--delete]
@@ -23,6 +27,12 @@ volume and are pulled create-only (sha-verified against the pod's index) to the 
     podrun.py rebaseline --confirm --note "<user top-up note>" # after a top-up
     podrun.py reconcile                                        # lane ledger vs GET /pods
     podrun.py cleanup --confirm                                # delete ONLY rpf-frp4- pods
+
+Pod sizes (2026-10-07): each stage takes the smallest of 8 / 16 / 32 vCPU whose slot pool
+(vCPU // 2) starts all of its independent tasks at once, and accepts the larger ones. Training
+is one seed per pod (``train-r4-s20`` .. ``train-b4-s24``); Phase R runs aligned blocks of 4 / 8
+/ 16 shards (``phaser[-b4]-<lo>-<hi>``, one shard per slot, one wave). The study ledger's claims
+(``lanes.py``) keep one pod per seed / shard at a time and one pod per shard attempt, ever.
 
 No serverless fallback (owner decision): after ``poll`` exhausts its polls it exits 7, "pause
 and report", for every stage.
@@ -57,7 +67,7 @@ import time
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 REPO = Path(__file__).resolve().parents[3]
 if str(REPO) not in sys.path:
@@ -588,7 +598,14 @@ class StageRunner(rmod.Runner):
             self.log("launch_refused_lane", row=row, reason=f"balance unavailable: {exc}")
             return False
         why = self.lanes.reserve(
-            self.st.lane, self.st.name, name, float(row["usd_per_hr"]), until, balance, self.confirm
+            self.st.lane,
+            self.st.name,
+            name,
+            float(row["usd_per_hr"]),
+            until,
+            balance,
+            self.confirm,
+            claims=self.st.claims(),
         )
         if why:
             self.lane_refusals.append(why)
@@ -957,36 +974,117 @@ def phaser_run_root(ctx: Ctx) -> Path:
     return ctx.dest_root / stages.rel_of(spec.PHASE_R_ROOT / stages.PHASER_RUN)
 
 
-def phaser_selection(ctx: Ctx, stage_name: str, commit: str, shards, attempt: int):
-    """(only, problems) for a Phase R pod: attempt 1 refuses if any attempt of its shards
-    exists (study tree, quarantine, or an attempt-1 pod in the lane ledger); attempt N > 1 runs
-    only the shards without a complete attempt (``evaluate.complete_shard_attempt``)."""
-    st = stages.stage(stage_name, shards=shards)
-    b4 = stage_name.startswith("phaser-b4-")
+def phaser_mac_attempts(ctx: Ctx, shard: int, b4: bool) -> List[Path]:
+    """Every Mac-side attempt dir of ``shard`` (study tree and every pod quarantine)."""
     run_root = phaser_run_root(ctx)
+    rel_run = stages.rel_of(spec.PHASE_R_ROOT / stages.PHASER_RUN)
+    roots = [run_root] + sorted(ctx.dest_root.glob(f"pods/*/quarantine/{rel_run}"))
+    return [d for r in roots for d in stages.phaser_attempt_dirs(r, shard, b4)]
+
+
+def dir_attempt(path) -> int:
+    """Attempt number of a shard dir: ``shard-K`` = 1, ``shard-K.recovery-N`` = N + 1."""
+    name = Path(path).name
+    if ".recovery-" in name:
+        tail = name.rsplit(".recovery-", 1)[1]
+        return int(tail) + 1 if tail.isdigit() else 0
+    return 1
+
+
+def shard_history(ctx: Ctx, arm: str, shard: int, b4: bool, held=None) -> Dict[str, Any]:
+    """What is known about one Phase R shard: a pod holding it now (live claim), the attempts
+    launched (once claims of pods that may have existed) and its Mac-side attempt dirs."""
+    held = held if held is not None else ctx.lanes.held_claims(ctx.lanes.read())
+    prefix = stages.shard_claim(arm, shard) + "/attempt-"
+    return {
+        "live": held["live"].get(stages.shard_claim(arm, shard)),
+        "attempts": sorted(int(k[len(prefix) :]) for k in held["once"] if k.startswith(prefix)),
+        "dirs": [str(d) for d in phaser_mac_attempts(ctx, shard, b4)],
+    }
+
+
+def phaser_free_shards(ctx: Ctx, b4: bool, total: int) -> List[int]:
+    """Shards never launched: no pod ever held any attempt of them, no Mac-side attempt dir."""
+    arm = spec.ARM_B4 if b4 else spec.ARM_R4
+    held = ctx.lanes.held_claims(ctx.lanes.read())
+    out = []
+    for k in range(int(total)):
+        h = shard_history(ctx, arm, k, b4, held)
+        if not (h["live"] or h["attempts"] or h["dirs"]):
+            out.append(k)
+    return out
+
+
+def pick_block(free: Sequence[int], total: int, vcpu: int) -> Optional[Tuple[int, ...]]:
+    """The first aligned block of free shards for a ``vcpu`` pod: the largest block its slot
+    pool runs in one wave first (16 / 8 / 4 shards), then the next smaller one after
+    fragmentation; never a block that leaves more than half the pool idle (the block stage's
+    own sizes stop at 2x its smallest fitting size)."""
+    free_set = set(int(k) for k in free)
+    pool = stages.pool_of(vcpu)
+    for n in sorted(stages.PHASER_BLOCKS, reverse=True):
+        if n > pool:
+            continue
+        for block in stages.phaser_blocks(total, n):
+            if set(block) <= free_set and 2 * len(block) >= pool:
+                return block
+    return None
+
+
+def phaser_selection(ctx: Ctx, stage_name: str, commit: str, shards, attempt: int):
+    """(only, problems) for a Phase R block. Attempt 1: every shard of the block must never have
+    been launched (no Mac-side attempt dir, no ledger pod that may have held any attempt of it,
+    under any block stage). Attempt N > 1: the block's shards that were launched and have no
+    complete attempt (``evaluate.complete_shard_attempt``); none of them may be held by a pod
+    now, have had an attempt N, or have an attempt-N dir on the Mac. ``lanes.reserve``
+    re-checks the claims under the ledger lock."""
+    st = stages.stage(stage_name, shards=shards)
+    b4 = st.arm == spec.ARM_B4
+    held = ctx.lanes.held_claims(ctx.lanes.read())
+    hist = {k: shard_history(ctx, st.arm, k, b4, held) for k in st.shards}
+    busy = sorted(k for k, h in hist.items() if h["live"])
+    problems = []
+    if busy:
+        problems.append(f"shards {busy[:6]} are held by a live pod ({hist[busy[0]]['live']})")
     if attempt == 1:
-        problems = []
-        rel_run = stages.rel_of(spec.PHASE_R_ROOT / stages.PHASER_RUN)
-        roots = [run_root] + sorted(ctx.dest_root.glob(f"pods/*/quarantine/{rel_run}"))
-        found = [
-            str(d) for k in st.shards for r in roots for d in stages.phaser_attempt_dirs(r, k, b4)
-        ]
+        found = [d for h in hist.values() for d in h["dirs"]]
         if found:
             problems.append(f"attempt dirs already exist for this pod's shards: {found[:4]}")
-        prefix = f"rpf-{job_id_for(st, commit, 1)}--"
-        rows = [
-            n for n, p in ctx.lanes.read()["pods"].items() if n.startswith(prefix) and p.get("id")
-        ]
-        if rows:
-            problems.append(f"attempt 1 of {stage_name} was already launched ({rows[0]})")
+        launched = sorted(k for k, h in hist.items() if h["attempts"])
+        if launched:
+            problems.append(f"shards {launched[:6]} were already launched (attempt 1 is once)")
         return None, problems
+    run_root = phaser_run_root(ctx)
     try:
-        only = [k for k in st.shards if ctx.complete_fn(run_root, k, b4) is None]
+        incomplete = [k for k in st.shards if ctx.complete_fn(run_root, k, b4) is None]
     except Exception as exc:  # noqa: BLE001
-        return None, [f"shard completeness unreadable: {exc}"]
+        return None, problems + [f"shard completeness unreadable: {exc}"]
+    only = [k for k in incomplete if hist[k]["attempts"] or hist[k]["dirs"]]
     if not only:
-        return [], [f"{stage_name}: every shard has a complete attempt (nothing to recover)"]
-    return only, []
+        return [], problems + [
+            f"{stage_name}: no launched shard without a complete attempt (nothing to recover)"
+        ]
+    again = [k for k in only if attempt in hist[k]["attempts"]]
+    if again:
+        problems.append(f"shards {again[:6]} already had attempt {attempt}")
+    # attempts are numbered in time order per shard (the merge takes the first complete one
+    # by number): N must exceed every attempt any pod held and every Mac-side attempt dir
+    known = {k: set(hist[k]["attempts"]) | {dir_attempt(d) for d in hist[k]["dirs"]} for k in only}
+    stale = {k: max(v) for k, v in known.items() if v and max(v) >= attempt}
+    if stale and not again:
+        k = sorted(stale)[0]
+        problems.append(
+            f"--attempt {attempt} is not after shard {k}'s attempt {stale[k]} "
+            f"(shards {sorted(stale)[:6]}); use --attempt {max(stale.values()) + 1}"
+        )
+    rel_run = stages.rel_of(spec.PHASE_R_ROOT / stages.PHASER_RUN)
+    names = {stages.phaser_out(k, b4, attempt).name: k for k in only}
+    clash = [
+        d for k in only for d in hist[k]["dirs"] if Path(d).name in names and rel_run in str(d)
+    ]
+    if clash:
+        problems.append(f"attempt-{attempt} dirs already exist: {clash[:4]}")
+    return only, problems
 
 
 def default_fidelity_mode(base: Path) -> str:
@@ -1258,9 +1356,78 @@ def stage_report(
     return out, seed, gov_rows, blobs, rows
 
 
+def meta_total(meta: str, shards: Optional[int]) -> int:
+    b4 = meta == "phaser-b4"
+    return int(shards or (stages.DEFAULT_PHASER_B4_SHARDS if b4 else stages.DEFAULT_PHASER_SHARDS))
+
+
+def meta_probe_stage(meta: str, shards: Optional[int]) -> stages.Stage:
+    """A stand-in for probing a meta stage's stock: every pod size, LARGEST first (fewer pods
+    and runners; the per-vCPU price is the same), the block lane and price ceiling."""
+    b4 = meta == "phaser-b4"
+    total = meta_total(meta, shards)
+    first = stages.phaser_blocks(total, stages.PHASER_BLOCKS[0])[0]
+    st = stages.stage(stages.phaser_name(first[0], first[-1], b4), shards=total)
+    return dataclasses.replace(st, vcpu_prefs=tuple(sorted(stages.POD_SIZES, reverse=True)))
+
+
+def resolve_meta(ctx: Ctx, meta: str, shards, rows: Sequence[Mapping[str, Any]]):
+    """(block stage name or None, info): the next free aligned block for the first stocked row
+    (``pick_block``). Recovery is never meta: it names its block."""
+    b4 = meta == "phaser-b4"
+    total = meta_total(meta, shards)
+    free = phaser_free_shards(ctx, b4, total)
+    info: Dict[str, Any] = {"meta": meta, "shard_total": total, "free_shards": free}
+    for row in rows:
+        block = pick_block(free, total, int(row["vcpu"]))
+        if block:
+            info["row"] = dict(row)
+            return stages.phaser_name(block[0], block[-1], b4), info
+    return None, info
+
+
+def meta_plan(a, ctx: Ctx) -> int:
+    probe = meta_probe_stage(a.stage, a.shards)
+    total = meta_total(a.stage, a.shards)
+    free = phaser_free_shards(ctx, a.stage == "phaser-b4", total)
+    blocks = {}
+    for v in stages.POD_SIZES:
+        block = pick_block(free, total, v)
+        blocks[v] = (
+            stages.phaser_name(block[0], block[-1], a.stage == "phaser-b4") if block else None
+        )
+    out: Dict[str, Any] = {
+        "meta": a.stage,
+        "dry_run": True,
+        "shard_total": total,
+        "free_shards": free,
+        "block_by_vcpu": blocks,
+        "worst_case_by_vcpu": {
+            v: probe.worst_case_usd(probe.max_usd_per_hr(v)) for v in stages.POD_SIZES
+        },
+        "poll_command": (
+            f"{PY} -m research.frp_v4_20261007.pods.podrun poll {a.stage} --commit {a.commit}"
+            + (f" --shards {total}" if a.shards else "")
+            + " --confirm"
+        ),
+        "note": "each poll launches ONE block pod (blocking until it is done); run several "
+        "pollers for parallel pods (the ledger claims keep their shards disjoint)",
+    }
+    if a.probe:
+        rows = usable(probe_stock(ctx.rp, probe, ctx.fp, ctx.sp["data_center"]))
+        out["stock"] = rows
+        out["next_block"] = resolve_meta(ctx, a.stage, a.shards, rows)[0]
+    if a.attempt != 1:
+        out["problems"] = ["recovery is per block: launch phaser-<lo>-<hi> --attempt N"]
+    print(json.dumps(out, indent=1, sort_keys=True, default=str))
+    return 0
+
+
 def cmd_plan(a, ctx: Ctx) -> int:
     """Read-only: with --probe it reads stock and balance and REPORTS a balance stop that
     would trip (it never deletes; launch/poll --confirm and stop enforce)."""
+    if a.stage in stages.META_STAGES:
+        return meta_plan(a, ctx)
     st, _only, attempt, problems = resolve_stage(ctx, a.stage, a.commit, a.shards, a.attempt)
     out = stage_report(ctx, st, a.commit, bool(a.probe), attempt)[0]
     out["attempt_problems"] = problems
@@ -1287,7 +1454,9 @@ def launch(
         if problems:
             print("refusing: " + "; ".join(problems), file=sys.stderr)
             return 2
-    if st.kind != "fetch":
+    # a Phase R recovery is decided per shard (no complete attempt, pre-registered), not by a
+    # block's receipt; attempt 1 of a block is guarded by the shard claims
+    if st.kind != "fetch" and not (st.kind == "phaser" and attempt > 1):
         done = stage_succeeded(ctx, st, commit)
         if done:
             print(f"refusing: {st.name} already succeeded ({done})", file=sys.stderr)
@@ -1394,7 +1563,47 @@ def launch(
     return code
 
 
+def meta_launch(a, ctx: Ctx, rows=None) -> int:
+    """One meta step: pick the next free block for the stock in hand and launch it."""
+    if a.attempt != 1:
+        print("refusing: recovery is per block (phaser-<lo>-<hi> --attempt N)", file=sys.stderr)
+        return 2
+    if rows is None:
+        rows = usable(
+            probe_stock(ctx.rp, meta_probe_stage(a.stage, a.shards), ctx.fp, ctx.sp["data_center"])
+        )
+    name, info = resolve_meta(ctx, a.stage, a.shards, rows)
+    print(json.dumps({k: v for k, v in info.items()}, sort_keys=True, default=str), flush=True)
+    if name is None:
+        if not info["free_shards"]:
+            print(f"{a.stage}: every shard was launched (recover per block)", file=sys.stderr)
+            return 2
+        print("no stocked pod within the price ceiling; nothing created", file=sys.stderr)
+        return EXIT_NO_STOCK
+    print(json.dumps({"meta": a.stage, "block": name}), flush=True)
+    if not a.confirm:
+        cmd = f"{PY} -m research.frp_v4_20261007.pods.podrun launch {name} --commit {a.commit}"
+        print(
+            "stock found; launch with: "
+            + cmd
+            + (f" --shards {a.shards}" if a.shards else "")
+            + " --confirm"
+        )
+        return 0
+    return launch(
+        ctx,
+        name,
+        a.commit,
+        shards=a.shards,
+        confirm=True,
+        attempt=1,
+        review=a.lane_stop_reviewed,
+    )
+
+
 def cmd_launch(a, ctx: Ctx) -> int:
+    if a.stage in stages.META_STAGES:
+        return meta_launch(a, ctx)
     return launch(
         ctx,
         a.stage,
@@ -1414,7 +1623,21 @@ def append_poll(root: Path, row: Mapping[str, Any]) -> None:
 
 
 def cmd_poll(a, ctx: Ctx) -> int:
-    st = stages.stage(a.stage, shards=a.shards)
+    """Probe every ``--every`` s (at most ``--max-polls``); on stock: launch with --confirm,
+    else print the launch command. The probe uses the RESOLVED stage's pod sizes (a fidelity
+    stage's sizes follow the checks still to run; a meta stage probes every size and picks a
+    block for the stock found)."""
+    meta = a.stage in stages.META_STAGES
+    if meta:
+        if a.attempt != 1:
+            print("refusing: recovery is per block (phaser-<lo>-<hi> --attempt N)", file=sys.stderr)
+            return 2
+        st = meta_probe_stage(a.stage, a.shards)
+    else:
+        st, _only, _attempt, problems = resolve_stage(ctx, a.stage, a.commit, a.shards, a.attempt)
+        if problems:
+            print("refusing: " + "; ".join(problems), file=sys.stderr)
+            return 2
     for i in range(int(a.max_polls)):
         if i:
             ctx.sleep(float(a.every))
@@ -1423,7 +1646,7 @@ def cmd_poll(a, ctx: Ctx) -> int:
         append_poll(
             ctx.root,
             {
-                "stage": st.name,
+                "stage": a.stage,
                 "epoch": now,
                 "utc": utc_now(),
                 "stocked": bool(rows),
@@ -1432,8 +1655,13 @@ def cmd_poll(a, ctx: Ctx) -> int:
                 "poll": i + 1,
             },
         )
-        print(json.dumps({"poll": i + 1, "stage": st.name, "stocked": rows[:6]}), flush=True)
+        print(json.dumps({"poll": i + 1, "stage": a.stage, "stocked": rows[:6]}), flush=True)
         if rows:
+            if meta:
+                code = meta_launch(a, ctx, rows)
+                if code == EXIT_NO_STOCK:  # stocked, but the picked size vanished: poll on
+                    continue
+                return code
             if a.confirm:
                 return launch(
                     ctx,
@@ -1457,6 +1685,28 @@ def cmd_poll(a, ctx: Ctx) -> int:
             return 0
     print(f"no stock after {a.max_polls} polls: pause and report")
     return EXIT_NO_STOCK
+
+
+STOCK_DCS = ("EU-RO-1", "EU-SE-1", "EUR-IS-1", "US-CA-2", "US-NE-1")  # NOTES 2026-10-06
+
+
+def cmd_stock(a, ctx: Ctx) -> int:
+    """Read-only: the stage's stocked sizes in several data centers (pods can only run in the
+    volume's DC today; this measures what a second volume would buy). Never creates."""
+    if a.stage in stages.META_STAGES:
+        st = meta_probe_stage(a.stage, a.shards)
+    else:
+        st = resolve_stage(ctx, a.stage, a.commit, a.shards, a.attempt)[0]
+    dcs = [d.strip() for d in (a.dcs or ",".join(STOCK_DCS)).split(",") if d.strip()]
+    out = {
+        "stage": a.stage,
+        "vcpu_prefs": list(st.vcpu_prefs),
+        "volume_dc": ctx.sp["data_center"],
+        "read_only": True,
+        "by_dc": {dc: probe_stock(ctx.rp, st, ctx.fp, dc) for dc in dcs},
+    }
+    print(json.dumps(out, indent=1, sort_keys=True, default=str))
+    return 0
 
 
 def cmd_status(a, ctx: Ctx) -> int:
@@ -1632,6 +1882,12 @@ def build_parser() -> argparse.ArgumentParser:
     po.add_argument("--max-polls", type=int, default=4)
     st = sub.add_parser("status")
     st.add_argument("--offline", action="store_true")
+    sk = sub.add_parser("stock", help="read-only stock of a stage's sizes in several DCs")
+    sk.add_argument("stage")
+    sk.add_argument("--commit", required=True)
+    sk.add_argument("--shards", type=int, default=None)
+    sk.add_argument("--attempt", type=int, default=1)
+    sk.add_argument("--dcs", default=None, help=f"comma list (default {','.join(STOCK_DCS)})")
     common(sub.add_parser("pull"))
     fe = sub.add_parser("fetch")
     common(fe, stage=False)
@@ -1667,6 +1923,7 @@ def main(argv: Optional[Sequence[str]] = None, ctx: Optional[Ctx] = None) -> int
             "launch": cmd_launch,
             "poll": cmd_poll,
             "status": cmd_status,
+            "stock": cmd_stock,
             "pull": cmd_pull,
             "fetch": lambda a_, c_: cmd_fetch(a_, c_, a_.rel),
             "stop": cmd_stop,

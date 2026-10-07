@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
-import math
 import re
 import subprocess
 import time
@@ -33,9 +32,17 @@ DELETE_GRACE_SECONDS = 300  # self-delete epoch = hard deadline + this
 SOFT_MARGIN_SECONDS = 1200  # soft deadline (and Phase R --deadline-utc) = hard - 20 min
 BILLING_SLACK_SECONDS = 60
 SAFETY = 1.02
+# Pod sizes (v2: powers of two; per-vCPU price is the same at every size). A size's slot pool
+# is vCPU // 2 (task_agent). Every stage takes the smallest size whose pool runs all of its
+# independent tasks in ONE wave, and accepts the larger ones (2026-10-07 pod-sizing change: 32
+# vCPU is rarely stocked in EU-RO-1; docs/research/frp_v4_pod_sizing_2026-10-07.md).
+POD_SIZES = (8, 16, 32)
 # Phase R shards are world groups (evaluate plan --shards 60: one group per shard, ~1.3-1.6 h
-# on cpu3c); 15 shards per 32-vCPU pod (15 of 16 slots), 4 pods per tier set.
-PHASER_SHARDS_PER_POD = 15
+# on cpu3c). A Phase R stage is an aligned block of 4, 8 or 16 shards (the slot pools of 8, 16
+# and 32 vCPU: one shard per slot, one wave); the meta stages ``phaser`` / ``phaser-b4`` pick
+# the next free block that fits the pod size in stock.
+PHASER_BLOCKS = (4, 8, 16)
+LEGACY_PHASER_SHARDS_PER_POD = 15  # the retired phaser-<i> layout (4 x 32 vCPU)
 DEFAULT_PHASER_SHARDS = 60
 DEFAULT_PHASER_B4_SHARDS = 60
 PHASER_MAX_RUNTIME_SECONDS = 3 * 3600
@@ -49,7 +56,14 @@ FIDELITY_STAGE_CHECKS = {
     "fidelity-b4": ("b4cap",),
 }
 FIDELITY_MODES = ("run", "recovery", "skip")
-STAGE_RE = re.compile(r"^(fidelity|fidelity-b4|fetch|train-(r4|b4)-(a|b)|phaser(-b4)?-\d{1,2})$")
+STAGE_RE = re.compile(
+    r"^(fidelity|fidelity-b4|fetch|train-(r4|b4)-s\d{2}|phaser(-b4)?-\d{1,3}-\d{1,3})$"
+)
+TRAIN_RE = re.compile(r"^train-(r4|b4)-s(\d{2})$")
+PHASER_RE = re.compile(r"^phaser(-b4)?-(\d{1,3})-(\d{1,3})$")
+META_STAGES = ("phaser", "phaser-b4")  # pick the next free Phase R block by stock (podrun)
+# Retired names (2026-10-07 pod sizing): refused, never aliased (none was ever launched).
+RETIRED_RE = re.compile(r"^(train-(r4|b4)-(a|b)|phaser(-b4)?-\d{1,2})$")
 
 
 class StageError(ValueError):
@@ -82,6 +96,22 @@ class Stage:
         secs = self.max_runtime_seconds + DELETE_GRACE_SECONDS + BILLING_SLACK_SECONDS
         return round(SAFETY * float(rate) * secs / 3600.0, 4)
 
+    def claims(self) -> Dict[str, List[str]]:
+        """What this pod holds in the study ledger (``lanes.reserve`` refuses a clash under the
+        ledger lock): ``live`` keys are exclusive while a pod holding them may exist (one pod
+        per fidelity stage / training seed / Phase R shard at a time); ``once`` keys never
+        repeat once a pod holding them may have existed (one pod per Phase R shard attempt)."""
+        if self.kind == "fidelity":
+            return {"live": [f"fidelity/{self.name}"], "once": []}
+        if self.kind == "train":
+            return {"live": [f"train/{self.arm}/seed-{s}" for s in self.seeds], "once": []}
+        if self.kind == "phaser":
+            return {
+                "live": [shard_claim(self.arm, k) for k in self.shards],
+                "once": [shard_claim(self.arm, k, self.attempt) for k in self.shards],
+            }
+        return {"live": [], "once": []}
+
     def public(self) -> Dict[str, Any]:
         return {
             "stage": self.name,
@@ -96,6 +126,7 @@ class Stage:
             "shard_total": self.shard_total,
             "attempt": self.attempt,
             "fidelity_modes": dict(self.modes),
+            "claims": self.claims(),
             "notes": list(self.notes),
         }
 
@@ -186,15 +217,92 @@ def evaluate_argv(tiers: str, shards: int, shard: int, out: Path, deadline_iso: 
     ]
 
 
-def phaser_pods(shards: int) -> int:
-    return int(math.ceil(int(shards) / PHASER_SHARDS_PER_POD))
+def pool_of(vcpu: int) -> int:
+    return int(vcpu) // 2
 
 
-def phaser_range(index: int, shards: int) -> Tuple[int, ...]:
-    if shards < 1 or not 0 <= index < phaser_pods(shards):
-        raise StageError(f"phaser pod {index} does not exist for {shards} shards")
-    lo = index * PHASER_SHARDS_PER_POD
-    return tuple(range(lo, min(lo + PHASER_SHARDS_PER_POD, shards)))
+def sizes_for(slots: int) -> Tuple[int, ...]:
+    """Pod sizes whose slot pool runs ``slots`` slots at once (one wave), smallest first."""
+    out = tuple(v for v in POD_SIZES if pool_of(v) >= int(slots))
+    if not out:
+        raise StageError(f"no pod size runs {slots} slots in one wave (max {POD_SIZES[-1]})")
+    return out
+
+
+def shard_claim(arm: Optional[str], shard: int, attempt: Optional[int] = None) -> str:
+    key = f"phaser/{arm}/shard-{int(shard)}"
+    return key if attempt is None else f"{key}/attempt-{int(attempt)}"
+
+
+def phaser_name(lo: int, hi: int, b4: bool = False) -> str:
+    return f"phaser{'-b4' if b4 else ''}-{int(lo)}-{int(hi)}"
+
+
+def phaser_block(name: str, shards: int) -> Tuple[int, ...]:
+    """The shards of block stage ``phaser[-b4]-<lo>-<hi>``: an aligned block of 4, 8 or 16
+    shards (``lo`` a multiple of the block, clipped at ``shards``)."""
+    m = PHASER_RE.match(str(name))
+    if not m:
+        raise StageError(f"{name} is not a Phase R block stage")
+    lo, hi, total = int(m.group(2)), int(m.group(3)), int(shards)
+    if total < 1:
+        raise StageError("shards must be >= 1")
+    for n in PHASER_BLOCKS:
+        if lo % n == 0 and lo < total and hi == min(lo + n, total) - 1:
+            return tuple(range(lo, hi + 1))
+    raise StageError(
+        f"{name}: not an aligned block of {list(PHASER_BLOCKS)} shards within {total} shards"
+    )
+
+
+def phaser_blocks(shards: int, n: int) -> List[Tuple[int, ...]]:
+    """Every aligned block of ``n`` shards (the last one clipped)."""
+    return [tuple(range(lo, min(lo + n, int(shards)))) for lo in range(0, int(shards), int(n))]
+
+
+def legacy_phaser_range(index: int, shards: int = DEFAULT_PHASER_SHARDS) -> Tuple[int, ...]:
+    """The shards of the retired ``phaser-<i>`` stage (15 per 32-vCPU pod); only used to read
+    old ledger rows."""
+    lo = int(index) * LEGACY_PHASER_SHARDS_PER_POD
+    return tuple(range(lo, min(lo + LEGACY_PHASER_SHARDS_PER_POD, int(shards))))
+
+
+def legacy_claims(stage_name: str, pod_name: str = "") -> Dict[str, List[str]]:
+    """Claims of a ledger row written before claims were recorded (derived from its stage name;
+    a phaser row's attempt from its pod name ``...-aN--``). Unknown names claim nothing new
+    beyond their own stage name (live)."""
+    name = str(stage_name)
+    m = re.search(r"-a(\d+)--", str(pod_name))
+    attempt = int(m.group(1)) if m else 1
+    if name in FIDELITY_STAGE_CHECKS:
+        return {"live": [f"fidelity/{name}"], "once": []}
+    if name == "fetch":
+        return {"live": [], "once": []}
+    old = RETIRED_RE.match(name)
+    if old and name.startswith("train-"):
+        arm = spec.ARM_R4 if "-r4-" in name else spec.ARM_B4
+        seeds = spec.SEEDS[:4] if name.endswith("-a") else (spec.SEEDS[4],)
+        return {"live": [f"train/{arm}/seed-{s}" for s in seeds], "once": []}
+    if old:
+        arm = spec.ARM_B4 if name.startswith("phaser-b4-") else spec.ARM_R4
+        rng = legacy_phaser_range(int(name.rsplit("-", 1)[1]))
+        return {
+            "live": [shard_claim(arm, k) for k in rng],
+            "once": [shard_claim(arm, k, attempt) for k in rng],
+        }
+    m = PHASER_RE.match(name)
+    if m:
+        arm = spec.ARM_B4 if m.group(1) else spec.ARM_R4
+        rng = range(int(m.group(2)), int(m.group(3)) + 1)
+        return {
+            "live": [shard_claim(arm, k) for k in rng],
+            "once": [shard_claim(arm, k, attempt) for k in rng],
+        }
+    m = TRAIN_RE.match(name)
+    if m:
+        arm = spec.ARM_R4 if m.group(1) == "r4" else spec.ARM_B4
+        return {"live": [f"train/{arm}/seed-{int(m.group(2))}"], "once": []}
+    return {"live": [f"stage/{name}"], "once": []}
 
 
 def phaser_out(shard: int, b4: bool = False, attempt: int = 1) -> Path:
@@ -238,6 +346,12 @@ def stage(
     """The catalogue entry for ``name`` (phaser stages need ``created`` for the deadline;
     ``attempt`` > 1 / ``only`` select the recovery dirs / the shards still missing; fidelity
     stages take per-check ``modes``, see :func:`fidelity_modes`)."""
+    if RETIRED_RE.match(str(name)):
+        raise StageError(
+            f"stage {name} is retired (2026-10-07 pod sizing): training runs one seed per pod "
+            "(train-r4-s20 .. train-b4-s24), Phase R runs aligned shard blocks "
+            "(phaser-<lo>-<hi>, or the meta stage phaser / phaser-b4)"
+        )
     if not STAGE_RE.match(str(name)):
         raise StageError(f"unknown stage {name!r}")
     if int(attempt) < 1:
@@ -252,7 +366,7 @@ def stage(
             name,
             spec.ARM_B4 if b4 else spec.ARM_R4,
             "fidelity",
-            (8, 16) if b4 else (32,),
+            sizes_for(one_wave_slots(tasks)),  # every check still to run at once
             rt,
             tuple(tasks),
             attempt=int(attempt),
@@ -261,27 +375,37 @@ def stage(
     elif modes is not None:
         raise StageError(f"{name}: modes apply to fidelity stages only")
     elif name.startswith("train-"):
-        arm = spec.ARM_R4 if "-r4-" in name else spec.ARM_B4
-        seeds = tuple(spec.SEEDS[:4]) if name.endswith("-a") else (spec.SEEDS[4],)
+        m = TRAIN_RE.match(name)
+        arm = spec.ARM_R4 if m.group(1) == "r4" else spec.ARM_B4
+        seed = int(m.group(2))
+        if seed not in spec.SEEDS:
+            raise StageError(f"{name}: seed {seed} is not a study seed {list(spec.SEEDS)}")
         rt = int(6.75 * 3600)
         tasks = [
             _task(
-                f"train-{arm.lower()}-s{s}",
-                train_argv(s, arm),
+                f"train-{arm.lower()}-s{seed}",
+                train_argv(seed, arm),
                 slots_train,
                 rt,
-                output=rel_of(spec.train_dir(s, arm=arm)),
+                output=rel_of(spec.train_dir(seed, arm=arm)),
             )
-            for s in seeds
         ]
-        # 8 vCPU = 4 slots = TRAIN_SLOTS_POD: every size in the list fits one run (validated)
-        prefs = (32,) if name.endswith("-a") else (8, 16, 32)
-        st = Stage(name, arm, "train", prefs, rt, tuple(tasks), arm=arm, seeds=seeds)
+        # one seed per pod: 8 vCPU = 4 slots = TRAIN_SLOTS_POD (the old 4-seed 32-vCPU pod's
+        # per-run share), 16 / 32 accepted
+        st = Stage(
+            name,
+            arm,
+            "train",
+            sizes_for(slots_train),
+            rt,
+            tuple(tasks),
+            arm=arm,
+            seeds=(seed,),
+        )
     elif name.startswith("phaser"):
         b4 = name.startswith("phaser-b4-")
-        index = int(name.rsplit("-", 1)[1])
         total = int(shards or (DEFAULT_PHASER_B4_SHARDS if b4 else DEFAULT_PHASER_SHARDS))
-        rng = phaser_range(index, total)
+        rng = phaser_block(name, total)
         if only is not None:
             only = tuple(sorted(set(int(k) for k in only)))
             if not only:
@@ -311,7 +435,9 @@ def stage(
             name,
             spec.ARM_B4 if b4 else spec.ARM_R4,
             "phaser",
-            (32,),  # Phase R pods: 32 vCPU only (15 shards in one wave)
+            # one shard per slot: every shard starts at once (one wave); at most 2x the
+            # smallest fitting size (a block never sits on a pod with most slots idle)
+            sizes_for(len(tasks))[:2],
             rt,
             tuple(tasks),
             arm=spec.ARM_B4 if b4 else spec.ARM_R4,
@@ -325,6 +451,12 @@ def stage(
     st = dataclasses.replace(st, pull=tuple(t["output"] for t in st.tasks if t.get("output")))
     validate_stage(st)
     return st
+
+
+def one_wave_slots(tasks: Sequence[Mapping[str, Any]]) -> int:
+    """Slots of the tasks that start at once (no dependency); dependent tasks (a verdict) run
+    after them, inside the same pool."""
+    return sum(int(t["slots"]) for t in tasks if not t.get("after")) or 1
 
 
 def validate_stage(st: Stage) -> None:
@@ -341,6 +473,13 @@ def validate_stage(st: Stage) -> None:
         if any(a not in ids for a in t["after"]):
             raise StageError(f"{st.name}: task {t['id']} depends on a later/unknown task")
         ids.add(t["id"])
+    if st.kind in ("fidelity", "train", "phaser"):
+        if tuple(sorted(st.vcpu_prefs)) != tuple(st.vcpu_prefs) or any(
+            v not in POD_SIZES for v in st.vcpu_prefs
+        ):
+            raise StageError(f"{st.name}: vcpu_prefs {st.vcpu_prefs} not ascending pod sizes")
+        if one_wave_slots(st.tasks) > pool:
+            raise StageError(f"{st.name}: tasks need two waves on {min(st.vcpu_prefs)} vCPU")
     for rel in st.pull:
         task_agent.validate_rel(rel, allow_empty=False)
     frag = forbidden_fragment(st.name)
@@ -354,10 +493,15 @@ def forbidden_fragment(text: str) -> Optional[str]:
 
 
 def all_stage_names(shards: int = DEFAULT_PHASER_SHARDS, b4_shards: int = DEFAULT_PHASER_B4_SHARDS):
+    """The catalogue: fidelity stages, one train stage per (arm, seed), Phase R as the finest
+    blocks (4 shards; 8- and 16-shard blocks are valid too), fetch. The meta stages
+    ``phaser`` / ``phaser-b4`` are not stages (podrun resolves them to a block)."""
+    smallest = PHASER_BLOCKS[0]
     return (
-        ["fidelity", "fidelity-b4", "train-r4-a", "train-r4-b", "train-b4-a", "train-b4-b"]
-        + [f"phaser-{i}" for i in range(phaser_pods(shards))]
-        + [f"phaser-b4-{i}" for i in range(phaser_pods(b4_shards))]
+        ["fidelity", "fidelity-b4"]
+        + [f"train-{arm.lower()}-s{s}" for arm in (spec.ARM_R4, spec.ARM_B4) for s in spec.SEEDS]
+        + [phaser_name(b[0], b[-1]) for b in phaser_blocks(shards, smallest)]
+        + [phaser_name(b[0], b[-1], True) for b in phaser_blocks(b4_shards, smallest)]
         + ["fetch"]
     )
 
@@ -582,6 +726,14 @@ def preconditions(
             out += [f"fidelity gate: {p}" for p in c.train_fidelity_fn(commit, st.arm)]
         except Exception as exc:  # noqa: BLE001
             out.append(f"fidelity gate unreadable: {exc}")
+        for seed in st.seeds:  # a seed with an ok run is never trained again
+            try:
+                s = c.train_status_fn(seed, st.arm)
+            except Exception as exc:  # noqa: BLE001
+                out.append(f"train {st.arm} seed {seed} status unreadable: {exc}")
+                continue
+            if s == "ok":
+                out.append(f"train {st.arm} seed {seed} is already ok (pulled)")
         if st.arm == spec.ARM_B4:
             try:
                 v4 = c.b4_verdict_fn()
