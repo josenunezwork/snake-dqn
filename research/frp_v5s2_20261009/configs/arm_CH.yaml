@@ -1,0 +1,81 @@
+# FRP-v5-S arm C, horizon switch ON (the in-study dose-matched control): FRP-v5-H's arm_H5.yaml
+# (gamma 0.995, target period 1000), UNCHANGED in parsed content (a test pins it). Step 0:
+# FRP-v5-H's H5 step 0 read in place (frp3-s12 heads x2, contract gamma 0.995).
+# FRP-v5-H's comment follows.
+#
+# FRP-v5-H arm H5 (the decision arm, the credit-horizon bundle): arm_C.yaml (= FRP-v4 arm R4) with
+# ONLY training.gamma / apex.gamma 0.995 and training.target_update_frequency /
+# apex.target_update_freq 1000 (a test pins the parsed difference to exactly these four keys).
+# Warm start: frp3-s12 with value/advantage output layers x2 and contract gamma 0.995 (step0.py).
+#
+# FRP-v4 arm R4 (the decision arm): FRP-v3 arm M3's training config, UNCHANGED in parsed content
+# (a test pins it equal to research/frp_v3_20261005/configs/arm_M3.yaml). Warm start frp3-s12
+# (eec144bf, already at the 0.25 head/reward scale). The comment block below is FRP-v3's.
+#
+# FRP-v3 training config, arm M3: FRP-v2 arm M's recipe unchanged (mass-priced death, death-length cap 8, saturates at L=1200, -300 raw / -75 scaled, inside the +-100 Q clip). The only v3 change is the actor's opponent roster, which lives in the gate-world spec (roster_mode mix_sampled), not in this file; a test pins this file's parsed content equal to frp_v2_20261004/configs/arm_M.yaml.
+#
+# World: byte-for-byte the deployment world of research/apex_safety_20260926/deployment.yaml
+# (game, network and pqn sections; rewards.starvation_max_frames 500), so it resolves to the
+# pinned promotion-v2-watch-rect profile digest (checked by the gate-world actor and tests).
+# Reward: rewards.version 1 with A5's real June reward (logs/campaign_configs/A5_dls3_fb15_s04.yaml:
+# death -12, death_length_scale 3, food 1.5, survival 0.04, boost 3.0, clamp [-12, 5], kill_max 5),
+# plus the opt-in knobs: death_floor false (pre-f6f763c, unfloored), death_length_cap, scale 0.25
+# (paired with the 0.25 head rescale of the parent, so step-0 Q = r/0.25-consistent and exact).
+# Learner: A5's (LR 1e-4, batch 256, n 3, gamma 0.99, target 2500, PER 0.6 / 0.4->1, buffer 200k,
+# warm-up 10k). Ape-X epsilon over 5 actors: 0.1^(1 + i/4) = 0.1 ... 0.01 (epsilon_alpha 1.0).
+network:
+  input_size: 61
+  hidden_size: 512
+  output_size: 6
+  use_free_space: true
+rewards:
+  version: 1
+  death: -12.0
+  food_base: 1.5
+  survival: 0.04
+  death_length_scale: 3.0
+  boost_segment: 3.0
+  reward_max: 5.0
+  reward_min: -12.0
+  kill_max: 5.0
+  starvation_max_frames: 500
+  death_floor: false
+  death_length_cap: 8.0
+  scale: 0.25
+game:
+  mechanics_version: 2
+  width: 1450
+  height: 830
+  num_snakes: 6
+  initial_food: 300
+  max_food: 300
+  max_frames: 5000
+  frame_rate: 1
+  max_length: 150
+training:
+  batch_size: 256
+  learning_rate: 0.0001
+  gamma: 0.995
+  target_update_frequency: 1000
+  train_frequency: 4
+  checkpoint_frequency: 5000
+  save_interval: 5000
+apex:
+  num_actors: 5
+  epsilon_base: 0.1
+  epsilon_alpha: 1.0
+  batch_size: 256
+  buffer_size: 200000
+  min_buffer_size: 10000
+  target_update_freq: 1000
+  learning_rate: 0.0001
+  gamma: 0.995
+  n_step: 3
+  use_compile: false
+  pin_memory: false
+
+# Same pqn block as the deployment world (it is part of the world identity: max_capacity).
+pqn:
+  max_capacity: 10400
+  kill_scale: 0.3
+  death_value: -3.0
