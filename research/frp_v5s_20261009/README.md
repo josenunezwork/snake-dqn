@@ -352,3 +352,40 @@ FRP-v5-H's checks, forked onto the v5s domains with S in place of H5, plus the s
   "same formulas" means the first 61 columns and the rewards of S's replay rows follow the arm-C
   formulas exactly (F3s rebuilds states for its comparison; that extra build must have no side
   effect on the actor's trajectory, which the review checks).
+
+# Addendum A2 after the independent adversarial review (2026-10-07; before ratification; the decision-rule block and its sha256 pin are unchanged)
+
+Review verdict: **GO-with-fixes** (0 blockers, 2 should-fix, 8 nits). It reproduced the bitwise
+warm start itself on the switch-ON source too (FRP-v5-H's H5 step 0 widened: 3,000 E0 states +
+the probe, 1 and 2 threads, row-wise and batched), the line-by-line E0 match, live/SIMD parity,
+61-D byte identity, F3s's lack of side effects, the recording-only fields, and the rule code.
+
+* **S1 fixed -- the switch is fail-closed against owner choice.** `switch.py` enumerates every
+  valid (non-smoke, pinned-rule) FRP-v5-H decision summary under its artifact root;
+  `--absent-at-launch` is refused if any exists; `--summary` must be under that root and be the
+  only one; the enumeration is recorded in the switch record.
+* **S2 disclosed -- GO-S_RECIPE under a null.** Its clause uses contrast points only. With the
+  implied MI10 contrast SE of about 23, P(MI10 point >= +20 | no effect) is about 0.19, and
+  jointly with H5000 >= 0 about 0.10-0.15. The consequence is bounded: GO-S_RECIPE buys no gate
+  and the next round re-screens sight.
+* **Nits fixed:** step 0 also verifies Q at 2 threads (F1s / Phase R's setting); the shared
+  tail-aware BFS (`src/evaluation/safety_veto_v3.py`, sha256 `ed3a6d86...`) is pinned with E0's
+  code for F8 (b); the web session reports `input_size` 67 for a served sight checkpoint.
+* **Nits disclosed (no change):** the arms use different run seeds (S 2026100940-947, C
+  ...990-997) on the shared world streams, so "S and C differ only in the six inputs" means in
+  recipe and step 0, not in actor RNG (consistent with the unpaired Welch contrast); the Welch
+  contrast ignores the covariance from the shared incumbent episodes, so it is conservative and
+  KILL-S is slightly harder to reach than the point thresholds suggest; the S training estimate is
+  revised to **about 25-30 min per run** (the uncapped tail search can cover the whole board when
+  the tail is unreachable: ~40 ms on ~2.7% of E0 states), still well inside the 90-min concern and
+  2-h cap; D7 ("after FRP-v5-H's Mac use") is governance, the shared 3-slot locks bound compute.
+* **Before any GO-S strict gate (downstream, not this study):** add `src/game/sight_features.py`
+  to `strict_promotion._REQUIRED_SOURCE_CLOSURE` (not changed now: it would invalidate the
+  closure check of existing strict receipts) and exercise the strict / serving
+  observation-contract tooling with a 67-D candidate.
+
+**Revised Mac projection:** fidelity + hazard about 1.5 h; training about 6-7 h (8 C runs x ~15
+min + 8 S runs x ~25-30 min); Phase R about 10-14 h on 3 slots (I, C and champion episodes ~38-50
+s per H10000 episode, S episodes ~+20 s). Total about 18-22 Mac hours, or about 8 h plus ~1.5 h
+of pods for Phase R if the >= 4x rule holds at launch (addendum, review and upload approval
+required).

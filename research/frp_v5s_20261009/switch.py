@@ -9,7 +9,9 @@
   ``3881acdf...77dd`` and whose ``decision.status`` is one of GO_H, GO_H_RECIPE (switch ON) or
   KILL_H, PARTIAL, INCOMPLETE, INVALID_ANALYSIS (switch OFF).
 * ``resolve --absent-at-launch`` records OFF with the reason ``no FRP-v5-H decision at launch``
-  (the owner's explicit choice when no such summary exists at launch).
+  (the owner's explicit choice), refused if any valid FRP-v5-H decision summary exists.
+* Both forms enumerate every valid decision summary under FRP-v5-H's artifact root; ``--summary``
+  must be under that root and be the only one (review S1). The enumeration is recorded.
 
 The record ``<ARTIFACT_ROOT>/switch/horizon_switch.json`` is written create-only and is never
 re-resolved (a later FRP-v5-H result does not change this study). :func:`load_switch` re-reads it
@@ -89,12 +91,61 @@ def resolve_value(summary: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
+def decision_candidates(v5h_root: Path = spec.FRP_V5H_ROOT) -> list:
+    """Every valid FRP-v5-H Phase R decision summary under ``v5h_root`` (review S1).
+
+    A candidate is any ``summary.json`` below the root that passes :func:`summary_problems`
+    (non-smoke, FRP-v5-H schema, pinned rule, a decision status). Unreadable files are skipped.
+    """
+    out = []
+    root = Path(v5h_root)
+    if not root.is_dir():
+        return out
+    for path in sorted(root.rglob("summary.json")):
+        try:
+            summary = common.read_json(path)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(summary, dict) or summary_problems(summary):
+            continue
+        out.append(
+            {
+                "path": str(path.resolve()),
+                "sha256": common.sha256_file(path),
+                "status": summary["decision"]["status"],
+            }
+        )
+    return out
+
+
 def build_record(
-    summary_path: Optional[Path] = None, absent_at_launch: bool = False
+    summary_path: Optional[Path] = None,
+    absent_at_launch: bool = False,
+    v5h_root: Path = spec.FRP_V5H_ROOT,
 ) -> Dict[str, Any]:
-    """The record to write (pure apart from reading the summary and git state)."""
+    """The record to write (pure apart from reading the summaries and git state).
+
+    Fail closed against owner choice (review S1): ``--absent-at-launch`` requires that no valid
+    FRP-v5-H decision summary exists under ``v5h_root``; ``--summary`` must name a file under
+    ``v5h_root`` that is the ONLY valid decision summary there. The enumeration is recorded.
+    """
     if absent_at_launch == (summary_path is not None):
         raise SwitchError("pass exactly one of --summary and --absent-at-launch")
+    candidates = decision_candidates(v5h_root)
+    if absent_at_launch and candidates:
+        raise SwitchError(
+            f"--absent-at-launch refused: FRP-v5-H decision summaries exist: {candidates}"
+        )
+    if summary_path is not None:
+        given = Path(summary_path).resolve()
+        root = Path(v5h_root).resolve()
+        if root not in given.parents:
+            raise SwitchError(f"FRP-v5-H summary {given} is not under {root}")
+        if given.is_file() and [c["path"] for c in candidates] != [str(given)]:
+            raise SwitchError(
+                f"{given} must be the only valid FRP-v5-H decision summary under {root}; "
+                f"found {candidates}"
+            )
     record: Dict[str, Any] = {
         "schema": SCHEMA,
         "study": spec.STUDY_ID,
@@ -104,6 +155,8 @@ def build_record(
         "GO_H_RECIPE; OFF for KILL_H / PARTIAL / INCOMPLETE / INVALID_ANALYSIS, or by the owner's "
         f"explicit '{spec.SWITCH_ABSENT_REASON}'; never re-resolved (README D4)",
         "frp_v5h_decision_rule_sha256": spec.FRP_V5H_DECISION_RULE_SHA256,
+        "frp_v5h_root": str(Path(v5h_root)),
+        "candidates_at_resolution": candidates,
     }
     if absent_at_launch:
         record.update(
@@ -140,9 +193,10 @@ def write_switch(
     summary_path: Optional[Path] = None,
     absent_at_launch: bool = False,
     root: Path = spec.SWITCH_DIR,
+    v5h_root: Path = spec.FRP_V5H_ROOT,
 ) -> Path:
     """Resolve and write the record create-only (raises on any problem)."""
-    record = build_record(summary_path, absent_at_launch)
+    record = build_record(summary_path, absent_at_launch, v5h_root)
     path = switch_path(root)
     if path.exists():
         raise SwitchError(f"{path} already exists (the switch is resolved once, create-only)")

@@ -596,7 +596,7 @@ def sight_decision_probe(probe: SightDecisionProbe) -> Iterator[SightDecisionPro
 def e0_code_problems() -> Dict[str, Any]:
     """The E0 code F8 (b) compares with must be the pinned E0 code (sha256)."""
     rows = {}
-    for name in ("code", "diagnose"):
+    for name in ("code", "diagnose", "veto_v3_bfs"):
         row = spec.E0_PROVENANCE[name]
         path = spec.REPO / row["path"]
         digest = common.sha256_file(path) if path.is_file() else None

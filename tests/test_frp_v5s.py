@@ -257,13 +257,13 @@ def _write_summary(tmp_path: Path, doc: Dict[str, Any], name: str = "summary.jso
 def test_switch_resolves_from_the_v5h_status(tmp_path, no_git, status, value):
     path = _write_summary(tmp_path, _summary(status))
     root = tmp_path / "switch"
-    written = switch.write_switch(path, root=root)
+    written = switch.write_switch(path, root=root, v5h_root=tmp_path)
     doc = switch.load_switch(root)
     assert doc["value"] == value and doc["summary"]["status"] == status
     assert doc["summary"]["sha256"] == common.sha256_file(path)
     assert doc["sha256"] == common.sha256_file(written) == switch.switch_sha256(root)
     with pytest.raises(switch.SwitchError, match="create-only"):
-        switch.write_switch(path, root=root)
+        switch.write_switch(path, root=root, v5h_root=tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -281,28 +281,54 @@ def test_switch_resolves_from_the_v5h_status(tmp_path, no_git, status, value):
 def test_switch_fails_closed_on_a_bad_summary(tmp_path, no_git, override):
     path = _write_summary(tmp_path, _summary("GO_H", **override))
     with pytest.raises(switch.SwitchError):
-        switch.write_switch(path, root=tmp_path / "switch")
+        switch.write_switch(path, root=tmp_path / "switch", v5h_root=tmp_path)
     assert not (tmp_path / "switch" / spec.SWITCH_NAME).exists()
 
 
 def test_switch_missing_summary_and_absent_at_launch(tmp_path, no_git):
     with pytest.raises(switch.SwitchError, match="does not exist"):
-        switch.write_switch(tmp_path / "nope.json", root=tmp_path / "s1")
+        switch.write_switch(tmp_path / "nope.json", root=tmp_path / "s1", v5h_root=tmp_path)
     with pytest.raises(switch.SwitchError, match="exactly one"):
-        switch.build_record(None, absent_at_launch=False)
+        switch.build_record(None, absent_at_launch=False, v5h_root=tmp_path)
     with pytest.raises(switch.SwitchError):
         switch.load_switch(tmp_path / "s2")  # no record: fail closed
-    switch.write_switch(absent_at_launch=True, root=tmp_path / "s2")
+    switch.write_switch(absent_at_launch=True, root=tmp_path / "s2", v5h_root=tmp_path / "v5h")
     doc = switch.load_switch(tmp_path / "s2")
     assert doc["value"] == "OFF" and doc["reason"] == "no FRP-v5-H decision at launch"
     assert doc["summary"] is None
     assert switch.main(["resolve", "--absent-at-launch", "--root", str(tmp_path / "s2")]) != 0
 
 
+def test_switch_is_fail_closed_against_owner_choice(tmp_path, no_git):
+    """Review S1: absent-at-launch needs no decision; --summary must be the only one."""
+    v5h = tmp_path / "v5h"
+    (v5h / "phaseR" / "merged").mkdir(parents=True)
+    (v5h / "phaseR" / "partial").mkdir(parents=True)
+    go = _write_summary(v5h / "phaseR" / "merged", _summary("GO_H"))
+    with pytest.raises(switch.SwitchError, match="absent-at-launch refused"):
+        switch.write_switch(absent_at_launch=True, root=tmp_path / "a", v5h_root=v5h)
+    outside = _write_summary(tmp_path, _summary("KILL_H"))
+    with pytest.raises(switch.SwitchError, match="not under"):
+        switch.write_switch(outside, root=tmp_path / "b", v5h_root=v5h)
+    partial = _write_summary(v5h / "phaseR" / "partial", _summary("INCOMPLETE"))
+    with pytest.raises(switch.SwitchError, match="only valid"):
+        switch.write_switch(partial, root=tmp_path / "c", v5h_root=v5h)
+    partial.unlink()
+    switch.write_switch(go, root=tmp_path / "d", v5h_root=v5h)
+    doc = switch.load_switch(tmp_path / "d")
+    assert doc["value"] == "ON"
+    assert [c["status"] for c in doc["candidates_at_resolution"]] == ["GO_H"]
+    # A smoke summary is not a candidate.
+    smoke = v5h / "smoke"
+    smoke.mkdir()
+    _write_summary(smoke, _summary("KILL_H", smoke=True))
+    assert [c["status"] for c in switch.decision_candidates(v5h)] == ["GO_H"]
+
+
 def test_load_switch_detects_a_changed_summary(tmp_path, no_git):
     path = _write_summary(tmp_path, _summary("GO_H_RECIPE"))
     root = tmp_path / "switch"
-    switch.write_switch(path, root=root)
+    switch.write_switch(path, root=root, v5h_root=tmp_path)
     assert switch.load_switch(root)["value"] == "ON"
     path.write_text(json.dumps(_summary("KILL_H")))
     with pytest.raises(switch.SwitchError, match="changed"):

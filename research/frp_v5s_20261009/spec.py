@@ -61,6 +61,12 @@ E0_PROVENANCE = {
         "path": "research/trap_horizon_20261001/diagnose.py",
         "sha256": "1e2f1a8e00498c76cdd24eb8fecfc224f82563fc56e1fc440f5fb0f4c948d6f4",
     },
+    # The tail-aware BFS both E0's diagnose and src/game/sight_features import (review nit):
+    # unchanged since before E0 (last change 0730ac4); pinned so F8 (b) cannot miss drift in it.
+    "veto_v3_bfs": {
+        "path": "src/evaluation/safety_veto_v3.py",
+        "sha256": "ed3a6d860b09afd982bc6c87ea0a86566455dfcf9562133d1772e595b4bb5be1",
+    },
     "status": "GO-S (AUC gain LB +0.045 overall, +0.0202 on L in [300, 900])",
 }
 E0_SAMPLES_DIR = ARTIFACTS / "train-smarter-20261007" / "e0" / "run-v1" / "sim"

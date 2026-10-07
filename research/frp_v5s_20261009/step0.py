@@ -341,6 +341,17 @@ def verify_q_sets(
         "sight_range": list(PROBE_SIGHT_RANGE),
         **compare_q(old, new, x61, sight),
     }
+    # Review nit: F1s and Phase R run at 2 threads; repeat both sets at 2 threads too.
+    import torch
+
+    threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(2)
+        if e0 is not None:
+            out["e0_recorded_states_2_threads"] = compare_q(old, new, *e0)
+        out["random_probe_2_threads"] = compare_q(old, new, x61, sight)
+    finally:
+        torch.set_num_threads(threads)
     if not all(row["exact"] for row in out.values()):
         raise Step0Error(f"Q_S(x67) is not bitwise Q_C(x61): {out}")
     return out
