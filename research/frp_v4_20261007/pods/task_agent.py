@@ -107,6 +107,10 @@ class PlanError(ValueError):
 # ---------------------------------------------------------------- validation (both sides)
 
 
+# Largest governance upload accepted (the training-exclusion list is ~9.3 MB).
+GOV_MAX_BYTES = 64 << 20
+
+
 def validate_argv(argv):
     """``["-m", "research.frp_v4_20261007.<module>", args...]``; every arg matches ARG_RE."""
     if not isinstance(argv, list) or not 2 <= len(argv) <= MAX_ARGS:
@@ -986,7 +990,7 @@ def make_handler(agent):
             if not m:
                 return self._send(403, {"error": "name not allowed"})
             try:
-                data = self._read(8 << 20)
+                data = self._read(GOV_MAX_BYTES)
             except ValueError as exc:
                 return self._send(400, {"error": str(exc)})
             return self._send(*agent.place_gov(m.group(1), data))

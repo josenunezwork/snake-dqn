@@ -1808,3 +1808,16 @@ def test_agent_guard_thread_survives_a_broken_scheduler(tmp_path):
         for t in threads:
             t.join(timeout=5)
     assert "loop error" in (tmp_path / "work" / "agent.log").read_text()
+
+
+def test_gov_upload_limit_fits_the_real_training_exclusions():
+    """2026-10-06 live failure: the 9.3 MB training_exclusions.json hit an 8 MiB cap (HTTP 400)."""
+    from research.frp_v4_20261007.pods import task_agent
+
+    assert task_agent.GOV_MAX_BYTES >= 32 << 20
+    real = Path(
+        "/Users/josenunez/Projects/ml/snake-dqn-artifacts/frp-v4-20261007/namespaces/"
+        "training_exclusions.json"
+    )
+    if real.is_file():
+        assert real.stat().st_size * 2 <= task_agent.GOV_MAX_BYTES
