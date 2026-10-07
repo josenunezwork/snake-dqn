@@ -103,12 +103,15 @@ def projected_usd(rate: float, seconds: float) -> float:
     return 1.02 * float(rate) * (max(0.0, float(seconds)) + 60.0) / 3600.0
 
 
-# S2 P1 section 6: FRP-v5-S2's waiver is PENDING user confirmation (no entry: the >= 4x rule is
-# enforced until an erratum records the user's answer and adds the entry, before the pin commit).
+# S2 P1 section 6 + erratum E2: the user waived the >= 4x speed-up for FRP-v5-S2 too.
 SPEEDUP_WAIVERS = {
     "frp-v5h-20261008": (
         "user chat 2026-10-07 (option A, 'Raise cap, run on pods'): the >= 4x per-step rule is "
         "waived for FRP-v5-H Phase R (projected ~3.3-3.8x on wall time); addendum P1 E3"
+    ),
+    "frp-v5s2-20261009": (
+        "user chat 2026-10-07: FRP-v5-S2 Phase R on pods approved (lane $40, hard stop $30); the "
+        ">= 4x per-step rule is waived for S2's Phase R as for FRP-v5-H; S2 addendum P1 E2"
     ),
 }
 

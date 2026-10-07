@@ -307,8 +307,8 @@ def rule_check(tmp_path, timing_pod, **kw):
     return rule4x.check(S2, COMMIT, **args)
 
 
-def test_s2_rule_allows_waves_and_enforces_4x_while_the_waiver_is_pending(tmp_path):
-    assert SID not in rule4x.SPEEDUP_WAIVERS  # S2 P1 section 6: PENDING user confirmation
+def test_s2_rule_allows_waves_and_records_the_waived_4x(tmp_path):
+    assert "S2 addendum P1 E2" in rule4x.SPEEDUP_WAIVERS[SID]  # user decision 2026-10-07
     fast = rule_check(tmp_path, s2_timing())
     assert fast["pass"], fast.get("reasons")
     inp = fast["inputs"]
@@ -316,12 +316,12 @@ def test_s2_rule_allows_waves_and_enforces_4x_while_the_waiver_is_pending(tmp_pa
     assert inp["remaining_blocks_reservation_usd"] > 39.0  # all 24 at the floor: > the lane
     assert inp["block_reservation_usd"] < 39.0
     assert inp["projected_scope"] == "this block" and inp["remaining_blocks_projected_usd"] < 3.0
-    assert fast["speedup_waiver"] is None and fast["speedup"] >= rule4x.MIN_SPEEDUP
+    assert fast["speedup_waiver"] and fast["speedup"] >= rule4x.MIN_SPEEDUP
     assert isinstance(inp["s_pod_sizing"], dict) and inp["s_pod_sizing"]["base"] == 0.052
-    # a slow identity host: the >= 4x speed-up is enforced (no waiver yet)
+    # a slow identity host: the speed-up is below 4x but waived (still recorded)
     slow = rule_check(tmp_path, dict(s2_timing(), seconds_per_frame_world=0.045))
-    assert not slow["pass"] and any("speed-up" in r for r in slow["reasons"])
-    assert not any("two waves" in r for r in slow["reasons"])
+    assert slow["pass"], slow.get("reasons")
+    assert slow["speedup"] < rule4x.MIN_SPEEDUP and slow["speedup_waiver"]
 
 
 def test_s2_rule_money_refusals(tmp_path):

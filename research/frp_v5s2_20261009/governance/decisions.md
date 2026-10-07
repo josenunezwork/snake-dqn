@@ -89,3 +89,9 @@ with an S2 profile, decision code byte-identical to `d143212`, a blinded Mac <->
 setup speed probe, lane `V5S2` ($40 reservations, $30 balance-drop stop) and a guard against
 overlapping FRP-v5-H's pods. Pending user confirmation: the >= 4x waiver and the lane (which does
 not fit the account's project headroom while FRP-v5-H's $60 lane holds its reservations).
+
+## 2026-10-07 -- user decision on the Phase R pods addendum P1 (erratum E2)
+
+User, in chat: S2 Phase R on pods approved -- lane `V5S2` $40, hard stop $30, the >= 4x rule
+waived for S2's Phase R (as for FRP-v5-H). Recorded as addendum P1 erratum E2 before the pin
+commit; the overlap guard with FRP-v5-H's pods stays.

@@ -227,3 +227,14 @@ the remaining shards complete on the Mac. Implemented as written otherwise (the 
 the attributed drop, every live pod's expected remaining life and this block's; FRP-v5-H's
 one-wave check is off for S2; the overlap guard lists `GET /pods` at every identity / Phase R
 launch, fetch pods exempt).
+
+## Erratum E2 (user decision, 2026-10-07, in chat; before the pin commit `P`, any pod or episode)
+
+**User decision:** FRP-v5-S2's Phase R on pods is **approved** with lane `V5S2` **cap $40**
+(worst-case reservations) and the **$30 balance-drop hard stop** (section 7, as written), and the
+**>= 4x speed-up rule is waived** for S2's Phase R, as for FRP-v5-H. Both "pending user
+confirmation" items of this addendum (sections 6 and 7) are thereby resolved. In code:
+`rule4x.SPEEDUP_WAIVERS` gains the S2 entry (the speed-up and per-slot speeds are still computed
+and recorded at every block launch; stock, the window fit, the headroom and the $30 stop margin
+still gate every launch). The overlap guard stays: S2's identity and Phase R pods launch only
+after FRP-v5-H's `rpf-frp5h-*` pods are gone. Nothing else changes.
