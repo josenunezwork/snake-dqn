@@ -2,9 +2,24 @@
 """Rebase a checkpoint's contract metadata so a new curriculum/reward can resume it.
 
 Curriculum warm-start technique: copy a checkpoint and rewrite ONLY the contract
-metadata that the resume validator checks, keeping weights/gamma/n_step/network
-byte-identical. Used to change actor geometry (board_scale, snakes) or reward
-shaping (reward_contract.*) while reusing learned weights.
+metadata that the resume validator checks. The network weights (online and target
+state dicts) are kept byte-identical. Contract keys you do not name (gamma, n_step,
+network sizes, ...) are left unchanged; a key you DO name is rewritten in every
+contract location the validator reads (top level, ``apex_config``, learner ``config``).
+Used to change actor geometry (board_scale, snakes) or reward shaping
+(reward_contract.*) while reusing learned weights.
+
+Rebasing ``gamma`` (e.g. ``gamma=0.995``) changes metadata only. It does not make
+the weights "know" the new discount: on a resume the actors' n-step accumulators and
+the learner's TD targets take gamma from the run's config. The learner's
+``load_state_dict`` (both weights-only and continuation resumes) validates the
+checkpoint's contract, gamma included, against the run's config and aborts on a
+mismatch; so a gamma rebase is REQUIRED (not cosmetic) to resume a checkpoint under a
+config with another gamma. The Q scale
+the weights encode stays the old horizon's (about r / (1 - gamma_old)); rescaling the
+output heads to the new horizon is a separate, explicit step (e.g. the FRP-v5-H
+step 0 multiplies the value/advantage output layers by 2). Nothing here rescales
+weights.
 
 Usage:
   ./venv/bin/python src/scripts/rebase_checkpoint.py SRC DST \

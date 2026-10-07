@@ -165,6 +165,190 @@ def resolve_apex_run_budgets(
     )
 
 
+# ---------------------------------------------------------------------------
+# Opt-in run controls (FRP-v2): replay-ratio cap, pre-declared marks, stop file,
+# learning-off actor runs and a run summary. Every default leaves train_apex as it was.
+# ---------------------------------------------------------------------------
+RUN_SUMMARY_SCHEMA = "apex-train-run-summary/v1"
+MARK_CHECKPOINT_PREFIX = "apex_mark_u"
+
+
+def replay_ratio_allows_update(
+    updates_done: int,
+    batch_size: int,
+    total_added: Optional[int],
+    max_ratio: Optional[float],
+) -> bool:
+    """Whether one more learner update keeps sampled/added <= ``max_ratio``.
+
+    The replay ratio is ``updates * batch_size / transitions_added`` (samples drawn
+    per pushed transition). ``max_ratio=None`` disables the cap. An unknown
+    ``total_added`` (a stats RPC that did not answer) fails closed: no update.
+    """
+    if max_ratio is None:
+        return True
+    if total_added is None:
+        return False
+    return (int(updates_done) + 1) * int(batch_size) <= float(max_ratio) * int(total_added)
+
+
+def parse_save_at_updates(value: Optional[str | Sequence[int]]) -> tuple[int, ...]:
+    """Sorted unique non-negative learner-update marks (``"0,15000,30000"`` or ints)."""
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        items = [part.strip() for part in value.split(",") if part.strip()]
+    else:
+        items = list(value)
+    marks = []
+    for item in items:
+        if isinstance(item, bool):
+            raise ValueError("save-at-updates marks must be integers")
+        mark = int(item)
+        if mark < 0 or str(mark) != str(item).strip():
+            raise ValueError(f"invalid save-at-updates mark {item!r}")
+        marks.append(mark)
+    if len(set(marks)) != len(marks):
+        raise ValueError("save-at-updates marks must be unique")
+    return tuple(sorted(marks))
+
+
+def mark_checkpoint_path(checkpoint_dir: str, mark: int) -> str:
+    return os.path.join(checkpoint_dir, f"{MARK_CHECKPOINT_PREFIX}{int(mark)}.pth")
+
+
+def write_once_checkpoint(path: str, state: Dict[str, Any]) -> str:
+    """Save ``state`` to ``path`` create-only (refuses to replace); return its sha256.
+
+    Written to a temporary file in the same directory, published with ``os.link``
+    (atomic, fails if ``path`` exists), then hashed; ``<path>.sha256`` is written
+    create-only beside it.
+    """
+    import hashlib
+
+    import torch
+
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    if os.path.exists(path):
+        raise FileExistsError(f"refusing to overwrite checkpoint {path}")
+    descriptor, temporary = tempfile.mkstemp(prefix=".apex-mark-", suffix=".pth", dir=directory)
+    os.close(descriptor)
+    try:
+        torch.save(state, temporary)
+        os.link(temporary, path)
+    finally:
+        os.unlink(temporary)
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    sha = digest.hexdigest()
+    with open(f"{path}.sha256", "x", encoding="utf-8") as stream:
+        stream.write(f"{sha}  {os.path.basename(path)}\n")
+    return sha
+
+
+def build_mark_checkpoint_state(
+    learner_state: Dict[str, Any],
+    *,
+    mark: int,
+    apex_checkpoint_config: Dict[str, Any],
+    seed_manifest: Dict[str, Any],
+    resume_mode: str,
+    resume_parent: Any,
+    gate_world_spec: Optional[Dict[str, Any]] = None,
+    checkpoint_metadata: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """A learner checkpoint that also loads as an inference/eval Apex checkpoint.
+
+    The top-level contract keys (``policy_type``, ``input_size``, ``hidden_size``,
+    ``output_size``, ``n_step``, ``gamma``) let ``build_policy_from_checkpoint`` and a
+    later weights-only resume validate the 61/512/6/3/0.99 contract directly.
+    """
+    state = dict(learner_state)
+    state["apex_config"] = dict(apex_checkpoint_config)
+    state["run_seed_manifest"] = dict(seed_manifest)
+    state["resume_mode"] = resume_mode
+    state["resume_parent"] = resume_parent
+    state["policy_type"] = "apex"
+    for key in ("input_size", "hidden_size", "output_size", "n_step"):
+        state[key] = int(apex_checkpoint_config[key])
+    state["gamma"] = float(apex_checkpoint_config["gamma"])
+    state["mark_learner_updates"] = int(mark)
+    if gate_world_spec is not None:
+        state["gate_world_spec"] = dict(gate_world_spec)
+    if checkpoint_metadata is not None:
+        state["checkpoint_metadata"] = dict(checkpoint_metadata)
+    return state
+
+
+def stop_file_requested(path: Optional[str]) -> bool:
+    """Cooperative stop request: the opt-in ``--stop-file`` exists."""
+    return bool(path) and os.path.exists(str(path))
+
+
+def summarize_gate_world_actor_stats(actor_stats: Sequence[dict]) -> Dict[str, Any]:
+    """Merged gate-world counters, hazard and exploration summaries, per-actor rows."""
+    from src.training.gate_world import exploration_summary, hazard_summary, merge_gate_stats
+
+    rows = [
+        (stats.get("actor_id"), stats.get("epsilon"), stats["gate_world"])
+        for stats in actor_stats
+        if isinstance(stats.get("gate_world"), dict)
+    ]
+    contract = {
+        stats.get("actor_id"): {"gamma": stats.get("gamma"), "n_step": stats.get("n_step")}
+        for stats in actor_stats
+        if isinstance(stats.get("gate_world"), dict)
+    }
+    merged = merge_gate_stats([row[2] for row in rows])
+    out = {
+        "actors": len(rows),
+        "merged": merged,
+        "hazard": hazard_summary(merged),
+        "exploration": exploration_summary(None, merged),
+        "per_actor": [
+            {
+                "actor_id": actor_id,
+                "epsilon": epsilon,
+                "hazard": hazard_summary(row),
+                "exploration": exploration_summary(epsilon, row),
+                "actor_contract": contract.get(actor_id),
+                **row,
+            }
+            for actor_id, epsilon, row in sorted(rows, key=lambda r: (r[0] is None, r[0]))
+        ],
+    }
+    if "mix" in merged:  # mixed-roster actors only (FRP-v3): per-mix exposure and hazard
+        from src.training.gate_roster import mix_summary
+
+        out["by_mix"] = mix_summary(merged)
+        for row_out, (_, _, row) in zip(
+            out["per_actor"], sorted(rows, key=lambda r: (r[0] is None, r[0]))
+        ):
+            if "mix" in row:
+                row_out["by_mix"] = mix_summary(row)
+    return out
+
+
+def write_run_summary(path: str, summary: Dict[str, Any]) -> None:
+    """Create-only JSON run summary (non-finite floats become null)."""
+    import json
+
+    def clean(value: Any) -> Any:
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        if isinstance(value, dict):
+            return {str(k): clean(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [clean(v) for v in value]
+        return value
+
+    with open(path, "x", encoding="utf-8") as stream:
+        json.dump(clean(summary), stream, sort_keys=True, indent=2, allow_nan=False)
+        stream.write("\n")
+
+
 def build_apex_runtime_snapshot(
     *,
     learner_updates: int,
@@ -1167,6 +1351,13 @@ def train_apex(
     heartbeat_timeout_seconds: float = 30.0,
     seed: Optional[int] = None,
     resume_mode: str = "weights-only",
+    gate_world_spec: Optional[Dict[str, Any]] = None,
+    max_replay_ratio: Optional[float] = None,
+    save_at_updates: Optional[Sequence[int]] = None,
+    learning_off: bool = False,
+    stop_file: Optional[str] = None,
+    run_summary_out: Optional[str] = None,
+    checkpoint_metadata: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Run distributed Ape-X DQN training.
 
@@ -1208,9 +1399,36 @@ def train_apex(
         max_environment_transitions: Optional aggregate actor-frame budget.
         max_wall_time_seconds: Optional coordinator wall-clock budget.
         heartbeat_timeout_seconds: Maximum age of a reported actor heartbeat.
+        gate_world_spec: Opt-in gate-world actors (``src/training/gate_world.py``):
+            deployment world, frozen respawning pool opponents, terminal hero,
+            optional v8 veto with veto-routed exploration, hero-only transitions.
+        max_replay_ratio: Opt-in cap on ``updates * batch_size / transitions_added``;
+            the learner waits for actor data instead of exceeding it.
+        save_at_updates: Opt-in pre-declared learner-update marks; each is saved
+            create-only as ``apex_mark_u<N>.pth`` (+ ``.sha256``) the moment the
+            learner reaches it (0 = right after the resume load, before any update).
+        learning_off: Opt-in: never update the learner (actors only, e.g. a hazard
+            acceptance check); needs ``max_environment_transitions``.
+        stop_file: Opt-in cooperative stop: when this path exists the run stops
+            (recovery checkpoint) and raises, so the process exits non-zero.
+        run_summary_out: Opt-in create-only JSON run summary (exit cause, marks,
+            replay ratio, gate-world hazard counters).
+        checkpoint_metadata: Opt-in JSON metadata copied into every mark checkpoint.
     """
     if resume_mode not in {"weights-only", "continuation"}:
         raise ValueError(f"Unsupported Apex resume mode {resume_mode!r}")
+    marks = parse_save_at_updates(save_at_updates)
+    if max_replay_ratio is not None:
+        max_replay_ratio = float(max_replay_ratio)
+        if not math.isfinite(max_replay_ratio) or max_replay_ratio <= 0.0:
+            raise ValueError("max_replay_ratio must be finite and positive")
+    if learning_off:
+        if max_environment_transitions is None:
+            raise ValueError("learning_off needs max_environment_transitions")
+        if any(mark > 0 for mark in marks) or max_replay_ratio is not None:
+            raise ValueError("learning_off cannot save positive marks or cap a replay ratio")
+    if run_summary_out is not None and os.path.exists(run_summary_out):
+        raise FileExistsError(f"run summary {run_summary_out} already exists")
     # This is deliberately the first stochastic operation in the coordinator.
     # Child actors receive named streams from this one resolved identity.
     from src.core.seeding import initialize_run_seed
@@ -1240,6 +1458,8 @@ def train_apex(
     total_steps = budgets.max_learner_updates
     if heartbeat_timeout_seconds <= 0:
         raise ValueError("heartbeat_timeout_seconds must be positive")
+    if marks and marks[-1] > total_steps:
+        raise ValueError("save-at-updates marks must not exceed the learner-update budget")
 
     use_config = config_path is not None
     if config_path:
@@ -1400,6 +1620,25 @@ def train_apex(
         actor_boost_exploration_rate=actor_boost_exploration_rate,
         actor_danger_exploration_rate=actor_danger_exploration_rate,
     )
+    if gate_world_spec is not None:
+        from src.training.gate_world import GateWorldSpec, gate_world_profile
+
+        resolved_gate_world = GateWorldSpec.from_mapping(gate_world_spec)
+        if (
+            actor_board_scale != 1.0
+            or actor_food_multiplier != 1.0
+            or actor_env_num_snakes != GameConfig.NUM_SNAKES
+        ):
+            raise ValueError(
+                "gate-world actors play the deployment world: actor board scale 1.0, "
+                "food multiplier 1.0 and the configured num_snakes"
+            )
+        if opponent_pool_dir:
+            raise ValueError("gate-world actors take their opponents from the gate world spec")
+        if resolved_gate_world.roster_width + 1 != GameConfig.NUM_SNAKES:
+            raise ValueError("gate-world roster width must be num_snakes - 1")
+        gate_world_profile(resolved_gate_world)  # fail before any process starts
+        gate_world_spec = resolved_gate_world.to_dict()
 
     # ── Device setup ──────────────────────────────────────────────────
     device = DeviceManager.get_device()
@@ -1474,6 +1713,19 @@ def train_apex(
     print(f"  Gamma:           {gamma}")
     print(f"  Learning rate:   {learning_rate}")
     print(f"  Target update:   {target_update_freq}")
+    if gate_world_spec is not None:
+        print(
+            f"  Gate world:      horizon={gate_world_spec['horizon']} "
+            f"veto={gate_world_spec['veto']}(lambda={gate_world_spec['veto_lambda']}) "
+            f"explore_through_veto={gate_world_spec['explore_through_veto']}"
+            f"({gate_world_spec['explore_filter']})"
+        )
+    if max_replay_ratio is not None:
+        print(f"  Max replay ratio: {max_replay_ratio}")
+    if marks:
+        print(f"  Save at updates: {list(marks)}")
+    if learning_off:
+        print("  Learning:        OFF (actors only)")
     print()
 
     resume_checkpoint_state = load_validated_apex_resume_checkpoint(
@@ -1669,10 +1921,38 @@ def train_apex(
             pool_latest_fraction=pool_latest_fraction,
             config_path=config_path,
             base_seed=seed_context.effective_seed,
+            gate_world=gate_world_spec,
         )
 
         # ── Checkpoint manager ────────────────────────────────────────────
         os.makedirs(checkpoint_dir, exist_ok=True)
+
+        saved_marks: Dict[int, Dict[str, Any]] = {}
+        pending_marks = set(marks)
+        replay_ratio_waits = [0]
+        last_total_added = [None]
+
+        def save_mark(mark: int) -> None:
+            path = mark_checkpoint_path(checkpoint_dir, mark)
+            state = build_mark_checkpoint_state(
+                learner.get_state_dict(),
+                mark=mark,
+                apex_checkpoint_config=apex_checkpoint_config,
+                seed_manifest=seed_manifest,
+                resume_mode=resume_mode if resume_checkpoint_state is not None else "fresh",
+                resume_parent=resume_parent,
+                gate_world_spec=gate_world_spec,
+                checkpoint_metadata=checkpoint_metadata,
+            )
+            sha = write_once_checkpoint(path, state)
+            saved_marks[int(mark)] = {"path": path, "sha256": sha}
+            if hasattr(learner, "td_clamp_stats"):
+                saved_marks[int(mark)]["td_target_clamp"] = learner.td_clamp_stats()
+            pending_marks.discard(int(mark))
+            print(f"  Mark checkpoint saved: {path} ({sha[:12]})")
+
+        if 0 in pending_marks:
+            save_mark(0)
 
         # ── Signal handler for graceful shutdown ───────────────────────────
         shutdown_requested = [False]
@@ -1820,6 +2100,21 @@ def train_apex(
             exit_cause = precheck_cause or runtime_supervisor.stop_cause(latest_snapshot) or ""
             if exit_cause:
                 break
+            if stop_file_requested(stop_file):
+                exit_cause = "stop_file"
+                break
+            if learning_off:
+                time.sleep(0.05)
+                continue
+            if max_replay_ratio is not None:
+                total_added = buffer_replay_health.get("total_added")
+                last_total_added[0] = total_added
+                if not replay_ratio_allows_update(
+                    learner.step_count, batch_size, total_added, max_replay_ratio
+                ):
+                    replay_ratio_waits[0] += 1
+                    time.sleep(0.01)
+                    continue
 
             # ── Learner training step ─────────────────────────────────
             metrics = learner.train_step()
@@ -1870,6 +2165,8 @@ def train_apex(
                 continue
 
             step = learner.step_count
+            if step in pending_marks:
+                save_mark(step)
 
             # ── Broadcast weights to actors ───────────────────────────
             if learner.should_broadcast_weights():
@@ -2039,6 +2336,8 @@ def train_apex(
             captured_state["resume_parent"] = resume_parent
             captured_state["avg_reward"] = _mean_or_zero(episode_rewards)
             final_buffer_replay_health = collect_buffer_replay_health(learner.buffer_client)
+            if final_buffer_replay_health.get("total_added") is not None:
+                last_total_added[0] = final_buffer_replay_health["total_added"]
             attach_replay_health_metadata(
                 captured_state,
                 actor_replay=final_actor_replay,
@@ -2123,8 +2422,65 @@ def train_apex(
         print(f"  Learner updates: {final_step:,}")
         print(f"  Elapsed seconds: {runtime_supervisor.elapsed_seconds():.2f}")
         print(f"  Exit cause: {exit_cause or 'interrupted'}")
+        if run_summary_out is not None:
+            total_added_final = last_total_added[0]
+            summary = {
+                "schema": RUN_SUMMARY_SCHEMA,
+                "exit_cause": exit_cause or "interrupted",
+                "completed": bool(completed),
+                "run_failure": None if run_failure is None else repr(run_failure),
+                "learner_updates": int(final_step),
+                "elapsed_seconds": runtime_supervisor.elapsed_seconds(),
+                "config_path": config_path,
+                "resume_checkpoint": resume_checkpoint,
+                "resume_mode": resume_mode,
+                "seed_manifest": dict(seed_manifest),
+                "num_actors": num_actors,
+                "batch_size": batch_size,
+                "learning_off": bool(learning_off),
+                "marks_requested": list(marks),
+                "marks_saved": {str(k): v for k, v in sorted(saved_marks.items())},
+                "marks_missing": sorted(pending_marks),
+                "replay": {
+                    "max_replay_ratio": max_replay_ratio,
+                    "total_added": total_added_final,
+                    "samples_drawn": int(final_step) * int(batch_size),
+                    "replay_ratio": (
+                        int(final_step) * int(batch_size) / total_added_final
+                        if total_added_final
+                        else None
+                    ),
+                    "ratio_waits": replay_ratio_waits[0],
+                },
+                "gate_world_spec": gate_world_spec,
+                "gate_world": (
+                    summarize_gate_world_actor_stats(list(actor_stats_by_id.values()))
+                    if gate_world_spec is not None
+                    else None
+                ),
+                "checkpoint_metadata": checkpoint_metadata,
+                "learner_contract": {
+                    "gamma": float(learner.config.gamma),
+                    "n_step": int(learner.config.n_step),
+                    "target_update_freq": int(learner.config.target_update_freq),
+                    "q_value_clip": float(learner.config.q_value_clip),
+                },
+                "td_target_clamp": (
+                    learner.td_clamp_stats() if hasattr(learner, "td_clamp_stats") else None
+                ),
+            }
+            try:
+                write_run_summary(run_summary_out, summary)
+                print(f"  Run summary: {run_summary_out}")
+            except BaseException as error:
+                if run_failure is None:
+                    run_failure = error
+                else:
+                    run_failure.add_note(f"Run summary also failed: {error!r}")
         if run_failure is not None:
             raise run_failure
+        if exit_cause == "stop_file":
+            raise RuntimeError(f"Ape-X run stopped by stop file {stop_file}")
         if shutdown_requested[0]:
             raise RuntimeError("Ape-X run interrupted before a declared budget was reached")
 
@@ -2361,7 +2717,66 @@ Examples:
         ),
     )
 
+    parser.add_argument(
+        "--gate-world-spec",
+        type=str,
+        default=None,
+        help=(
+            "Opt-in JSON gate-world spec (src/training/gate_world.py): actors play the "
+            "promotion-v2 deployment world (frozen pool opponents that respawn, terminal "
+            "hero, optional v8 veto + veto-routed exploration) and push hero transitions only"
+        ),
+    )
+    parser.add_argument(
+        "--max-replay-ratio",
+        type=float,
+        default=None,
+        help="Opt-in cap on learner samples per pushed transition (updates*batch/added)",
+    )
+    parser.add_argument(
+        "--save-at-updates",
+        type=str,
+        default=None,
+        help="Opt-in comma list of learner-update marks saved create-only (0 = at load)",
+    )
+    parser.add_argument(
+        "--learning-off",
+        action="store_true",
+        help="Opt-in: actors only, never update the learner (needs an environment budget)",
+    )
+    parser.add_argument(
+        "--stop-file",
+        type=str,
+        default=None,
+        help="Opt-in cooperative stop: stop (non-zero exit) once this path exists",
+    )
+    parser.add_argument(
+        "--run-summary-out",
+        type=str,
+        default=None,
+        help="Opt-in create-only JSON run summary path",
+    )
+    parser.add_argument(
+        "--checkpoint-metadata",
+        type=str,
+        default=None,
+        help="Opt-in JSON file whose object is copied into every mark checkpoint",
+    )
+
     args = parser.parse_args()
+
+    gate_world_spec = None
+    if args.gate_world_spec is not None:
+        import json
+
+        with open(args.gate_world_spec, encoding="utf-8") as stream:
+            gate_world_spec = json.load(stream)
+    checkpoint_metadata = None
+    if args.checkpoint_metadata is not None:
+        import json
+
+        with open(args.checkpoint_metadata, encoding="utf-8") as stream:
+            checkpoint_metadata = json.load(stream)
 
     if args.total_steps is not None and args.max_learner_updates is not None:
         requested_total_steps = args.total_steps
@@ -2398,6 +2813,13 @@ Examples:
         heartbeat_timeout_seconds=args.heartbeat_timeout_seconds,
         seed=args.seed,
         resume_mode=args.resume_mode,
+        gate_world_spec=gate_world_spec,
+        max_replay_ratio=args.max_replay_ratio,
+        save_at_updates=parse_save_at_updates(args.save_at_updates),
+        learning_off=args.learning_off,
+        stop_file=args.stop_file,
+        run_summary_out=args.run_summary_out,
+        checkpoint_metadata=checkpoint_metadata,
     )
 
 

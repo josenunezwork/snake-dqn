@@ -12,9 +12,18 @@ A job file is JSON::
 ``checkpoints`` must be exactly the non-scripted roster members plus the hero, and every
 one must be in ``checkpoint_allowlist.json``. Anything strict/serving is refused.
 
+A wrapper with ``kind: "unit"`` (``wrappers.py``) takes episodes that also carry a ``unit``
+object: one study unit of several worlds played in one batched call (FRP-v3 Phase R)::
+
+    {..., "world_seed": <first world>, "world_index": <its index>,
+     "roster_member_sha256s": <first world's roster>,
+     "unit": {"unit_id", "hero", "hero_sha256", "seed", "worlds": [...],
+              "world_indices": [...], "rosters": [[5 sha256s] per world], "prefix",
+              "control", "tier", "smoke_frames", "plan_digest"}}
+
+Its hero (``unit.hero_sha256``) and every roster member must be in the job's checkpoints.
 Allow-list entries may carry ``"root": "artifacts_root"`` (a trained checkpoint pinned where
-the study wrote it); the default root is the policy's ``checkpoint_root``. (Same rule and code
-as branch frp-v3-phaser-rp, commit 2e0947f's parent; ported for the FRP-v3 strict gate.)
+the study wrote it); the default root is the policy's ``checkpoint_root``.
 """
 
 from __future__ import annotations
@@ -24,18 +33,32 @@ import json
 import re
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Sequence
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from research.runpod_fanout.wrappers import HERO_SHA256, SCRIPTED_SHA256, WRAPPERS
 
 HERE = Path(__file__).resolve().parent
 POLICY_PATH = HERE / "fanout_policy.json"
 ALLOWLIST_PATH = HERE / "checkpoint_allowlist.json"
-ALLOWLIST_ROOTS = ("checkpoint_root", "artifacts_root")
 JOB_SCHEMA = "runpod-fanout-job/v1"
 MIXES = ("frozen", "scripted", "mixed")
 ENGINES = ("live", "simd")
-MAX_HORIZON = 5000
+MAX_HORIZON = 5000  # default; a wrapper may raise it with ``max_horizon`` (wrappers.py)
+ALLOWLIST_ROOTS = ("checkpoint_root", "artifacts_root")
+UNIT_KEYS = (
+    "unit_id",
+    "hero",
+    "hero_sha256",
+    "seed",
+    "worlds",
+    "world_indices",
+    "rosters",
+    "prefix",
+    "control",
+    "tier",
+    "smoke_frames",
+    "plan_digest",
+)
 ROSTER_WIDTH = 5
 JOB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,23}$")
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -102,24 +125,119 @@ def episode_key(ep: Mapping[str, Any]) -> str:
     return f"{episode_group(ep)}/{episode_filename(ep)}"
 
 
+BASE_EPISODE_KEYS = (
+    "wrapper",
+    "arm",
+    "mix",
+    "world_seed",
+    "world_index",
+    "horizon",
+    "engine",
+    "roster_member_sha256s",
+)
+
+
+def is_unit_wrapper(wrapper: Optional[Mapping[str, Any]]) -> bool:
+    return bool(wrapper) and wrapper.get("kind") == "unit"
+
+
+def _int_in(value: Any, lo: int, hi: int) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and lo <= value <= hi
+
+
+def _roster_errors(where: str, roster: Any, ckpts: set) -> List[str]:
+    if not isinstance(roster, list) or len(roster) != ROSTER_WIDTH:
+        return [f"{where} roster must list {ROSTER_WIDTH} sha256s"]
+    errors = []
+    for sha in roster:
+        if not isinstance(sha, str) or not SHA_RE.match(sha):
+            errors.append(f"{where} roster entry {sha!r} is not a sha256")
+        elif sha not in SCRIPTED_SHA256 and sha not in ckpts:
+            errors.append(f"{where} roster member {sha[:12]} is not in the job's checkpoints")
+    return errors
+
+
+def _check_unit(where: str, ep: Mapping[str, Any], wrapper: Mapping[str, Any], ckpts: set):
+    """Structure of a ``kind: unit`` episode's ``unit`` object (the study's own exporter and
+    the worker check that it IS the study's unit; this checks shape and the checkpoints)."""
+    unit = ep.get("unit")
+    if not isinstance(unit, Mapping) or set(unit) != set(UNIT_KEYS):
+        return [f"{where} unit keys must be exactly {sorted(UNIT_KEYS)}"]
+    errors: List[str] = []
+    if (wrapper.get("heroes") or {}).get(ep["arm"]) != unit["hero"]:
+        errors.append(f"{where} arm {ep['arm']!r} does not name hero {unit['hero']!r}")
+    if not isinstance(unit["unit_id"], str) or not unit["unit_id"]:
+        errors.append(f"{where} unit_id must be a non-empty string")
+    sha = unit["hero_sha256"]
+    if not isinstance(sha, str) or not SHA_RE.match(sha):
+        errors.append(f"{where} unit hero_sha256 is not a sha256")
+    elif sha not in ckpts:
+        errors.append(f"{where} unit hero {sha[:12]} is not in the job's checkpoints")
+    if not _int_in(unit["seed"], 0, 10**6):
+        errors.append(f"{where} unit seed must be an int")
+    worlds, indices, rosters = unit["worlds"], unit["world_indices"], unit["rosters"]
+    most = int(wrapper.get("max_unit_worlds", 1))
+    if (
+        not isinstance(worlds, list)
+        or not 1 <= len(worlds) <= most
+        or not all(_int_in(w, 0, 2**32 - 1) for w in worlds)
+        or len(set(worlds)) != len(worlds)
+    ):
+        return errors + [f"{where} unit worlds must be 1..{most} distinct uint32 seeds"]
+    if (
+        not isinstance(indices, list)
+        or len(indices) != len(worlds)
+        or not all(_int_in(x, 0, 10**6) for x in indices)
+    ):
+        errors.append(f"{where} unit world_indices must be one int per world")
+    elif ep["world_index"] != indices[0]:
+        errors.append(f"{where} world_index must be the unit's first world index")
+    if ep["world_seed"] != worlds[0]:
+        errors.append(f"{where} world_seed must be the unit's first world")
+    if not isinstance(rosters, list) or len(rosters) != len(worlds):
+        errors.append(f"{where} unit rosters must be one roster per world")
+    else:
+        for k, roster in enumerate(rosters):
+            errors.extend(_roster_errors(f"{where} unit world {k}", roster, ckpts))
+        if ep["roster_member_sha256s"] != rosters[0]:
+            errors.append(f"{where} roster_member_sha256s must be the first world's roster")
+    if not isinstance(unit["control"], bool):
+        errors.append(f"{where} unit control must be a bool")
+    if unit["tier"] not in tuple(wrapper.get("tiers") or ()):
+        errors.append(f"{where} unit tier {unit['tier']!r} not in {wrapper.get('tiers')}")
+    prefix = unit["prefix"]
+    if prefix is not None and not _int_in(prefix, 1, max(1, int(ep["horizon"]) - 1)):
+        errors.append(f"{where} unit prefix must be None or in [1, horizon)")
+    if unit["control"] is True and (prefix is not None or len(worlds) != 1):
+        errors.append(f"{where} a control unit has one world and no prefix")
+    if unit["smoke_frames"] is not None and not _int_in(unit["smoke_frames"], 1, 10**6):
+        errors.append(f"{where} unit smoke_frames must be None or a positive int")
+    if not isinstance(unit["plan_digest"], str) or not SHA_RE.match(unit["plan_digest"]):
+        errors.append(f"{where} unit plan_digest must be a sha256")
+    return errors
+
+
+def episode_checkpoints(ep: Mapping[str, Any]) -> set:
+    """Non-scripted checkpoints an episode uses (hero(es) and roster members)."""
+    used = {s for s in ep["roster_member_sha256s"] if s not in SCRIPTED_SHA256}
+    unit = ep.get("unit")
+    if isinstance(unit, Mapping):
+        if isinstance(unit.get("hero_sha256"), str):
+            used.add(unit["hero_sha256"])
+        for roster in unit.get("rosters") or []:
+            used.update(s for s in roster if s not in SCRIPTED_SHA256)
+    return used
+
+
 def _check_episode(i: int, ep: Any, ckpts: set) -> List[str]:
     where = f"episodes[{i}]"
     if not isinstance(ep, Mapping):
         return [f"{where} is not an object"]
-    expected = {
-        "wrapper",
-        "arm",
-        "mix",
-        "world_seed",
-        "world_index",
-        "horizon",
-        "engine",
-        "roster_member_sha256s",
-    }
+    wrapper = WRAPPERS.get(ep.get("wrapper")) if isinstance(ep.get("wrapper"), str) else None
+    expected = set(BASE_EPISODE_KEYS) | ({"unit"} if is_unit_wrapper(wrapper) else set())
     if set(ep) != expected:
         return [f"{where} keys must be exactly {sorted(expected)}"]
     errors: List[str] = []
-    wrapper = WRAPPERS.get(ep["wrapper"])
     if wrapper is None:
         return [f"{where} wrapper {ep['wrapper']!r} is not a registered Tier-1 wrapper"]
     if ep["arm"] not in wrapper["arms"]:
@@ -128,25 +246,25 @@ def _check_episode(i: int, ep: Any, ckpts: set) -> List[str]:
         errors.append(f"{where} mix {ep['mix']!r}")
     if ep["engine"] not in ENGINES:
         errors.append(f"{where} engine {ep['engine']!r}")
-    elif ep["engine"] == "simd" and not (wrapper.get("simd") or {}).get(ep["arm"]):
+    elif ep["engine"] not in wrapper.get("engines", ENGINES):
+        errors.append(f"{where} wrapper {ep['wrapper']!r} does not run engine {ep['engine']!r}")
+    elif (
+        ep["engine"] == "simd"
+        and not is_unit_wrapper(wrapper)
+        and not (wrapper.get("simd") or {}).get(ep["arm"])
+    ):
         errors.append(f"{where} wrapper/arm has no SIMD mapping")
     for name, lo, hi in (
         ("world_seed", 0, 2**32 - 1),
         ("world_index", 0, 10**6),
-        ("horizon", 1, MAX_HORIZON),
+        ("horizon", 1, int(wrapper.get("max_horizon", MAX_HORIZON))),
     ):
         value = ep[name]
         if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
             errors.append(f"{where} {name} must be an int in [{lo}, {hi}]")
-    roster = ep["roster_member_sha256s"]
-    if not isinstance(roster, list) or len(roster) != ROSTER_WIDTH:
-        errors.append(f"{where} roster must list {ROSTER_WIDTH} sha256s")
-    else:
-        for sha in roster:
-            if not isinstance(sha, str) or not SHA_RE.match(sha):
-                errors.append(f"{where} roster entry {sha!r} is not a sha256")
-            elif sha not in SCRIPTED_SHA256 and sha not in ckpts:
-                errors.append(f"{where} roster member {sha[:12]} is not in the job's checkpoints")
+    errors.extend(_roster_errors(where, ep["roster_member_sha256s"], ckpts))
+    if is_unit_wrapper(wrapper) and not errors:
+        errors.extend(_check_unit(where, ep, wrapper, ckpts))
     return errors
 
 
@@ -219,7 +337,7 @@ def validate_job(
         if key in keys:
             errors.append(f"duplicate episode {key}")
         keys.add(key)
-        used.update(s for s in ep["roster_member_sha256s"] if s not in SCRIPTED_SHA256)
+        used.update(episode_checkpoints(ep))
     unused = ckset - used
     if unused:
         errors.append(f"checkpoints not used by any episode (not uploaded): {sorted(unused)}")
@@ -321,7 +439,13 @@ def deterministic_bytes(entry: Mapping[str, Any]) -> bytes:
 def summarize_job(job: Mapping[str, Any]) -> Dict[str, Any]:
     eps: Sequence[Mapping[str, Any]] = job["episodes"]
     by: Dict[str, int] = {}
+    worlds = 0
     for ep in eps:
         k = f"{ep['wrapper']} {ep['engine']} H{ep['horizon']} {ep['mix']} arm {ep['arm']}"
         by[k] = by.get(k, 0) + 1
-    return {"episodes": len(eps), "by_wrapper_engine_horizon_mix_arm": by}
+        unit = ep.get("unit")
+        worlds += len(unit["worlds"]) if isinstance(unit, Mapping) else 1
+    out: Dict[str, Any] = {"episodes": len(eps), "by_wrapper_engine_horizon_mix_arm": by}
+    if any(isinstance(ep.get("unit"), Mapping) for ep in eps):
+        out["world_episodes"] = worlds  # a unit episode plays several worlds
+    return out

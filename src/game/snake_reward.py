@@ -86,8 +86,9 @@ class SnakeRewardMixin:
         # Reward v2 (blueprint §3.2): event-based PBRS reward, delegated to the
         # pure shared module. Version 1 below stays bit-identical to legacy.
         if GameConfig.REWARD_VERSION == 2:
-            return self._calculate_reward_v2(
-                breakdown, ate_food, collided, other_snakes, frame_kills
+            return self._scale_reward(
+                breakdown,
+                self._calculate_reward_v2(breakdown, ate_food, collided, other_snakes, frame_kills),
             )
 
         # Terminal: death penalty (optionally scaled by mass, so dying while large
@@ -96,16 +97,23 @@ class SnakeRewardMixin:
             scale = GameConfig.REWARD_DEATH_LENGTH_SCALE
             if scale:
                 max_len = max(int(getattr(GameConfig, "MAX_LENGTH", 150)), 1)
-                norm_len = min(self.length / max_len, 2.0)
+                # rewards.death_length_cap (opt-in, default 2.0) bounds the
+                # normalized length; the default saturates at L = 2 * max_length.
+                norm_len = min(self.length / max_len, GameConfig.REWARD_DEATH_LENGTH_CAP)
                 death_reward = GameConfig.REWARD_DEATH * (1.0 + scale * norm_len)
                 # Floor at REWARD_MIN: the length scaling can drive the penalty
                 # below the configured clamp, which would otherwise bypass it.
-                clamped_death = max(death_reward, GameConfig.REWARD_MIN)
+                # rewards.death_floor: false (opt-in) restores the June
+                # (pre-f6f763c) unfloored penalty.
+                if GameConfig.REWARD_DEATH_FLOOR:
+                    clamped_death = max(death_reward, GameConfig.REWARD_MIN)
+                else:
+                    clamped_death = death_reward
                 breakdown["death"] = death_reward
                 breakdown["clamp_delta"] = clamped_death - death_reward
-                return clamped_death
+                return self._scale_reward(breakdown, clamped_death)
             breakdown["death"] = GameConfig.REWARD_DEATH
-            return GameConfig.REWARD_DEATH
+            return self._scale_reward(breakdown, GameConfig.REWARD_DEATH)
 
         reward = 0.0
         if ate_food:
@@ -173,7 +181,21 @@ class SnakeRewardMixin:
         # Clamp to reasonable range (safety net)
         clamped_reward = max(min(reward, GameConfig.REWARD_MAX), GameConfig.REWARD_MIN)
         breakdown["clamp_delta"] = clamped_reward - reward
-        return clamped_reward
+        return self._scale_reward(breakdown, clamped_reward)
+
+    @staticmethod
+    def _scale_reward(breakdown: Dict[str, float], reward: float) -> float:
+        """Apply the opt-in ``rewards.scale`` to every breakdown term and the reward.
+
+        A scale of 1.0 (the default) returns ``reward`` untouched. For a power of two
+        (e.g. 0.25) scaling is exact, so the breakdown still sums to the reward.
+        """
+        factor = GameConfig.REWARD_SCALE
+        if factor == 1.0:
+            return reward
+        for key in breakdown:
+            breakdown[key] = breakdown[key] * factor
+        return reward * factor
 
     def _calculate_reward_v2(
         self,

@@ -211,6 +211,11 @@ class ApexLearner:
 
         # Metrics tracking
         self._recent_losses: deque = deque(maxlen=100)
+        # TD-target clamp accounting (FRP-v5-H, memo N2): how many sampled n-step targets sit
+        # at the +-q_value_clip bound after clamping. Logging only; the update is unchanged.
+        self.td_target_count = 0
+        self.td_target_clamped = 0
+        self.td_target_clamped_low = 0
         self._recent_q_values: deque = deque(maxlen=100)
         self._recent_priorities: deque = deque(maxlen=100)
         self._recent_td_errors: deque = deque(maxlen=100)
@@ -445,6 +450,14 @@ class ApexLearner:
             next_action_mask_modes=next_action_mask_modes,
         )
 
+        # Clamp accounting (logging only; see __init__)
+        with torch.no_grad():
+            clamped = int((td_targets.abs() >= self.config.q_value_clip).sum().item())
+            clamped_low = int((td_targets <= -self.config.q_value_clip).sum().item())
+        self.td_target_count += int(td_targets.numel())
+        self.td_target_clamped += clamped
+        self.td_target_clamped_low += clamped_low
+
         # Compute TD errors for priority updates
         with torch.no_grad():
             td_errors = (current_q_values - td_targets).abs()
@@ -490,6 +503,7 @@ class ApexLearner:
             "step": self.step_count,
             "buffer_size": buffer_size,
         }
+        metrics["td_target_clamp_fraction"] = clamped / max(1, int(td_targets.numel()))
         metrics.update(next_action_quality)
 
         # Log to TensorBoard
@@ -565,6 +579,20 @@ class ApexLearner:
         """
         self.dqn.load_state_dict(weights)
         hard_update(self.target_dqn, self.dqn)
+
+    def td_clamp_stats(self) -> Dict[str, Any]:
+        """Cumulative TD-target clamp accounting since this learner was built (running totals;
+        difference two marks for a per-window rate)."""
+        return {
+            "q_value_clip": float(self.config.q_value_clip),
+            "targets": int(self.td_target_count),
+            "clamped": int(self.td_target_clamped),
+            "clamped_low": int(self.td_target_clamped_low),
+            "clamped_high": int(self.td_target_clamped - self.td_target_clamped_low),
+            "fraction": (
+                self.td_target_clamped / self.td_target_count if self.td_target_count else None
+            ),
+        }
 
     def get_state_dict(self) -> Dict[str, Any]:
         """Get complete learner state for checkpointing.

@@ -277,6 +277,26 @@ class AISnake(Snake):
         # Opt-in serving-time safety veto (src/evaluation/safety_veto.py). None
         # (the default) leaves greedy selection exactly as before.
         self.safety_veto = None
+        # Opt-in (default off): route epsilon-random exploration actions through
+        # the installed safety veto as its base action, so exploration cannot
+        # bypass the veto (FRP-v2 training actors). Off, exploration is unchanged.
+        self.veto_filter_exploration = False
+        # Opt-in (default None) companion of veto_filter_exploration: a callable
+        # ``(snake, other_snakes, masked_q, action_mask, proposal) -> bool``. When
+        # it returns True the random proposal is kept as is; otherwise the veto
+        # decides with the proposal as its base action (FRP-v2 "safety" filter).
+        # None routes every proposal through the veto (FRP-v2 "route" filter).
+        self.exploration_safety_filter = None
+        # Counters for routed exploration (only updated while the flag is on).
+        self.explore_veto_counts = {
+            "explore_decisions": 0,
+            "routed": 0,
+            "changed_by_veto": 0,
+            "proposal_was_greedy": 0,
+            "final_is_greedy": 0,
+            "final_not_greedy": 0,
+            "kept_by_filter": 0,
+        }
 
     # =========================================================================
     # Action Selection
@@ -523,14 +543,21 @@ class AISnake(Snake):
         # Deterministic inference must not advance the Python RNG shared with
         # live food spawning. Positive-epsilon exploration keeps its draw order.
         explore = effective_epsilon > 0.0 and random.random() < effective_epsilon
+        # Opt-in: an exploration action is routed through the safety veto, which
+        # needs this decision's Q row (computed below even when not recorded).
+        route_explore = bool(
+            explore and self.safety_veto is not None and self.veto_filter_exploration
+        )
         if not record_q_values:
             self.last_q_values = None
 
         # Get Q-values from policy network (6 outputs: 3 dirs × 2 speed modes)
         q_values = None
         raster_context = None
-        should_compute_q = getattr(self.policy, "obs_spec", None) == "raster31v3" or not (
-            explore and not record_q_values
+        should_compute_q = (
+            getattr(self.policy, "obs_spec", None) == "raster31v3"
+            or not (explore and not record_q_values)
+            or route_explore
         )
         if should_compute_q:
             with torch.no_grad():
@@ -583,6 +610,10 @@ class AISnake(Snake):
                 action = random.choice(boost_actions)
             else:
                 action = random.choice(safe_actions)
+            if route_explore:
+                action = self._route_exploration_through_veto(
+                    action, q_values, safe_actions, other_snakes, raster_context is None
+                )
         elif q_values is not None:
             action_mask = action_mask_from_safe_actions(
                 safe_actions,
@@ -639,6 +670,57 @@ class AISnake(Snake):
         self._pre_collision_state = current_state
         self._pre_collision_action = action
         self._pre_collision_epsilon = effective_epsilon
+
+    def _route_exploration_through_veto(
+        self,
+        proposal: int,
+        q_values: Optional[torch.Tensor],
+        safe_actions: List[int],
+        other_snakes: List["Snake"],
+        allow_fallback: bool,
+    ) -> int:
+        """Return the safety veto's decision with the random ``proposal`` as base action.
+
+        Opt-in (``veto_filter_exploration``). The veto sees the same masked Q row and
+        hard mask a greedy decision would; a proposal outside that mask (only possible
+        with danger exploration) is returned unchanged, since the veto never takes a
+        masked base action. With an ``exploration_safety_filter`` installed, a proposal
+        the filter accepts is kept without calling the veto (``kept_by_filter``).
+
+        Counters (``explore_veto_counts``): ``routed`` proposals reached the filter or
+        the veto; ``changed_by_veto`` of them ended on another action; ``final_is_greedy``
+        / ``final_not_greedy`` compare the executed action with this decision's masked
+        greedy argmax (``final_not_greedy / frames`` is the effective exploration rate).
+        """
+        counts = self.explore_veto_counts
+        counts["explore_decisions"] += 1
+        if q_values is None:
+            return proposal
+        action_mask = action_mask_from_safe_actions(
+            safe_actions, device=q_values.device, allow_fallback=allow_fallback
+        )
+        if not bool(action_mask[int(proposal)]):
+            return proposal
+        masked_q = torch.where(
+            action_mask,
+            q_values,
+            torch.full_like(q_values, INVALID_Q_VALUE),
+        )
+        greedy = int(masked_q.argmax().item())
+        keep = self.exploration_safety_filter
+        if keep is not None and keep(self, other_snakes, masked_q, action_mask, int(proposal)):
+            action = int(proposal)
+            counts["kept_by_filter"] += 1
+        else:
+            action = int(
+                self.safety_veto.apply(self, other_snakes, masked_q, action_mask, proposal)
+            )
+        counts["routed"] += 1
+        counts["changed_by_veto"] += int(action != int(proposal))
+        counts["proposal_was_greedy"] += int(int(proposal) == greedy)
+        counts["final_is_greedy"] += int(action == greedy)
+        counts["final_not_greedy"] += int(action != greedy)
+        return action
 
     def compute_reward_and_train(
         self,

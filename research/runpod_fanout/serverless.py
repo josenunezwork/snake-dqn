@@ -56,6 +56,34 @@ Price: a worker is reserved at max(vCPU x usd_per_vcpu_hr, usd_per_worker_hr_min
 (live billing showed 2-vCPU workers at 7x their vCPU list price, see serverless_policy.json
 ``price_evidence``), and every few minutes the account balance must not fall faster than the
 ledger's reservations allow (``balance_guard_seconds``), else the run aborts.
+
+Real-spend hard stop (``runner.py run ... --spend-cap-usd USD``, optional): the run aborts
+(jobs cancelled, queue purged, endpoint scaled to 0 and deleted, receipt written) once the
+LARGER of two spend measures reaches USD: (a) the reserved-rate accrual, checked every loop:
+every worker of every endpoint of the run billed from its create to now +
+``SPEND_CAP_LOOKAHEAD_SECONDS`` at the reserved rate (``Endpoint.upper_bound``; it needs no
+API and does not lag), and (b) the account balance drop since the run started, read every
+``SPEND_CAP_CHECK_SECONDS`` (account-wide; serverless billing reaches the balance only ~1 h
+later, so inside a run (a) is what trips; (b) catches spend outside the runner and a price
+above the reserved one once it shows). Repeated balance read failures abort too. The cap
+holds at the reserved rates; a price above them shows only in the balance (the balance
+guard, the receipt's price check). The API-free accrual check also runs before every job
+submission and between the loop's API calls, so one slow iteration cannot carry it past the
+cap. The cap does not rely on the runner alone: each endpoint of a capped run gets a horizon
+(``rpf_until_epoch``, which also bounds its executionTimeout and every job timeout) of at most
+the time its reserved-rate accrual, added to what the run's other endpoints can accrue, comes
+within ``SPEND_CAP_HORIZON_MARGIN_SECONDS`` of the cap; the watchdog deletes an endpoint past
+its horizon whether the runner is alive, hung or dead. In addition to the ledger's worst-case
+reservation (``--budget``), which bounds what the run may commit.
+
+Partial capacity (``min_workers``, optional; the capacity check runs either way): once,
+``capacity_check_seconds`` after the probe came back, episode jobs that have waited a whole
+cold start IN_QUEUE while fewer workers run than the endpoint has mean RunPod gave the run
+less capacity than planned; if the running workers are fewer than ``min_workers`` (what the
+caller's plan needs, e.g. for its speed rule) or the open units no longer fit the remaining
+wall on them (``wall_fits``), the run aborts (cancel, purge, delete) instead of queueing
+until its deadline. An endpoint created with fewer than ``min_workers`` workers (quota race,
+budget) aborts at once.
 """
 
 from __future__ import annotations
@@ -117,6 +145,13 @@ MAX_UNIT_EPISODES = MAX_JOB_EPISODES  # (old name) a unit must fit one job
 OUTPUT_OVERHEAD = 1.3  # a record travels as a JSON string inside the job output (escaping)
 OUTPUT_FIXED_BYTES = 65536  # worker info + per-result fields
 QUOTA_CREATE_RETRIES = 3  # a create refused for the worker quota (a race) re-checks the quota
+SPEND_CAP_CHECK_SECONDS = 60.0  # balance read interval of the real-spend hard stop
+SPEND_CAP_READ_FAILURES = 5  # consecutive unreadable balances that abort a capped run
+SPEND_CAP_LOOKAHEAD_SECONDS = 180.0  # accrual looks ahead: next loop + the teardown
+# A capped run's endpoint horizon (rpf_until_epoch) ends this long before the reserved-rate
+# accrual reaches the cap: Endpoint.upper_bound's +60 s, plus the lookahead, plus 60 s for the
+# watchdog's 120 s grace + 30 s poll to be absorbed (see ServerlessRunner.cap_until).
+SPEND_CAP_HORIZON_MARGIN_SECONDS = 60.0 + SPEND_CAP_LOOKAHEAD_SECONDS + 60.0
 Abort = rmod.Abort
 
 
@@ -362,7 +397,7 @@ def seeder_pod_body(
         # sits idle; the seeder just copies files and builds venvs on the mounted volume.
         compute = {
             "computeType": "GPU",
-            "gpuTypeIds": [flavor[len(GPU_SEEDER_PREFIX):]],
+            "gpuTypeIds": [flavor[len(GPU_SEEDER_PREFIX) :]],
             "gpuCount": 1,
         }
     else:
@@ -1005,10 +1040,26 @@ class ServerlessRunner(rmod.Runner):
         flavors: Sequence[str],
         registry: Optional[Registry] = None,
         max_wall_minutes: Optional[float] = None,
+        spend_cap_usd: Optional[float] = None,
+        min_workers: Optional[int] = None,
         **kw: Any,
     ):
+        if spend_cap_usd is not None and not float(spend_cap_usd) > 0:
+            raise jobspec.JobError("--spend-cap-usd must be > 0")
+        if min_workers is not None and int(min_workers) < 1:
+            raise jobspec.JobError("min_workers must be >= 1")
         super().__init__(job, policy, allowlist, run_dir, **kw)
         self.sp = sls_policy
+        self.spend_cap_usd = None if spend_cap_usd is None else float(spend_cap_usd)
+        self.last_spend_check = 0.0
+        self.spend_read_failures = 0
+        self.spend_last: Dict[str, Any] = {}
+        self.spend_tripped = False
+        self.spend_trip_reason: Optional[str] = None
+        self.min_workers = None if min_workers is None else int(min_workers)
+        self.probe_ok_at: Optional[float] = None
+        self.capacity: Dict[str, Any] = {}
+        self.episode_workers: set = set()  # workers that completed an episode job
         self.wall_minutes = run_wall_minutes(job, max_wall_minutes)
         self.workers = int(sizing["workers"])
         self.vcpu = int(sizing["vcpu_per_worker"])
@@ -1204,6 +1255,12 @@ class ServerlessRunner(rmod.Runner):
         workers = min(self.workers, int(want))
         while workers >= 1:
             rate = workers * per_worker * margin
+            until = self.cap_until(now, rate)
+            if until - now < 120:
+                raise Abort(
+                    f"the ${self.spend_cap_usd:.2f} spend cap leaves this endpoint "
+                    f"{max(0.0, until - now):.0f} s at its reserved rate (${rate:.3f}/hr)"
+                )
             worst = LEDGER_SAFETY * rate * (max(0.0, until - now) + 60) / 3600
             if worst > self.budget - self.committed_worst() + 1e-9:
                 why = f"job budget: worst {worst:.3f} > remaining budget"
@@ -1216,6 +1273,14 @@ class ServerlessRunner(rmod.Runner):
             workers -= 1
         if workers < 1:
             raise Abort(f"no serverless reservation fits: {why}")
+        if until < self.hard_end:
+            self.log(
+                "endpoint_horizon_capped",
+                until_epoch=round(until, 1),
+                minutes=round((until - now) / 60, 1),
+                hard_end_minutes=round((self.hard_end - now) / 60, 1),
+                cap_usd=self.spend_cap_usd,
+            )
         if workers != min(self.workers, int(want)):
             self.log(
                 "workers_reduced", wanted=min(self.workers, int(want)), got=workers, reason=why
@@ -1400,7 +1465,7 @@ class ServerlessRunner(rmod.Runner):
         units = list(units) if units else ([unit] if unit else [])
         keys = [k for u in units for k in self.unit_keys(u)]
         timeout = self.exec_timeout(keys) if keys else 600.0
-        timeout = min(timeout, self.hard_end - now - 60)
+        timeout = min(timeout, min(self.hard_end, ep.until) - now - 60)
         if timeout < 30 or any(not self.unit_keys(u) for u in units):
             return False
         per_episode = max(30.0, timeout - 60)  # inside RunPod's limit
@@ -1521,6 +1586,8 @@ class ServerlessRunner(rmod.Runner):
         ep.exec_seconds += float(st.get("executionTime") or 0) / 1000.0
         if st.get("workerId"):
             ep.workers_seen.add(str(st["workerId"]))
+            if j.op == "episodes":
+                self.episode_workers.add(str(st["workerId"]))
         out = st.get("output")
         if status != "COMPLETED" or not isinstance(out, dict):
             self.save_failure(j, dict(st))
@@ -1592,6 +1659,7 @@ class ServerlessRunner(rmod.Runner):
         if worker.get("handler_sha256") != handler_sha256():
             raise Abort("worker handler bytes differ from this runner's sls_handler.py")
         self.probe_ok = True
+        self.probe_ok_at = self.clock()
         self.probe_worker = dict(worker)
         self.log("probe_ok", worker=worker)
 
@@ -1620,6 +1688,7 @@ class ServerlessRunner(rmod.Runner):
     def fill(self, ep: Endpoint) -> None:
         cap = max(1, math.ceil(ep.workers * float(self.sp["inflight_jobs_per_worker"])))
         while len([j for j in self.jobs.values() if j.op == "episodes"]) < cap:
+            self.accrual_guard()  # a submit can block; never submit past the cap
             batch = self.next_batch(ep)
             if not batch or not self.submit(ep, "episodes", units=batch):
                 return
@@ -1699,12 +1768,175 @@ class ServerlessRunner(rmod.Runner):
                 "the runner is spending); re-price before another run"
             )
 
+    def accrued_upper(self, now: float) -> float:
+        """Reserved-rate accrual of this run: every worker of every endpoint billed from its
+        create to ``now`` + :data:`SPEND_CAP_LOOKAHEAD_SECONDS` (to its delete once deleted)
+        at the reserved rate (:meth:`Endpoint.upper_bound`, +60 s). No API, no lag."""
+        return sum(
+            e.upper_bound(now + SPEND_CAP_LOOKAHEAD_SECONDS) for e in self.endpoints.values()
+        )
+
+    def cap_until(self, now: float, rate: float) -> float:
+        """Horizon of an endpoint created at ``now`` with reserved ``rate``: ``hard_end``, or
+        for a capped run the earlier time at which its reserved-rate accrual plus what the
+        run's other endpoints can accrue (to their delete, else their own horizon) comes
+        within ``SPEND_CAP_HORIZON_MARGIN_SECONDS`` of the cap. The watchdog deletes the
+        endpoint at that horizon (+ its grace) without the runner."""
+        if self.spend_cap_usd is None or rate <= 0:
+            return self.hard_end
+        others = sum(
+            e.upper_bound(e.deleted if e.deleted is not None else e.until)
+            for e in self.endpoints.values()
+        )
+        left = self.spend_cap_usd - others
+        horizon = now + left * 3600.0 / rate - SPEND_CAP_HORIZON_MARGIN_SECONDS
+        return min(self.hard_end, horizon)
+
+    def _trip(self, why: str, cause: Optional[BaseException] = None) -> None:
+        self.spend_tripped = True
+        self.spend_trip_reason = why
+        raise Abort(f"real-spend hard stop: {why}") from cause
+
+    def accrual_guard(self) -> float:
+        """The API-free half of :meth:`spend_guard`: trip once the reserved-rate accrual
+        (looking ``SPEND_CAP_LOOKAHEAD_SECONDS`` ahead) reaches the cap. Cheap, so it runs
+        between the loop's API calls and before every submission."""
+        if self.spend_cap_usd is None:
+            return 0.0
+        cap = self.spend_cap_usd
+        accrued = self.accrued_upper(self.clock())
+        self.spend_last["accrued_reserved_usd"] = round(accrued, 4)
+        if accrued >= cap - 1e-9:
+            self.log("spend_check", accrued_reserved_usd=round(accrued, 4), cap=cap)
+            self._trip(
+                f"the reserved-rate accrual of this run's endpoint(s) reached ${accrued:.3f} "
+                f"(every worker since create + {SPEND_CAP_LOOKAHEAD_SECONDS:.0f} s; cap "
+                f"${cap:.2f}); stopping and deleting the endpoint"
+            )
+        return accrued
+
+    def spend_guard(self) -> None:
+        """Real-spend hard stop (``spend_cap_usd``, see the module docstring): abort once the
+        larger of the reserved-rate accrual (every loop) and the account balance drop since
+        this run started (every ``SPEND_CAP_CHECK_SECONDS``) reaches the cap. The run's exit
+        path cancels jobs, purges the queue, scales the endpoint to 0 and deletes it.
+        ``SPEND_CAP_READ_FAILURES`` unreadable balances in a row abort too."""
+        if self.spend_cap_usd is None:
+            return
+        cap = self.spend_cap_usd
+        now = self.clock()
+        accrued = self.accrual_guard()
+        if self.balance_start is None:
+            return
+        if self.last_spend_check and now - self.last_spend_check < SPEND_CAP_CHECK_SECONDS:
+            return
+        self.last_spend_check = now
+        try:
+            bal = float(self.rp.balance())
+        except (RunPodError, ValueError, TypeError, KeyError) as exc:
+            self.spend_read_failures += 1
+            self.log("spend_check_failed", failures=self.spend_read_failures, detail=str(exc)[:120])
+            if self.spend_read_failures >= SPEND_CAP_READ_FAILURES:
+                self._trip(
+                    f"the account balance was unreadable {self.spend_read_failures} times in a "
+                    f"row (the ${cap:.2f} cap cannot be enforced)",
+                    exc,
+                )
+            return
+        self.spend_read_failures = 0
+        drop = float(self.balance_start) - bal
+        self.spend_last = {
+            "balance": round(bal, 4),
+            "drop": round(drop, 4),
+            "accrued_reserved_usd": round(accrued, 4),
+            "spent_estimate_usd": round(max(drop, accrued), 4),
+            "cap": cap,
+            "utc": rmod.utc_now(),
+        }
+        self.log("spend_check", **self.spend_last)
+        if drop >= cap - 1e-9:
+            self._trip(
+                f"the account balance fell ${drop:.3f} since this run started (cap "
+                f"${cap:.2f}); stopping and deleting the endpoint"
+            )
+
+    def spend_summary(self) -> Dict[str, Any]:
+        return {
+            "cap_usd": self.spend_cap_usd,
+            "tripped": self.spend_tripped,
+            "trip_reason": self.spend_trip_reason,
+            "last_check": dict(self.spend_last),
+            "accrued_reserved_usd_final": (
+                round(self.accrued_upper(self.clock()), 5) if self.endpoints else 0.0
+            ),
+            "check_seconds": SPEND_CAP_CHECK_SECONDS,
+            "lookahead_seconds": SPEND_CAP_LOOKAHEAD_SECONDS,
+            "rule": "abort (cancel, purge, scale to 0, delete) once max(reserved-rate accrual of "
+            "every worker since endpoint create + lookahead, balance_start - balance) >= cap, "
+            "or after repeated unreadable balances; the balance lags billing ~1 h, so the cap "
+            "holds at the reserved rates (a higher price shows only in the balance later)",
+        }
+
+    def capacity_guard(self, ep: Endpoint) -> None:
+        """Once, ``capacity_check_seconds`` (default 2 cold starts) after the probe: episode
+        jobs that waited a whole cold start IN_QUEUE while fewer workers run than the
+        endpoint has = partial capacity. Abort when the running workers are fewer than
+        ``min_workers`` or the open units no longer fit the remaining wall on them."""
+        if self.capacity or self.probe_ok_at is None:
+            return
+        cold = float(self.sp["cold_start_seconds_est"])
+        wait = float(self.sp.get("capacity_check_seconds") or 2 * cold)
+        now = self.clock()
+        if now - self.probe_ok_at < wait:
+            return
+        eps = [j for j in self.jobs.values() if j.op == "episodes"]
+        running = sum(1 for j in eps if j.status == "IN_PROGRESS")
+        stale = sum(1 for j in eps if j.status in ("IN_QUEUE", "") and now - j.submitted >= cold)
+        active = max(running, len(self.episode_workers))
+        need = self.min_workers or 1
+        left = self.deadline - now
+        planned = self.planned_wall_seconds(max(1, active))
+        self.capacity = {
+            "checked_utc": rmod.utc_now(),
+            "endpoint_workers": ep.workers,
+            "running": running,
+            "workers_completed_jobs": len(self.episode_workers),
+            "stale_queued_jobs": stale,
+            "min_workers": self.min_workers,
+            "replanned_wall_minutes": round(planned / 60, 1),
+            "remaining_minutes": round(left / 60, 1),
+        }
+        self.log("capacity_check", **self.capacity)
+        if not stale or active >= ep.workers:
+            self.capacity["verdict"] = "ok"
+            return
+        short = active < need
+        if short or not wall_fits(self.sp, planned, left):
+            self.capacity["verdict"] = "abort"
+            raise Abort(
+                f"partial capacity: {active} of {ep.workers} workers running after "
+                f"{wait:.0f} s, {stale} job(s) queued a whole cold start"
+                + (
+                    f", fewer than the {need} the plan needs"
+                    if short
+                    else f"; the open units need {planned / 60:.1f} min on them, more than "
+                    f"the remaining {left / 60:.1f} min allow"
+                )
+                + " (stopping instead of queueing to the deadline)"
+            )
+        self.capacity["verdict"] = "ok (fewer workers, still fits)"
+
     # ------------------------------------------------------------ main loop
     def loop(self) -> None:
         if not self.order:
             self.stop_reason = "nothing to run (every unit already complete)"
             return
         ep = self.open_endpoint()
+        if self.min_workers and ep.workers < self.min_workers:
+            raise Abort(
+                f"the endpoint got {ep.workers} workers, fewer than the {self.min_workers} the "
+                "plan needs (quota or budget); stopping before any job"
+            )
         poll_s = float(self.sp["poll_seconds"])
         while True:
             now = self.clock()
@@ -1714,6 +1946,7 @@ class ServerlessRunner(rmod.Runner):
             if now >= self.deadline:
                 self.stop_reason = "max wall time reached"
                 return
+            self.accrual_guard()
             self.check_watchdog()
             self.try_legacy_lock()
             if now - self.last_reconcile >= 300:
@@ -1724,9 +1957,13 @@ class ServerlessRunner(rmod.Runner):
                         self.log("ledger_reconciled", **out)
                 except (RunPodError, OSError, ValueError, KeyError) as exc:
                     self.log("ledger_reconcile_failed", detail=str(exc)[:160])
+            self.accrual_guard()
             self.poll()
+            self.accrual_guard()
             self.billing_guard(ep)
+            self.accrual_guard()
             self.balance_guard()
+            self.spend_guard()
             if not self.probe_ok:
                 probe = self.jobs.get(self.probe_job) if self.probe_job else None
                 if probe is None:
@@ -1739,6 +1976,7 @@ class ServerlessRunner(rmod.Runner):
                     return
             else:
                 self.fill(ep)
+                self.capacity_guard(ep)
             if self.committed_worst() > self.budget + 1e-6:
                 raise Abort("committed worst case exceeds the budget")
             self.write_state()
@@ -1891,6 +2129,8 @@ class ServerlessRunner(rmod.Runner):
                 "flavors": self.flavors,
                 "balance_start": self.balance_start,
                 "budget_usd_hard_cap": self.budget,
+                "spend_cap_usd": self.spend_cap_usd,
+                "min_workers": self.min_workers,
             }
             (self.run_dir / "plan.json").write_text(json.dumps(plan, indent=1, sort_keys=True))
             self.watchdog = self.spawn_watchdog(self)
@@ -1991,6 +2231,8 @@ class ServerlessRunner(rmod.Runner):
             "balance_start": self.balance_start,
             "balance_end": balance_end,
             "balance_guard": price_check,
+            "spend_cap": self.spend_summary(),
+            "capacity_check": dict(self.capacity),
             "actual_cost_usd_balance_delta": (
                 None
                 if balance_end is None or self.balance_start is None
@@ -2554,6 +2796,8 @@ def run_serverless(
         "preflight_fn": lambda: rmod.preflight(SLS_PREFLIGHT_URLS),
         "resume_from": a.resume_from,
         "max_wall_minutes": wall,
+        "spend_cap_usd": getattr(a, "spend_cap_usd", None),
+        "min_workers": getattr(a, "min_workers", None),
         "clock": clock,
         "sleep": sleep,
     }
@@ -2613,6 +2857,18 @@ def cmd_volume_create(a, fp, sp) -> int:
     return 0
 
 
+def seed_checkpoints(allow: Mapping[str, Any], only: Optional[str] = None) -> List[str]:
+    """The checkpoints a seed uploads: every allow-listed one (default), or with
+    ``--only-ckpts SHA,SHA`` that subset (each must be allow-listed)."""
+    if not only:
+        return sorted(allow)
+    shas = sorted({s.strip() for s in str(only).split(",") if s.strip()})
+    bad = [s for s in shas if s not in allow]
+    if bad or not shas:
+        raise SystemExit(f"--only-ckpts: not on the allow-list: {[b[:16] for b in bad]}")
+    return shas
+
+
 def cmd_seed(a, fp, sp) -> int:
     allow = jobspec.load_allowlist()
     rp = RpClient()
@@ -2631,7 +2887,7 @@ def cmd_seed(a, fp, sp) -> int:
         else {"id": "<volume id>", "dataCenterId": sp["data_center"]}
     )
     commit = jobspec.git(REPO, "rev-parse", a.commit).stdout.strip()
-    ckpts = sorted(allow)  # the allow-listed checkpoints, nothing else
+    ckpts = seed_checkpoints(allow, getattr(a, "only_ckpts", None))
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     handler = HANDLERS[getattr(a, "handler", "fanout") or "fanout"]
     probe = SeedRunner(
@@ -2857,6 +3113,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sd.add_argument("--volume-id")
     sd.add_argument("--budget", type=float, default=0.2)
     sd.add_argument("--confirm", action="store_true")
+    sd.add_argument(
+        "--only-ckpts",
+        default=None,
+        metavar="SHA,SHA",
+        help="upload only these allow-listed checkpoints (default: every allow-listed one)",
+    )
     sd.add_argument(
         "--handler",
         choices=sorted(HANDLERS),

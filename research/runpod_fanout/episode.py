@@ -13,6 +13,10 @@ SIMD episodes mirror the RunPod x86 check's ``run_simd_eval`` call. A horizon be
 5000 uses the promotion-v2-watch-rect profile with only ``scored_horizon`` shortened
 (its digest therefore differs from the pinned H5000 digest; it is recorded).
 
+A ``kind: "unit"`` wrapper (``wrappers.py``) plays one STUDY UNIT of several worlds with
+the study's own code: ``<module>.run_unit_episode(spec, ckpt_dir)`` returns the entry (a
+bundle of the study's per-world entries), stamped and written exactly like any other record.
+
 The record is written create-only to ``<out-root>/<group>/<arm>-<mix>-<seed>.json``.
 If that file already exists, the new result must equal it after
 :func:`research.runpod_fanout.jobspec.deterministic_bytes` (exit 0) or the run exits 3.
@@ -122,6 +126,10 @@ def load_profile(ds: Any, horizon: int) -> Any:
 
 def run(spec_ep: Mapping[str, Any], ckpt_dir: Path) -> Dict[str, Any]:
     """Play the episode; return the entry (without platform/fanout stamps)."""
+    wrapper = WRAPPERS[spec_ep["wrapper"]]
+    if wrapper.get("kind") == "unit":  # the study's own unit runner (numpy/torch not loaded yet)
+        module = importlib.import_module(wrapper["module"])
+        return module.run_unit_episode(spec_ep, Path(ckpt_dir))
     from research.apex_safety_20260926 import dev_screen as ds
 
     ds._configure_torch()
