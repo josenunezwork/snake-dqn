@@ -12,7 +12,10 @@
   unchanged except for raw Q ranges below 5e-7 (F1' checks step-0 decision identity directly). The
   source's optimizer state is dropped: the file only seeds a weights-only resume (fresh Adam,
   target = online). Gamma itself is applied by the run's config (actors and learner); the
-  contract key only lets the resume validator accept the pairing.
+  rebased contract key is required because ``ApexLearner.load_state_dict`` validates the
+  checkpoint's gamma against the config on every resume (weights-only included). Other stale
+  metadata copied from frp3-s12 (``apex_recipe.gamma`` 0.99, ``*.target_update_freq`` 2500) is
+  not read by the weights-only resume or the eval loaders; the manifest records it.
 
 Verification before writing (fail closed): the source hashes to frp3-s12's sha256 and declares
 the 61/512/6/3/0.99 contract; every non-head tensor is unchanged and every head tensor equals
@@ -272,6 +275,14 @@ def write_step0(source_path: Path, out_dir: Path) -> int:
         "gamma": spec.GAMMAS[spec.ARM_H5],
         "head_keys": list(spec.HEAD_KEYS),
         "contract": {k: reread.get(k) for k in spec.CONTRACT},
+        "stale_metadata_not_read": {
+            "apex_recipe.gamma": (reread.get("apex_recipe") or {}).get("gamma"),
+            "apex_config.target_update_freq": (reread.get("apex_config") or {}).get(
+                "target_update_freq"
+            ),
+            "config.target_update_freq": (reread.get("config") or {}).get("target_update_freq"),
+            "note": "copied from frp3-s12; not read by the weights-only resume or eval loaders",
+        },
         "verification": checks,
     }
     common.write_new_json(out_dir / "manifest.json", manifest)

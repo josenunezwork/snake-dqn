@@ -405,6 +405,11 @@ def guarded_slots(count: int, timeout: float) -> Iterator[Dict[str, Any]]:
     if refusal:
         raise RuntimeError(f"refusing to start: {refusal}")
     slots = acquire_slots(count, timeout)
+    state = guard_state()  # re-read: the slot wait may have taken minutes
+    refusal = require_guard_ok(state)
+    if refusal:
+        release_slots(slots)
+        raise RuntimeError(f"refusing to start: {refusal}")
     try:
         yield state
     finally:

@@ -197,10 +197,35 @@ def test_h5_step0_write_and_resume_contract(tmp_path, frp3_blob, monkeypatch):
         str(path), dict(spec.contract("H5")), map_location="cpu"
     )
     assert ok is not None and float(ok["gamma"]) == 0.995
-    # apex_train's weights-only resume does not compare gamma (rebase docstring): the package's
-    # own checks (step-0 contract, u0 / F2) are what bind the H5 step 0 to gamma 0.995.
     blob = torch.load(path, map_location="cpu", weights_only=False)
     assert step0.contract_problems(blob, "H5") == [] and step0.contract_problems(blob, "C")
+    assert manifest["stale_metadata_not_read"]["config.target_update_freq"] == 2500
+    # The learner validates gamma on a weights-only resume: H5's step 0 loads under gamma 0.995
+    # and is refused under 0.99 (so the rebase is required), and frp3-s12 is refused under 0.995.
+    from src.training.apex_buffer import LocalApexBuffer
+    from src.training.apex_learner import create_apex_learner
+
+    def learner(gamma):
+        return create_apex_learner(
+            input_size=61,
+            hidden_size=512,
+            output_size=6,
+            batch_size=256,
+            learning_rate=1e-4,
+            gamma=gamma,
+            n_step=3,
+            target_update_freq=1000,
+            buffer_client=LocalApexBuffer(capacity=64, state_size=61),
+            min_buffer_size=64,
+            use_compile=False,
+        )
+
+    learner(0.995).load_state_dict(ok, resume_mode="weights-only")
+    with pytest.raises(ValueError):
+        learner(0.99).load_state_dict(ok, resume_mode="weights-only")
+    frp3 = load_validated_apex_resume_checkpoint(str(FRP3), {}, map_location="cpu")
+    with pytest.raises(ValueError):
+        learner(0.995).load_state_dict(frp3, resume_mode="weights-only")
 
 
 def test_step0_paths_per_arm():
@@ -216,6 +241,7 @@ def test_rebase_docstring_is_honest_about_gamma():
     doc = rebase_checkpoint.__doc__
     assert "byte-identical" in doc and "gamma/n_step/network" not in doc
     assert "changes metadata only" in doc and "run's config" in doc
+    assert "REQUIRED" in doc
 
 
 # ----------------------------------------------------------------- runtime horizon contract
@@ -255,6 +281,7 @@ def test_learner_clamp_accounting_and_learner_path_clip():
         assert metrics["td_target_clamp_fraction"] == 1.0
         stats = learner.td_clamp_stats()
         assert stats["targets"] == 16 and stats["clamped"] == 16 and stats["fraction"] == 1.0
+        assert stats["clamped_low"] + stats["clamped_high"] == 16 and stats["clamped_low"] > 0
         assert learner.config.gamma == 0.995 and learner.config.target_update_freq == 1000
     finally:
         DeviceManager.reset_for_testing()
@@ -301,7 +328,13 @@ def test_horizon_contract_problems():
     bad["gate_world"]["per_actor"][3]["actor_contract"]["gamma"] = 0.99
     assert any("actor 3" in p for p in train_driver.horizon_contract_problems("H5", bad))
     assert train_driver.horizon_contract_problems("H5", _contract_summary("H5", td_target_clamp={}))
-    assert fidelity.f7_problems("H5", _contract_summary("H5")) == []
+    assert any("expected 0..0" in p for p in fidelity.f7_problems("H5", _contract_summary("H5")))
+    one = _contract_summary("H5")
+    one["gate_world"]["per_actor"] = one["gate_world"]["per_actor"][:1]
+    assert fidelity.f7_problems("H5", one) == []
+    four = _contract_summary("C")
+    four["gate_world"]["per_actor"] = four["gate_world"]["per_actor"][:4]
+    assert train_driver.horizon_contract_problems("C", four)
 
 
 # ----------------------------------------------------------------- training commands
@@ -683,3 +716,21 @@ def test_merge_end_to_end_decides_with_the_control(tmp_path, monkeypatch):
     assert {spec.CELL_PRIMARY, spec.CELL_CONTROL, spec.CELL_DESCRIPTIVE} <= set(cells)
     assert summary["decision"]["status"] == decision["status"]
     assert json.dumps(summary)  # serialisable
+
+
+def test_guarded_slots_rereads_the_guard_after_the_slot_wait(monkeypatch):
+    states = iter([{"ok": True}, {"ok": False}])
+    monkeypatch.setattr(common, "guard_state", lambda: next(states))
+    monkeypatch.setattr(common, "require_guard_ok", lambda s: None if s["ok"] else "battery")
+    released = []
+    monkeypatch.setattr(common, "acquire_slots", lambda n, t: ["h"])
+    monkeypatch.setattr(common, "release_slots", lambda h: released.append(h))
+    with pytest.raises(RuntimeError, match="refusing to start"):
+        with common.guarded_slots(3, 1.0):
+            raise AssertionError("must not start")
+    assert released == [["h"]]
+
+
+def test_frp_v4_smoke_banks_are_excluded(tmp_path):
+    names = set(namespaces.frp_v4_exclusions(tmp_path)["sets"])
+    assert {"frp-v4 smoke R/seed20", "frp-v4 smoke R/seed21"} <= names

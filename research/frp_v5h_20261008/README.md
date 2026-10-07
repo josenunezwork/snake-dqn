@@ -287,3 +287,53 @@ at least +20), and the status order settles any overlap. Under a true null P(KIL
 * H5 and C differ in gamma, the target period and the step-0 head scale; attribution is to the
   bundle (memo §3.1), never to one component.
 * KILL-H is scoped "at this dose and propagation rate" (60k updates, target 1000, n 3).
+
+---
+
+# Addendum after the build and the independent adversarial review (2026-10-07; before ratification; the decision rule block and its sha256 pin are unchanged)
+
+Review verdict: GO-with-fixes (0 blockers, 2 should-fix, 9 nits). Resolutions:
+
+* **Erratum, 8-seed mapping numbers (should-fix).** At p = 0.73 the correct binomial values are
+  P(>= 4/5) = 0.59, P(>= 6/8) = 0.63, P(>= 7/8) = 0.32 (the text above printed 0.47 / 0.48 /
+  0.20). The null values (0.19 / 0.14 / 0.035) were right. ">= 6 of 8" remains the closest match
+  in both cases; the mapping itself is unchanged and was fixed before any data.
+* **Erratum, gamma on resume (should-fix).** `ApexLearner.load_state_dict` validates the
+  checkpoint contract, gamma included, on weights-only resumes too, so the H5 step 0's gamma
+  rebase to 0.995 is *required* (a 0.99 config would abort against it, and frp3-s12 is refused
+  under the H5 config). `rebase_checkpoint.py`'s docstring and `step0.py` say so; a test pins it.
+* **Clamp record.** `td_target_clamp` is a running total since the learner was built (marks 30k
+  and 60k are cumulative; difference them for the 30k-60k window) and is split by sign. With heads
+  x2 the mass-priced death tail can put some near-death targets of big snakes on the -100 clamp
+  early in H5's training; the clamp pulls toward the true value (benign) and is reported, never
+  decided on. The "+-650" max |Q| in the step-0 manifest comes from off-distribution probe
+  states, not game states.
+* **Runtime contract checks** now also require exactly the expected actor rows (0..4 for
+  training, 0 for F7). FRP-v4's smoke banks (`apex-frp-v4-smoke-v1`, `R/seed20`, `R/seed21`)
+  are excluded explicitly. The compute guard is re-read after the slot wait, before a child
+  starts. `run-all` reports post-start exceptions as such.
+* **Disclosed (no change).** A training run is 7 single-thread processes (5 actors + learner +
+  buffer) on the 3 two-thread slots, as in FRP-v3/v4. Phase R on the Mac checks the guard between
+  units (a nested 8-world H10000 unit is ~20 min), so an AC loss mid-unit is caught at the next
+  unit. A KILL-H issued with a failed prefix control carries the PREFIX_CONTROLS_FAILED
+  qualifier and rests on unverified H5000 prefixes. The H5 step 0 keeps frp3-s12's
+  `apex_recipe.gamma` (0.99) and `*.target_update_freq` (2500) metadata, which nothing reads
+  (recorded in its manifest).
+
+# Operator runbook (Mac; no RunPod in this package)
+
+```
+W=<the run worktree at the ratified commit>; cd $W
+P=/Users/josenunez/Projects/ml/snake-dqn/venv/bin/python; M=research.frp_v5h_20261008
+export SNAKE_DQN_DEVICE=cpu OMP_NUM_THREADS=2 MKL_NUM_THREADS=2
+$P -m $M.namespaces --register-campaign        # owner, seconds
+$P -m $M.namespaces                            # ~5 min, 1 slot, AC + lid
+$P -m $M.step0 write                           # H5 step 0 (create-only)
+$P -m $M.ratify write --by "research loop owner" --exploration-filter route \
+   --ack effective_exploration --ack optimizer_scale --ack guard_stop_rule \
+   --ack scripted_opponents --ack second_round --ack horizon_bundle --ack mac_platform
+# one tmux session, caffeinate: fidelity (all checks, waits for slots/guard), then the 16 runs
+caffeinate -dimsu $P -m $M.fidelity all && caffeinate -dimsu $P -m $M.train_driver run-all
+$P -m $M.train_driver status ; $P -m $M.fidelity verdict
+```
+Commit nothing in the run worktree after ratification (every check and run binds to that commit).

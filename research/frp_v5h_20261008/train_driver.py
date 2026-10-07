@@ -253,7 +253,9 @@ def roster_realisation_problems(summary: Mapping[str, Any]) -> List[str]:
     return problems
 
 
-def horizon_contract_problems(arm: str, summary: Mapping[str, Any]) -> List[str]:
+def horizon_contract_problems(
+    arm: str, summary: Mapping[str, Any], actors_expected: int = spec.NUM_ACTORS
+) -> List[str]:
     """Why a run summary does not show ``arm``'s runtime horizon contract (empty = it does):
     the learner's gamma / n-step / target period / clip and every actor process's own gamma /
     n-step (reported by the actor itself), plus a TD-target clamp record."""
@@ -269,8 +271,9 @@ def horizon_contract_problems(arm: str, summary: Mapping[str, Any]) -> List[str]
         if learner.get(key) is None or float(learner[key]) != float(value):
             problems.append(f"learner {key}={learner.get(key)!r} (expected {value})")
     actors = (summary.get("gate_world") or {}).get("per_actor") or []
-    if not actors:
-        problems.append("no per-actor gate-world rows")
+    ids = sorted(int(r.get("actor_id", -1)) for r in actors)
+    if ids != list(range(int(actors_expected))):
+        problems.append(f"per-actor rows for actors {ids}, expected 0..{int(actors_expected) - 1}")
     for row in actors:
         contract = row.get("actor_contract") or {}
         if contract.get("gamma") is None or float(contract["gamma"]) != spec.GAMMAS[arm]:
@@ -607,9 +610,11 @@ def run_all(arm: Optional[str] = None, poll_seconds: float = 60.0) -> int:
                 if str(exc).startswith("refusing to start:"):  # the guard flipped meanwhile
                     print(f"[frp-v5h] {run_arm} seed {seed}: {exc}; waiting", flush=True)
                     continue
-                return common.die(f"{run_arm} seed {seed}: not started: {exc}", 1)
-            except Exception as exc:  # refusals before start (ratification, fidelity, ...)
-                return common.die(f"{run_arm} seed {seed}: not started: {exc}", 1)
+                where = "after it started" if out.exists() else "not started"
+                return common.die(f"{run_arm} seed {seed}: {where}: {exc}", 1)
+            except Exception as exc:
+                where = "after it started" if out.exists() else "not started"
+                return common.die(f"{run_arm} seed {seed}: {where}: {exc!r}", 1)
             if result["status"] == "failed":
                 return 1
     return 0

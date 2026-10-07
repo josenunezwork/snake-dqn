@@ -23,3 +23,12 @@ very good very fast"). Each entry is dated; later entries never rewrite earlier 
   frp3-s12 incumbent; their calibration is assumed to carry over (not re-calibrated).
 * **Strict on pods** (only after a GO-H) needs a fresh Mac<->RunPod identity check; FRP-v4's G1
   does not cover this study.
+
+## 2026-10-07 -- after the independent review (before ratification)
+
+* Review GO-with-fixes; both should-fix items resolved as errata in the README addendum (8-seed
+  binomial numbers; gamma is validated on weights-only resumes, so the H5 rebase is required).
+  The mapping ">= 6 of 8" is unchanged.
+* Nits fixed: actor-count check, FRP-v4 smoke banks, guard re-read after the slot wait, clamp
+  split by sign, post-start error message, stale step-0 metadata recorded. Disclosed: 7 processes
+  per run, Phase R between-unit guard on the Mac, KILL-H with failed controls is qualified.

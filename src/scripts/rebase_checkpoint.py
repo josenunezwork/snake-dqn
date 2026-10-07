@@ -11,9 +11,11 @@ Used to change actor geometry (board_scale, snakes) or reward shaping
 
 Rebasing ``gamma`` (e.g. ``gamma=0.995``) changes metadata only. It does not make
 the weights "know" the new discount: on a resume the actors' n-step accumulators and
-the learner's TD targets take gamma from the run's config. A continuation-mode resume
-(and a study's own contract checks) require the config and the checkpoint to agree; a
-weights-only resume does not compare gamma at all. The Q scale
+the learner's TD targets take gamma from the run's config. The learner's
+``load_state_dict`` (both weights-only and continuation resumes) validates the
+checkpoint's contract, gamma included, against the run's config and aborts on a
+mismatch; so a gamma rebase is REQUIRED (not cosmetic) to resume a checkpoint under a
+config with another gamma. The Q scale
 the weights encode stays the old horizon's (about r / (1 - gamma_old)); rescaling the
 output heads to the new horizon is a separate, explicit step (e.g. the FRP-v5-H
 step 0 multiplies the value/advantage output layers by 2). Nothing here rescales

@@ -1382,31 +1382,10 @@ def run_hazard(out: Path, frames: int = spec.HAZARD_FRAMES, inputs=None) -> int:
 
 # ----------------------------------------------------------------- F7 horizon contract
 def f7_problems(arm: str, summary: Mapping[str, Any]) -> List[str]:
-    """Why a run summary does not show ``arm``'s runtime horizon contract (empty = it does)."""
-    problems: List[str] = []
-    learner = summary.get("learner_contract") or {}
-    want = {
-        "gamma": spec.GAMMAS[arm],
-        "n_step": spec.N_STEP,
-        "target_update_freq": spec.TARGET_PERIODS[arm],
-        "q_value_clip": spec.Q_VALUE_CLIP,
-    }
-    for key, value in want.items():
-        if learner.get(key) is None or float(learner[key]) != float(value):
-            problems.append(f"learner {key}={learner.get(key)!r} (expected {value})")
-    actors = (summary.get("gate_world") or {}).get("per_actor") or []
-    if not actors:
-        problems.append("no per-actor gate-world rows")
-    for row in actors:
-        contract = row.get("actor_contract") or {}
-        if contract.get("gamma") is None or float(contract["gamma"]) != spec.GAMMAS[arm]:
-            problems.append(f"actor {row.get('actor_id')} gamma={contract.get('gamma')!r}")
-        if contract.get("n_step") is None or int(contract["n_step"]) != spec.N_STEP:
-            problems.append(f"actor {row.get('actor_id')} n_step={contract.get('n_step')!r}")
-    clamp = summary.get("td_target_clamp") or {}
-    if not clamp.get("targets"):
-        problems.append("no TD-target clamp record")
-    return problems
+    """Why an F7 run summary does not show ``arm``'s runtime horizon contract (1 actor)."""
+    from research.frp_v5h_20261008.train_driver import horizon_contract_problems
+
+    return horizon_contract_problems(arm, summary, actors_expected=spec.F7_ACTORS)
 
 
 def run_f7(out: Path) -> int:
@@ -1676,9 +1655,75 @@ def verdict(root: Path = spec.FIDELITY_ROOT, arm: str = spec.ARM_H5) -> int:
     return 0 if snapshot["stage0_fidelity"] == "PASS" else 1
 
 
+def _runners(hazard_frames: int = spec.HAZARD_FRAMES) -> Dict[str, Callable[[Path], int]]:
+    return {
+        "f1": run_f1,
+        "f2": run_f2,
+        "f3": run_f3,
+        "f3h5": lambda out: run_f3(out, arm=spec.ARM_H5),
+        "f4": run_f4,
+        "f5": run_f5,
+        "f6": run_f6,
+        "f7": run_f7,
+        "hazard": lambda out: run_hazard(out, hazard_frames),
+    }
+
+
+RUN_ALL_ORDER = ("f2", "f3", "f3h5", "f4", "f5", "f6", "f7", "f1", "hazard")
+
+
+def run_all_checks(root: Path = spec.FIDELITY_ROOT, poll_seconds: float = 60.0) -> int:
+    """Every check in :data:`RUN_ALL_ORDER`, one at a time (skip ok ones; rerun guard-stopped
+    ones; stop at the first failure, which needs a human look and ``--recovery``). Before each
+    start it waits for the AC / lid / thermal guard and, on a slot timeout (other agents hold the
+    shared slots), waits and retries. Returns the verdict's exit code."""
+    import time
+
+    if sorted(RUN_ALL_ORDER) != sorted(CHECKS):
+        raise RuntimeError("RUN_ALL_ORDER does not cover CHECKS")
+    runners = _runners()
+    for check in RUN_ALL_ORDER:
+        base = Path(root) / check
+        while True:
+            try:
+                mode = next_run_mode(base)
+            except common.AttemptRefused as exc:
+                return common.die(f"[frp-v5h fidelity] {check}: {exc}", 1)
+            if mode == "skip":
+                break
+            if mode == "recovery":
+                return common.die(
+                    f"[frp-v5h fidelity] {check} failed: inspect it, then rerun it alone with "
+                    "--recovery (one mechanical recovery)",
+                    1,
+                )
+            out, _kind = common.next_attempt_dir(base, common.check_attempt_status, False)
+            common.wait_for_guard(poll_seconds)
+            try:
+                runners[check](out)
+            except TimeoutError as exc:  # shared slots busy (another agent): wait, retry
+                if out.exists():
+                    raise
+                print(f"[frp-v5h fidelity] {check}: waiting for slots ({exc})", flush=True)
+                time.sleep(poll_seconds)
+                continue
+            except RuntimeError as exc:
+                if str(exc).startswith("refusing to start:") and not out.exists():
+                    print(f"[frp-v5h fidelity] {check}: {exc}; waiting", flush=True)
+                    continue
+                raise
+            status = common.check_attempt_status(out)
+            if status == "ok":
+                break
+            if status == "guard_stopped":
+                continue
+            return common.die(f"[frp-v5h fidelity] {check}: {status} ({out})", 1)
+    return verdict(root)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("check", choices=(*ALL_CHECKS, "verdict"))
+    parser.add_argument("check", choices=(*ALL_CHECKS, "verdict", "all"))
     parser.add_argument(
         "--arm", choices=spec.ARMS, default=spec.ARM_H5, help="verdict: the arm's checks"
     )
@@ -1692,28 +1737,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     if args.check == "verdict":
         return verdict(args.root, args.arm)
+    from research.frp_v5h_20261008.ratify import RatificationError
+
+    if args.check == "all":
+        try:
+            return run_all_checks(args.root)
+        except RatificationError as exc:
+            return common.die(f"refusing: {exc}")
     try:
         out, _kind = common.next_attempt_dir(
             args.root / args.check, common.check_attempt_status, args.recovery
         )
     except common.AttemptRefused as exc:
         return common.die(f"refusing: {exc}")
-    runners = {
-        "f1": run_f1,
-        "f2": run_f2,
-        "f3": run_f3,
-        "f4": run_f4,
-        "f5": run_f5,
-        "f6": run_f6,
-        "f7": run_f7,
-        "f3h5": lambda out: run_f3(out, arm=spec.ARM_H5),
-    }
-    from research.frp_v5h_20261008.ratify import RatificationError
-
     try:
-        if args.check == "hazard":
-            return run_hazard(out, args.hazard_frames)
-        return runners[args.check](out)
+        return _runners(args.hazard_frames)[args.check](out)
     except RatificationError as exc:  # raised by _inputs() before anything is created
         return common.die(f"refusing: {exc}")
 

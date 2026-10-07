@@ -509,6 +509,12 @@ def frp_v4_exclusions(v4_dir: Path = spec.FRP_V4_NAMESPACE_DIR) -> Dict[str, Any
         sets[f"frp-v4 bank {name}"] = [int(v) for v in seeds]
     for name, seeds in v4ns.stream_prefixes().items():
         sets[f"frp-v4 stream {name}"] = [int(v) for v in seeds]
+    from research.frp_v4_20261007 import evaluate as v4eval
+
+    for seed in v4eval.SMOKE_SEEDS:
+        sets[f"frp-v4 smoke R/seed{seed}"] = bank(
+            v4spec.SMOKE_DOMAIN, f"R/seed{int(seed)}", v4eval.SMOKE_WORLDS_PER_MIX
+        )
     for name, seeds in domain_prefixes(
         {domain: WEB_PURPOSES for domain in v4spec.FRP_DOMAINS}
     ).items():
