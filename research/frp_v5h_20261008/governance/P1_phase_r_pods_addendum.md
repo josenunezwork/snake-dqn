@@ -1,0 +1,173 @@
+# FRP-v5-H addendum P1: Phase R on RunPod CPU pods (pre-registered before any pod code)
+
+**Status.** Written and committed on branch `frp-v5h-phaser-rp` (from `frp-v5h` `fdb26fa`)
+**before any pod code** for this study (git log shows the order). When it is committed: all 16
+training runs are `ok` at the ratified commit `9bb2e11` (chain finished 2026-10-07 05:05 PT); no
+Phase R episode has been played on any platform; no pod has been created and no money has been
+spent for FRP-v5-H. This addendum is the "pod addendum" that README O3 and the `mac_platform`
+acknowledgement require; it changes neither the decision rule nor how a record is produced.
+
+**Approval.** User, in chat, 2026-10-07: run FRP-v5-H's Phase R on RunPod cheap CPU pods and
+upload the trained checkpoints to the private network volume `9ybxzl88ve` (`rpf-sls-eu-ro-1`,
+EU-RO-1); about $6-8; within the project cap (`research/runpod_fanout/fanout_policy.json`,
+`project_cap_usd` 77.47); FRP-v4's live lanes (R4 $14, B4 $8) still bind.
+
+## 1. What does not change (mechanically checked, fail closed)
+
+* **Decision and analysis code byte-identical to `9bb2e11`.** Phase R runs at one commit `P` of
+  this branch. `git diff --name-only 9bb2e11 P` must be a subset of:
+  `research/pod_phaser/**`, `tests/test_pod_phaser*.py`,
+  `research/frp_v5h_20261008/governance/**` (this file, the decisions log),
+  `research/runpod_fanout/checkpoint_allowlist.json` (the upload pins), and
+  `docs/research/e0_sight_premise_result_2026-10-07.md` (already on `frp-v5h` after `9bb2e11`).
+  In particular `research/frp_v5h_20261008/*.py`, its `README.md` (with the pinned decision-rule
+  block) and `configs/`, `src/`, `configs/`, `research/apex_safety_20260926/` and every other
+  file of `research/runpod_fanout/` are identical. In addition `common.package_hashes()` at `P`
+  must equal the `package` recorded in `9bb2e11`'s ratification. The runner checks both before
+  every launch and a test pins them. No file is ever added under
+  `research/frp_v5h_20261008/pods/` (it is part of the package hash).
+* **Evaluation semantics identical.** A Phase R shard is the study's own entry point, unchanged:
+  `python -m research.frp_v5h_20261008.evaluate run --tiers 1 --shards 96 --shard K --out
+  <phaseR>/run-v1/shard-K[.recovery-N] --deadline-utc D` (SIMD, row-wise vector61, v8(8) on every
+  hero, strict balanced rosters, nested H10000 with the exact H5000 prefix, direct-H5000
+  controls). The decision is the study's own `evaluate merge --run-root <phaseR>/run-v1`, run on
+  the Mac at `P`. The plan digest stays `6704b0b8...afc4`.
+* **The decision rule, its 8-seed mapping and the operational definitions** are untouched.
+
+## 2. Commit and ratification
+
+* `P` = the commit of this branch after the 16 trained checkpoints are pinned on the upload
+  allow-list (the pin commit). The research loop owner ratifies `P` with the study's own
+  `ratify write` (filter `route`, the same seven acknowledgements) and a `--note` that names this
+  addendum and its sha256: that is "a pod addendum is ratified" (`mac_platform`). The runner
+  refuses unless the ratification of `P` exists, re-verifies, and its note carries this file's
+  sha256.
+* Nothing trains at `P`. Training and fidelity evidence stays at `9bb2e11`; section 1's byte
+  identity is what lets Phase R at `P` read the `9bb2e11`-trained checkpoints.
+* Every Phase R shard (pods, and any Mac completion below) runs at `P` under that one
+  ratification (the merge's provenance check requires one commit and ratification).
+
+## 3. Shards, pods, per-world rule
+
+* **Tier 1 only** (the decision tier). Tier 2 (H5@30000 / C@30000, descriptive, optional in the
+  README) is not run; the 30k marks are not uploaded.
+* **96 shards** = the 96 tier-1 world groups (seed x mix x 8-world batch), one group per shard
+  (`evaluate.shard_units(tier 1, 96)`): every paired episode of a world, its controls included,
+  runs in one shard, i.e. on one pod and one CPU model (the per-world rule; the study's merge
+  checks `per_world_platform` and returns INVALID_ANALYSIS otherwise). Shard cost: 240k-340k
+  frame-worlds (3-4 nested 8-world H10000 units + 3-4 direct-H5000 controls).
+* **Blocks** (FRP-v4's layout): aligned blocks of 4 / 8 / 16 shards on 8 / 16 / 32 vCPU pods, one
+  shard per 2-vCPU slot, every shard of a block started at once (one wave). cpu3c preferred,
+  cpu5c accepted up to $0.04 per vCPU-hour, SECURE cloud, EU-RO-1, the private volume mounted.
+* **Pod life.** Phase R pod max runtime 1.5 h; a shard's `--deadline-utc` is pod create + 70
+  min (the shard stops between units after it; an incomplete shard reruns whole). Identity pod
+  max runtime 1.25 h.
+* **Recovery (completeness only; outcomes are never looked at).** A launched shard without a
+  complete attempt is rerun whole and fresh as `shard-K.recovery-N` on a pod (at most 2 pod
+  attempts per shard). A shard still without a complete attempt after that may be completed on
+  the Mac at `P` (whole shard, fresh attempt dir, 1 shared slot, AC/lid/thermal guard; still one
+  world group on one machine). The merge takes each shard's first complete attempt by number
+  (`evaluate.complete_shard_attempt`, unchanged).
+
+## 4. Order of operations and fallback
+
+1. Pin the 16 checkpoints (refuses unless every run is `ok`, trained at `9bb2e11` under its
+   ratification, `verify_run` passes again, and each mark re-hashes to `result.json`); commit `P`.
+2. The owner ratifies `P` (section 2).
+3. Lane baseline (account balance) recorded, **then** seeding of `P` and the 16 checkpoints on
+   the volume (so seeding counts against the lane).
+4. Identity check (section 5): pod half and Mac half, then the comparison.
+5. 4x rule (section 6), recorded create-only, re-checked at every block launch.
+6. Phase R blocks (section 3), pulls, Mac completion if needed, the study's merge at `P`.
+
+If the identity check does not PASS, or the 4x rule fails at the first block launch, **no Phase
+R shard runs on a pod**: Phase R runs on the Mac exactly as the README plans (3 shards x 1 slot,
+in the ratified `9bb2e11` checkout). Once a Phase R block has launched on a pod, the platform is
+pods (+ the Mac completion of section 3) for the rest of tier 1.
+
+## 5. Mac <-> pod identity check (before any Phase R shard)
+
+* **Sample** (fixed here). Worlds `W` = `dev_screen.screen_seeds(8, "apex-frp-v5h-fidelity-v1",
+  "pod-identity-p1")` = `[1237063076, 2934559127, 698998416, 4048427646, 4077167951, 3027228800,
+  3644956996, 3927279454]`, checked disjoint from every bank of the namespace report (the eight
+  eval banks, `fidelity/f1`, `fidelity/f4`) and from the training exclusion file (both verified
+  when this addendum was written; the code re-checks, fail closed). Rosters:
+  `common.design_rows(W)`. Six nested units (8 worlds, H10000 with the exact H5000 prefix), each
+  through `evaluate.run_unit` with exactly a shard's settings (profile digests checked, 2 torch
+  threads, v8(8), row-wise vector61, checkpoints snapshotted by sha256):
+  (incumbent, frozen), (incumbent, scripted), (H5@60000 seed 30, mixed),
+  (H5@60000 seed 30, frozen), (C@60000 seed 30, scripted), (champion reference, mixed); plus six
+  direct-H5000 controls (each unit's hero and mix on `W[0]`). 54 episodes per side. No decision
+  world is played.
+* **Pod side.** One identity pod, one task per unit (+ its control), at `P`.
+  **Mac side.** The same 12 runs on the Mac at `P` (a clean checkout of this branch), 3 shared
+  slots, AC power + lid + thermal guard fail closed, only when the Mac is otherwise free.
+* **Blinded comparison (salted digests).** A random 32-byte key `K` is generated once on the Mac
+  (create-only) and travels to the identity pod as a declared, sha-pinned JSON. Each side keeps,
+  per episode, only HMAC-SHA256 under `K` of the entry's canonical JSON with every key that
+  contains `seconds` removed (wall timings, at any depth), plus one HMAC per top-level field (for
+  diagnosis), and per-unit wall seconds (for section 6). No record and no metric is kept or shown.
+* **Verdict** (create-only, once per `P`). PASS iff all 54 episodes are present on both sides and
+  every digest is equal. Anything else is FAIL. After the verdict the Mac copy of `K` is deleted
+  (its sha256 is kept). A pod half that produced no digest (setup failed, pod lost) may be run
+  again before a verdict exists; a completed comparison is never re-run.
+
+## 6. The >= 4x rule (README O3), recorded at launch
+
+* **Mac projection** (README platform: tier 1 on 3 shards x 1 slot):
+  `max_k cost(evaluate.shard_units(tier 1, 3)[k]) x s_mac`, with `s_mac` = (sum of the Mac
+  identity unit walls) / (sum of their horizon x worlds), measured on the same units as `s_pod`.
+* **Pod projection, end to end:** seeding wall (from the seed run's receipt; 10 min if unknown)
+  + 15 min stock-wait allowance + setup (the identity pod's first health -> setup ready, at least
+  10 min) + waves x (max shard cost x `s_pod` x 1.29) + 5 min pull and teardown. `s_pod` = the
+  pod identity unit walls / their frame-worlds; 1.29 is FRP-v3's measured one-wave tail factor.
+  waves = 1 if the lane's headroom covers the worst-case reservations of every block still to
+  launch at the current stocked rate, else 2. No stock now for the block's size: no PASS now.
+* **PASS** iff `4 x pod wall <= Mac wall` AND the projected slowest shard (`max shard cost x
+  s_pod x 1.29`) + setup fits the 70-min shard window. Each check is written create-only with
+  every input (`pods/rule4x/`); a block launch needs a PASS computed at that launch.
+
+## 7. Money (hard stop $10 for FRP-v5-H Phase R pods)
+
+* **Lane `V5H`, cap $10**, ledger `<study>/pods/ledger.json`. Baseline = the account balance when
+  `podrun baseline --confirm` runs (before seeding). The **balance-delta hard stop**: the drop
+  attributed to this lane = (baseline - balance) - (what pods of OTHER studies' runs accrued since
+  the baseline, read from the account-level shared ledger; only runs whose job id carries another
+  study's prefix, e.g. `frp4-`, are subtracted; seeding and anything unattributed count as this
+  lane's). When it exceeds $10: every V5H pod gets its stop flag and is deleted, the lane is
+  stopped, nothing launches until the owner records a review.
+* **Before every create** (under the ledger lock): settled + live worst-case reservations + the new
+  pod's (rate x (max runtime + 5 min delete grace + 1 min) x 1.02) <= $10, and attributed drop +
+  remaining live reservations + new <= $10; a balance above baseline minus accounted spend + $1
+  (a top-up) locks launches until a rebaseline. The account ledger's project cap and $5 floor
+  still apply. Every pod self-deletes (epoch = max runtime + 5 min; done grace; 45 min without
+  runner contact), has a detached watchdog and is deleted by the runner after its pull; a pod
+  whose agent cannot self-delete is deleted at once. No serverless fallback.
+* **Expected** about $5-7: 96 shards x 2 vCPU x ~0.7 h x $0.03 + per-pod setup, the identity pod
+  (~$0.3) and seeding (~$0.2).
+* **Cross-study disclosure.** FRP-v4's lane ledger attributes any balance drop its other lane
+  does not explain to itself, so V5H spend can trip FRP-v4's R4/B4 balance stops while both
+  run (fail-safe direction: FRP-v4 pods stop). FRP-v4's code is not changed here; its owner
+  avoids overlap or rebaselines with a note recording V5H's spend.
+
+## 8. Uploads (the allow-list; nothing else leaves the Mac)
+
+* **Code:** `git archive` of `P` (tracked files only).
+* **Checkpoints:** the 16 trained marks H5@60000 and C@60000, seeds 30-37, each pinned by sha256
+  from its run's `result.json` after the re-verification of section 4 step 1 (the 30k marks are
+  not uploaded). Already on the volume and allow-listed: champion A5, the three pool opponents,
+  frp3-s12 (the incumbent).
+* **Governance JSON** (sha-pinned, written create-only on the volume): the ratification of `P`,
+  `namespaces-r2/namespace_report.json` and `training_exclusions.json`, the 16 runs'
+  `result.json` (hero resolution reads them), and the identity key `K` (identity pod only).
+* No secrets, no other artifacts. Outputs come back create-only and sha-verified to the Mac study
+  tree; outputs of a task that did not end ok go to `pods/<pod>/quarantine/`, never the study
+  tree.
+
+## 9. Reuse (FRP-v5-S)
+
+The pod path is a generic package, `research/pod_phaser/` (a fork of FRP-v4's `pods/` runner,
+parameterised by a study profile). FRP-v5-S reuses it with a thin addendum of its own: a profile
+(study id, module, `FRP_V5S_` env prefix, lane and cap, training commit, allowed-diff set,
+identity heroes, its extra governance JSON such as the horizon-switch record), its own identity
+check and 4x record, its ratification and the user's upload approval.

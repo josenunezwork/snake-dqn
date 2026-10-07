@@ -38,3 +38,13 @@ very good very fast"). Each entry is dated; later entries never rewrite earlier 
 * **A3 (owner, before any training run).** Merged main 68c0efe (perf-sim, byte-identical speed-up)
   per the coordinator's owner update; fidelity reruns in `fidelity-r2` at the new ratified
   commit; the first pass at a050e91 (all PASS except the never-started hazard) is preserved.
+
+## 2026-10-07 -- after training (16/16 ok at 9bb2e11), before any Phase R episode
+
+* **P1 (user approval in chat, 2026-10-07).** Phase R on RunPod cheap CPU pods with the trained
+  H5@60000 / C@60000 checkpoints uploaded to the private volume `9ybxzl88ve` (EU-RO-1), lane cap
+  $10 (balance-delta hard stop). Pre-registered as `governance/P1_phase_r_pods_addendum.md` on
+  branch `frp-v5h-phaser-rp` before any pod code: tier 1 on 96 one-world-group shards at a pin
+  commit `P` whose decision code is byte-identical to `9bb2e11` (ratified by the owner), a
+  blinded Mac <-> pod identity check first, the >= 4x rule recorded at launch, the Mac fallback
+  otherwise.
