@@ -746,14 +746,18 @@ class StageRunner(rmod.Runner):
             self.post_stop("balance stop")
             return True
 
-        tripped = enforce_balance_stops(
-            self.lanes,
-            self.rp,
-            balance,
-            log=lambda m: self.log("balance_stop", detail=m),
-            stop_fn=stop_mine,
-            sleep=self.sleep,
-        )
+        try:
+            tripped = enforce_balance_stops(
+                self.lanes,
+                self.rp,
+                balance,
+                log=lambda m: self.log("balance_stop", detail=m),
+                stop_fn=stop_mine,
+                sleep=self.sleep,
+            )
+        except (RunPodError, *rmod.NET_ERRORS) as exc:  # listing failed: skip this check
+            self.log("attribution_unreadable", detail=str(exc)[:160])
+            return
         if tripped:
             self.abort_for_lane(f"balance stop on lane {self.lanes.lane}")
 
@@ -1369,11 +1373,15 @@ def launch(
         ctx, st, commit, probe=False, attempt=attempt, job_id=jid
     )
     balance = float(ctx.rp.balance())
-    if confirm:
-        tripped = enforce_balance_stops(ctx.lanes, ctx.rp, balance, sleep=ctx.sleep)
-        reconciled = ctx.lanes.reconcile(ctx.rp)
-    else:
-        tripped, reconciled = ctx.lanes.balance_stops(balance), None
+    try:
+        if confirm:
+            tripped = enforce_balance_stops(ctx.lanes, ctx.rp, balance, sleep=ctx.sleep)
+            reconciled = ctx.lanes.reconcile(ctx.rp)
+        else:
+            tripped, reconciled = ctx.lanes.balance_stops(balance), None
+    except (RunPodError, *rmod.NET_ERRORS) as exc:
+        print(f"refusing: balance attribution unreadable ({exc})", file=sys.stderr)
+        return 2
     state = ctx.lanes.read()
     problems = list(out["preconditions"])
     problems += [f"volume not seeded: {p}" for p in seed["problems"]]
@@ -1392,7 +1400,7 @@ def launch(
     else:
         early = [
             e
-            for e in rule4x.seed_finishes(commit, ctx.fp)
+            for e in rule4x.seed_starts(commit, ctx.fp)
             if e < float(state.get("baseline_epoch") or 0)
         ]
         if early:

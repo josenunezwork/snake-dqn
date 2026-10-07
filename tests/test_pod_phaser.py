@@ -625,9 +625,23 @@ def test_shared_ledger_others_subtracts_only_other_study_pods(tmp_path):
     # baseline 30 min after the pods started, now 1 h later: the live listed pod 1 h at 0.96;
     # the deleted one half of its recorded $0.5 (its overlap is the 2nd half hour of its hour)
     assert others(t0 + 1800, t0 + 5400) == pytest.approx(0.96 + 0.25)
-    listed["ids"] = set()  # a dead runner's row whose pod is gone: not subtracted
-    assert others(t0 + 1800, t0 + 5400) == pytest.approx(0.25)
+    listed["ids"] = set()  # the pod vanished (row not released): counted up to its last listing
+    assert others(t0 + 1800, t0 + 9000) == pytest.approx(0.96 + 0.25)
     assert lanes_mod.shared_ledger_others(fp, ("frp4-",))(t0 + 1800, t0 + 5400) == 0.25
+
+    def broken():
+        raise RunPodError("list failed", {})
+
+    with pytest.raises(RunPodError):  # a failed listing is never read as "no other pods"
+        lanes_mod.shared_ledger_others(fp, ("frp4-",), listing_fn=broken)(t0, t0 + 60)
+    lanes = lanes_mod.Lanes(
+        P5,
+        tmp_path / "l.json",
+        clock=Clock(t0 + 60),
+        others_fn=lanes_mod.shared_ledger_others(fp, ("frp4-",), listing_fn=broken),
+    )
+    lanes.set_baseline(40.0, "t")
+    assert "unreadable" in lanes.reserve("phaser-0-3", "x", 0.24, t0 + 6000, 40.0)
     assert lanes_mod.shared_ledger_others(fp, ())(t0, t0 + 3600) == 0.0
 
 
@@ -1453,7 +1467,7 @@ def test_review_fixes_rebaseline_seed_order_pull_exclude_discard_and_cpu_gate(
     ctx = world["ctx"]()
     c = world["commit"]
     assert podrun.main(["baseline", "--confirm", "--note", "t"], ctx=ctx) == 0
-    monkeypatch.setattr(rule4x, "seed_finishes", lambda commit, fp: [0.0])
+    monkeypatch.setattr(rule4x, "seed_starts", lambda commit, fp: [0.0])
     assert podrun.main(["launch", "phaser-0-15", "--commit", c, "--confirm"], ctx=ctx) == 2
     assert "seeded before the lane baseline" in capsys.readouterr().err
     # a pull can exclude a subtree (the fetch pod never brings the identity key / snapshots back)

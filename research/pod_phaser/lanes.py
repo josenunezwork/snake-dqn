@@ -72,7 +72,11 @@ def shared_ledger_others(
       ``rate x overlap``; no cost recorded = 0);
     * a live row counts ``rate x overlap`` only while its pod id is in the current ``GET /pods``
       listing (``listing_fn``; no listing = live rows count 0). A dead runner's row or a late
-      reconcile therefore never inflates the subtraction."""
+      reconcile therefore never inflates the subtraction. A live row that drops out of the listing
+      keeps counting up to the last listing it was in (so one stale runner row, or a pod that just
+      vanished, does not shift its whole accrual onto this lane). A failed listing RAISES (callers
+      skip that balance check / refuse a launch; it is never read as "no other pods")."""
+    seen: Dict[str, float] = {}
 
     def others(since: float, now: float) -> float:
         if not prefixes:
@@ -102,12 +106,13 @@ def shared_ledger_others(
                     total += min(rate * hours, cost * hours / span)
                     continue
                 if listed is None:
-                    try:
-                        listed = set(listing_fn() or ()) if listing_fn is not None else set()
-                    except Exception:  # noqa: BLE001 - no listing: live rows count 0
-                        listed = set()
-                if str(pod["pod_id"]) in listed:
-                    end = min(float(now), float(pod["until"]))
+                    listed = set(listing_fn() or ()) if listing_fn is not None else set()
+                pid = str(pod["pod_id"])
+                if pid in listed:
+                    seen[pid] = float(now)
+                last = seen.get(pid)
+                if last is not None:
+                    end = min(last, float(now), float(pod["until"]))
                     total += rate * overlap_hours(created, end, since, now)
         return total
 
@@ -260,6 +265,10 @@ class Lanes:
             return "no lane baseline (podrun baseline --confirm, BEFORE seeding)"
         t = self.totals(state, now)
         new = reservation(rate, now, until)
+        try:
+            self.others(state, now)
+        except Exception as exc:  # noqa: BLE001 - attribution unreadable: refuse (fail closed)
+            return f"other studies' spend unreadable ({type(exc).__name__}: {exc}); retry later"
         if t["committed_usd"] + new > self.cap + EPS:
             return (
                 f"lane {self.lane} cap: committed {t['committed_usd']:.3f} + new {new:.3f} > "

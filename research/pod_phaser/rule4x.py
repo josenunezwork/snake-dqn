@@ -109,7 +109,7 @@ def _seed_rows(commit: str, fp: Mapping[str, Any]) -> List[tuple]:
     return rows
 
 
-def seed_finishes(commit: str, fp: Mapping[str, Any]) -> List[float]:
+def seed_starts(commit: str, fp: Mapping[str, Any]) -> List[float]:
     """Start epochs of every successful seed run of ``commit`` (a seed that STARTED before the
     lane baseline spent outside the lane)."""
     return [start for start, _end in _seed_rows(commit, fp)]
