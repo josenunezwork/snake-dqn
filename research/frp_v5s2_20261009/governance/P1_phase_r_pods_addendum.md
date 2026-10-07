@@ -279,3 +279,9 @@ The rule (need = shards x 128 MiB + 1 GiB) is unchanged. `tests/test_runpod_fano
 the S2 pins' clause (the pin commit had made its allow-list test fail). The new `P` is HEAD of
 this branch after this commit (the allow-list pins are already committed); it is ratified
 afresh and gets its own identity check.
+
+*E3 revision review (read-only, GO-with-fixes; fixes applied):* the walk raises on an unlistable
+directory (no silent under-count) and checks its budget per file; only plans of a quota-bound
+profile (`count_volume`, S2) count the volume, so FRP-v5-H's setup is unchanged. Disclosed: the
+count is taken once at setup and each pod checks only its own shards, so concurrent writes by
+other pods are not counted; all 96 shards' snapshots total ~5 GB against the 30 GB quota.

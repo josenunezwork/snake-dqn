@@ -558,3 +558,39 @@ def test_s2_volume_free_is_quota_minus_used(tmp_path):
     assert podrun.volume_free_for(S2, h(662 * 10**12, None)) is None  # no count: refuse
     assert podrun.volume_free_for(S2, h(662 * 10**12, q)) == 0
     assert podrun.volume_free_for(P5, h(7, None)) == 7  # no quota: statfs only
+
+
+def test_s2_volume_walk_fails_closed_on_an_unlistable_directory(tmp_path, monkeypatch):
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "f").write_bytes(b"z")
+    real = task_agent.os.walk
+
+    def walk(top, onerror=None, followlinks=False):
+        assert onerror is not None  # errors must surface
+        onerror(PermissionError("denied"))
+        yield from real(top, followlinks=followlinks)
+
+    monkeypatch.setattr(task_agent.os, "walk", walk)
+    assert task_agent.volume_used_bytes(tmp_path) is None
+    monkeypatch.setattr(task_agent.os, "walk", real)
+    ticks = iter([0.0, 0.0, 10.0, 10.0, 10.0])  # the budget runs out inside a directory
+    assert task_agent.volume_used_bytes(tmp_path, 5.0, clock=lambda: next(ticks)) is None
+
+
+def test_s2_plans_ask_the_agent_to_count_the_volume():
+    st = stages.stage(S2, "identity", commit=COMMIT)
+    kw = dict(
+        commit=COMMIT,
+        archive_sha256="a" * 64,
+        runtime_id="0123456789abcdef",
+        checkpoints=[],
+        artifact_checkpoints=[],
+        governance=[],
+        vcpu=16,
+        pod_name="rpf-frp5s2-identity-x",
+        created=1_800_000_000.0,
+    )
+    assert stages.build_plan(S2, st, **kw)["count_volume"] is True
+    st5 = stages.stage(P5, "identity", commit=COMMIT)
+    plan = stages.build_plan(P5, st5, **dict(kw, pod_name="rpf-frp5h-identity-x"))
+    assert plan["count_volume"] is False

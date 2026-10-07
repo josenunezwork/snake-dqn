@@ -609,6 +609,8 @@ def build_plan(
         "done_grace_seconds": st.done_grace_seconds,
         # P1 E3: Phase R tasks start only after the runner's /go (sent after its CPU check)
         "await_go": st.kind == "phaser",
+        # S2 P1 E3 rev: the agent counts the volume's bytes at setup (quota-bound profiles)
+        "count_volume": bool(getattr(profile, "volume_quota_bytes", None)),
     }
     task_agent.validate_plan(plan)
     if forbidden_fragment(pod_name):

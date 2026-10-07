@@ -1864,7 +1864,7 @@ def test_s2_e3_volume_space_gate_before_go(tmp_path, monkeypatch, need, refused,
         rp.close()
     agent = rp.agents["pod1"]
     assert free_none or agent.health()["volume_free_bytes"] > 0
-    assert agent.setup["steps"]["volume_usage"]["used_bytes"] > 0  # counted at setup
+    assert "volume_usage" not in agent.setup["steps"]  # FRP-v5-H: no quota, no count
     if refused:
         assert rc == 3 and "network volume free" in r.stop_reason
         assert agent.go_at is None
@@ -1873,3 +1873,14 @@ def test_s2_e3_volume_space_gate_before_go(tmp_path, monkeypatch, need, refused,
         assert row["cpu_rejected"]["reason"].startswith("volume free")
     else:
         assert agent.go_at is not None
+
+
+def test_s2_e3_agent_counts_the_volume_only_when_the_plan_asks(tmp_path):
+    v = make_volume(tmp_path)
+    agent = make_agent(v, make_plan(v, [], count_volume=True))
+    agent.run_setup()
+    used = agent.setup["steps"]["volume_usage"]["used_bytes"]
+    assert used and used >= len(v["gov"])
+    plain = make_agent(v, make_plan(v, [], name="rpf-frp5h-test--run-2"), work="w2")
+    plain.run_setup()
+    assert "volume_usage" not in plain.setup["steps"]

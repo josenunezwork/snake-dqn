@@ -177,11 +177,17 @@ def volume_used_bytes(root, budget_s=300.0, clock=time.monotonic):
     store, not its quota, so free space = quota - this)."""
     end = clock() + float(budget_s)
     total = 0
+
+    def raise_it(exc):  # an unlistable directory must not be skipped silently (fail closed)
+        raise exc
+
     try:
-        for dirpath, _dirs, files in os.walk(str(root), followlinks=False):
+        for dirpath, _dirs, files in os.walk(str(root), onerror=raise_it, followlinks=False):
             if clock() > end:
                 return None
             for name in files:
+                if clock() > end:
+                    return None
                 try:
                     st = os.lstat(os.path.join(dirpath, name))
                 except FileNotFoundError:
@@ -773,8 +779,9 @@ class Agent:
             self.setup["steps"]["artifacts"] = self.setup_artifacts()
             self.setup["steps"]["artifact_checkpoints"] = self.setup_artifact_checkpoints()
             self.setup["steps"]["speed_probe"] = self.run_speed_probe()
-            used = volume_used_bytes(self.root, min(300.0, self.setup_left("volume usage")))
-            self.setup["steps"]["volume_usage"] = {"used_bytes": used}
+            if self.plan.get("count_volume"):  # S2 P1 E3 rev (profiles with a quota only)
+                used = volume_used_bytes(self.root, min(300.0, self.setup_left("volume usage")))
+                self.setup["steps"]["volume_usage"] = {"used_bytes": used}
             self.slot_root.mkdir(parents=True, exist_ok=True)
             for dest_sha, dest in self.gov.items():  # identical files already on the volume
                 path = self.study / dest
