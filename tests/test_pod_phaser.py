@@ -191,6 +191,7 @@ def make_agent(v, plan, work="work", **kw):
         },
     )
     kw.setdefault("probe_code", CHEAP_PROBE)
+    kw.setdefault("speed_probe_code", None)  # the real probe needs torch (E4 tests pass one)
     return task_agent.Agent(
         plan,
         volume_root=v["vol"],
@@ -901,7 +902,9 @@ def test_rule4x_math_and_window():
 
 
 def test_rule4x_check_records_inputs_create_only(tmp_profile, tmp_path):
-    prof = tmp_profile
+    import dataclasses
+
+    prof = dataclasses.replace(tmp_profile, phaser_speed_floor=None)  # the E4 floor: own test
     verdict = {
         "status": "PASS",
         "timing": {
@@ -1007,9 +1010,10 @@ class FakeRp:
 class PodRp(FakeRp):
     """create_pod starts the real task agent in-process on 127.0.0.1 over the fake volume."""
 
-    def __init__(self, v, balance_after_create=None, key=True, **kw):
+    def __init__(self, v, balance_after_create=None, key=True, speed_code=None, **kw):
         super().__init__(**kw)
         self.v, self.balance_after_create, self.key = v, balance_after_create, key
+        self.speed_code = speed_code
         self.agents, self.servers, self.stops = {}, {}, {}
 
     def create_pod(self, body_path, max_hourly, confirm):
@@ -1032,6 +1036,7 @@ class PodRp(FakeRp):
             hard_deadline=float(env["FANOUT_DEADLINE_EPOCH"]),
             self_delete_epoch=float(env["FANOUT_SELF_DELETE_EPOCH"]) + 10**6,
             self_delete_fn=lambda: None,
+            speed_probe_code=self.speed_code,
         )
         stop = threading.Event()
         threading.Thread(target=agent.run_setup, daemon=True).start()
@@ -1222,6 +1227,18 @@ def world(tmp_path, tmp_profile):
     vdir.mkdir(parents=True)
     (vdir / "verdict.json").write_text(
         json.dumps({"status": "PASS", "timing": {"pod": {"cpu_models": ["AMD EPYC 9655P"]}}})
+    )
+    idp = tmp_path / "dest" / "pods" / "rpf-frp5h-identity-x"  # P1 E4: the speed reference
+    idp.mkdir(parents=True)
+    (idp / "status.json").write_text(
+        json.dumps(
+            {
+                "study_id": SID,
+                "commit": commit,
+                "tasks": [{"id": "identity-0"}],
+                "setup": {"steps": {"speed_probe": {"status": "ok", "seconds": 8.0}}},
+            }
+        )
     )
     verdict = {"v": "PASS"}
     checks = stages.Checks(
@@ -1738,3 +1755,58 @@ def test_e3_rule4x_money_checks_and_sizing_refusal(tmp_profile, tmp_path):
     slow["timing"]["pod"] = dict(verdict["timing"]["pod"], slowest_unit_seconds_per_frame_world=0.2)
     big = rule4x.check(tmp_profile, COMMIT, lane_headroom=59.0, **dict(base, verdict=slow))
     assert not big["pass"] and any("12 h" in r or "cap" in r for r in big["reasons"])
+
+
+def test_e4_speed_floor_sizes_and_projects_at_least_the_slow_host():
+    assert P5.phaser_speed_floor == 0.052
+    assert rule4x.sizing_speed(P5, 0.0077) == 0.052 and rule4x.sizing_speed(P5, 0.06) == 0.06
+    assert rule4x.sizing_speed(P5, None) is None
+    rts = [stages.phaser_runtime_seconds(P5, b, 0.052) for b in stages.phaser_blocks(96, 4)]
+    assert 7 * 3600 < min(rts) and max(rts) < 11 * 3600
+    worst = sum(stages.Stage("x", "V5H", "phaser", (8,), rt).worst_case_usd(0.24) for rt in rts)
+    assert worst < 50.0  # fits the $60 lane after the spend so far
+
+
+def speed_code(seconds):
+    return f"import json;print(json.dumps({{'seconds': {seconds}}}))"
+
+
+@pytest.mark.parametrize("probe,refused", [(5.0, True), (2.0, False), ("bad", True)])
+def test_e4_speed_probe_refuses_a_slow_host_before_go(tmp_path, monkeypatch, probe, refused):
+    v = make_volume(tmp_path / "vol")
+    monkeypatch.setattr(task_agent, "MAC_ARTIFACTS", str(v["mac"] / "artifacts"))
+    st = block_stage(tmp_path, "phaser-8-11")
+    monkeypatch.setattr(podrun.StageRunner, "stage_for", lambda self, now: st)
+    code = "raise SystemExit(3)" if probe == "bad" else speed_code(probe)
+    rp = PodRp(v, speed_code=code)
+    try:
+        r = runner_for(tmp_path, v, rp, st, Clock(), speed_reference=1.0)
+        rc = r.run()
+    finally:
+        rp.close()
+    agent = rp.agents["pod1"]
+    if refused:
+        assert rc == 3 and "speed probe" in r.stop_reason
+        assert agent.go_at is None
+        assert all(t["started"] is None for t in agent.tasks.values())
+        row = next(iter(r.lanes.read()["pods"].values()))
+        assert row["cpu_rejected"]["reason"].startswith("speed probe")
+        held = lanes_mod.Lanes.held_claims(r.lanes.read())
+        assert not any(k.startswith("phaser/shard-8") for k in held["once"])
+    else:
+        assert agent.go_at is not None
+        assert agent.setup["steps"]["speed_probe"]["seconds"] == 2.0
+
+
+def test_e4_speed_reference_reads_the_identity_pod_status(tmp_path):
+    d = tmp_path / "pods" / "rpf-frp5h-identity-x"
+    d.mkdir(parents=True)
+    status = {
+        "study_id": SID,
+        "commit": COMMIT,
+        "tasks": [{"id": "identity-0"}],
+        "setup": {"steps": {"speed_probe": {"status": "ok", "seconds": 7.5}}},
+    }
+    (d / "status.json").write_text(json.dumps(status))
+    assert podrun.speed_reference(P5, COMMIT, tmp_path) == 7.5
+    assert podrun.speed_reference(P5, "cd" * 20, tmp_path) is None

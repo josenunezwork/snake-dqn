@@ -78,6 +78,7 @@ PY = "/Users/josenunez/Projects/ml/snake-dqn/venv/bin/python"
 STOP_REQUESTS = "stop-requests"
 HOLD_SECONDS = 3600
 PULL_TIMEOUT = 900.0
+SPEED_REFUSE_FACTOR = 3.0  # P1 E4 (user 2026-10-07): refuse a host > 3x slower than identity's
 POD_STARTUP_SECONDS = 900.0  # volume pods: image pull + archive extract + runtime probe
 STOCK_WAIT_SECONDS = 900.0  # inside a launch: stock vanished since the pre-probe
 SETUP_DEADLINE_SECONDS = 900.0  # the agent must be setup-ready this long after first health
@@ -486,9 +487,13 @@ class StageRunner(rmod.Runner):
         job_id: Optional[str] = None,
         require_self_delete: bool = True,
         allowed_cpus: Optional[Sequence[str]] = None,
+        speed_reference: Optional[float] = None,
         **kw: Any,
     ):
         self.profile = profile
+        # P1 E4: the identity pod's speed-probe seconds; a Phase R host slower than
+        # SPEED_REFUSE_FACTOR x this is refused before its /go
+        self.speed_reference = None if speed_reference is None else float(speed_reference)
         self.allowed_cpus = None if allowed_cpus is None else sorted(set(allowed_cpus))
         self.st, self.sp, self.fp = st, sp, fp
         self.commit, self.seed = commit, dict(seed)
@@ -843,10 +848,29 @@ class StageRunner(rmod.Runner):
                     f"pod CPU {pod.cpu_model!r} is not one the identity check verified "
                     f"({self.allowed_cpus}): deleting it before any task starts (P1 E2)"
                 )
+        probe_ok = True
+        if h.get("await_go") and not h.get("go_epoch") and self.speed_reference is not None:
+            probe = ((h.get("setup") or {}).get("steps") or {}).get("speed_probe")
+            secs = (probe or {}).get("seconds") if isinstance(probe, dict) else None
+            probe_ok = secs is not None
+            if probe is not None and (
+                secs is None or float(secs) > SPEED_REFUSE_FACTOR * self.speed_reference
+            ):
+                tasks = h.get("tasks") or []
+                if all(t.get("started") is None for t in tasks):
+                    self.lanes.mark_cpu_rejected(
+                        pod.name, pod.cpu_model, reason=f"speed probe {secs} s"
+                    )
+                raise rmod.Abort(
+                    f"host speed probe {secs} s > {SPEED_REFUSE_FACTOR:.0f} x the identity "
+                    f"pod's {self.speed_reference:.2f} s (or failed): deleting it before any "
+                    "task starts (P1 E4)"
+                )
         if (
             h.get("await_go")
             and not h.get("go_epoch")
             and pod.state == "ready"
+            and probe_ok
             and (self.allowed_cpus is None or pod.cpu_model in self.allowed_cpus)
         ):
             out = agent.post_json("/go", {})  # P1 E3: only after the CPU-model check passed
@@ -1446,6 +1470,7 @@ def launch(
                 "count against the lane): owner decision needed (P1 section 7)"
             )
     allowed_cpus = None
+    speed_ref = None
     if st.kind == "phaser":
         from research.pod_phaser import identity
 
@@ -1453,6 +1478,9 @@ def launch(
         allowed_cpus = ((verdict.get("timing") or {}).get("pod") or {}).get("cpu_models")
         if not allowed_cpus:
             problems.append("the identity verdict names no verified pod CPU model")
+        speed_ref = speed_reference(ctx.profile, commit, ctx.dest_root)
+        if speed_ref is None:
+            problems.append("no identity-pod speed probe for this commit (P1 E4 reference)")
     rows = usable(probe_stock(ctx.rp, st, ctx.fp, ctx.sp["data_center"]))
     rule = None
     if st.kind == "phaser" and attempt == 1 and not problems:
@@ -1514,6 +1542,7 @@ def launch(
         stop_root=ctx.root,
         job_id=jid,
         allowed_cpus=allowed_cpus,
+        speed_reference=speed_ref,
         rp=ctx.rp,
         budget=st.worst_case_usd(top) + 0.01,
         confirm=True,
@@ -1814,6 +1843,25 @@ def cmd_codeid(a, ctx: Ctx) -> int:
     return 0 if out["ok"] else 2
 
 
+def speed_reference(profile: StudyProfile, commit: str, dest_root: Path) -> Optional[float]:
+    """P1 E4: the identity pod's speed-probe seconds at ``commit`` (its pulled status.json; the
+    slowest if several), or None."""
+    vals = []
+    for path in sorted((Path(dest_root) / "pods").glob("*/status.json")):
+        try:
+            st = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if st.get("study_id") != profile.study_id or st.get("commit") != commit:
+            continue
+        if not any(str(t.get("id", "")).startswith("identity-") for t in st.get("tasks") or []):
+            continue
+        probe = ((st.get("setup") or {}).get("steps") or {}).get("speed_probe") or {}
+        if probe.get("status") == "ok" and probe.get("seconds"):
+            vals.append(float(probe["seconds"]))
+    return max(vals) if vals else None
+
+
 def install_runtime_resolver(profile: StudyProfile, commit: str) -> None:
     """P1 E3: Phase R block runtimes come from ``commit``'s PASS identity verdict (the slowest
     measured pod unit); without one every phaser stage refuses (fail closed)."""
@@ -1826,8 +1874,8 @@ def install_runtime_resolver(profile: StudyProfile, commit: str) -> None:
             )
         doc = identity.load_verdict(prof, commit) or {}
         pod = (doc.get("timing") or {}).get("pod") or {}
-        return stages.phaser_runtime_seconds(
-            prof, shards, pod.get("slowest_unit_seconds_per_frame_world")
+        return stages.phaser_runtime_seconds(  # P1 E4: at least the profile's speed floor
+            prof, shards, rule4x.sizing_speed(prof, pod.get("slowest_unit_seconds_per_frame_world"))
         )
 
     stages.RUNTIME_RESOLVER = resolve

@@ -294,3 +294,34 @@ transient proxy error right after `seeder_ready` aborts the seed at once instead
 intended 300 s grace (`now - last_ok > 300`). Seeding is idempotent and cheap (~$0.002 per
 attempt): a failed seed is simply re-run (a logging-only wrapper that leaves the code
 unchanged may be used to see the failing request).
+
+## Erratum E4 (after the identity pod half at P' = `4423a01`; before any Phase R episode)
+
+**Finding: ~10x host-to-host speed variance on one CPU model.** The identity pod half at P'
+(cpu3c, 16 vCPU, AMD EPYC 9655P, same setup and runtime as at P) finished all 6 units in
+394-658 s: 0.0043-0.0077 s per frame-world (slowest nested unit 0.0077), i.e. ~2x FASTER than
+the Mac (~0.015). The identity pod at P (same model, same plan shape, identical setup records)
+ran at 0.045-0.052+. No cause is visible in either pod's records; it is host variance (noisy
+neighbours / throttling), one slow host in two so far. E3's sizing from P''s slowest unit alone
+(blocks 1.6-1.9 h) would kill every block that lands on a slow host. Recorded for RunPod work in
+general in `~/.claude/skills/runpod/NOTES.md`.
+
+**Owner decision** (under the user's E3 approvals: $60 lane, $100 cap, $40 stop; the user also
+agreed in chat 2026-10-07 to the setup speed test below). A new commit P'' carries:
+
+1. **Sizing floor.** Phase R block runtimes and the $40 stop-margin projection use
+   `max(measured, 0.052 s/fw)` (`profile.phaser_speed_floor`, the slow host measured at P):
+   sizing at max(the P'' verdict's slowest nested unit, 0.052); projection at max(the verdict's
+   average pod speed, 0.052). Blocks then live 7.9-10.3 h; the 24 blocks' worst cases total
+   ~$48.9 (fits the $60 lane and the account headroom); pods still self-delete ~15 min after
+   their shards finish, so a fast host costs ~1/8 of that.
+2. **Setup speed test.** Every pod agent runs a fixed host-speed probe at setup (2 torch threads:
+   40000 forwards of a 61-256-256-9 MLP on a 64-row batch, plus a 40M-step pure-Python loop;
+   ~3.8 s on the Mac). It touches no study code, world or output, and its seconds go to the pod's
+   status. The **reference** is the P'' identity pod's own probe (its pulled `status.json`; no
+   reference = no Phase R launch). A Phase R pod whose probe takes more than **3x** the reference
+   (or fails) is refused before the runner's `/go`, so no task can start; its attempt is not
+   spent (recorded `cpu_rejected` with reason `speed probe ...`, E3 item 5's rule) and the block
+   is relaunched on another host.
+3. **Unchanged:** everything E3 lists as unchanged; the identity sample, comparison and PASS
+   rule; the go gate; the money checks (now at the floor).

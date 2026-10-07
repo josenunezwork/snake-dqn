@@ -402,13 +402,19 @@ class Lanes:
                 0.0 if absent else round(reservation(pod["usd_per_hr"], pod["created"], end), 5)
             )
 
-    def mark_cpu_rejected(self, name: str, cpu_model: Optional[str]) -> None:
+    def mark_cpu_rejected(
+        self, name: str, cpu_model: Optional[str], reason: str = "cpu model"
+    ) -> None:
         """P1 E3: record that ``name`` was refused at its first health (unverified CPU model,
         no task started); its ``once`` claims stop counting once it is deleted."""
         with self.locked() as state:
             pod = state["pods"].get(name)
             if pod is not None:
-                pod["cpu_rejected"] = {"cpu_model": cpu_model, "utc": utc(self.clock())}
+                pod["cpu_rejected"] = {
+                    "cpu_model": cpu_model,
+                    "reason": reason,
+                    "utc": utc(self.clock()),
+                }
 
     def raise_cap(self, note: str) -> Dict[str, Any]:
         """P1 E3: move the ledger's cap UP to the profile's (a user decision, recorded with its

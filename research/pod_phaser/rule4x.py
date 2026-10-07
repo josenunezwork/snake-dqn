@@ -58,6 +58,14 @@ def projected_block_seconds(profile: StudyProfile, shards: Sequence[int], s_pod:
     )
 
 
+def sizing_speed(profile: StudyProfile, measured: Optional[float]) -> Optional[float]:
+    """P1 E4: max(the measured speed, the profile's floor); None if nothing measured."""
+    if not measured:
+        return None
+    floor = getattr(profile, "phaser_speed_floor", None)
+    return max(float(measured), float(floor)) if floor else float(measured)
+
+
 def projected_usd(rate: float, seconds: float) -> float:
     return 1.02 * float(rate) * (max(0.0, float(seconds)) + 60.0) / 3600.0
 
@@ -271,7 +279,9 @@ def check(
     seed = seed_seconds(commit, fp)
     setup = setup_seconds(profile, commit, dest_root)
     stocked = block_vcpu is not None and rate is not None
-    s_slow = (t.get("pod") or {}).get("slowest_unit_seconds_per_frame_world")
+    s_slow_measured = (t.get("pod") or {}).get("slowest_unit_seconds_per_frame_world")
+    s_slow = sizing_speed(profile, s_slow_measured)  # P1 E4 floor
+    s_proj = sizing_speed(profile, s_pod)  # P1 E4: the $40 projection at the floor too
     if not s_slow:
         problems.append("identity timing has no slowest pod unit (P1 E3 sizing input)")
     block_res = 0.0
@@ -297,9 +307,9 @@ def check(
                 res = stages.Stage("rule4x", profile.lane, "phaser", (int(block_vcpu),), rt)
                 runtimes[stages.phaser_name(block[0], block[-1])] = rt
                 remaining_res += res.worst_case_usd(float(rate))
-                if s_pod:
+                if s_proj:
                     remaining_projected += projected_usd(
-                        float(rate), projected_block_seconds(profile, left, float(s_pod))
+                        float(rate), projected_block_seconds(profile, left, float(s_proj))
                     )
                 if stages.phaser_name(block[0], block[-1]) == stage_name:
                     block_res = res.worst_case_usd(float(rate))
@@ -311,7 +321,7 @@ def check(
         except stages.StageError as exc:  # a block over 12 h: a recorded refusal
             problems.append(f"block sizing refused: {exc}")
         waves = 1 if remaining_res <= headroom + 1e-9 else 2
-    if live_pods and s_pod:
+    if live_pods and s_proj:
         # the lane's live pods: expected remaining spend (Phase R blocks at their projected
         # life, anything else to its reservation horizon)
         now_ = clock()
@@ -324,12 +334,12 @@ def check(
                     end = min(
                         end,
                         float(row["created"])
-                        + projected_block_seconds(profile, shards, float(s_pod)),
+                        + projected_block_seconds(profile, shards, float(s_proj)),
                     )
                 except (stages.StageError, KeyError, ValueError):
                     pass
             live_projected_usd += projected_usd(float(row["usd_per_hr"]), end - now_)
-    if stop_usd is not None and attributed_drop is not None and s_pod and stocked:
+    if stop_usd is not None and attributed_drop is not None and s_proj and stocked:
         total = float(attributed_drop) + float(live_projected_usd) + remaining_projected
         if total > float(stop_usd) - STOP_MARGIN_USD + 1e-9:
             problems.append(
@@ -362,7 +372,10 @@ def check(
         },
         "one_wave_headroom_usd": round(headroom, 4),
         "block_runtimes_seconds": runtimes,
-        "s_pod_slowest_unit": s_slow,
+        "s_pod_slowest_unit": s_slow_measured,
+        "s_pod_sizing": s_slow,
+        "s_pod_projection": s_proj,
+        "speed_floor": getattr(profile, "phaser_speed_floor", None),
         "lane_headroom_usd": round(float(lane_headroom), 4),
         "waves": waves,
         "window_seconds": window,

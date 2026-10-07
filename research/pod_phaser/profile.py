@@ -55,6 +55,9 @@ class StudyProfile:
     # P1 E3: the balance-delta hard stop may sit BELOW the reservation cap (a separate trip
     # wire); None = the stop trips at the lane cap (the original P1 rule).
     balance_stop_usd: Optional[float] = None
+    # P1 E4: a floor (s per frame-world) under the verdict's slowest pod unit for Phase R pod
+    # sizing and spend projection (hosts of one CPU model vary ~10x); None = no floor
+    phaser_speed_floor: Optional[float] = None
 
     # ------------------------------------------------------------ study modules
     def mod(self, name: str) -> Any:
@@ -124,6 +127,7 @@ FRP_V5H = StudyProfile(
     lane="V5H",
     lane_cap_usd=60.0,  # P1 E3 (user 2026-10-07, option A): reservations; was $10
     balance_stop_usd=40.0,  # P1 E3: the balance-drop hard stop, a separate trip wire
+    phaser_speed_floor=0.052,  # P1 E4: the slow identity host at P (d48cd84), >= 0.052 s/fw
     train_commit="9bb2e11b36e9b80fdade44fa048e00407d844f0d",
     addendum="research/frp_v5h_20261008/governance/P1_phase_r_pods_addendum.md",
     allowed_diff=(

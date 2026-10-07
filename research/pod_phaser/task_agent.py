@@ -122,6 +122,22 @@ PROBE_CODE = (
     "'numpy':numpy.__version__,'python':sys.version.split()[0],'prefix':sys.prefix,"
     "'files':{'numpy':numpy.__file__,'torch':torch.__file__}}))"
 )
+# P1 E4: a fixed host-speed probe at setup (2 torch threads: a small MLP forward loop, plus a
+# pure-Python loop); its wall seconds go to /health so the runner can refuse a slow host before
+# its /go. It never touches the study's code, worlds or outputs.
+SPEED_PROBE_CODE = (
+    "import json,time,torch\n"
+    "torch.set_num_threads(2);torch.manual_seed(0)\n"
+    "m=torch.nn.Sequential(torch.nn.Linear(61,256),torch.nn.ReLU(),torch.nn.Linear(256,256),"
+    "torch.nn.ReLU(),torch.nn.Linear(256,9));x=torch.randn(64,61)\n"
+    "with torch.no_grad():\n"
+    "    [m(x) for _ in range(50)];t=time.perf_counter();[m(x) for _ in range(40000)]\n"
+    "    a=time.perf_counter()-t\n"
+    "t=time.perf_counter();s=0\n"
+    "for i in range(40000000): s+=(i*7)%13\n"
+    "b=time.perf_counter()-t\n"
+    "print(json.dumps({'torch_seconds':a,'python_seconds':b,'seconds':a+b}))"
+)
 # One budget for every setup subprocess (the runtime probe), so setup ends before the runner's
 # setup deadline (900 s after the first /health) declares the pod not setup-ready.
 SETUP_BUDGET = 840
@@ -583,6 +599,7 @@ class Agent:
         token_sha="",
         python_cmd=None,
         probe_code=PROBE_CODE,
+        speed_probe_code=SPEED_PROBE_CODE,
         env=None,
         clock=time.time,
         self_delete_fn=None,
@@ -610,6 +627,7 @@ class Agent:
         self.token_sha = token_sha
         self.python_cmd = list(python_cmd or [str(self.mac_venv / "bin" / "python")])
         self.probe_code = probe_code
+        self.speed_probe_code = speed_probe_code
         self.evenv = None  # the runtime venv on the volume (set by setup_runtime)
         self.runtime_local = self.work / LOCAL_RUNTIME  # b0: its site-packages, local copy
         self.runtime_sp = None  # the site-packages every process imports (set by setup_runtime)
@@ -716,6 +734,7 @@ class Agent:
             self.setup["steps"]["checkpoints"] = self.setup_checkpoints()
             self.setup["steps"]["artifacts"] = self.setup_artifacts()
             self.setup["steps"]["artifact_checkpoints"] = self.setup_artifact_checkpoints()
+            self.setup["steps"]["speed_probe"] = self.run_speed_probe()
             self.slot_root.mkdir(parents=True, exist_ok=True)
             for dest_sha, dest in self.gov.items():  # identical files already on the volume
                 path = self.study / dest
@@ -805,6 +824,26 @@ class Agent:
             "runtime_id": rid,
             "local_copy": local,
         }
+
+    def run_speed_probe(self):
+        """P1 E4: the host-speed probe (recorded; a failure is recorded, never fatal here: the
+        runner refuses a Phase R pod without a probe result)."""
+        if not self.speed_probe_code:
+            return {"status": "skipped"}
+        try:
+            r = subprocess.run(
+                [*self.python_cmd, "-c", self.speed_probe_code],
+                capture_output=True,
+                text=True,
+                env=self.base_env(),
+                timeout=min(180, self.setup_left("speed probe")),
+            )
+            if r.returncode != 0:
+                return {"status": "failed", "error": r.stderr[-300:]}
+            out = json.loads(r.stdout.strip().splitlines()[-1])
+            return {"status": "ok", **{k: float(v) for k, v in out.items()}}
+        except Exception as exc:  # noqa: BLE001 - recorded
+            return {"status": "failed", "error": f"{type(exc).__name__}: {exc}"[:300]}
 
     def check_layout(self, info, what):
         """The probe child ran with ``sys.prefix`` = the wrapper and imported numpy / torch from
