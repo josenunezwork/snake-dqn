@@ -62,7 +62,8 @@ walls, as in memo §2.1).
      (uncapped; `diagnose.tail_aware_count`) after one exact own-move step
      (`diagnose.step_hero`), and 0 if that move dies at once;
   5. tail-reachable flag: 1 iff the tail-aware breadth-first search from the head (own-release
-     timing with slack 1, cap `2L + 1` cells) reaches the hero's current tail cell;
+     timing with slack 1, uncapped, i.e. bounded only by the board) reaches the hero's current
+     tail cell (see amendment A1);
   6. own-component free cells / L, capped at 2: cells 4-connected to the head through cells that
      are in bounds, not another snake's and not the hero's own body (head excluded from the count),
      search capped at `2L + 1` cells.
@@ -94,3 +95,12 @@ Plus each model's AUC, event and decision counts, and the bootstrap distribution
 mismatch or a capture inconsistency (decision count != probe decisions, trajectory mass != record)
 is INCOMPLETE; it is reported as such and never relabelled. Nothing is re-run on the same domain
 except an exact rerun of an INCOMPLETE run under a new run root, disclosed.
+
+## Amendment A1 (2026-10-07, before any real E0 data; found in the 6-episode smoke)
+
+The rev-0 text capped the tail-reachable search at `2L + 1` cells. A breadth-first search capped
+at `2L + 1` cells only explores a diamond of radius about `sqrt(L)` around the head, while the
+tail of an `L`-cell snake is typically `O(L)` steps away, so the flag would read 0 almost always
+(the smoke read 0 on every sample). The search is now uncapped (bounded by the 145 x 83 board) and
+stops as soon as the tail cell is reached. Nothing else changes; no real E0 episode had been
+played when this was fixed.
