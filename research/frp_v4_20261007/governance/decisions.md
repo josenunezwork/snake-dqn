@@ -51,6 +51,9 @@ The README's "Governance" section is the binding text; this file is the decision
 
 ## G6 -- fidelity commit-equivalence (OWNER decision, research loop, 2026-10-07)
 
+- **Status: SUPERSEDED by G8 (2026-10-07) and unused.** The code and tests are kept for the
+  record; `fidelity_problems` no longer consults the certificate and train stages no longer
+  upload it. The text below is the original decision.
 - Decision: adopted, prospective and mechanically checked. Full text:
   `fidelity_commit_equivalence.md` (this directory).
 - Why: fixes to the pod-runner infrastructure landed partway through the fidelity stage, so the
@@ -91,3 +94,19 @@ The README's "Governance" section is the binding text; this file is the decision
 - A second data center (second network volume) is assessed there and NOT adopted: every
   remaining stage reads study state on the EU-RO-1 volume; mirroring it would change the
   pre-registered upload list (owner/user decision).
+
+## G8 -- fidelity infrastructure restart (OWNER decision, research loop, 2026-10-07)
+
+- Decision: the whole fidelity stage restarts from scratch at ONE commit in a fresh results root,
+  `<study>/fidelity-r2/`: f1-f6, hazard, b4cap and both verdicts rerun there as first attempts.
+  Full text: `G8_fidelity_infrastructure_restart.md` (this directory).
+- Decided after observing only infrastructure failures: both hazard attempts (`d2c3dcc7`, and
+  `recovery-1` at `5a12ac30`) died at import with `ModuleNotFoundError: tensorboard`; no
+  fidelity measurement of hazard was ever produced.
+- Every earlier fidelity result and attempt stays preserved untouched under `<study>/fidelity/`
+  and the pod quarantines (never relabelled, never deleted) and is never read by a gate.
+- Training and Phase R preflight read ONLY `fidelity-r2/`; a result counts only at the ratified
+  commit and ratification. G6 is superseded (unused; code kept).
+- Recorded in its own commit before the implementing code commit, which needs a new
+  ratification. Unchanged: check definitions, banks, thresholds, attempt rule, training configs,
+  lanes / caps (G5), pod sizing (G7).
