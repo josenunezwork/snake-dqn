@@ -169,6 +169,19 @@ class RewardSettings:
     # reward v2 (consumed by the reward implementation, not by config plumbing).
     version: int = 1
 
+    # Opt-in reward knobs (FRP-v2 fine-tune probe). The defaults reproduce the
+    # current reward exactly, and reward_contract omits a knob at its default so
+    # every existing contract/digest is unchanged.
+    # Upper bound of the normalized length in the mass-scaled death penalty
+    # (``min(length / max_length, death_length_cap)``); 2.0 saturates at L = 2 * max_length.
+    death_length_cap: float = 2.0
+    # Floor the mass-scaled death penalty at reward_min (the f6f763c behaviour).
+    # False restores the June (pre-f6f763c) unfloored penalty.
+    death_floor: bool = True
+    # Multiplies every reward term and the returned reward (1.0 = off). Exact
+    # (bit-for-bit term scaling) only for powers of two such as 0.25.
+    scale: float = 1.0
+
 
 @dataclass(frozen=True)
 class CheckpointSettings:
@@ -869,6 +882,18 @@ class GameConfig:
     @property
     def REWARD_VERSION(self) -> int:
         return get_config().rewards.version
+
+    @property
+    def REWARD_DEATH_LENGTH_CAP(self) -> float:
+        return get_config().rewards.death_length_cap
+
+    @property
+    def REWARD_DEATH_FLOOR(self) -> bool:
+        return get_config().rewards.death_floor
+
+    @property
+    def REWARD_SCALE(self) -> float:
+        return get_config().rewards.scale
 
     # Checkpoint settings
     @property

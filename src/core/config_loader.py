@@ -167,6 +167,10 @@ class RewardSettingsSchema(_StrictModel):
     reward_max: float = Field(default=5.0)
     reward_min: float = Field(default=-12.0)
     version: int = Field(default=1, ge=1, le=2)
+    # Opt-in FRP-v2 knobs (defaults = current behaviour; see RewardSettings).
+    death_length_cap: float = Field(default=2.0, gt=0, allow_inf_nan=False)
+    death_floor: bool = Field(default=True)
+    scale: float = Field(default=1.0, gt=0, allow_inf_nan=False)
 
 
 class CheckpointSettingsSchema(_StrictModel):

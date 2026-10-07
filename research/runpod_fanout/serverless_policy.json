@@ -42,6 +42,8 @@
   "max_wall_fill": 0.6,
   "wall_note": "pod-calibrated episode estimates x episode_time_factor (kr-robust-d sls-resume: planned 38.5 min, ran 59.0 = 1.53x; H5000 episodes on EPYC 7352 median 1.47x, max 3.12x the estimate; v8longh sls-run1b ran 0.66x of plan), and a plan's wall must be <= max_wall_fill x the run wall (a one-wave batch lasts as long as its slowest episode)",
   "startup_deadline_seconds": 900,
+  "capacity_check_seconds": 300,
+  "capacity_note": "once, capacity_check_seconds after the probe came back: episode jobs queued a whole cold start while fewer workers run than the endpoint has = partial capacity; the run aborts (cancel, purge, delete) when the running workers are fewer than the caller's min_workers or the open units no longer fit the remaining wall (instead of queueing to the deadline)",
   "poll_seconds": 15,
   "balance_guard_seconds": 180,
   "balance_guard_slack_usd": 0.25,
