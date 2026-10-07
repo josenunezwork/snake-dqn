@@ -301,6 +301,11 @@ def summarize_gate_world_actor_stats(actor_stats: Sequence[dict]) -> Dict[str, A
         for stats in actor_stats
         if isinstance(stats.get("gate_world"), dict)
     }
+    widths = {
+        stats.get("actor_id"): stats.get("input_size")
+        for stats in actor_stats
+        if isinstance(stats.get("gate_world"), dict)
+    }
     merged = merge_gate_stats([row[2] for row in rows])
     out = {
         "actors": len(rows),
@@ -314,6 +319,7 @@ def summarize_gate_world_actor_stats(actor_stats: Sequence[dict]) -> Dict[str, A
                 "hazard": hazard_summary(row),
                 "exploration": exploration_summary(epsilon, row),
                 "actor_contract": contract.get(actor_id),
+                "actor_input_size": widths.get(actor_id),
                 **row,
             }
             for actor_id, epsilon, row in sorted(rows, key=lambda r: (r[0] is None, r[0]))
@@ -2464,6 +2470,8 @@ def train_apex(
                     "n_step": int(learner.config.n_step),
                     "target_update_freq": int(learner.config.target_update_freq),
                     "q_value_clip": float(learner.config.q_value_clip),
+                    "input_size": int(learner.config.input_size),
+                    "replay_state_size": int(input_size),
                 },
                 "td_target_clamp": (
                     learner.td_clamp_stats() if hasattr(learner, "td_clamp_stats") else None

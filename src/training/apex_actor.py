@@ -1581,6 +1581,8 @@ class ApexActor(mp.Process):
             "epsilon": self.epsilon,
             "gamma": self.gamma,  # runtime horizon contract (FRP-v5-H): the n-step accumulator's
             "n_step": self.n_step,
+            # The actor network's input width (FRP-v5-S: 67 for a sight run, 61 otherwise).
+            "input_size": int(getattr(self.local_network, "input_size", 0) or 0),
             "sent_experience_count": self.sent_experience_count,
             "sent_action_counts": list(self.sent_action_counts),
             "sent_active_action_count": active_action_count,

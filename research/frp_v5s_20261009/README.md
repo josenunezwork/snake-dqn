@@ -327,3 +327,28 @@ FRP-v5-H's checks, forked onto the v5s domains with S in place of H5, plus the s
 * Projected Mac time (planning, refined by the hazard check): fidelity + hazard about 1.5 h;
   training 16 runs about 5-6.5 h (C ~15 min, S ~20-25 min per run at FRP-v5-H's measured 1095
   transitions/s); Phase R about 12-14 h on 3 slots (about 1.5 h and $6-8 on pods if they qualify).
+
+---
+
+# Addendum A1 after the build (2026-10-07; before the review and ratification; the decision-rule block and its sha256 pin are unchanged)
+
+* **Bitwise warm start is an empirical property, not a guarantee.** Appending zero columns makes
+  the widened network's Q mathematically equal to its parent's, but floating-point equality also
+  needs the BLAS kernel to accumulate the first layer in the same order for K = 67 as for K = 61.
+  It does on this Mac's torch build (verified: frp3-s12 widened, every recorded E0 state, row-wise
+  and batched 1 / 256 / 1024 / all rows, 1, 2 and 4 threads), but no BLAS contract promises it. The
+  study therefore relies on the fail-closed checks, never on the argument: `step0.py` refuses to
+  write unless `torch.equal` holds on every E0 recorded decision state and the probe set (row-wise
+  and batched), and F1s re-checks it in situ on the Phase R path (identical records and bitwise Q
+  rows). A different machine or torch build must re-run both before it may train or evaluate S.
+* **Step-0 provenance (owner).** Every step-0 record names the file actually read (path +
+  sha256) in addition to the frp3-s12 citation; under switch ON, C's step 0 is FRP-v5-H's H5 step
+  0 (`6a1c5679...`), and S's is `widen()` of that file.
+* **Recording-only src change (owner-accepted).** The actor stats gain `input_size`, the run
+  summary `actor_input_size` per actor and `learner_contract.input_size` / `replay_state_size`, so
+  F7 and the training post-checks can verify the 67 / 61 widths. Recording only; no behaviour
+  changes. FRP-v4 and FRP-v5-H run from their own pinned commits / worktrees and are unaffected.
+* **Accepted readings (owner).** F8(a) is derived from F4s's per-column state equality; F3s
+  "same formulas" means the first 61 columns and the rewards of S's replay rows follow the arm-C
+  formulas exactly (F3s rebuilds states for its comparison; that extra build must have no side
+  effect on the actor's trajectory, which the review checks).
