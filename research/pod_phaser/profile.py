@@ -52,6 +52,9 @@ class StudyProfile:
     other_study_job_prefixes: Tuple[str, ...]  # shared-ledger runs subtracted from our drop
     approval: str  # the user's upload approval (recorded in the allow-list entries)
     extra_governance: Tuple[Tuple[str, str], ...] = field(default_factory=tuple)
+    # P1 E3: the balance-delta hard stop may sit BELOW the reservation cap (a separate trip
+    # wire); None = the stop trips at the lane cap (the original P1 rule).
+    balance_stop_usd: Optional[float] = None
 
     # ------------------------------------------------------------ study modules
     def mod(self, name: str) -> Any:
@@ -119,7 +122,8 @@ FRP_V5H = StudyProfile(
     env_prefix="FRP_V5H_",
     short="frp5h",
     lane="V5H",
-    lane_cap_usd=10.0,
+    lane_cap_usd=60.0,  # P1 E3 (user 2026-10-07, option A): reservations; was $10
+    balance_stop_usd=40.0,  # P1 E3: the balance-drop hard stop, a separate trip wire
     train_commit="9bb2e11b36e9b80fdade44fa048e00407d844f0d",
     addendum="research/frp_v5h_20261008/governance/P1_phase_r_pods_addendum.md",
     allowed_diff=(
@@ -128,6 +132,9 @@ FRP_V5H = StudyProfile(
         "research/frp_v5h_20261008/governance/*.md",
         "research/runpod_fanout/checkpoint_allowlist.json",
         "docs/research/e0_sight_premise_result_2026-10-07.md",
+        # P1 E3: the user's project-cap raise ($77.47 -> $100) and the test that pins it
+        "research/runpod_fanout/fanout_policy.json",
+        "tests/test_runpod_fanout.py",
     ),
     shards=96,
     tiers="1",

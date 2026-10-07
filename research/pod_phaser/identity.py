@@ -443,14 +443,34 @@ def side_problems(doc: Mapping[str, Any], profile, commit, side, index, digest) 
     return problems
 
 
+def unit_rates(docs: Sequence[Mapping[str, Any]], nested_only: bool) -> List[float]:
+    """Seconds per frame-world of every timed entry (``nested_only``: the nested H10000 units,
+    i.e. not the small direct-H5000 controls whose fixed overhead dominates)."""
+    out = []
+    for d in docs:
+        walls = d.get("unit_wall_seconds") or {}
+        costs = d.get("unit_cost_frame_worlds") or {}
+        for uid, wall in walls.items():
+            cost = costs.get(uid)
+            if not cost or (nested_only and str(uid).startswith("identity-control")):
+                continue
+            out.append(float(wall) / float(cost))
+    return out
+
+
 def timing(docs: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     wall = sum(sum((d.get("unit_wall_seconds") or {}).values()) for d in docs)
     cost = sum(sum((d.get("unit_cost_frame_worlds") or {}).values()) for d in docs)
+    nested = unit_rates(docs, nested_only=True)
+    every = unit_rates(docs, nested_only=False)
     return {
         "units": len(docs),
         "wall_seconds": round(wall, 3),
         "frame_worlds": int(cost),
         "seconds_per_frame_world": (wall / cost) if cost else None,
+        # P1 E3: Phase R pod lifetimes are sized from the slowest nested unit
+        "slowest_unit_seconds_per_frame_world": max(nested) if nested else None,
+        "slowest_entry_seconds_per_frame_world": max(every) if every else None,
         "cpu_models": sorted({str(d.get("cpu_model")) for d in docs}),
     }
 

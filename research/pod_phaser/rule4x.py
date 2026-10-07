@@ -40,6 +40,34 @@ PULL_TEARDOWN_SECONDS = 300.0
 SETUP_FLOOR_SECONDS = 600.0
 SEED_DEFAULT_SECONDS = 600.0
 SCHEMA = "pod-phaser-rule4x/v1"
+# P1 E3: the user waived the >= 4x speed-up for FRP-v5-H Phase R (the speed-up is still computed
+# and recorded); the window fit, the one-wave money check and stock still gate every launch.
+STOP_MARGIN_USD = 2.0  # P1 E3 review: projected spend must stay this far under the hard stop
+DONE_GRACE_SECONDS = 900.0  # the agent's done grace (a pod idles this long after its tasks)
+
+
+def projected_block_seconds(profile: StudyProfile, shards: Sequence[int], s_pod: float) -> float:
+    """P1 E3 review: a block pod's EXPECTED life (not its worst case): setup allowance + its
+    slowest shard at the average pod speed x contention (no tail) + the done grace."""
+    split = stages.shard_rows(profile)
+    work = max(sum(u.cost() for u in split[int(k)]) for k in shards)
+    return (
+        stages.PHASER_SETUP_ALLOWANCE_SECONDS
+        + work * float(s_pod) * CONTENTION_FACTOR
+        + DONE_GRACE_SECONDS
+    )
+
+
+def projected_usd(rate: float, seconds: float) -> float:
+    return 1.02 * float(rate) * (max(0.0, float(seconds)) + 60.0) / 3600.0
+
+
+SPEEDUP_WAIVERS = {
+    "frp-v5h-20261008": (
+        "user chat 2026-10-07 (option A, 'Raise cap, run on pods'): the >= 4x per-step rule is "
+        "waived for FRP-v5-H Phase R (projected ~3.3-3.8x on wall time); addendum P1 E3"
+    ),
+}
 
 
 def tier_units(profile: StudyProfile) -> List[Any]:
@@ -54,7 +82,11 @@ def max_shard_cost(profile: StudyProfile, shards: int) -> int:
 
 
 def shard_fit(
-    profile: StudyProfile, s_pod: float, setup_s: float, window_s: float
+    profile: StudyProfile,
+    s_pod: float,
+    setup_s: float,
+    window_s: float,
+    only: Optional[Sequence[int]] = None,
 ) -> Dict[str, Any]:
     """Replay the study's own shard deadline rule (``evaluate._run_shard_body`` on a pod: a unit
     starts only if the time left is >= max(its cloud budget, 2 x the slowest unit so far)) for
@@ -63,7 +95,10 @@ def shard_fit(
     ev = profile.mod("evaluate")
     table = ev.MIN_UNIT_BUDGET_SECONDS_CLOUD
     worst: Optional[Dict[str, Any]] = None
+    keep = None if only is None else set(int(k) for k in only)
     for k, rows in enumerate(ev.shard_units(tier_units(profile), int(profile.shards))):
+        if keep is not None and k not in keep:
+            continue
         t, walls, stop = float(setup_s), [], None
         for u in rows:
             budget = table.get(u.horizon, 240.0) * len(u.worlds) / ev.BATCH_WORLDS
@@ -160,6 +195,7 @@ def evaluate_rule(
     stocked: bool,
     window_s: float,
     fits: Optional[bool] = None,
+    waiver: Optional[str] = None,
 ) -> Dict[str, Any]:
     mac_wall = float(mac_shard_cost) * float(s_mac)
     shard_wall = float(pod_shard_cost) * float(s_pod) * TAIL_FACTOR
@@ -176,8 +212,10 @@ def evaluate_rule(
     reasons = []
     if not stocked:
         reasons.append("no stocked pod for the block now")
-    if speedup < MIN_SPEEDUP:
+    if speedup < MIN_SPEEDUP and not waiver:
         reasons.append(f"speed-up {speedup:.2f}x < {MIN_SPEEDUP:.0f}x")
+    if waves > 1:  # P1 E3: one wave (the lane must cover every block still to launch)
+        reasons.append("two waves needed: the lane headroom does not cover every free block")
     if not fits:
         reasons.append(
             f"a shard would stop before its last unit (slowest {shard_wall:.0f} s + setup "
@@ -189,6 +227,7 @@ def evaluate_rule(
         "pod_wall_seconds": round(pod_wall, 1),
         "speedup": round(speedup, 3),
         "fits_window": fits,
+        "speedup_waiver": waiver,
         "pass": not reasons,
         "reasons": reasons,
     }
@@ -208,6 +247,14 @@ def check(
     verdict: Optional[Mapping[str, Any]] = None,
     write: bool = True,
     clock=time.time,
+    stage_shards: Optional[Sequence[int]] = None,
+    free_shards: Optional[Sequence[int]] = None,
+    account_headroom: Optional[float] = None,
+    balance_headroom: Optional[float] = None,
+    attributed_drop: Optional[float] = None,
+    stop_usd: Optional[float] = None,
+    live_projected_usd: float = 0.0,
+    live_pods: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Compute (and record, create-only) the 4x rule for one block launch."""
     from research.pod_phaser import identity
@@ -224,15 +271,72 @@ def check(
     seed = seed_seconds(commit, fp)
     setup = setup_seconds(profile, commit, dest_root)
     stocked = block_vcpu is not None and rate is not None
+    s_slow = (t.get("pod") or {}).get("slowest_unit_seconds_per_frame_world")
+    if not s_slow:
+        problems.append("identity timing has no slowest pod unit (P1 E3 sizing input)")
     block_res = 0.0
+    remaining_res = 0.0
+    remaining_projected = 0.0
     waves = 1
-    if stocked:
-        st = stages.Stage(
-            "rule4x", profile.lane, "phaser", (int(block_vcpu),), stages.PHASER_MAX_RUNTIME_SECONDS
-        )
-        block_res = st.worst_case_usd(float(rate))
-        waves = 1 if int(free_blocks) * block_res <= float(lane_headroom) + 1e-9 else 2
+    runtimes: Dict[str, int] = {}
+    heads = [float(lane_headroom)] + [
+        float(x) for x in (account_headroom, balance_headroom) if x is not None
+    ]
+    headroom = min(heads)
     window = stages.PHASER_MAX_RUNTIME_SECONDS - stages.SOFT_MARGIN_SECONDS
+    if stocked and s_slow:
+        # P1 E3: every block still to launch at its own sized runtime, at the stocked rate
+        n = max(b for b in stages.PHASER_BLOCKS if b <= stages.pool_of(int(block_vcpu)))
+        free = set(int(k) for k in (free_shards or []))
+        try:
+            for block in stages.phaser_blocks(profile.shards, n):
+                left = [k for k in block if k in free] if free_shards is not None else list(block)
+                if not left:
+                    continue
+                rt = stages.phaser_runtime_seconds(profile, left, float(s_slow))
+                res = stages.Stage("rule4x", profile.lane, "phaser", (int(block_vcpu),), rt)
+                runtimes[stages.phaser_name(block[0], block[-1])] = rt
+                remaining_res += res.worst_case_usd(float(rate))
+                if s_pod:
+                    remaining_projected += projected_usd(
+                        float(rate), projected_block_seconds(profile, left, float(s_pod))
+                    )
+                if stages.phaser_name(block[0], block[-1]) == stage_name:
+                    block_res = res.worst_case_usd(float(rate))
+            # the window each shard gets = its block's sized runtime - the soft margin
+            window = (
+                stages.phaser_runtime_seconds(profile, list(stage_shards or [0]), float(s_slow))
+                - stages.SOFT_MARGIN_SECONDS
+            )
+        except stages.StageError as exc:  # a block over 12 h: a recorded refusal
+            problems.append(f"block sizing refused: {exc}")
+        waves = 1 if remaining_res <= headroom + 1e-9 else 2
+    if live_pods and s_pod:
+        # the lane's live pods: expected remaining spend (Phase R blocks at their projected
+        # life, anything else to its reservation horizon)
+        now_ = clock()
+        for row in live_pods:
+            end = float(row.get("until") or now_)
+            stage = str(row.get("stage") or "")
+            if stage.startswith("phaser-"):
+                try:
+                    shards = stages.phaser_block(stage, profile.shards)
+                    end = min(
+                        end,
+                        float(row["created"])
+                        + projected_block_seconds(profile, shards, float(s_pod)),
+                    )
+                except (stages.StageError, KeyError, ValueError):
+                    pass
+            live_projected_usd += projected_usd(float(row["usd_per_hr"]), end - now_)
+    if stop_usd is not None and attributed_drop is not None and s_pod and stocked:
+        total = float(attributed_drop) + float(live_projected_usd) + remaining_projected
+        if total > float(stop_usd) - STOP_MARGIN_USD + 1e-9:
+            problems.append(
+                f"projected spend {total:.2f} (attributed {float(attributed_drop):.2f} + live "
+                f"{float(live_projected_usd):.2f} + to launch {remaining_projected:.2f}) > hard "
+                f"stop {float(stop_usd):.2f} - margin {STOP_MARGIN_USD:.2f} (P1 E3)"
+            )
     inputs = {
         "s_mac": s_mac,
         "s_pod": s_pod,
@@ -245,6 +349,20 @@ def check(
         "stock": {"vcpu": block_vcpu, "usd_per_hr": rate},
         "free_blocks": int(free_blocks),
         "block_reservation_usd": round(block_res, 4),
+        "remaining_blocks_reservation_usd": round(remaining_res, 4),
+        "remaining_blocks_projected_usd": round(remaining_projected, 4),
+        "live_projected_usd": round(float(live_projected_usd), 4),
+        "attributed_drop_usd": attributed_drop,
+        "stop_usd": stop_usd,
+        "stop_margin_usd": STOP_MARGIN_USD,
+        "headroom_inputs_usd": {
+            "lane": round(float(lane_headroom), 4),
+            "account_cap": account_headroom,
+            "balance_floor": balance_headroom,
+        },
+        "one_wave_headroom_usd": round(headroom, 4),
+        "block_runtimes_seconds": runtimes,
+        "s_pod_slowest_unit": s_slow,
         "lane_headroom_usd": round(float(lane_headroom), 4),
         "waves": waves,
         "window_seconds": window,
@@ -258,7 +376,14 @@ def check(
     else:
         s_eff = float(s_pod) * CONTENTION_FACTOR
         inputs["s_pod_effective"] = s_eff
-        fit = shard_fit(profile, s_eff, setup["seconds"], window)
+        # P1 E3: this block's shards replayed at the SLOWEST unit's speed in its sized window
+        fit = shard_fit(
+            profile,
+            float(s_slow) * CONTENTION_FACTOR,
+            setup["seconds"],
+            window,
+            only=stage_shards,
+        )
         inputs["shard_fit"] = fit
         result = evaluate_rule(
             fits=fit["fits"],
@@ -271,6 +396,7 @@ def check(
             waves=waves,
             stocked=stocked,
             window_s=window,
+            waiver=SPEEDUP_WAIVERS.get(profile.study_id),
         )
     now = clock()
     doc = {
@@ -282,8 +408,9 @@ def check(
         "epoch": now,
         "inputs": inputs,
         **result,
-        "rule": "PASS iff 4 x pod wall <= Mac wall and the slowest shard + setup fits the window "
-        "(addendum P1 section 6)",
+        "rule": "PASS iff (4 x pod wall <= Mac wall, unless waived) and every shard of the block "
+        "fits its sized window at the slowest measured unit and one wave fits the lane "
+        "(addendum P1 section 6, E3)",
     }
     if write:
         root = profile.rule4x_root()

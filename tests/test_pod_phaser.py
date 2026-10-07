@@ -518,8 +518,8 @@ def test_phase_r_shards_are_world_groups_on_one_pod():
 def test_lane_reservation_attribution_and_balance_stop(tmp_path):
     clock = Clock(1_800_000_000.0)
     others = {"usd": 0.0}
-    lanes = lanes_mod.Lanes(
-        P5, tmp_path / "ledger.json", clock=clock, others_fn=lambda s, n: others["usd"]
+    lanes = lanes_mod.Lanes(  # the original P1 $10 lane (stop = cap); E3 has its own test
+        P5, tmp_path / "ledger.json", cap=10.0, clock=clock, others_fn=lambda s, n: others["usd"]
     )
     assert lanes.set_baseline(50.0, "before seeding")
     until = clock() + 5400 + 300
@@ -906,7 +906,10 @@ def test_rule4x_check_records_inputs_create_only(tmp_profile, tmp_path):
         "status": "PASS",
         "timing": {
             "mac": {"seconds_per_frame_world": 255.0 / 80000},
-            "pod": {"seconds_per_frame_world": 1.5 * 255.0 / 80000},
+            "pod": {
+                "seconds_per_frame_world": 1.5 * 255.0 / 80000,
+                "slowest_unit_seconds_per_frame_world": 1.5 * 255.0 / 80000,
+            },
         },
     }
     dest = tmp_path / "dest"
@@ -1155,7 +1158,7 @@ def test_stage_runner_balance_stop_and_self_delete_refusal(tmp_path, monkeypatch
     st = block_stage(tmp_path, "phaser-4-7")
     monkeypatch.setattr(podrun.StageRunner, "stage_for", lambda self, now: st)
     clock = Clock()
-    lanes = lanes_mod.Lanes(P5, tmp_path / "pods" / "ledger.json", clock=clock)
+    lanes = lanes_mod.Lanes(P5, tmp_path / "pods" / "ledger.json", cap=10.0, clock=clock)
     lanes.set_baseline(40.0, "t")
     rp = PodRp(v, balance_after_create=28.0)  # $12 drop > $10, nothing attributed elsewhere
     try:
@@ -1281,7 +1284,7 @@ def test_plan_dry_run_reports_without_secrets(world, capsys):
     assert body["env"]["FANOUT_TOKEN_SHA256"] == "<sha256 of a fresh token>"
     assert body["env"]["POD_PHASER_PLAN_JSON"]["artifact_checkpoints"][0]["sha256"] == "9" * 64
     assert body["name"].startswith("rpf-frp5h-phaser-32-47-")
-    assert out["lane"]["cap_usd"] == 10.0 and world["rp"].stock_calls == 0
+    assert out["lane"]["cap_usd"] == 60.0 and world["rp"].stock_calls == 0  # P1 E3
     assert "9" * 64 in out["seed_state"]["seed_command"]
     assert podrun.main(["plan", "phaser", "--commit", world["commit"], "--probe"], ctx=ctx) == 0
     meta = json.loads(capsys.readouterr().out)
@@ -1512,6 +1515,11 @@ def test_review_fixes_rebaseline_seed_order_pull_exclude_discard_and_cpu_gate(
 def test_runner_deletes_a_pod_on_an_unverified_cpu(tmp_path, monkeypatch):
     v = make_volume(tmp_path / "vol")
     monkeypatch.setattr(task_agent, "MAC_ARTIFACTS", str(v["mac"] / "artifacts"))
+    # P1 E3 review: the governance is already on the volume (an earlier pod placed it), so the
+    # agent reaches "ready" without any upload; only the await_go gate keeps tasks unstarted
+    gdest = study_dir(v) / "ratifications" / f"{COMMIT}.json"
+    gdest.parent.mkdir(parents=True, exist_ok=True)
+    gdest.write_bytes(v["gov"])
     st = block_stage(tmp_path, "phaser-8-11")
     monkeypatch.setattr(podrun.StageRunner, "stage_for", lambda self, now: st)
     clock = Clock()
@@ -1524,3 +1532,209 @@ def test_runner_deletes_a_pod_on_an_unverified_cpu(tmp_path, monkeypatch):
     assert rp.deleted == ["pod1"]
     agent = rp.agents["pod1"]
     assert all(t["state"] != "ok" for t in agent.tasks.values())
+    assert all(t.get("started") is None for t in agent.tasks.values())  # no governance -> no task
+    # P1 E3: the refused pod does not spend the shards' attempt 1 (it can be relaunched)
+    led = r.lanes.read()
+    row = next(iter(led["pods"].values()))
+    assert row["cpu_rejected"] and row["deleted"]
+    held = lanes_mod.Lanes.held_claims(led)
+    assert not any(k.startswith("phaser/shard-8") for k in held["once"])
+
+
+# ---------------------------------------------------------------- addendum P1 erratum E3
+
+
+def test_e3_lane_cap_raise_and_separate_balance_stop(tmp_path):
+    clock = Clock(1_800_000_000.0)
+    path = tmp_path / "ledger.json"
+    old = lanes_mod.Lanes(P5, path, cap=10.0, clock=clock)
+    assert old.set_baseline(70.0, "before seeding")
+    lanes = lanes_mod.Lanes(P5, path, clock=clock)
+    assert lanes.cap == 60.0 and lanes.stop_usd == 40.0
+    with pytest.raises(ValueError, match="raise-cap"):
+        lanes.read()  # the pre-registered $10 ledger refuses a silent cap change
+    with pytest.raises(ValueError):
+        lanes.raise_cap("")
+    row = lanes.raise_cap("user chat 2026-10-07 option A")
+    assert row["from"] == 10.0 and row["to"] == 60.0 and row["stop_usd"] == 40.0
+    state = lanes.read()
+    assert state["cap_usd"] == 60.0 and state["baseline_balance"] == 70.0
+    with pytest.raises(ValueError, match="already"):
+        lanes.raise_cap("again")
+    with pytest.raises(ValueError):  # never lowered back
+        lanes_mod.Lanes(P5, path, cap=10.0, clock=clock).raise_cap("down")
+    # reservations up to $60, but the balance stop trips past $40
+    until = clock() + 9 * 3600
+    assert lanes.reserve("phaser", "p0", 5.0, until, 70.0) is None  # ~$46 reserved
+    assert lanes.balance_stops(31.0) == []  # $39 drop
+    tripped = lanes.balance_stops(29.0)  # $41 drop
+    assert tripped and "hard stop 40.00" in tripped[0]["reason"]
+    assert "hard stop" in (lanes.reserve("phaser", "p1", 0.01, clock() + 60, 29.0) or "")
+
+
+def test_e3_phaser_runtime_sizing_and_fail_closed_resolver(monkeypatch):
+    s = 3757.91 / 80000  # the measured identity-2 pod unit
+    rt_a = stages.phaser_runtime_seconds(P5, [0, 1, 2, 3], s)
+    rt_b = stages.phaser_runtime_seconds(P5, [92, 93, 94, 95], s)
+    assert rt_a % 300 == 0 and rt_b % 300 == 0
+    assert max(rt_a, rt_b) <= stages.PHASER_RUNTIME_CAP_SECONDS
+    assert stages.phaser_runtime_seconds(P5, [0, 1, 2, 3], 1.1 * s) > rt_a  # slower = longer
+    # every shard of the block fits its own sized window under the study's stop rule
+    for shards, rt in (([0, 1, 2, 3], rt_a), ([92, 93, 94, 95], rt_b)):
+        fit = rule4x.shard_fit(
+            P5,
+            s * rule4x.CONTENTION_FACTOR,
+            stages.PHASER_SETUP_ALLOWANCE_SECONDS,
+            rt - stages.SOFT_MARGIN_SECONDS,
+            only=shards,
+        )
+        assert fit["fits"], fit
+    with pytest.raises(stages.StageError, match="12 h|cap"):
+        stages.phaser_runtime_seconds(P5, [95], 0.2)
+    with pytest.raises(stages.StageError):
+        stages.phaser_runtime_seconds(P5, [0], None)
+    monkeypatch.setattr(stages, "RUNTIME_RESOLVER", lambda prof, rng: 7200)
+    st = stages.stage(P5, "phaser-0-3", created=1_800_000_000.0)
+    assert st.max_runtime_seconds == 7200 and st.tasks[0]["timeout_seconds"] == 7200
+    assert "2027-01-15T09:50:00+00:00" in " ".join(st.tasks[0]["argv"])  # create + 2 h - 10 min
+
+    def refuse(prof, rng):
+        raise stages.StageError("no verdict")
+
+    monkeypatch.setattr(stages, "RUNTIME_RESOLVER", refuse)
+    with pytest.raises(stages.StageError, match="no verdict"):
+        stages.stage(P5, "phaser-0-3")
+    assert stages.stage(P5, "identity", commit=COMMIT).max_runtime_seconds == 9000
+
+
+def test_e3_identity_timing_reports_slowest_nested_unit():
+    docs = [
+        {
+            "unit_wall_seconds": {"identity|a": 3600.0, "identity-control|a": 400.0},
+            "unit_cost_frame_worlds": {"identity|a": 80000, "identity-control|a": 5000},
+        },
+        {
+            "unit_wall_seconds": {"identity|b": 4400.0},
+            "unit_cost_frame_worlds": {"identity|b": 80000},
+        },
+    ]
+    t = identity.timing(docs)
+    assert t["slowest_unit_seconds_per_frame_world"] == pytest.approx(4400.0 / 80000)
+    assert t["slowest_entry_seconds_per_frame_world"] == pytest.approx(400.0 / 5000)
+    assert (
+        "4x" in rule4x.SPEEDUP_WAIVERS[SID]
+        and rule4x.evaluate_rule(
+            s_mac=0.015,
+            s_pod=0.06,
+            mac_shard_cost=8_090_000,
+            pod_shard_cost=340_000,
+            seed_s=600,
+            setup_s=600,
+            waves=1,
+            stocked=True,
+            window_s=40000,
+            fits=True,
+            waiver=rule4x.SPEEDUP_WAIVERS[SID],
+        )["pass"]
+    )
+
+
+def test_e3_agent_waits_for_the_runner_go(tmp_path):
+    v = make_volume(tmp_path / "vol")
+    out = study_dir(v) / "phaseR/run-v1/shard-0"
+    plan = make_plan(v, [eval_task("shard-0", 0, out)], await_go=True)
+    agent = make_agent(v, plan)
+    agent.run_setup()
+    agent.place_gov(v["gov_sha"], v["gov"])
+    assert agent.setup["state"] == "ready"
+    for _ in range(20):
+        agent.schedule_once()
+    h = agent.health()
+    assert h["await_go"] and h["go_epoch"] is None
+    assert all(t["started"] is None for t in h["tasks"])  # ready, but no go: nothing starts
+    server, url = serve(agent)
+    try:
+        c = podrun.StudyAgentClient(url, "tok")
+        with pytest.raises(Exception):
+            c.post_json("/go", {})  # unauthenticated
+    finally:
+        server.shutdown()
+    assert agent.give_go() == agent.give_go()  # idempotent
+    drive(agent)
+    assert agent.tasks["shard-0"]["state"] == "ok"
+    with pytest.raises(task_agent.PlanError):
+        task_agent.validate_plan(make_plan(v, [], await_go="yes"))
+    st = stages.Stage("phaser-0-3", "V5H", "phaser", (8,), 3600)
+    assert stages.build_plan(
+        P5,
+        st,
+        commit=COMMIT,
+        archive_sha256=v["archive_sha"],
+        runtime_id=RID,
+        checkpoints=[],
+        artifact_checkpoints=[],
+        governance=[],
+        vcpu=8,
+        pod_name="rpf-frp5h-x--run-1",
+        created=time.time(),
+    )["await_go"]
+
+
+def test_e3_rule4x_money_checks_and_sizing_refusal(tmp_profile, tmp_path):
+    s = 0.047
+    verdict = {
+        "status": "PASS",
+        "timing": {
+            "mac": {"seconds_per_frame_world": 0.015},
+            "pod": {"seconds_per_frame_world": 0.0458, "slowest_unit_seconds_per_frame_world": s},
+        },
+    }
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    base = dict(
+        fp={"artifacts_root": str(tmp_path / "art")},
+        dest_root=dest,
+        block_vcpu=8,
+        rate=0.24,
+        free_blocks=24,
+        stage_name="phaser-0-3",
+        verdict=verdict,
+        write=False,
+        stage_shards=[0, 1, 2, 3],
+        free_shards=list(range(96)),
+    )
+    ok = rule4x.check(
+        tmp_profile,
+        COMMIT,
+        lane_headroom=59.0,
+        account_headroom=62.0,
+        balance_headroom=60.0,
+        attributed_drop=0.6,
+        stop_usd=40.0,
+        **base,
+    )
+    assert ok["pass"], ok.get("reasons")
+    assert ok["speedup_waiver"] and ok["inputs"]["waves"] == 1
+    assert 20 < ok["inputs"]["remaining_blocks_projected_usd"] < 38
+    assert ok["inputs"]["one_wave_headroom_usd"] == 59.0
+    # the account cap (not the lane) binds -> two waves -> refused
+    two = rule4x.check(
+        tmp_profile,
+        COMMIT,
+        lane_headroom=59.0,
+        account_headroom=30.0,
+        attributed_drop=0.6,
+        stop_usd=40.0,
+        **base,
+    )
+    assert not two["pass"] and two["inputs"]["waves"] == 2
+    # projected spend too close to the $40 hard stop -> refused, with the numbers recorded
+    near = rule4x.check(
+        tmp_profile, COMMIT, lane_headroom=59.0, attributed_drop=15.0, stop_usd=40.0, **base
+    )
+    assert not near["pass"] and any("hard stop" in r for r in near["reasons"])
+    # a block over 12 h is a recorded refusal, not a crash
+    slow = dict(verdict, timing=dict(verdict["timing"]))
+    slow["timing"]["pod"] = dict(verdict["timing"]["pod"], slowest_unit_seconds_per_frame_world=0.2)
+    big = rule4x.check(tmp_profile, COMMIT, lane_headroom=59.0, **dict(base, verdict=slow))
+    assert not big["pass"] and any("12 h" in r or "cap" in r for r in big["reasons"])

@@ -207,3 +207,90 @@ check and 4x record, its ratification and the user's upload approval.
   R pods run only while the Mac is attended, on AC, lid open (`caffeinate`). With the $10 cap
   six 32-vCPU blocks barely fit one wave at the cpu3c list price; if the headroom forces two
   waves the 4x rule may fail and Phase R then runs on the Mac (section 4).
+
+## Erratum E3 (after the first identity pod half at P = `d48cd84`; before any Phase R episode)
+
+**What happened (measured, outcomes never looked at).** P = `d48cd84` was pinned, ratified,
+baselined (V5H baseline $68.247) and seeded (2 seeder attempts aborted on a transient Cloudflare
+404 on `/health` within seconds of ready, see "Known issue"; the 3rd seeded). The identity pod
+(cpu3c, 16 vCPU, AMD EPYC 9655P) ran the 6 units in parallel and hit its 1.25 h life: units 2
+and 5 finished (nested H10000 walls 3758 s and 3559 s for 80k frame-worlds, i.e. 0.0470 and
+0.0445 s per frame-world; the Mac is ~0.015, README: ~20 min per nested unit), units 0, 1, 3
+and 4 were killed at 4194 s (slower than 0.052). Only salted digests and walls exist; no
+verdict was written for `d48cd84` and none will be (its two pod digests stay preserved under
+`pods/identity/d48cd84ee4a8/`). Replayed on the study's own shard stop rule (a unit starts only
+if >= max(its cloud budget, 2 x the slowest unit so far) is left), no shard fits P1's 80-min
+window at that speed, so P1 as written could only fall back to the Mac (~34 h on 3 slots).
+
+**User decision** (chat, 2026-10-07; option A, "Raise cap, run on pods"): keep Phase R on pods,
+~$35, ~6-7 h, with the changes below. A new commit P' of this branch carries them; P' is
+ratified again (same seven acknowledgements, a note citing this file's new sha256 and the
+decision), re-seeded, and gets its own fresh identity check (a verdict is per commit).
+
+1. **Money.** `research/runpod_fanout/fanout_policy.json` `project_cap_usd` 77.47 -> **100.00**
+   (approved note: "user chat 2026-10-07: project cap raised to $100 total for FRP-v5-H Phase R
+   pods"; that file and `tests/test_runpod_fanout.py`, which pins the cap, join the allowed
+   diff). The **V5H lane cap is $60** (worst-case reservations, section 7's rules unchanged) and
+   the **balance-delta hard stop is a separate trip wire at $40** of attributed drop since the
+   original baseline (it now stops the lane and deletes its pods at $40, and refuses launches
+   past it). The lane ledger keeps its baseline, pods and settled spend; its cap moves up once,
+   recorded (`podrun raise-cap --note ... --confirm`; never down). Expected spend ~$25-32 +
+   ~$1.3 identity rerun; the account's $5 floor and project cap still apply.
+2. **Identity pod life 2.5 h** (was 1.25 h; tasks time out at the same 2.5 h). Same sample,
+   units, comparison and PASS rule as section 5. The verdict additionally records each side's
+   **slowest nested unit** (seconds per frame-world, the H10000 units only; the small
+   direct-H5000 controls are recorded separately as `slowest_entry_...`).
+3. **Phase R pod life sized to the measured speed.** A block's max runtime = the study's own
+   shard stop rule replayed for every shard of the block with each unit taking
+   `cost x s_slowest x 1.25 (contention) x 1.29 (tail)` from a 15-min setup allowance on, + the
+   10-min soft margin (the shard's `--deadline-utc` = create + max runtime - 10 min, as E1),
+   rounded up to 5 min; more than **12 h** refuses the block. `s_slowest` is the PASS verdict's
+   slowest pod nested unit of P'. Units take >= 1.61 x the measured slowest unit, and the stop
+   rule's 2 x slowest-unit reserve adds more (the user's ">= 1.5 x margin"). Computed with the
+   code at 8 vCPU x $0.03: s_slowest 0.0445 / 0.047 / 0.0525 / 0.060 s/fw -> largest block
+   8.8 / 9.3 / 10.3 / 11.75 h, the 24 blocks' worst cases $42.2 / $44.5 / $49.4 / $56.0;
+   above ~0.062 a block exceeds 12 h or one wave exceeds the lane, so **no block launches** and
+   the owner reports to the user (the Mac fallback of section 4, or a further decision). Pod self-delete
+   epoch = max runtime + 5 min, the agent's hard deadline = max runtime, the runner's and
+   watchdog's horizons follow (all from the same stage runtime, as before).
+4. **Packing and one wave.** The 24 aligned 4-shard blocks `phaser-<4j>-<4j+3>` are launched
+   by name (not the meta `launch phaser` picker, which would put 8-shard blocks on 16 vCPU), one
+   tmux session each, staggered, as one wave. A 4-shard stage prefers 8 vCPU and accepts 16
+   vCPU (the same 4 shards, half the slots idle, twice the rate) within the price ceiling and
+   the money checks. The 4x record (section 6) is still written at every block launch with all
+   inputs; it now requires: stock; every shard of the block fitting its sized window at
+   `s_slowest` (a block over 12 h is a recorded refusal); **one wave**: the worst cases of every
+   block still to launch, at their sized runtimes, fit min(lane headroom, project cap - spent -
+   reserved, balance - $5 floor - reserved); and **the $40 stop margin**: attributed drop + the
+   live pods' expected remaining spend + every block still to launch at its *expected* life
+   (15-min setup + its slowest shard at the verdict's average pod speed x 1.25 + the 15-min
+   done grace) <= $40 - $2 (a mid-wave trip would delete every pod and spend attempt 1). If
+   that refuses at the measured speed, nothing launches and the numbers go to the user. The
+   **>= 4x speed-up is waived by the user** for this
+   Phase R (projected ~3.3-3.8x on wall time, pods fully parallel vs the Mac's 3 slots ~34 h);
+   the speed-up and the per-slot speeds (`s_mac`, `s_pod`, `s_slowest`) are still computed and
+   recorded.
+5. **Runner "go" and CPU-model refusals.** A Phase R plan carries `await_go`: its agent starts
+   no task before the runner's authenticated `POST /go`, which the runner sends only after its
+   CPU-model check passed (the governance may already be on the volume from an earlier pod, so
+   "setup ready" alone does not hold tasks back). A pod refused at its first health for a model
+   the identity check did not verify (E2) is deleted; only if that health shows no go and every
+   task unstarted are its shard claims of that attempt released (recorded `cpu_rejected`), so
+   the block may be relaunched at the same attempt; otherwise the attempt is spent. A block's
+   pod body is refused if its stage runtime differs from the runner's. Recovery otherwise is
+   unchanged (attempt 2 on a pod, then the Mac at P').
+6. **Unchanged:** decision and analysis code (byte-identical to `9bb2e11`, `codeid`), the
+   package hash, the plan digest, tier 1 only, 96 shards = the 96 world groups, the per-world
+   rule, the identity sample and blinded comparison, the uploads (no new upload class: the same
+   16 marks, re-seeded with the archive of P'), the merge on the Mac at P'.
+
+**Independent review (read-only, GO-with-fixes)** of this erratum's code before any pod at P':
+fixes applied (the go gate, the $40 stop-margin check, the min-of-three one-wave headroom, the
+recorded >12 h refusal, the single runtime source, this text's packing), tests added.
+
+**Known issue (no code change; `runpod_fanout` stays byte-identical):** in
+`research/runpod_fanout/serverless.py` the seeder's `pod.last_ok` starts at 0, so a single
+transient proxy error right after `seeder_ready` aborts the seed at once instead of after the
+intended 300 s grace (`now - last_ok > 300`). Seeding is idempotent and cheap (~$0.002 per
+attempt): a failed seed is simply re-run (a logging-only wrapper that leaves the code
+unchanged may be used to see the failing request).

@@ -135,6 +135,10 @@ class Lanes:
         self.path = Path(path or (profile.pods_root / "ledger.json"))
         self.lock_path = self.path.with_name(self.path.stem + ".lock")
         self.cap = float(profile.lane_cap_usd if cap is None else cap)
+        # P1 E3: the balance-delta hard stop may trip below the reservation cap
+        stop = getattr(profile, "balance_stop_usd", None)
+        self.stop_usd = self.cap if stop is None else min(self.cap, float(stop))
+        self._cap_raise = False
         self.clock = clock
         self.others_fn = others_fn or (lambda since, now: 0.0)
 
@@ -164,8 +168,15 @@ class Lanes:
                 state = json.loads(self.path.read_text()) if self.path.exists() else self.empty()
                 if state.get("schema") != SCHEMA or state.get("study_id") != self.profile.study_id:
                     raise ValueError(f"{self.path}: unknown ledger schema / study")
-                if state.get("cap_usd") != self.cap or state.get("lane") != self.lane:
-                    raise ValueError("lane / cap differ from the ledger's (pre-registered)")
+                if state.get("lane") != self.lane:
+                    raise ValueError("lane differs from the ledger's (pre-registered)")
+                if state.get("cap_usd") != self.cap and not (
+                    self._cap_raise and float(state.get("cap_usd") or 0.0) < self.cap
+                ):
+                    raise ValueError(
+                        "cap differs from the ledger's (pre-registered; an upward change needs "
+                        "`podrun raise-cap --note ... --confirm`, addendum P1 E3)"
+                    )
                 yield state
                 if write:
                     tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
@@ -278,6 +289,8 @@ class Lanes:
         if topup:
             return topup
         attr = self.attributed(state, balance, now)
+        if attr > self.stop_usd + EPS:
+            return f"lane {self.lane} hard stop: attributed drop {attr:.3f} > {self.stop_usd:.2f}"
         if attr + t["live_remaining_usd"] + new > self.cap + EPS:
             return (
                 f"lane {self.lane} balance check: attributed drop {attr:.3f} + remaining "
@@ -308,7 +321,9 @@ class Lanes:
         out: Dict[str, Dict[str, str]] = {"live": {}, "once": {}}
         for name, pod in state["pods"].items():
             live = pod.get("deleted") is None
-            existed = live or bool(pod.get("id"))
+            # P1 E3: a pod deleted at its first health for an unverified CPU model (before the
+            # governance upload, so no task can have started) does not spend its attempt
+            existed = live or (bool(pod.get("id")) and not pod.get("cpu_rejected"))
             claims = cls.row_claims(pod)
             if live:
                 out["live"].update({k: name for k in claims["live"]})
@@ -387,6 +402,39 @@ class Lanes:
                 0.0 if absent else round(reservation(pod["usd_per_hr"], pod["created"], end), 5)
             )
 
+    def mark_cpu_rejected(self, name: str, cpu_model: Optional[str]) -> None:
+        """P1 E3: record that ``name`` was refused at its first health (unverified CPU model,
+        no task started); its ``once`` claims stop counting once it is deleted."""
+        with self.locked() as state:
+            pod = state["pods"].get(name)
+            if pod is not None:
+                pod["cpu_rejected"] = {"cpu_model": cpu_model, "utc": utc(self.clock())}
+
+    def raise_cap(self, note: str) -> Dict[str, Any]:
+        """P1 E3: move the ledger's cap UP to the profile's (a user decision, recorded with its
+        note); the baseline, pods and settled spend are kept. Never lowers or re-raises."""
+        if not str(note or "").strip():
+            raise ValueError("raise-cap needs the user's decision note")
+        now = self.clock()
+        self._cap_raise = True
+        try:
+            with self.locked() as state:
+                old = float(state.get("cap_usd") or 0.0)
+                if old == self.cap:
+                    raise ValueError(f"the ledger cap is already {self.cap:.2f}")
+                state["cap_usd"] = self.cap
+                row = {
+                    "from": old,
+                    "to": self.cap,
+                    "stop_usd": self.stop_usd,
+                    "note": str(note),
+                    "utc": utc(now),
+                }
+                state.setdefault("cap_changes", []).append(row)
+                return row
+        finally:
+            self._cap_raise = False
+
     def set_baseline(self, balance: float, note: str = "") -> bool:
         now = self.clock()
         with self.locked() as state:
@@ -456,11 +504,14 @@ class Lanes:
         if state.get("baseline_balance") is None or state.get("stopped"):
             return []
         attr = self.attributed(state, balance, now)
-        if attr > self.cap + EPS:
+        if attr > self.stop_usd + EPS:
             return [
                 {
                     "lane": self.lane,
-                    "reason": f"lane {self.lane} attributed drop {attr:.3f} > cap {self.cap:.2f}",
+                    "reason": (
+                        f"lane {self.lane} attributed drop {attr:.3f} > hard stop "
+                        f"{self.stop_usd:.2f} (cap {self.cap:.2f})"
+                    ),
                 }
             ]
         return []

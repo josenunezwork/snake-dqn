@@ -101,6 +101,7 @@ THREADS = "2"
 PLATFORMS = ("runpod-pod",)  # pods only (no serverless fallback)
 DONE_GRACE_DEFAULT = 900.0
 GOV_WAIT_SECONDS = 1800.0
+GO_WAIT_SECONDS = 1800.0  # P1 E3: a plan with await_go starts no task before the runner's /go
 HOLD_MAX_SECONDS = 7200.0
 CONTACT_IDLE_SECONDS = 2700.0  # no authenticated request for 45 min and nothing running
 GUARD_MARKER = "GUARD_STOP.json"
@@ -223,6 +224,8 @@ def validate_plan(plan):
     _num(plan, "self_delete_epoch", 0.0)
     if plan.get("done_grace_seconds") is not None:
         _num(plan, "done_grace_seconds", 60.0)
+    if not isinstance(plan.get("await_go", False), bool):
+        raise PlanError("await_go must be a bool")
     ckpts, names = [], set()
     for row in plan.get("checkpoints") or []:
         name, sha = str(row.get("name")), str(row.get("sha256"))
@@ -291,6 +294,7 @@ def validate_plan(plan):
         hard_deadline_epoch=hard,
         soft_deadline_epoch=soft,
         done_grace_seconds=float(plan.get("done_grace_seconds") or DONE_GRACE_DEFAULT),
+        await_go=bool(plan.get("await_go", False)),
     )
     return out
 
@@ -636,6 +640,8 @@ class Agent:
         self.procs = {}
         self.handles = {}
         self.all_finished_at = None
+        self.await_go = bool(self.plan.get("await_go"))
+        self.go_at = None  # P1 E3: the runner's /go (sent only after its CPU-model check)
         self.hold_until = 0.0
         self.deleted_reason = None
         self.deleted_tried = 0.0
@@ -893,6 +899,14 @@ class Agent:
             except Exception as exc:  # noqa: BLE001
                 self.log(f"discard of {dest} failed: {exc!r}")
 
+    def give_go(self):
+        """P1 E3: the runner's go (after its CPU-model check); idempotent."""
+        with self.lock:
+            if self.go_at is None:
+                self.go_at = self.clock()
+                self.log("runner go")
+            return self.go_at
+
     def gov_complete(self):
         return set(self.gov_placed) == set(self.gov)
 
@@ -1056,11 +1070,19 @@ class Agent:
                 and now - self.setup_ready_at > GOV_WAIT_SECONDS
             ):
                 block = "not-started-no-governance"
+            elif (
+                state == "ready"
+                and self.await_go
+                and self.go_at is None
+                and self.setup_ready_at
+                and now - self.setup_ready_at > GO_WAIT_SECONDS
+            ):
+                block = "not-started-no-go"
             if block:
                 for tid in pending:
                     self.finish(tid, block)
                     changed = True
-            elif state == "ready":
+            elif state == "ready" and (not self.await_go or self.go_at is not None):
                 for tid in pending:
                     t = self.tasks[tid]
                     deps = [self.tasks[d]["state"] for d in t["after"]]
@@ -1159,6 +1181,8 @@ class Agent:
                 "used_slots": self.used_slots(),
                 "counts": counts,
                 "all_finished": self.all_finished_at is not None,
+                "await_go": self.await_go,
+                "go_epoch": self.go_at,
                 "all_ok": bool(self.order) and all(t["state"] == "ok" for t in self.tasks.values()),
                 "stop_raised": self.stop_file.exists(),
                 "self_delete_capable": bool(
@@ -1340,6 +1364,8 @@ def make_handler(agent):
                 return self._send(200, {"stop": True})
             if self.path == "/hold":
                 return self._send(200, {"hold_until": agent.hold(body.get("seconds", 1800))})
+            if self.path == "/go":
+                return self._send(200, {"go_epoch": agent.give_go()})
             return self._send(404, {"error": "not found"})
 
         def log_message(self, *args):

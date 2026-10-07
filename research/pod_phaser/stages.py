@@ -34,8 +34,18 @@ BILLING_SLACK_SECONDS = 60
 SAFETY = 1.02
 POD_SIZES = (8, 16, 32)
 PHASER_BLOCKS = (4, 8, 16)
-PHASER_MAX_RUNTIME_SECONDS = 5400  # addendum P1: 1.5 h; shard window = create + 80 min (E1)
-IDENTITY_MAX_RUNTIME_SECONDS = 4500  # 1.25 h
+PHASER_MAX_RUNTIME_SECONDS = 5400  # addendum P1: 1.5 h (E1); superseded by E3's sizing below
+IDENTITY_MAX_RUNTIME_SECONDS = 9000  # P1 E3: 2.5 h (was 1.25 h; 4 of 6 units did not finish)
+# P1 E3: a Phase R block's max runtime is sized from the identity verdict's SLOWEST measured unit
+# (seconds per frame-world, pod side): the study's own shard stop rule is replayed for every shard
+# of the block at s_slowest x CONTENTION x TAIL from a setup allowance on, + the 10-min soft
+# margin, rounded up to 5 min; more than 12 h refuses the block.
+PHASER_RUNTIME_CAP_SECONDS = 43200
+PHASER_SETUP_ALLOWANCE_SECONDS = 900
+PHASER_RUNTIME_ROUND_SECONDS = 300
+# Set by podrun from the identity verdict of the commit (fail closed: a resolver that raises).
+# None = the legacy fixed PHASER_MAX_RUNTIME_SECONDS (tests and read-only reports only).
+RUNTIME_RESOLVER: Optional[Callable[["StudyProfile", Tuple[int, ...]], int]] = None
 FETCH_MAX_RUNTIME_SECONDS = 3600
 MAX_POD_ATTEMPTS_PER_SHARD = 2  # addendum P1 section 3 (then the Mac completion)
 FORBIDDEN = ("strict", "serving", "qualif", "gate", "promot", "tier2", "tier-2")
@@ -226,6 +236,65 @@ def phaser_attempt_dirs(run_root: Path, shard: int) -> List[Path]:
     return out + [path for _, path in sorted(rec)]
 
 
+_SPLIT_CACHE: Dict[Tuple[str, int], List[Any]] = {}
+
+
+def shard_rows(profile: StudyProfile) -> List[Any]:
+    """The study's own tier units split into ``profile.shards`` shards (cached)."""
+    key = (profile.study_id, int(profile.shards))
+    if key not in _SPLIT_CACHE:
+        ev = profile.mod("evaluate")
+        units = ev.select_tiers(ev.build_units(), ev.parse_tiers(profile.tiers))
+        _SPLIT_CACHE[key] = ev.shard_units(units, int(profile.shards))
+    return _SPLIT_CACHE[key]
+
+
+def shard_window_needed(
+    profile: StudyProfile, rows: Sequence[Any], s_eff: float, tail: float, setup_s: float
+) -> float:
+    """Seconds after pod create a shard's ``--deadline-utc`` must leave so the study's own stop
+    rule (a unit starts only if >= max(its cloud budget, 2 x the slowest unit so far) is left)
+    starts every unit and the last one ends, each unit taking cost x s_eff x tail."""
+    ev = profile.mod("evaluate")
+    table = ev.MIN_UNIT_BUDGET_SECONDS_CLOUD
+    t, walls, need = float(setup_s), [], 0.0
+    for u in rows:
+        budget = table.get(u.horizon, 240.0) * len(u.worlds) / ev.BATCH_WORLDS
+        budget = max(budget, 2 * max(walls) if walls else 0.0)
+        need = max(need, t + budget)
+        wall = u.cost() * float(s_eff) * float(tail)
+        t += wall
+        walls.append(wall)
+    return max(need, t)
+
+
+def phaser_runtime_seconds(
+    profile: StudyProfile,
+    shards: Sequence[int],
+    s_slowest: float,
+    setup_s: float = PHASER_SETUP_ALLOWANCE_SECONDS,
+) -> int:
+    """P1 E3: the max runtime of a block running ``shards`` (see the constants above)."""
+    from research.pod_phaser import rule4x  # lazy: rule4x imports this module
+
+    if not s_slowest or float(s_slowest) <= 0:
+        raise StageError("phaser runtime: no measured slowest pod unit (identity verdict)")
+    split = shard_rows(profile)
+    s_eff = float(s_slowest) * rule4x.CONTENTION_FACTOR
+    window = max(
+        shard_window_needed(profile, split[int(k)], s_eff, rule4x.TAIL_FACTOR, setup_s)
+        for k in shards
+    )
+    step = PHASER_RUNTIME_ROUND_SECONDS
+    rt = int(-(-(window + SOFT_MARGIN_SECONDS) // step) * step)
+    if rt > PHASER_RUNTIME_CAP_SECONDS:
+        raise StageError(
+            f"phaser runtime {rt} s for shards {list(shards)[:4]}... exceeds the "
+            f"{PHASER_RUNTIME_CAP_SECONDS} s cap (P1 E3)"
+        )
+    return rt
+
+
 def stage(
     profile: StudyProfile,
     name: str,
@@ -282,7 +351,11 @@ def stage(
                 f"{name}: at most {MAX_POD_ATTEMPTS_PER_SHARD} pod attempts per shard "
                 "(addendum P1 section 3); complete the shard on the Mac"
             )
-        rt = PHASER_MAX_RUNTIME_SECONDS
+        rt = PHASER_MAX_RUNTIME_SECONDS if RUNTIME_RESOLVER is None else None
+        if rt is None:
+            rt = int(RUNTIME_RESOLVER(profile, tuple(rng)))
+            if not 0 < rt <= PHASER_RUNTIME_CAP_SECONDS:
+                raise StageError(f"{name}: resolved runtime {rt} s outside (0, 12 h]")
         created = time.time() if created is None else float(created)
         deadline = iso_utc(created + rt - SOFT_MARGIN_SECONDS)
         tasks = [
@@ -306,7 +379,7 @@ def stage(
             shards=tuple(rng),
             shard_total=total,
             attempt=int(attempt),
-            notes=(f"--deadline-utc {deadline} = created + max runtime - 10 min",),
+            notes=(f"--deadline-utc {deadline} = created + max runtime ({rt} s) - 10 min",),
         )
     else:  # fetch
         if int(attempt) != 1 or only is not None:
@@ -500,6 +573,8 @@ def build_plan(
         "soft_deadline_epoch": int(hard - SOFT_MARGIN_SECONDS),
         "self_delete_epoch": int(hard + DELETE_GRACE_SECONDS),
         "done_grace_seconds": st.done_grace_seconds,
+        # P1 E3: Phase R tasks start only after the runner's /go (sent after its CPU check)
+        "await_go": st.kind == "phaser",
     }
     task_agent.validate_plan(plan)
     if forbidden_fragment(pod_name):

@@ -559,6 +559,10 @@ class StageRunner(rmod.Runner):
 
     def pod_body_for(self, name, row, token_sha, now, until):
         st = self.stage_for(now)
+        if st.max_runtime_seconds != self.st.max_runtime_seconds:  # P1 E3: one runtime source
+            raise rmod.Abort(
+                f"stage runtime changed: {st.max_runtime_seconds} != {self.st.max_runtime_seconds}"
+            )
         plan = stages.build_plan(
             self.profile,
             st,
@@ -830,10 +834,23 @@ class StageRunner(rmod.Runner):
                     "pod cannot delete itself (no pod-scoped RunPod key): deleting it now"
                 )
             if self.allowed_cpus is not None and pod.cpu_model not in self.allowed_cpus:
+                # P1 E3: a Phase R plan starts no task before /go; forgive the attempt only if
+                # this health shows no task started and no go (else the attempt is spent)
+                tasks = h.get("tasks") or []
+                if not h.get("go_epoch") and all(t.get("started") is None for t in tasks):
+                    self.lanes.mark_cpu_rejected(pod.name, pod.cpu_model)
                 raise rmod.Abort(
                     f"pod CPU {pod.cpu_model!r} is not one the identity check verified "
                     f"({self.allowed_cpus}): deleting it before any task starts (P1 E2)"
                 )
+        if (
+            h.get("await_go")
+            and not h.get("go_epoch")
+            and pod.state == "ready"
+            and (self.allowed_cpus is None or pod.cpu_model in self.allowed_cpus)
+        ):
+            out = agent.post_json("/go", {})  # P1 E3: only after the CPU-model check passed
+            self.log("go_sent", pod=pod.id, cpu_model=pod.cpu_model, go_epoch=out.get("go_epoch"))
         setup = (h.get("setup") or {}).get("state")
         if setup == "failed":
             raise rmod.Abort(f"pod setup failed: {(h.get('setup') or {}).get('error')}")
@@ -1294,6 +1311,23 @@ def rule4x_gate(
     free = phaser_free_shards(ctx)
     vcpu = int(row["vcpu"]) if row else None
     free_blocks = rule4x.blocks_free(free, ctx.profile.shards, vcpu) if vcpu else 0
+    # P1 E3 review: one wave must fit the lane AND the account cap AND the balance floor; the
+    # projected spend must stay under the $40 hard stop minus a margin
+    money: Dict[str, Any] = {}
+    try:
+        peek = SharedLedger(ctx.fp).peek()
+        money["account_headroom"] = (
+            float(ctx.fp["project_cap_usd"]) - peek["spent_usd"] - peek["reserved_usd"]
+        )
+        money["balance_headroom"] = (
+            float(balance) - float(ctx.fp["global_floor_usd"]) - peek["reserved_usd"]
+        )
+        state = ctx.lanes.read()
+        money["attributed_drop"] = ctx.lanes.attributed(state, float(balance), ctx.clock())
+        money["stop_usd"] = ctx.lanes.stop_usd
+        money["live_pods"] = [p for p in state["pods"].values() if p.get("deleted") is None]
+    except Exception as exc:  # noqa: BLE001 - fail closed: no money inputs, no launch
+        return {"pass": False, "reasons": [f"money inputs unreadable: {exc}"], "path": None}
     return ctx.rule4x_fn(
         ctx.profile,
         commit,
@@ -1305,6 +1339,9 @@ def rule4x_gate(
         lane_headroom=ctx.lanes.headroom_for_new(balance),
         stage_name=st.name,
         write=write,
+        stage_shards=list(st.shards),
+        free_shards=list(free),
+        **money,
     )
 
 
@@ -1711,6 +1748,26 @@ def cmd_baseline(a, ctx: Ctx, rebase: bool) -> int:
     return 0
 
 
+def cmd_raise_cap(a, ctx: Ctx) -> int:
+    """P1 E3: move the lane ledger's cap up to the profile's (the user's decision note)."""
+    path = ctx.lanes.path
+    state = json.loads(path.read_text()) if path.exists() else None  # raw: the cap differs
+    print(
+        json.dumps(
+            {
+                "ledger_cap_usd": None if state is None else state.get("cap_usd"),
+                "profile_cap_usd": ctx.lanes.cap,
+                "balance_stop_usd": ctx.lanes.stop_usd,
+            }
+        )
+    )
+    if not a.confirm:
+        print("dry run: add --confirm", file=sys.stderr)
+        return 0
+    print(json.dumps(ctx.lanes.raise_cap(a.note)))
+    return 0
+
+
 def cmd_reconcile(a, ctx: Ctx) -> int:
     print(json.dumps(ctx.lanes.reconcile(ctx.rp), sort_keys=True))
     return 0
@@ -1757,6 +1814,25 @@ def cmd_codeid(a, ctx: Ctx) -> int:
     return 0 if out["ok"] else 2
 
 
+def install_runtime_resolver(profile: StudyProfile, commit: str) -> None:
+    """P1 E3: Phase R block runtimes come from ``commit``'s PASS identity verdict (the slowest
+    measured pod unit); without one every phaser stage refuses (fail closed)."""
+    from research.pod_phaser import identity
+
+    def resolve(prof: StudyProfile, shards: Tuple[int, ...]) -> int:
+        if identity.verdict_status(prof, commit) != "PASS":
+            raise stages.StageError(
+                f"phaser runtime needs the PASS identity verdict of {commit[:12]} (P1 E3)"
+            )
+        doc = identity.load_verdict(prof, commit) or {}
+        pod = (doc.get("timing") or {}).get("pod") or {}
+        return stages.phaser_runtime_seconds(
+            prof, shards, pod.get("slowest_unit_seconds_per_frame_world")
+        )
+
+    stages.RUNTIME_RESOLVER = resolve
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--study", default=profiles.DEFAULT)
@@ -1798,6 +1874,9 @@ def build_parser() -> argparse.ArgumentParser:
         b = sub.add_parser(name)
         b.add_argument("--note", default="")
         b.add_argument("--confirm", action="store_true")
+    rc = sub.add_parser("raise-cap", help="P1 E3: raise the lane ledger's cap to the profile's")
+    rc.add_argument("--note", required=True)
+    rc.add_argument("--confirm", action="store_true")
     sub.add_parser("reconcile")
     cl = sub.add_parser("cleanup")
     cl.add_argument("--confirm", action="store_true")
@@ -1809,6 +1888,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None, ctx: Optional[Ctx] = None) -> int:
     a = build_parser().parse_args(argv)
+    if ctx is None and getattr(a, "commit", None):
+        install_runtime_resolver(profiles.get(a.study), a.commit)
     ctx = ctx or Ctx(profile=profiles.get(a.study))
     if ctx.profile.study_id != a.study:
         print(
@@ -1834,6 +1915,7 @@ def main(argv: Optional[Sequence[str]] = None, ctx: Optional[Ctx] = None) -> int
             "stop": cmd_stop,
             "baseline": lambda a_, c_: cmd_baseline(a_, c_, rebase=False),
             "rebaseline": lambda a_, c_: cmd_baseline(a_, c_, rebase=True),
+            "raise-cap": cmd_raise_cap,
             "reconcile": cmd_reconcile,
             "cleanup": cmd_cleanup,
             "codeid": cmd_codeid,
