@@ -63,3 +63,18 @@ very good very fast"). Each entry is dated; later entries never rewrite earlier 
 * **E5 (user): FRP-v5-H Phase R on the Mac.** Pod attempt 2 is skipped; all 96 shards are
   completed on the Mac via the addendum's Mac-completion path at P''' (`shard-K.recovery-1`, <= 3
   shared slots, guard), then the study's merge.
+
+## 2026-10-08 -- Phase R on the Mac at P''' (`f479123`): merged decision KILL_H
+
+* **E5 clarification (recorded after the run; no effect on any record).** E5 said the Mac shards
+  run "without `--deadline-utc`". The study's `evaluate run` refuses a real run without one
+  (`effective_deadline`; the refused starts wrote nothing). Every shard ran with
+  `--deadline-utc 2026-10-21T07:00:00+00:00`, the study's own time-box end, which is the cap it
+  applies anyway. No shard came near it.
+* All 96 tier-1 shards completed on their first Mac attempt (`shard-K.recovery-1`, 2-3 shared
+  slots, guard ok throughout), 2026-10-07 23:28 to 2026-10-08 09:06 UTC. The 4th slot was not
+  used for Phase R. The merge at P''' (`phaseR/merged-v1/summary.json`): tier 1 complete, no
+  duplicates or plan mismatches, per-world platform PASS (all Mac), prefix identity 54/54.
+* **Decision: KILL_H.** H5 - C contrast at H5000 -41.5 (Welch one-sided 90% UB -24.8 < +25), at
+  MI10 -41.3 (UB -4.5 < +40). H5 pooled H5000 -26.6 (lb90 -40.5); 1 of 8 seeds positive. Closed
+  at this dose and propagation rate.
