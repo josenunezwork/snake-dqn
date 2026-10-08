@@ -95,3 +95,22 @@ not fit the account's project headroom while FRP-v5-H's $60 lane holds its reser
 User, in chat: S2 Phase R on pods approved -- lane `V5S2` $40, hard stop $30, the >= 4x rule
 waived for S2's Phase R (as for FRP-v5-H). Recorded as addendum P1 erratum E2 before the pin
 commit; the overlap guard with FRP-v5-H's pods stays.
+
+## 2026-10-08 -- Phase R pod identity check FAIL; Phase R falls back to the Mac (addendum P1 section 4)
+
+At `P` = `3861eb9` (ratified with addendum P1 + errata E1-E3; `fd233ee` superseded before use)
+the blinded Mac <-> pod identity check concluded **FAIL** (verdict
+`frp-v5s2-20261009/pods/identity/3861eb9ac568/verdict.json`, 2026-10-08 00:33:45 UTC): all 54
+episodes present on both sides, 53 equal, 1 different -- unit 0, the incumbent (frp3-s12, 61-D),
+frozen mix, world 1628800207 (fields `frame_stats`, `prefix_h5000`, `record`). Every S@60000,
+C@60000 and champion episode was equal. Pod: AMD EPYC 9655P; Mac 0.0057 vs pod 0.0089 s per
+frame-world. Only salted digests exist; no record or metric was looked at; the Mac key was
+deleted per the rule. The verdict is preserved and is not re-run at this `P` (create-only, once
+per commit). The divergence is handed to a separate diagnostic (not this study's evidence).
+
+**Consequence (pre-registered, owner-confirmed):** no Phase R shard runs on a pod. Phase R runs
+on the Mac exactly as the README plans (D7): tier 1, 3 shards x 1 slot, in the ratified
+`d143212` run worktree, starting after FRP-v5-H's Mac Phase R has completed (AC / lid / thermal
+guard, caffeinate, a unique tmux session). The V5S2 pod lane is closed (`stopped`; settled
+$0.235 = identity pod $0.225 + seeding; no live pod). The decision is the study's own `evaluate
+merge` on the Mac.
