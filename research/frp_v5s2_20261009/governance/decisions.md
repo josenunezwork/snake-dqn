@@ -114,3 +114,27 @@ on the Mac exactly as the README plans (D7): tier 1, 3 shards x 1 slot, in the r
 guard, caffeinate, a unique tmux session). The V5S2 pod lane is closed (`stopped`; settled
 $0.235 = identity pod $0.225 + seeding; no live pod). The decision is the study's own `evaluate
 merge` on the Mac.
+
+## 2026-10-08 -- Mac Phase R run (deadline clarification) and the merged decision GO_S_RECIPE
+
+**Deadline clarification (operational, no rule change).** The study's `evaluate run` refuses a
+real shard without `--deadline-utc` (`effective_deadline`). The first Mac start (09:07 UTC, right
+after FRP-v5-H's Mac Phase R ended) passed none: all three shards refused at once (rc 2) and wrote
+nothing (logs kept under `phaseR/logs/attempt0-no-deadline/`). The shards were relaunched at
+09:08-09:09 UTC with `--deadline-utc 2026-10-23T07:00:00+00:00`, the ratified time-box end
+(`d143212`'s ratification; the study caps any deadline at it anyway), as FRP-v5-H did (its
+`98ce201`). Tier 1, 3 shards x 1 slot, ratified `d143212` run worktree (clean), caffeinate, AC /
+lid / thermal guard and the shared slot locks; every shard exited rc 0 (18:34-19:10 UTC), 818
+records each, attempt 0 complete.
+
+**Merged decision** (`evaluate merge --run-root phaseR/run-v1 --out phaseR/merge-v1`, on the Mac
+at `d143212`; `summary.json` sha256 `af0750f9...32e9`): **GO_S_RECIPE** (failed clause: c7 gate
+feasibility only). Tier 1 complete (2454 records, 0 missing), plan digest `0eed3852...5c86`,
+decision-rule sha256 `a225e5b0...3b06`, validity ok (fidelity PASS, one switch record OFF
+everywhere). S@60000 vs I: pooled H5000 +21.5 (LB90 +8.4), MI10 +55.7 (LB90 +28.2); scripted
++30.4, survival deltas scripted +0.028 / frozen +0.002 / mixed +0.023; 6 of 8 seeds positive;
+prefix identity controls pass; champion guard +58.8 (scripted survival -0.016). c7: MDE* 12.9,
+SD* 279.6 (scripted) -> N_max 5551 > cap 600, so no GO-S. Attribution S - C: H5000 +8.3 (Welch
+LB90 -9.6, UB90 +26.1), MI10 +36.7 (LB90 -7.7, UB90 +81.2); KILL-S not met. Control C@60000 vs I:
+H5000 +12.7 (LB90 -0.8). Default action: the six sight inputs become a default input of the next
+round (re-screened there); no gate for this study. Promotion not authorized (tier-1 screen).
