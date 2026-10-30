@@ -37,6 +37,7 @@ WARMUP_TICKS = 200
 MEASURED_TICKS = 2400
 FRAME_NS = 1_000_000_000 // FPS
 UPDATE_BAR_MS = 11.688
+WORKER_SMOKE_TICKS = 72  # Three seconds, long enough to consume a warm H300 reply.
 _RUNTIME_TIMING_FIELDS = frozenset(
     {
         "apply_seconds_total",
@@ -1144,7 +1145,7 @@ def run_pipeline_smoke(manifest: Mapping[str, Any], output: Path, monitor: Any) 
         **manifest,
         "pipeline_smoke": True,
         "warmup_ticks": 1,
-        "measured_ticks": 3,
+        "measured_ticks": WORKER_SMOKE_TICKS if manifest.get("workers") == 1 else 3,
         "observer_ticks": 3,
         "order": [{"seed_index": 0, "arm": arm} for arm in manifest["arms"]],
     }
@@ -1558,13 +1559,13 @@ def main(argv: list[str] | None = None) -> int:
                     "arm": "isolated",
                     "seed": manifest["seeds"][0],
                     "warmup_ticks": 1,
-                    "measured_ticks": 2,
+                    "measured_ticks": WORKER_SMOKE_TICKS,
                 }
                 w1_cell = {
                     "arm": "w1_k1",
                     "seed": manifest["seeds"][0],
                     "warmup_ticks": 1,
-                    "measured_ticks": 2,
+                    "measured_ticks": WORKER_SMOKE_TICKS,
                     "prewarm_count": 1,
                     "fixtures_path": manifest["fixtures_path"],
                     "reference_path": manifest["reference_path"],
@@ -1574,6 +1575,10 @@ def main(argv: list[str] | None = None) -> int:
                 parity = _verify_pair(isolated, w1_k1)
                 worker_ok = (
                     w1_k1.get("worker_contention", {}).get("summary", {}).get("verdict") == "PASS"
+                    and w1_k1.get("worker_contention", {})
+                    .get("counts", {})
+                    .get("completed_count", 0)
+                    >= 1
                 )
                 result = {
                     "schema": f"{SCHEMA}-smoke/v1",
@@ -1687,7 +1692,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("pipeline smoke observer parity failed")
             for cell in raw["cells"]:
                 result = cell["result"]
-                if len(result.get("trace", [])) != 3:
+                if len(result.get("trace", [])) != raw["manifest"]["measured_ticks"]:
                     raise ValueError("pipeline smoke cell incomplete")
                 if cell["cell"]["arm"] == "production":
                     production = _production_summary(result, 3)
@@ -1697,6 +1702,10 @@ def main(argv: list[str] | None = None) -> int:
                     if (
                         result.get("worker_contention", {}).get("summary", {}).get("verdict")
                         != "PASS"
+                        or result.get("worker_contention", {})
+                        .get("counts", {})
+                        .get("completed_count", 0)
+                        < 1
                     ):
                         raise ValueError("pipeline smoke exact worker evidence failed")
             # The unchanged scored reducer must refuse this shortened exposure.

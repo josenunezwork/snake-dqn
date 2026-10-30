@@ -41,8 +41,11 @@ def test_operator_requires_actual_use_declaration_before_outputs(monkeypatch, tm
     assert not (tmp_path / "attempt").exists()
 
 
-def test_tiny_pipeline_cannot_be_scored_and_preserves_frozen_input(monkeypatch, tmp_path):
-    manifest = json.loads(Path(probe.MANIFEST_PATHS[probe.W0_MANIFEST_ID]).read_text())
+@pytest.mark.parametrize("manifest_id", [probe.W0_MANIFEST_ID, probe.W1_K1_MANIFEST_ID])
+def test_tiny_pipeline_cannot_be_scored_and_preserves_frozen_input(
+    monkeypatch, tmp_path, manifest_id
+):
+    manifest = json.loads(Path(probe.MANIFEST_PATHS[manifest_id]).read_text())
     before = json.dumps(manifest, sort_keys=True)
     captured = []
 
@@ -53,7 +56,7 @@ def test_tiny_pipeline_cannot_be_scored_and_preserves_frozen_input(monkeypatch, 
     monkeypatch.setattr(probe, "run_panel", run)
     raw = probe.run_pipeline_smoke(manifest, tmp_path, None)
     assert json.dumps(manifest, sort_keys=True) == before
-    assert captured[0]["measured_ticks"] == 3
+    assert captured[0]["measured_ticks"] == (72 if manifest["workers"] == 1 else 3)
     assert [c["arm"] for c in captured[0]["order"]] == manifest["arms"]
     assert probe.reduce_trace(raw)["verdict"] == "INVALID"
     with pytest.raises(ValueError, match="frozen.*exposure"):

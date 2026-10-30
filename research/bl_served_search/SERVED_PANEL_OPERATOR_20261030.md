@@ -49,9 +49,11 @@ is required. Local supervisors, CLI agents, tests, builds and unknown heavy
 processes remain ordinary workload. Use a natural window where they qualify;
 do not stop useful work or its safety monitoring to manufacture a result.
 
-Smoke executes one warmup and three measured ticks per arm on one seed, both
+Smoke executes one warmup and three measured ticks per bare arm on one seed, both
 observer controls, the real Hub/WebSocket client and a prewarmed exact H300 W1/K1
-worker. It retains the same lease, host monitor, source and observation checks,
+worker. The paired W0/W1 worker smoke uses 72 measured ticks (three seconds) and
+requires at least one consumed warm reply as well as the cold prewarm reply.
+It retains the same lease, host monitor, source and observation checks,
 exports immutable raw/cell/smoke triplets, validates host replay, client exposure,
 worker reply evidence and state/action/DTO parity. The unchanged scored reducer
 must refuse the shortened manifest. `SMOKE_OK_NOT_TIMING` is plumbing evidence;
