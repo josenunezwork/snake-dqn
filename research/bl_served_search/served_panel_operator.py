@@ -94,6 +94,20 @@ def main(argv: list[str] | None = None) -> int:
         "source_unchanged": source_binding() == binding,
         "scope": "SMOKE_NOT_TIMING" if args.mode == "smoke" else "engineering timing only",
     }
+    if returncode and (output / "host-observation" / "host.json.complete").exists():
+        host = read_export(output / "host-observation" / "host.json")
+        last = (host.get("cpu_samples") or [{}])[-1]
+        receipt["host_diagnostic"] = {
+            "status": host.get("status"),
+            "reason": host.get("reason"),
+            "last_background_cpu_percent": last.get("background_cpu_percent"),
+            "largest_last_interval_processes": [
+                {key: row.get(key) for key in ("pid", "command", "kind", "cpu_percent")}
+                for row in sorted(
+                    last.get("processes", []), key=lambda row: row["cpu_percent"], reverse=True
+                )[:5]
+            ],
+        }
     if returncode == 0 and args.mode == "smoke":
         for manifest_id in (W0_MANIFEST_ID, W1_K1_MANIFEST_ID):
             report = read_export(output / manifest_id / "smoke.json")

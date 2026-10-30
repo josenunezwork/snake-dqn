@@ -57,6 +57,14 @@ worker reply evidence and state/action/DTO parity. The unchanged scored reducer
 must refuse the shortened manifest. `SMOKE_OK_NOT_TIMING` is plumbing evidence;
 it is neither a timing PASS nor a valid shortened scientific panel.
 
+The existing `run_tick_probe.sh --smoke` remains a functional diagnostic that
+reports read-only host admission without requiring a quiet host. Its bare mode
+now also runs the real production Hub/WebSocket cell; its W1/K1 mode uses the
+real exact worker. Both retain before/after source hashes and elapsed time.
+These commands can diagnose gameplay/client mechanics when a genuine host
+refusal prevents the guarded smoke from reaching gameplay. They cannot produce
+a qualifying host observation or authorize a scored panel.
+
 ## Commands
 
 Run from any terminal after independent review, on AC with lid open. This
@@ -111,3 +119,10 @@ can still fail timing. Point/delta sampling cannot exclude every short-lived
 process or concealed in-process workload. Timing qualification, long-body
 finalist confirmation, delivered-value evaluation and release remain separate.
 An external independent reviewer must check these changes before scored use.
+
+The implementation's first guarded smoke stopped correctly at a live background
+ceiling violation: host elapsed 62.56 seconds, 35 CPU intervals, with FileProvider
+averaging about 126% of one core and two Storage Management services averaging
+about 73% and 64%. This is actual system interference; no process was stopped or
+reclassified. Do not treat the functional smoke as a substitute for the missing
+successful 120-second observation. The artifact SUMMARY records final verification.

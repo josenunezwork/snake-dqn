@@ -1547,6 +1547,7 @@ def main(argv: list[str] | None = None) -> int:
             export_json(args.output / "observation.json", observation)
             return 0 if observation["status"] == "COMPLETE" else 2
         if args.smoke:
+            smoke_started = time.monotonic()
             # Functional only: no lease/quiet requirement and no paced timing
             # conclusion.  It still requires the launcher's CPU/nice environment.
             from research.bl_served_search.isolated_game import run_isolated_arm
@@ -1587,8 +1588,14 @@ def main(argv: list[str] | None = None) -> int:
                 }
                 if not parity["pass"] or not worker_ok:
                     result["status"] = "INVALID_SEMANTIC_PARITY"
+                result["source_before"] = binding
+                result["source_after"] = source_binding(require_clean=False)
+                result["argv"] = list(sys.argv)
+                result["elapsed_seconds"] = time.monotonic() - smoke_started
+                if result["source_before"] != result["source_after"]:
+                    result["status"] = "INVALID_SOURCE_CHANGED"
                 export_json(args.output / "smoke.json", result)
-                return 0 if (parity["pass"] and worker_ok) else 2
+                return 0 if result["status"] == "SMOKE_OK_NOT_TIMING" else 2
 
             cell = {
                 "arm": "inline",
@@ -1598,6 +1605,10 @@ def main(argv: list[str] | None = None) -> int:
             }
             inline = run_inline_arm(cell)
             isolated = run_isolated_arm(cell, timeout_seconds=120)
+            from research.bl_served_search.production_probe import run_production_arm
+
+            production = run_production_arm({**cell, "arm": "production"}, timeout_seconds=120)
+            production_summary = _production_summary(production, 2)
             result = {
                 "schema": f"{SCHEMA}-smoke/v1",
                 "status": "SMOKE_OK_NOT_TIMING",
@@ -1606,6 +1617,8 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 "inline": inline,
                 "isolated": isolated,
+                "production": production,
+                "production_summary": production_summary,
                 "parity": _verify_pair(inline, isolated),
             }
             if manifest.get("study") == "served-dto-split-20261027":
@@ -1618,8 +1631,16 @@ def main(argv: list[str] | None = None) -> int:
                     result["parity"]["pass"] = False
             if not result["parity"]["pass"]:
                 result["status"] = "INVALID_SEMANTIC_PARITY"
+            if production_summary["verdict"] in {"INVALID", "INCOMPLETE"}:
+                result["status"] = "INVALID_CLIENT_EVIDENCE"
+            result["source_before"] = binding
+            result["source_after"] = source_binding(require_clean=False)
+            result["argv"] = list(sys.argv)
+            result["elapsed_seconds"] = time.monotonic() - smoke_started
+            if result["source_before"] != result["source_after"]:
+                result["status"] = "INVALID_SOURCE_CHANGED"
             export_json(args.output / "smoke.json", result)
-            return 0 if result["parity"]["pass"] else 2
+            return 0 if result["status"] == "SMOKE_OK_NOT_TIMING" else 2
         guard_options = {"classified": True} if args.classified_host_load else {}
         guard_options.update(desktop_options)
         raw = guarded_run(
