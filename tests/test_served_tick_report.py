@@ -567,8 +567,12 @@ def test_panel_requires_sealed_same_source_actual_app_observation(monkeypatch, t
     path = tmp_path / "observation.json"
     export_json(path, observation)
     if change is not None:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError) as error:
             desktop_policy.observation_binding(path, intent)
+        if change == "source":
+            assert "source_after" in str(error.value)
+        elif change == "status":
+            assert "INVALID observations cannot qualify" in str(error.value)
     else:
         assert desktop_policy.observation_binding(path, intent) == {
             "path": str(path),

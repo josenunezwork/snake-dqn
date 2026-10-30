@@ -65,20 +65,30 @@ def observation_binding(path: Path, intent: Mapping[str, Any]) -> dict[str, Any]
     ):
         raise ValueError("desktop observation is shorter than 120 seconds or malformed")
     previous = observation.get("desktop_intent", {})
-    if (
-        observation.get("schema") != "served-desktop-host-observation/v1"
-        or observation.get("status") != "COMPLETE"
-        or observation.get("load_policy") != POLICY
-        or observation.get("source_before") != intent["source"]
-        or observation.get("source_after") != intent["source"]
-        or previous.get("registry_sha256") != intent["registry_sha256"]
-        or previous.get("registry") != intent["registry"]
-        or previous.get("policy") != POLICY
-        or previous.get("amendment_sha256") != intent["amendment_sha256"]
-        or previous.get("ruling_sha256") != intent["ruling_sha256"]
-        or observation.get("host", {}).get("status") != "COMPLETE"
-    ):
-        raise ValueError("desktop observation is missing, invalid, or bound to different inputs")
+    expected = {
+        "schema": "served-desktop-host-observation/v1",
+        "status": "COMPLETE",
+        "load_policy": POLICY,
+        "source_before": intent["source"],
+        "source_after": intent["source"],
+    }
+    mismatches = [key for key, value in expected.items() if observation.get(key) != value]
+    mismatches.extend(
+        "desktop_intent." + key
+        for key in ("registry_sha256", "registry", "policy", "amendment_sha256", "ruling_sha256")
+        if previous.get(key) != intent.get(key)
+    )
+    if observation.get("host", {}).get("status") != "COMPLETE":
+        mismatches.append("host.status")
+    if mismatches:
+        raise ValueError(
+            "desktop observation is missing, invalid, or bound to different inputs: "
+            + ", ".join(mismatches)
+            + f"; observation reason={observation.get('reason')!r}; "
+            + f"host reason={observation.get('host', {}).get('reason')!r}. "
+            "Run a fresh host observation on this clean commit/worktree and registry; "
+            "INVALID observations cannot qualify a panel."
+        )
     host = observation["host"]
     if (
         host.get("desktop_registry") != intent["registry"]

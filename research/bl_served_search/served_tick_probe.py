@@ -492,6 +492,8 @@ def source_binding(require_clean: bool = True) -> dict[str, Any]:
         Path(__file__).with_name("ASTRA_DESKTOP_RULING_20261027.md"),
         Path(__file__).with_name("desktop_apps.py"),
         Path(__file__).with_name("desktop_policy.py"),
+        Path(__file__).with_name("served_panel_operator.py"),
+        Path(__file__).with_name("run_served_panel.sh"),
         *Path(__file__).parent.glob("DESKTOP_APP_REGISTRY_*.json*"),
         Path(__file__).with_name("REMOTE_SUPERVISION_AMENDMENT_20261027.md"),
         Path(__file__).with_name("remote_supervision.py"),
@@ -1007,6 +1009,8 @@ def _run_panel(
             "warmup_ticks": manifest["warmup_ticks"],
             "measured_ticks": manifest["measured_ticks"],
         }
+        if manifest.get("pipeline_smoke") and cell["arm"] == "w1_k1":
+            spec["prewarm_count"] = 1
         if cell["arm"] in ("w1_k1", "isolated_w1_k1"):
             for key in (
                 "fixtures_path",
@@ -1132,6 +1136,19 @@ def _run_panel(
         }
         export_json(output / "observer-control.json", raw["observer_control"])
     return raw
+
+
+def run_pipeline_smoke(manifest: Mapping[str, Any], output: Path, monitor: Any) -> dict[str, Any]:
+    """Exercise real panel plumbing with tiny exposure, never a scored manifest."""
+    tiny = {
+        **manifest,
+        "pipeline_smoke": True,
+        "warmup_ticks": 1,
+        "measured_ticks": 3,
+        "observer_ticks": 3,
+        "order": [{"seed_index": 0, "arm": arm} for arm in manifest["arms"]],
+    }
+    return run_panel(tiny, output, monitor)
 
 
 def preflight(manifest: Mapping[str, Any]) -> dict[str, Any]:
@@ -1312,6 +1329,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--pipeline-smoke", action="store_true")
     parser.add_argument("--reduce", type=Path)
     parser.add_argument("--remote-supervision-registry", type=Path)
     parser.add_argument("--desktop-app-registry", type=Path)
@@ -1329,6 +1347,16 @@ def main(argv: list[str] | None = None) -> int:
         help="record macOS/desktop background CPU covariates; abort sustained >150%% for >60s",
     )
     args = parser.parse_args(argv)
+    if args.pipeline_smoke and (
+        args.smoke
+        or args.check
+        or args.reduce
+        or args.host_only_seconds
+        or args.desktop_app_registry is None
+        or args.desktop_observation_receipt is None
+        or args.remote_supervision_registry is not None
+    ):
+        parser.error("--pipeline-smoke requires desktop registry and original observation only")
     if args.desktop_observation_receipt is not None and (
         args.desktop_app_registry is None
         or args.check
@@ -1595,7 +1623,13 @@ def main(argv: list[str] | None = None) -> int:
         guard_options = {"classified": True} if args.classified_host_load else {}
         guard_options.update(desktop_options)
         raw = guarded_run(
-            args.output, lambda monitor: run_panel(manifest, args.output, monitor), **guard_options
+            args.output,
+            lambda monitor: (
+                run_pipeline_smoke(manifest, args.output, monitor)
+                if args.pipeline_smoke
+                else run_panel(manifest, args.output, monitor)
+            ),
+            **guard_options,
         )
         # guarded_run returned only after HostMonitor wrote and sealed its final
         # sample.  Verify that immutable evidence before publishing any verdict.
@@ -1615,6 +1649,51 @@ def main(argv: list[str] | None = None) -> int:
             "os": platform.platform(),
         }
         export_json(args.output / "raw.json", raw)
+        if args.pipeline_smoke:
+            from research.bl_served_search.background_report import validate_desktop_host
+            from research.bl_served_search.desktop_policy import observation_binding
+
+            raw = read_export(args.output / "raw.json")
+            if read_export(args.output / "intent.json") != desktop_intent or raw["host"] != host:
+                raise ValueError("pipeline smoke sealed evidence differs")
+            validate_desktop_host(host)
+            observation_binding(args.desktop_observation_receipt, desktop_intent)
+            if host.get("status") != "COMPLETE" or raw["source_after"] != binding:
+                raise ValueError("pipeline smoke host/source binding failed")
+            if not raw["parity"] or not all(p["parity"]["pass"] for p in raw["parity"]):
+                raise ValueError("pipeline smoke semantic parity failed")
+            if not raw.get("observer_control", {}).get("semantic_parity", {}).get("pass"):
+                raise ValueError("pipeline smoke observer parity failed")
+            for cell in raw["cells"]:
+                result = cell["result"]
+                if len(result.get("trace", [])) != 3:
+                    raise ValueError("pipeline smoke cell incomplete")
+                if cell["cell"]["arm"] == "production":
+                    production = _production_summary(result, 3)
+                    if production["verdict"] in {"INVALID", "INCOMPLETE"}:
+                        raise ValueError(f"pipeline smoke client evidence: {production}")
+                if cell["cell"]["arm"] == "w1_k1":
+                    if (
+                        result.get("worker_contention", {}).get("summary", {}).get("verdict")
+                        != "PASS"
+                    ):
+                        raise ValueError("pipeline smoke exact worker evidence failed")
+            # The unchanged scored reducer must refuse this shortened exposure.
+            refused = reduce_trace(raw)
+            if refused["verdict"] != "INVALID" or not refused.get("reason", "").startswith(
+                "manifest:"
+            ):
+                raise ValueError("pipeline smoke was not refused by scored reducer")
+            report = {
+                "status": "SMOKE_OK_NOT_TIMING",
+                "scored_reducer": refused,
+                "cells": len(raw["cells"]),
+                "host_status": host["status"],
+                "scope": "tiny host/game/client/worker/export/replay plumbing; no timing verdict",
+            }
+            export_json(args.output / "smoke.json", report)
+            print(json.dumps(report), flush=True)
+            return 0
         report = reduce_trace(raw)
         report["host_status"] = host.get("status")
         if host.get("status") != "COMPLETE":
