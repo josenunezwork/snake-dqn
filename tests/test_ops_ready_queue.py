@@ -1357,3 +1357,203 @@ def test_stale_other_assignments_refuses_allocation_residue_or_malformed_evidenc
         ar.eligible(value, output, log)
     with pytest.raises(ValueError):
         ar.prepare(packet, log, tmp_path / "retry", tmp_path)
+
+
+def _write_immutable_contract_export(output: Path, payload: dict | None = None) -> dict:
+    contract_path = output / "exports" / "units" / "contract.json"
+    contract_path.parent.mkdir(parents=True, exist_ok=True)
+    body = (
+        json.dumps(
+            payload
+            or {
+                "schema": "watch6-alllen-screen-contract/v1",
+                "namespace": "t34-explore-watch6-alllen-screen-20261031-r1",
+                "count": 48,
+                "horizon": 6000,
+            },
+            sort_keys=True,
+        )
+        + "\n"
+    ).encode("utf-8")
+    contract_path.write_bytes(body)
+    sha = ar.digest(contract_path)
+    (contract_path.parent / "contract.json.sha256").write_text(
+        f"{sha}  contract.json\n", encoding="utf-8"
+    )
+    (contract_path.parent / "contract.json.complete").write_bytes(b"complete\n")
+    return {"path": "units/contract.json", "sha256": sha, "size": len(body)}
+
+
+def test_watch6_alllen_contract_only_export_is_treated_as_zero_scientific_outputs(tmp_path):
+    manifest = tmp_path / "packet" / "manifest.json"
+    output = tmp_path / "output"
+    write(
+        manifest,
+        {
+            "job_id": "watch6-alllen-a100-s2",
+            "commit": "7" * 40,
+            "script": "research/watch6_alllen_screen/job.sh",
+            "output_dir": str(output),
+            "inputs": [],
+            "timeout_minutes": 546,
+            "env": {"WATCH6_ALLLEN_SHARD_INDEX": "2"},
+            "resume": {"max_outcome_blind_retries": 2},
+        },
+    )
+    contract_entry = _write_immutable_contract_export(output)
+    log = tmp_path / "job.log"
+    finish(
+        manifest,
+        log,
+        exports=[contract_entry],
+        failure_class="TRANSPORT_TIMEOUT",
+        error="Refused('colab exec transport closed')",
+    )
+
+    successor_path = ar.prepare(manifest, log, tmp_path / "retry-1", tmp_path)
+    successor = ar.read(successor_path)
+    assert successor["completion_attempt"] == 1
+    assert successor["script"] == "research/watch6_alllen_screen/job.sh"
+    assert successor["env"] == {"WATCH6_ALLLEN_SHARD_INDEX": "2"}
+
+
+def test_ready_queue_reconcile_queues_retry_for_watch6_alllen_contract_only_export(tmp_path):
+    ops = tmp_path / "ops"
+    manifest = tmp_path / "packet" / "manifest.json"
+    output = tmp_path / "output"
+    value = {
+        "job_id": "watch6-alllen-a100-s2",
+        "commit": "7" * 40,
+        "script": "research/watch6_alllen_screen/job.sh",
+        "output_dir": str(output),
+        "inputs": [],
+        "timeout_minutes": 546,
+        "requirements": {"gpu": "A100"},
+        "resume": {"max_outcome_blind_retries": 2},
+    }
+    write(manifest, value)
+    argv = command(tmp_path, manifest, "watch6-alllen-a100-s2-01")
+    rq.enqueue(ops, "watch6-alllen-a100-s2-01", argv, retry_limit=2)
+    with rq.locked(ops) as queue:
+        queue["jobs"][0]["status"] = "LAUNCHED"
+
+    snap = write(ops / "manifests" / "watch6-alllen-a100-s2-01.json", value)
+    contract_entry = _write_immutable_contract_export(output)
+    log = ops / "logs" / "watch6-alllen-a100-s2-01.log"
+    finish(
+        snap,
+        log,
+        exports=[contract_entry],
+        failure_class="RPC_EXEC_POLL_TIMEOUT",
+        error="Refused('colab exec transport timeout')",
+    )
+
+    observed = rq.observations(ops)
+    with rq.locked(ops) as queue:
+        rq.reconcile(ops, queue, observed)
+        assert queue["jobs"][0]["status"] == "FAILED"
+        retry_id = queue["jobs"][0].get("retry_id")
+        assert retry_id is not None
+        assert len(queue["jobs"]) == 2
+        assert queue["jobs"][1]["id"] == retry_id
+        assert queue["jobs"][1]["status"] == "READY"
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "other_package_script",
+        "completed_unit_present",
+        "disk_only_partial_unit",
+        "operational_json_present",
+        "missing_complete_marker",
+        "bad_sha256_sidecar",
+        "receipt_sha_mismatch",
+        "receipt_size_mismatch",
+        "receipt_empty_but_contract_on_disk",
+        "contract_symlink",
+        "stop_not_verified",
+    ],
+)
+def test_watch6_alllen_contract_only_export_refuses_other_packages_units_or_tampering(
+    tmp_path, fault
+):
+    manifest = tmp_path / "packet" / "manifest.json"
+    output = tmp_path / "output"
+    script = (
+        "research/watch_replay/job.sh"
+        if fault == "other_package_script"
+        else "research/watch6_alllen_screen/job.sh"
+    )
+    write(
+        manifest,
+        {
+            "job_id": "watch6-alllen-a100-s2",
+            "commit": "7" * 40,
+            "script": script,
+            "output_dir": str(output),
+            "inputs": [],
+            "timeout_minutes": 546,
+            "resume": {"max_outcome_blind_retries": 2},
+        },
+    )
+    contract_entry = _write_immutable_contract_export(output)
+    exports = [contract_entry]
+    extra_receipt: dict = {}
+
+    if fault == "completed_unit_present":
+        unit_path = output / "exports" / "units" / "unit-000014.json"
+        unit_path.write_text('{"index": 14}\n', encoding="utf-8")
+        unit_sha = ar.digest(unit_path)
+        (unit_path.parent / "unit-000014.json.sha256").write_text(
+            f"{unit_sha}  unit-000014.json\n", encoding="utf-8"
+        )
+        (unit_path.parent / "unit-000014.json.complete").write_bytes(b"complete\n")
+        exports.append(
+            {"path": "units/unit-000014.json", "sha256": unit_sha, "size": unit_path.stat().st_size}
+        )
+    elif fault == "disk_only_partial_unit":
+        (output / "exports" / "units" / ".r33-partial-unit").write_text("partial", encoding="utf-8")
+    elif fault == "operational_json_present":
+        op_path = output / "exports" / "units" / "operational.json"
+        op_path.write_text('{"completed": 0}\n', encoding="utf-8")
+        op_sha = ar.digest(op_path)
+        (op_path.parent / "operational.json.sha256").write_text(
+            f"{op_sha}  operational.json\n", encoding="utf-8"
+        )
+        (op_path.parent / "operational.json.complete").write_bytes(b"complete\n")
+        exports.append(
+            {"path": "units/operational.json", "sha256": op_sha, "size": op_path.stat().st_size}
+        )
+    elif fault == "missing_complete_marker":
+        (output / "exports" / "units" / "contract.json.complete").unlink()
+    elif fault == "bad_sha256_sidecar":
+        (output / "exports" / "units" / "contract.json.sha256").write_text(
+            f"{'0' * 64}  contract.json\n", encoding="utf-8"
+        )
+    elif fault == "receipt_sha_mismatch":
+        exports = [{**contract_entry, "sha256": "0" * 64}]
+    elif fault == "receipt_size_mismatch":
+        exports = [{**contract_entry, "size": contract_entry["size"] + 1}]
+    elif fault == "receipt_empty_but_contract_on_disk":
+        exports = []
+    elif fault == "contract_symlink":
+        outside = tmp_path / "outside.json"
+        outside.write_bytes((output / "exports" / "units" / "contract.json").read_bytes())
+        (output / "exports" / "units" / "contract.json").unlink()
+        (output / "exports" / "units" / "contract.json").symlink_to(outside)
+    elif fault == "stop_not_verified":
+        extra_receipt["stop_verified"] = False
+
+    log = tmp_path / "job.log"
+    finish(
+        manifest,
+        log,
+        exports=exports,
+        failure_class="TRANSPORT_TIMEOUT",
+        error="Refused('colab exec transport closed')",
+        **extra_receipt,
+    )
+    with pytest.raises(ValueError):
+        ar.prepare(manifest, log, tmp_path / "retry", tmp_path)
+    assert not (tmp_path / "retry").exists()

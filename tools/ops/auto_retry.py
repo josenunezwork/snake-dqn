@@ -31,6 +31,16 @@ from research.colab_cli.cli_guard import (  # noqa: E402
 )
 
 STALE_ACCOUNTED_ENDPOINTS_PREFIX = "accounted assignment endpoints are no longer active: "
+WATCH6_ALLLEN_SCRIPT = "research/watch6_alllen_screen/job.sh"
+WATCH6_ALLLEN_CONTRACT_EXPORT = "units/contract.json"
+WATCH6_ALLLEN_CONTRACT_EXPORT_TREE = frozenset(
+    {
+        "units",
+        "units/contract.json",
+        "units/contract.json.sha256",
+        "units/contract.json.complete",
+    }
+)
 
 
 def read(path: Path) -> dict[str, Any]:
@@ -232,6 +242,62 @@ def is_kernel_creation_guard_error(error: Any) -> bool:
     )
 
 
+def _has_zero_scientific_outputs(
+    manifest: dict[str, Any],
+    receipt: dict[str, Any],
+    output: Path,
+    *,
+    unallocated: bool = False,
+) -> bool:
+    """Prove zero scientific outputs exist (allowing watch6_alllen_screen startup contract)."""
+    exports_dir = output / "exports"
+    if exports_dir.is_symlink() or exports_dir.is_file():
+        return False
+    receipt_exports = receipt.get("exports")
+    if receipt_exports == []:
+        return not (exports_dir.exists() and any(exports_dir.rglob("*")))
+    if unallocated or manifest.get("script") != WATCH6_ALLLEN_SCRIPT:
+        return False
+    if not isinstance(receipt_exports, list) or len(receipt_exports) != 1:
+        return False
+    entry = receipt_exports[0]
+    if (
+        not isinstance(entry, dict)
+        or set(entry) != {"path", "sha256", "size"}
+        or entry.get("path") != WATCH6_ALLLEN_CONTRACT_EXPORT
+        or not isinstance(entry.get("sha256"), str)
+        or re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]) is None
+        or type(entry.get("size")) is not int
+        or entry["size"] <= 0
+    ):
+        return False
+    if not exports_dir.is_dir():
+        return False
+    descendants = list(exports_dir.rglob("*"))
+    if any(path.is_symlink() for path in descendants):
+        return False
+    rel_tree = {path.relative_to(exports_dir).as_posix() for path in descendants}
+    if rel_tree != WATCH6_ALLLEN_CONTRACT_EXPORT_TREE or not (exports_dir / "units").is_dir():
+        return False
+    contract_path = exports_dir / "units" / "contract.json"
+    sidecar_path = exports_dir / "units" / "contract.json.sha256"
+    complete_path = exports_dir / "units" / "contract.json.complete"
+    if not (contract_path.is_file() and sidecar_path.is_file() and complete_path.is_file()):
+        return False
+    if complete_path.read_bytes() != b"complete\n":
+        return False
+    observed_sha = digest(contract_path)
+    try:
+        sidecar_tokens = sidecar_path.read_text(encoding="utf-8").split()
+    except UnicodeDecodeError:
+        return False
+    return (
+        sidecar_tokens == [observed_sha, "contract.json"]
+        and observed_sha == entry["sha256"]
+        and contract_path.stat().st_size == entry["size"]
+    )
+
+
 def eligible(
     manifest: dict[str, Any], output: Path, log: Path, unallocated_proof: Path | None = None
 ) -> dict[str, Any]:
@@ -262,11 +328,9 @@ def eligible(
         or receipt.get("status") != "INCOMPLETE"
         or (not unallocated and receipt.get("stop_verified") is not True)
         or (not unallocated and receipt.get("cleanup_error") is not None)
-        or receipt.get("exports") != []
+        or not _has_zero_scientific_outputs(manifest, receipt, output, unallocated=unallocated)
         or receipt.get("terminal") is not None
         or (output / "terminal.json").exists()
-        or (output / "exports").is_symlink()
-        or ((output / "exports").exists() and any((output / "exports").rglob("*")))
         or receipt.get("job_id") != manifest.get("job_id")
         or receipt.get("commit") != manifest.get("commit")
         or receipt.get("manifest_sha256") != digest(executed)
