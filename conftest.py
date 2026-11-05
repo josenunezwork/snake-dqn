@@ -8,6 +8,9 @@ from pathlib import Path
 
 import pytest
 
+sys.dont_write_bytecode = True
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
 
 def pytest_sessionstart(session: pytest.Session) -> None:
     """Route both torch and sklearn to torch's libomp, only in pytest children.
@@ -29,10 +32,11 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     if current.split(os.pathsep)[0] == str(library_dir):
         return
     env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["DYLD_LIBRARY_PATH"] = str(library_dir) + (os.pathsep + current if current else "")
     print("macOS pytest: restarting with a single OpenMP runtime", flush=True)
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", *session.config.invocation_params.args],
+        [sys.executable, "-B", "-m", "pytest", *session.config.invocation_params.args],
         cwd=session.config.invocation_params.dir,
         env=env,
         check=False,

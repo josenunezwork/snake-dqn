@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import importlib.util
 import json
 from datetime import datetime, timedelta, timezone
@@ -13,13 +14,19 @@ import pytest
 from tools import v8_admission_budget as budget
 
 
-@pytest.fixture
-def boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple:
-    """Use only inert host paths; do not patch frozen acceptance functions."""
+@functools.lru_cache(maxsize=1)
+def _load_v8_boundary_fixture():
     source = Path(__file__).with_name("test_v8_admission_evidence.py")
     spec = importlib.util.spec_from_file_location("v8_boundary_fixture", source)
     fixture = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fixture)
+    return fixture
+
+
+@pytest.fixture
+def boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple:
+    """Use only inert host paths; do not patch frozen acceptance functions."""
+    fixture = _load_v8_boundary_fixture()
     fixture.accepted.__wrapped__(tmp_path, monkeypatch)
     record = json.loads(budget.RECONSTRUCTION.read_text())
     return record, fixture.bind

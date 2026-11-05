@@ -8,6 +8,8 @@ from src.simd_env.batch_sim import BatchSimConfig
 from src.simd_env.grid_sim import GridBatchSim
 from src.simd_env.v8_nb import V8Result, v8_decide
 
+pytestmark = pytest.mark.xdist_group("serial")
+
 
 def _assert_result_bytes(actual: V8Result, expected: V8Result) -> None:
     for name in V8Result.__dataclass_fields__:

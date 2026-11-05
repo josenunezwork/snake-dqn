@@ -23,6 +23,12 @@ REPO = Path(__file__).resolve().parents[1]
 FAKE = REPO / "tests" / "fixtures" / "fake_colab.py"
 
 
+@pytest.fixture(autouse=True)
+def _isolate_supervisor_account(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Ensure every test in this module uses a per-test ACCOUNT_ROOT and broker lock."""
+    monkeypatch.setattr(supervisor, "ACCOUNT_ROOT", tmp_path / "account-state")
+
+
 def _fake_env(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, mode: str = "normal", assignments: int = 0
 ) -> str:

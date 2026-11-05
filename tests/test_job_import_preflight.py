@@ -8,6 +8,8 @@ import pytest
 from research.a100_a2 import make_pack
 from tools.ops.import_preflight import check, import_statements
 
+pytestmark = pytest.mark.xdist_group("serial")
+
 
 def git(repo, *args):
     return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()

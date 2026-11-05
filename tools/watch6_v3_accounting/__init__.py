@@ -248,7 +248,24 @@ def _sync_loaded_numba_cache_config(*, rebind_dispatchers: bool) -> None:
     """Reload ``numba.core.config`` and rebind already-loaded cached dispatchers if imported."""
     nb_cfg = sys.modules.get("numba.core.config")
     if nb_cfg is not None and hasattr(nb_cfg, "reload_config"):
-        nb_cfg.reload_config()
+        nb_par = sys.modules.get("numba.np.ufunc.parallel")
+        saved_nb_threads = os.environ.get("NUMBA_NUM_THREADS")
+        need_pin = (
+            nb_par is not None
+            and bool(getattr(nb_par, "_is_initialized", False))
+            and hasattr(nb_cfg, "NUMBA_NUM_THREADS")
+            and saved_nb_threads != str(nb_cfg.NUMBA_NUM_THREADS)
+        )
+        if need_pin:
+            os.environ["NUMBA_NUM_THREADS"] = str(nb_cfg.NUMBA_NUM_THREADS)
+        try:
+            nb_cfg.reload_config()
+        finally:
+            if need_pin:
+                if saved_nb_threads is None:
+                    os.environ.pop("NUMBA_NUM_THREADS", None)
+                else:
+                    os.environ["NUMBA_NUM_THREADS"] = saved_nb_threads
     if not rebind_dispatchers:
         return
     nb_disp_mod = sys.modules.get("numba.core.dispatcher")
@@ -260,7 +277,9 @@ def _sync_loaded_numba_cache_config(*, rebind_dispatchers: bool) -> None:
     if disp_cls is None or null_cache_cls is None:
         return
     seen_ids: set[int] = set()
-    for mod in list(sys.modules.values()):
+    for mod_name, mod in list(sys.modules.items()):
+        if isinstance(mod_name, str) and mod_name.startswith("torch.distributed"):
+            continue
         mod_dict = getattr(mod, "__dict__", None)
         if not isinstance(mod_dict, dict):
             continue
@@ -272,7 +291,13 @@ def _sync_loaded_numba_cache_config(*, rebind_dispatchers: bool) -> None:
             if isinstance(obj, disp_cls):
                 cur_cache = getattr(obj, "_cache", None)
                 if cur_cache is not None and not isinstance(cur_cache, null_cache_cls):
-                    obj.enable_caching()
+                    try:
+                        obj.enable_caching()
+                    except (RuntimeError, OSError):
+                        pass
+
+
+_sync_loaded_numba_cache_config(rebind_dispatchers=True)
 
 
 @contextlib.contextmanager
@@ -414,13 +439,14 @@ def isolated_broker_execution(
         if need_safe_nb:
             os.environ["NUMBA_CACHE_DIR"] = str(_BOOTSTRAP_NUMBA_CACHE_DIR)
             os.environ["NUMBA_CACHE_LOCATOR_CLASSES"] = "UserProvidedCacheLocator"
-            _sync_loaded_numba_cache_config(rebind_dispatchers=False)
+            _sync_loaded_numba_cache_config(rebind_dispatchers=True)
             if saved_env["NUMBA_CACHE_DIR"] is not None:
                 os.environ["NUMBA_CACHE_DIR"] = saved_env["NUMBA_CACHE_DIR"]
             else:
                 os.environ["NUMBA_CACHE_DIR"] = str(_BOOTSTRAP_NUMBA_CACHE_DIR)
         else:
-            _sync_loaded_numba_cache_config(rebind_dispatchers=False)
+            os.environ["NUMBA_CACHE_LOCATOR_CLASSES"] = "UserProvidedCacheLocator"
+            _sync_loaded_numba_cache_config(rebind_dispatchers=True)
         shutil.rmtree(inv_root, ignore_errors=True)
 
 

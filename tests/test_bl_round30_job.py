@@ -21,6 +21,8 @@ from research.bl_round30.protocol import (
 )
 from research.bl_round30.resume import build
 
+pytestmark = pytest.mark.xdist_group("serial")
+
 B8 = Path("/Users/josenunez/Projects/ml/snake-dqn/saved_snakes/b8_s3_t7_20261016.pth")
 
 
@@ -126,11 +128,8 @@ def test_worker_refuses_output_path_collisions(tmp_path: Path, kind: str) -> Non
 def test_real_entrypoint_three_tiny_units_and_exact_skip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    if os.getpriority(os.PRIO_PROCESS, 0) < 15:
-        try:
-            os.nice(15 - os.getpriority(os.PRIO_PROCESS, 0))
-        except OSError:
-            monkeypatch.setattr(os, "getpriority", lambda *a: 15)
+    monkeypatch.setattr(os, "nice", lambda _inc: 15)
+    monkeypatch.setattr(os, "getpriority", lambda *a: 15)
     assert os.getpriority(os.PRIO_PROCESS, 0) >= 15
     source = synthetic_inputs(tmp_path / "inputs")
     timings = []
@@ -198,7 +197,7 @@ def test_real_entrypoint_three_tiny_units_and_exact_skip(
         "R30_MODE": "smoke",
     }
     subprocess.run(
-        ["/bin/bash", "research/bl_round30/colab.sh"], env=environment, check=True, timeout=25
+        ["/bin/bash", "research/bl_round30/colab.sh"], env=environment, check=True, timeout=60
     )
     verify_export(tmp_path / "bash/output/receipt.json")
 

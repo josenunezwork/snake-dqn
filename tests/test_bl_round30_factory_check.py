@@ -11,6 +11,13 @@ from research.bl_ppo.exports import digest, export_json
 from research.bl_round30 import factory_check as check
 
 
+@pytest.fixture(autouse=True)
+def _isolate_factory_check_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate shared host lock and timing-arm paths per test."""
+    monkeypatch.setattr(check.launcher, "TEST_SLOT_PATH", tmp_path / "test-slot.lock")
+    monkeypatch.setattr(check.launcher, "TIMING_ARMED_PATH", tmp_path / "timing-arm")
+
+
 @pytest.fixture
 def ordinary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple:
     started = time.time() - 7200

@@ -22,6 +22,8 @@ from research.phase0_search_20261019 import teacher as phase0_teacher
 from research.phase0_search_20261019.preflight import fixture
 from research.t33_batched_teacher.teacher import BatchedTeacher, merge_worlds
 
+pytestmark = pytest.mark.xdist_group("serial")
+
 ROOT = Path(__file__).resolve().parents[1]
 ORACLE_PATH = ROOT / "tests/fixtures/phase0_teacher_speed/teacher_pre_45069720.py"
 ORACLE_SHA256 = "d15960f0dab45b3e08d49549990620e341a0e6b2c665654ebf669b43d9d14f17"

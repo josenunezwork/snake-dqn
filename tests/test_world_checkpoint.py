@@ -260,6 +260,7 @@ def test_identity_binding_and_thread_caps_refuse_mismatch(tmp_path: Path) -> Non
     )
     assert check_import_proc.returncode == 0
 
+    configure_cpu()
     assert os.environ.get("OMP_NUM_THREADS") == "1"
     assert os.environ.get("MKL_NUM_THREADS") == "1"
     assert os.environ.get("OPENBLAS_NUM_THREADS") == "1"
@@ -699,6 +700,7 @@ def test_paired_world_determinism_uninterrupted_vs_resumed(tmp_path: Path) -> No
     assert _strip_wall_clock_timings(resumed_result) == _strip_wall_clock_timings(uninterrupted)
 
 
+@pytest.mark.xdist_group("serial")
 def test_sigusr1_and_sigterm_graceful_checkpoint_and_resume(tmp_path: Path) -> None:
     seed = p.FIXTURE_SEEDS[1]
     horizon = 60
@@ -770,6 +772,7 @@ def test_sigusr1_and_sigterm_graceful_checkpoint_and_resume(tmp_path: Path) -> N
     assert _strip_wall_clock_timings(final) == _strip_wall_clock_timings(baseline)
 
 
+@pytest.mark.xdist_group("serial")
 def test_long_body_checkpoint_scaling_and_restore_parity() -> None:
     rows = measure_checkpoint_scaling(
         seed=p.FIXTURE_SEEDS[0],
@@ -922,6 +925,7 @@ def test_job_entrypoint_and_job_sh_export_and_resume(tmp_path: Path) -> None:
     assert _strip_wall_clock_timings(w1) == _strip_wall_clock_timings(ref1)
 
 
+@pytest.mark.xdist_group("serial")
 def test_multi_worker_sigterm_grace_latency_and_resume_determinism(tmp_path: Path) -> None:
     """Verify R1: workers=2 on 3 worlds stops queued worlds on SIGTERM, exits <15s, resumes."""
     import shutil

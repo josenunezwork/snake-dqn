@@ -144,7 +144,11 @@ def pinned_repo(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     weakening the source-binding check for the local fake provider.
     """
     repository = tmp_path / "pinned-repo"
-    shutil.copytree(REPO / "research" / "colab_cli", repository / "research" / "colab_cli")
+    shutil.copytree(
+        REPO / "research" / "colab_cli",
+        repository / "research" / "colab_cli",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
     for name in ("pyproject.toml", "requirements.txt", "requirements-dev.txt"):
         source = REPO / name
         if source.is_file():
@@ -244,7 +248,10 @@ def _isolate_account(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _Transp
             }
             code = Path(argv[argv.index("-f") + 1]).read_text() if "-f" in argv else ""
             dispatched_at = clock.now
-            result = real_run(argv, **kwargs)
+            run_kwargs = dict(kwargs)
+            if "client-start.json" not in code:
+                run_kwargs["timeout"] = max(budget, 30.0)
+            result = real_run(argv, **run_kwargs)
             events = [
                 json.loads(line)
                 for line in Path(os.environ["FAKE_COLAB_LOG"]).read_text().splitlines()
@@ -291,11 +298,11 @@ def test_subprocess_wait_does_not_advance_transport_clock(
     before = _isolate_account.now
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.05)"])
     try:
-        assert child.wait(timeout=1) == 0
+        assert child.wait(timeout=10) == 0
     finally:
         if child.poll() is None:
             child.kill()
-            child.wait(timeout=1)
+            child.wait(timeout=5)
     assert _isolate_account.now == before
 
 

@@ -43,22 +43,36 @@ HAVE_CHECKPOINTS = all(
 )
 
 
+_REFERENCE_MOD = None
+_PRECHANGE_V8_MOD = None
+
+
 def reference_module():
+    global _REFERENCE_MOD
+    if _REFERENCE_MOD is not None:
+        sys.modules["_t22_frozen_reference"] = _REFERENCE_MOD
+        return _REFERENCE_MOD
     path = FIXTURES / "league_pool_pre_t22.py"
     spec = importlib.util.spec_from_file_location("_t22_frozen_reference", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
+    _REFERENCE_MOD = module
     return module
 
 
 def prechange_v8_module():
     """Load the T24 baseline kernel without consulting the working-tree module."""
+    global _PRECHANGE_V8_MOD
+    if _PRECHANGE_V8_MOD is not None:
+        sys.modules["_t24_prechange_v8"] = _PRECHANGE_V8_MOD
+        return _PRECHANGE_V8_MOD
     path = T24_FIXTURES / "v8_nb_pre_t24.py"
     spec = importlib.util.spec_from_file_location("_t24_prechange_v8", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
+    _PRECHANGE_V8_MOD = module
     return module
 
 

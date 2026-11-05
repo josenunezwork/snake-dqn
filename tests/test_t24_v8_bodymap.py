@@ -24,14 +24,22 @@ FIXTURE = Path(__file__).parent / "fixtures" / "t24" / "v8_nb_pre_t24.py"
 FIXTURE_SHA256 = "72947d97a3d3d293a6f99e76a88236f38c933eda3dbf605e99399e1b58082e32"
 
 
+_PRECHANGE_V8_MOD = None
+
+
 def prechange_v8():
     # Match the canonical oracle-loader module name so Numba can reuse its
     # cached baseline specialization across the T22 and synthetic suites.
+    global _PRECHANGE_V8_MOD
+    if _PRECHANGE_V8_MOD is not None:
+        sys.modules["_t24_prechange_v8"] = _PRECHANGE_V8_MOD
+        return _PRECHANGE_V8_MOD
     spec = importlib.util.spec_from_file_location("_t24_prechange_v8", FIXTURE)
     module = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
+    _PRECHANGE_V8_MOD = module
     return module
 
 
