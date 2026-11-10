@@ -1208,6 +1208,15 @@ def test_mixed_play_ticks_do_not_fault_or_pollute_all_b8_play_latency(
 ) -> None:
     from src.game.ai_snake import AISnake
     from web.backend import release_monitoring
+    from web.backend.served_checkpoint import (
+        PLAY_ROSTER_ALL_B8,
+        PLAY_ROSTER_MIXED,
+        PLAY_ROSTERS,
+    )
+
+    assert monitor.PLAY_ROSTER_ALL_B8 == PLAY_ROSTER_ALL_B8
+    assert monitor.PLAY_ROSTER_MIXED == PLAY_ROSTER_MIXED
+    assert monitor.PLAY_ROSTERS == PLAY_ROSTERS
 
     emitted: list[dict] = []
     monkeypatch.setattr(
@@ -1248,17 +1257,32 @@ def test_mixed_play_ticks_do_not_fault_or_pollute_all_b8_play_latency(
     assert emitted[0]["event"] == "play_tick"
     assert emitted[0]["driven_ai"] == 1
 
+    _, _, baseline_metrics = monitor.assess(_healthy_records(), [])
+    assert baseline_metrics["play_ticks_excluded_by_roster"] == 0
+
     healthy, messages, metrics = monitor.assess([*_healthy_records(), *emitted], [])
     assert healthy and messages == []
     assert emitted[0]["roster_mode"] == "mixed"
     assert emitted[0]["roster_size"] == 5
+    assert metrics["play_ticks_excluded_by_roster"] == 1
     assert "play1" not in metrics["latency_by_roster"]
     assert "play5" not in metrics["latency_by_roster"]
 
-    # Malformed play_tick roster_mode still fails closed.
+    # Malformed play_tick roster_mode still fails closed, validating against PLAY_ROSTERS
+    # rather than WATCH_ROSTERS.
     bad_play = {**emitted[0], "roster_mode": "unknown_roster"}
     healthy, messages, _ = monitor.assess([*_healthy_records(), bad_play], [])
     assert not healthy and "incomplete Play tick telemetry" in messages
+
+    monkeypatch.setattr(monitor, "WATCH_ROSTERS", ("all_b8", "mixed", "watch_only_test"))
+    monkeypatch.setattr(monitor, "PLAY_ROSTERS", ("all_b8", "mixed", "play_only_test"))
+    watch_only_tick = {**emitted[0], "roster_mode": "watch_only_test"}
+    healthy, messages, _ = monitor.assess([*_healthy_records(), watch_only_tick], [])
+    assert not healthy and "incomplete Play tick telemetry" in messages
+    play_only_tick = {**emitted[0], "roster_mode": "play_only_test"}
+    healthy, messages, metrics = monitor.assess([*_healthy_records(), play_only_tick], [])
+    assert healthy and messages == []
+    assert metrics["play_ticks_excluded_by_roster"] == 1
 
 
 def test_registered_replay_window_p95_estimator_and_metric_only_over_trigger_counts(

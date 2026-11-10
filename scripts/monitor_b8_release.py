@@ -23,6 +23,9 @@ PREFIX = "b8-release-monitor:"
 WATCH_ROSTER_ALL_B8 = "all_b8"
 WATCH_ROSTER_MIXED = "mixed"
 WATCH_ROSTERS = (WATCH_ROSTER_ALL_B8, WATCH_ROSTER_MIXED)
+PLAY_ROSTER_ALL_B8 = "all_b8"
+PLAY_ROSTER_MIXED = "mixed"
+PLAY_ROSTERS = (PLAY_ROSTER_ALL_B8, PLAY_ROSTER_MIXED)
 # Registered Watch death baselines are roster-mode and size specific. They
 # must not be inherited from or pooled with another Watch roster.
 WATCH_DEATHS_PER_1K_BASELINE = {
@@ -322,33 +325,32 @@ def assess(
         }
         if baseline is None:
             faults.append(f"no registered Watch death baseline for {label}")
+    play_ticks_excluded_by_roster = 0
     for item in latency_ticks:
         if item.get("event") != "play_tick":
             continue
         try:
             if item.get("checkpoint") != "b8-s3":
                 raise ValueError("non-B8 Play telemetry")
-            roster_mode = item.get("roster_mode", WATCH_ROSTER_ALL_B8)
+            roster_mode = item.get("roster_mode", PLAY_ROSTER_ALL_B8)
             driven_ai = int(item["driven_ai"])
             roster_size_raw = item.get("roster_size")
             roster_size = driven_ai if roster_size_raw is None else int(roster_size_raw)
             speed = float(item["speed"])
             update = float(item["update_ms"])
             if (
-                roster_mode not in WATCH_ROSTERS
+                roster_mode not in PLAY_ROSTERS
                 or roster_size <= 0
                 or driven_ai < 0
-                or (roster_mode == WATCH_ROSTER_ALL_B8 and driven_ai <= 0)
+                or (roster_mode == PLAY_ROSTER_ALL_B8 and driven_ai <= 0)
                 or update < 0
                 or not all(math.isfinite(value) for value in (speed, update))
                 or type(item.get("latency_eligible")) is not bool
             ):
                 raise ValueError("invalid Play tick values")
-            if (
-                roster_mode == WATCH_ROSTER_ALL_B8
-                and speed == DEFAULT_SPEED
-                and item["latency_eligible"]
-            ):
+            if roster_mode != PLAY_ROSTER_ALL_B8:
+                play_ticks_excluded_by_roster += 1
+            elif speed == DEFAULT_SPEED and item["latency_eligible"]:
                 default_update_ms.setdefault(("play", "", driven_ai), []).append(update)
         except (KeyError, TypeError, ValueError, OverflowError):
             faults.append("incomplete Play tick telemetry")
@@ -435,6 +437,7 @@ def assess(
         "deaths_per_1000": death_rate,
         "deaths_by_roster": deaths_by_roster,
         "latency_by_roster": latency,
+        "play_ticks_excluded_by_roster": play_ticks_excluded_by_roster,
         "windows_by_roster": windows_by_roster,
         "fallback_records": len(fallback),
         "ego2s_exceptions": len(exceptions),
@@ -534,6 +537,11 @@ def main(argv: list[str] | None = None) -> int:
                 values["qualification_update_p95_ms"],
                 values["trigger_ms"],
             )
+        )
+    if metrics["play_ticks_excluded_by_roster"]:
+        print(
+            "Play ticks excluded by roster (informational only): "
+            f"{metrics['play_ticks_excluded_by_roster']}"
         )
     print(
         "Aggregate observation: %.3f days, %d decisions; %s. Owner check-in: %s."
