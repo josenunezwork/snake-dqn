@@ -4,8 +4,8 @@ Walk this checklist whenever authoring or reviewing changes in `snake-dqn`. See 
 
 ## 1. Before You Edit
 
-- [ ] **Check [REGISTERED_ITEMS.md](REGISTERED_ITEMS.md):** Verify no constant, estimator (e.g. `percentile95`, `replay_window_p95`), rollback bar, seed namespace, unit cap, or timeout you touch is registered/frozen. Never change a registered value to make a test or run fit.
-- [ ] **Respect frozen & SHA-256-bound paths:** Do not edit `docs/research/**`, `docs/experiments/**`, `tests/fixtures/**`, `saved_snakes/**`, `research/gpu_sim_spike/**` (14 SHA-pinned files), `research/colab_cli/**` (qualified Git tree), `tools/ops/**` (unless explicitly scoped + ops-reviewed), `src/evaluation/safety_veto*.py`, `src/evaluation/strict_promotion.py`, `src/scripts/tournament_eval.py`, `research/watch_replay/{engine.py,run.py}`, or `research/watch6_l1_confirm/**`. Never edit a SHA-256-bound governance/research doc; add a sibling erratum or status file instead.
+- [ ] **Check [REGISTERED_ITEMS.md](REGISTERED_ITEMS.md):** Verify no constant, rollback bar, seed namespace, pre-registered cap, or SHA-pinned file you touch is registered/frozen (code contracts in §2 such as `percentile95` and `replay_window_p95` may change with tests + `1` review only if the meaning of the registered `p95` bars is kept). Never change a registered value to make a test or run fit.
+- [ ] **Respect frozen & SHA-256-bound paths:** Never edit sha256-bound docs under `docs/research/**` (registrations, intents, receipts, rulings, prepare-bound docs). Appending `CAMPAIGN_LOG.md` rows and adding sibling erratum/status files is allowed when in scope. Do not edit `docs/experiments/**`, `tests/fixtures/**`, `saved_snakes/**`, the `14` files in `research/gpu_sim_spike/V8_SPLIT_FROZEN_COMPONENTS.json`, `research/colab_cli/**` unless qualified as a new tree (Fast-process #5), `tools/ops/**` (unless explicitly scoped + ops-reviewed), `src/evaluation/safety_veto*.py`, `src/evaluation/strict_promotion.py`, `src/scripts/tournament_eval.py`, `research/watch_replay/{engine.py,run.py}`, or `research/watch6_l1_confirm/**`.
 - [ ] **Create-only immutable evidence:** Write exported payloads via temp file + `fsync` + atomic rename/link, then write `.sha256`, then write `.complete` **last**. Never rewrite, truncate, or touch a `.complete`-marked file or an existing receipt.
 - [ ] **Held-out & contaminated namespaces:** Never open, read, train on, tune on, or select checkpoints from held-out, sealed, or contaminated namespaces (`t34-gpu-sitl-selectivity-20261109-v1`, `t34-gpu-sitl-screen-20261109-v1`, `t34-openstop-gate-20261104-v1`, `t34-hero-probe-20261103-v1`; `t34-hero-probe-20261103-v1` is design-contaminated and is never a gate). Listing namespace strings in seed-disjointness guards is fine. Releases require the confirmation lane and owner sign-off.
 
@@ -23,35 +23,36 @@ Walk this checklist whenever authoring or reviewing changes in `snake-dqn`. See 
 ## 4. Honest Reports & Independent Review
 
 - [ ] **Report only what ran:** Claim only commands and test suites actually executed in your current session, with exact `passed / skipped / failed` counts, file paths, and commit SHAs.
-- [ ] **Independent review:** An author run never reviews its own build. Reviews are performed by Astra or a separate fresh Carbon (`agy`) session (never Claude).
+- [ ] **Independent review:** Carbon (the `agy` lane) implements; Claude Opus 5.5, run as a separate fresh `agy` reviewer, reviews Carbon's builds (`CAMPAIGN_LOG.md` `2026-11-10 PT 11:35`). Astra or a separate fresh `agy` run is also allowed (`STATUS.md` Fast-process #2). Never the author run.
 
 ## 5. Mac Hygiene
 
-- [ ] **Thread caps + `nice`:** Prefix every Python, pytest, Numba, or PyTorch command with all `7` thread caps and `nice -n 15`:
+- [ ] **Thread caps + `nice`:** Prefix every Python, pytest, Numba, or PyTorch command with all `7` thread caps (`tools/sandbox/admission.py:37-46`) and `nice -n 15` (`tools/ops/agent_nice.sh:10-20`), pointing `SNAKE_DQN_PYTHON` (`tools/sandbox/admission.py:32`) at the main checkout's `venv/bin/python` when running in a git worktree without `./venv`:
   ```bash
+  PYTHON="${SNAKE_DQN_PYTHON:-./venv/bin/python}"
   OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMBA_NUM_THREADS=1 \
   VECLIB_MAXIMUM_THREADS=1 OMP_THREAD_LIMIT=1 TORCHINDUCTOR_COMPILE_THREADS=1 \
-  nice -n 15 /Users/josenunez/Projects/ml/snake-dqn/venv/bin/python -m pytest -q <targets>
+  nice -n 15 "$PYTHON" -m pytest -q <targets>
   ```
-- [ ] **Process cap (`<= 2`):** Run at most `2` concurrent processes (never `-n auto` during active host work; avoid heavy CPU suites while a governed Mac timing panel, strict gate, or serving qualification is running).
-- [ ] **Clean exit:** Terminate all background child processes before replying and verify none remain.
-- [ ] **Hands off live services:** Never start a server on port `8000` (`web/serve.py`) and never create, attach to, or kill `tmux` sessions.
+- [ ] **Process cap (`<= 2`):** Run at most `2` concurrent processes (standing `agy` dispatch constraint protecting Mac `3×2`-thread Tier-1 slots, `STATUS.md:305` / `docs/research/compute_policy_2026-10-02.md`); `make test-fast` only when no governed Mac timing / strict / qualification work is running (`docs/INDEX.md` §5), and run targeted serial `pytest` inside `<= 2`-process agent runs.
+- [ ] **Clean exit:** Terminate all background child processes before replying and verify none remain (`agy` dispatch constraint).
+- [ ] **Hands off live services:** Owner rule `2026-11-07` (`STATUS.md:16`, `CAMPAIGN_LOG.md` `2026-11-07 PT 18:18`): the served Watch app runs persistently in `tmux` session `snake-web` (`tools/ops/watch_server.sh`) on `:8000`; agents must never start a second server on `:8000` (`web/serve.py`) or create, attach to, or kill `tmux` sessions.
 
 ## 6. GPU / Colab Preflight & Dispatch
 
 ### Before any dispatch (Mac, `0` units)
 - [ ] **Run the real entrypoint on `mps`, not only `cpu`:** Catches `cpu`/`cuda` tensor mixes before Colab. Policy, runtime, and simulator must stay on one device across init and checkpoint resume.
 - [ ] **Test the manifest, not only the code:** `required_exports` must list relative **payload paths only** (never `.sha256` or `.complete` sidecars; validate with `research.colab_cli.schema.validate_manifest` / `validate_export_inventory`), and resume paths must never rewrite a `.complete`-marked file.
-- [ ] **Verify per-phase wall time against the limit:** Have implementer and reviewer check per-phase wall-time bounds against `timeout_minutes`. If the upper estimate is within `~25%` of the limit, cut runtime first (reuse built worlds across phases, compile native CUDA extensions for the active GPU's capability only while still checking declared `TORCH_CUDA_ARCH_LIST`, and pre-load lazy extensions before timed loops) instead of hoping. Registered numbers, time limits, and unit caps are **never** changed to make a run fit.
+- [ ] **Verify per-phase wall time against the limit:** Have implementer and reviewer check per-phase wall-time bounds against `timeout_minutes` (if within `~25%` of the limit, reuse built worlds across phases, compile native CUDA extensions for the active GPU's capability only while still checking declared `TORCH_CUDA_ARCH_LIST`, and pre-load lazy extensions before timed loops). Cut runtime first. Pre-registered caps (e.g. B1b-Smoke ≤ 25 min / 3.0 A100 u) change only through a pre-data judge amendment. Other per-job caps are runaway guards the operator may raise and log. Never raise one mid-series or to get around a science bar.
 - [ ] **Emit per-phase `START` / `END` stamps:** Log wall-clock start, end, and elapsed seconds per phase so any timeout identifies where time went.
 
-### First live run of new GPU code
-- [ ] **L4 shake-out first (`prepare --mode shakeout`):** Require a **`PASS` receipt** on L4 (`~0.2–0.8` u, dev namespaces only, non-evidence) before any registered `H100`/`A100` attempt; CUDA lazy-init (`torch.cuda` init/`set_device` before `reset_peak_memory_stats`) and native `.cu` paths never run on the Mac.
-- [ ] **Re-qualify after edits & pin pilot to smoke:** Any code change after a shake-out requires a **new** L4 shake-out `PASS`. **No code change** is allowed between a passing registered smoke and its pilot (the pilot pins the smoke's commit).
-- [ ] **Generous dev wall cap (`30 min`, not `15 min`):** Session setup and slow control calls alone can take `5+ min` on dev/shake-out runs; registered limits are never altered.
-- [ ] **Supervisor dispatch only:** Dispatch exclusively via `tools/ops/dispatch.sh` after a `--dry-run` check (never call `colab new/exec/stop/upload/download` directly). GPU preference jobs try `H100` first with `A100` fallback.
+### Native-CUDA / `gpu_sitl` shake-out & dispatch roles
+- [ ] **L4 shake-out first for new native-CUDA / `gpu_sitl` code (`prepare --mode shakeout`):** Require a **`PASS` receipt** on L4 (`~0.2–0.8` u, dev namespaces only, non-evidence) before any registered `H100`/`A100` attempt (`CAMPAIGN_LOG.md` `2026-11-10 PT 04:50 & 11:35`); CUDA lazy-init (`torch.cuda` init/`set_device` before `reset_peak_memory_stats`) and native `.cu` paths never run on the Mac. Unchanged job packages with only parameter/seed changes follow Fast-process #3.
+- [ ] **Re-qualify native-CUDA / `gpu_sitl` edits & pin pilot to smoke:** Any merge/edit to `research/gpu_sitl/` or native-CUDA code needs a **new** L4 shake-out `PASS` before the next registered smoke (`CAMPAIGN_LOG.md` `2026-11-10 PT 11:35`). **No code change** is allowed between a passing registered smoke and its pilot (the pilot pins the smoke's commit).
+- [ ] **Generous dev wall cap (`30 min`, not `15 min`):** Session setup and slow control calls alone can take `5+ min` on dev/shake-out runs; pre-registered caps follow the pre-data judge amendment rule above.
+- [ ] **Implementer vs operator dispatch roles:** Implementers prepare the packet and run `tools/ops/dispatch.sh --dry-run`. The operator dispatches, retries and runs `reconcile_gpu_pending.py` (dispatching exclusively via `tools/ops/dispatch.sh`, never calling `colab new/exec/stop/upload/download` directly; GPU preference jobs try `H100` first with `A100` fallback).
 
 ### When a run fails
 - [ ] **Inspect `receipt.json` before blaming code:** Check `failure_class` and slow `cli_calls` first. `UPLOAD_CAP`, `RPC_EXEC_POLL_TIMEOUT`, allocation errors with no endpoint, and a missing `hardware.json` mean no project code ran — retry with no code change.
-- [ ] **Never burst-retry a slow provider:** Check Mac/broker health once (`colab usage` time, ping), then space retries `30–45 min` apart and stop at the first run that clears staging.
-- [ ] **Reconcile `503` no-stock leftovers:** After an `H100`/`A100` `503`, retire any leftover `A100` pending record with `tools/ops/reconcile_gpu_pending.py` before the next attempt, using a fresh packet, job name, and output directory per attempt.
+- [ ] **Automatic retries vs slow control plane:** Follow Fast-process #4 automatic bounded outcome-blind retries after verified stop + `0` outputs (`503` no-stock, allocation refused, single transport timeout). Only when the Colab control plane itself is repeatedly timing out on staging/RPC while Mac/broker health (`colab usage` time, ping) is normal, space retries `30–45 min` apart and stop at the first run that clears staging (`CAMPAIGN_LOG.md` `2026-11-10 PT 08:00`).
+- [ ] **Reconcile `503` no-stock leftovers (operator):** After an `H100`/`A100` `503`, the operator retires any leftover `A100` pending record with `tools/ops/reconcile_gpu_pending.py` before the next attempt, using a fresh packet, job name, and output directory per attempt.
