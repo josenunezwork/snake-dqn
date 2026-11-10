@@ -529,6 +529,7 @@ def test_install_long_bank_enforces_sha256_controller_allocation_and_contract(
     )
     assert header_only_summary["count"] == 1
     assert header_only_summary["full_payload_verified"] is False
+    assert "verified_rows" not in header_only_summary
     with pytest.raises(ValueError, match="SHA mismatch"):
         install_long_bank(
             corrupt_dir,
@@ -643,6 +644,7 @@ def test_install_long_bank_enforces_sha256_controller_allocation_and_contract(
         expected_horizon=LONG_HORIZON,
     )
     assert installed["contract_verified"] is True
+    assert "verified_rows" not in installed
     assert (Path(installed["installed_dir"]) / "contract.json").is_file()
 
 
@@ -691,6 +693,14 @@ def test_pilot_seed_disjointness_and_package_spec() -> None:
 
     spec = build_pilot_package_spec()
     assert spec["namespace"] == PILOT_NAMESPACE
+    assert (
+        spec["seed_disjointness"]["installed_bank_dir"]
+        == "../snake-dqn-artifacts/watch-replay-bank-live-132-l1os-installed"
+    )
+    assert (
+        spec["seed_disjointness"]["default_bank_dir"]
+        == "../snake-dqn-artifacts/watch-replay-bank-live-132-l1os-installed"
+    )
     assert spec["count"] == 12
     assert spec["horizon"] == 14400
     assert spec["checkpoints"]["cadence_frames"] == PILOT_CHECKPOINT_FRAMES
@@ -740,10 +750,18 @@ def test_audit_pilot_seeds_and_gate_thread_installed_bank_and_sessions_subdir(
         unique_frames=1,
     )
     audit = audit_pilot_seeds(installed_bank_dir=nested_bank)
-    assert audit["installed_bank_dir"] == str(nested_bank)
+    expected_rel = wls._repo_relpath(nested_bank)
+    assert not expected_rel.startswith("/")
+    assert audit["installed_bank_dir"] == expected_rel
     assert audit["installed_disk_seed_count"] == 1
     spec_nested = build_pilot_package_spec(installed_bank_dir=nested_bank)
-    assert spec_nested["seed_disjointness"]["installed_bank_dir"] == str(nested_bank)
+    assert spec_nested["seed_disjointness"]["installed_bank_dir"] == expected_rel
+    spec_in_repo = build_pilot_package_spec(
+        installed_bank_dir=wls.REPO_ROOT / "replays" / "nonexistent_test_bank"
+    )
+    assert spec_in_repo["seed_disjointness"]["installed_bank_dir"] == (
+        "replays/nonexistent_test_bank"
+    )
 
     # Mixed layout (both top-level *.watch.gz and sessions/*.watch.gz) scans the union,
     # catching collisions inside sessions/ even when top-level files exist (F11).

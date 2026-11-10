@@ -76,9 +76,18 @@ from web.backend.watch_replay import (
 
 PRODUCT_CONTROLLER = "exact-stop-l1-os"
 
-INSTALLED_H6000_BANK_DEFAULT = Path(
-    "/Users/josenunez/Projects/ml/snake-dqn-artifacts/watch-replay-bank-live-132-l1os-installed"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+INSTALLED_H6000_BANK_DEFAULT = (
+    REPO_ROOT.parent / "snake-dqn-artifacts" / "watch-replay-bank-live-132-l1os-installed"
 )
+
+
+def _repo_relpath(path: Path) -> str:
+    """Format a path relative to REPO_ROOT using portable POSIX separators."""
+    resolved = path.resolve() if path.exists() else (REPO_ROOT / path).resolve()
+    return Path(os.path.relpath(resolved, REPO_ROOT.resolve())).as_posix()
+
+
 INSTALLED_H6000_NAMESPACE = "watch-replay-bank-live-132-l1os-v1"
 INSTALLED_H6000_COUNT = 132
 INSTALLED_H6000_SUBBANK_COUNT = 44
@@ -370,15 +379,15 @@ def write_synthetic_session(
     }
 
 
-def verify_bank_directory(
+def _verify_bank_directory_with_rows(
     bank_dir: Path,
     *,
     expected_horizon: int | None = None,
     allow_long: bool = True,
     full_payload: bool = False,
     verify_sha: bool = False,
-) -> dict[str, Any]:
-    """Verify all `.watch.gz` recordings in a bank directory."""
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Verify all `.watch.gz` recordings in a bank directory and return summary + rows."""
     direct_files = sorted(bank_dir.glob("*.watch.gz"))
     if direct_files:
         sessions_dir = bank_dir
@@ -470,7 +479,7 @@ def verify_bank_directory(
     elapsed = time.perf_counter() - started
     sorted_sizes = sorted(compressed_sizes)
     n = len(sorted_sizes)
-    return {
+    summary = {
         "bank_dir": str(bank_dir),
         "sessions_dir": str(sessions_dir),
         "count": n,
@@ -484,10 +493,29 @@ def verify_bank_directory(
         "p95_compressed_bytes": sorted_sizes[min(n - 1, int(n * 0.95))],
         "max_compressed_bytes": sorted_sizes[-1],
         "verified_files": [row["name"] for row in verified_rows],
-        "verified_rows": verified_rows,
         "full_payload_verified": full_payload,
         "elapsed_seconds": elapsed,
     }
+    return summary, verified_rows
+
+
+def verify_bank_directory(
+    bank_dir: Path,
+    *,
+    expected_horizon: int | None = None,
+    allow_long: bool = True,
+    full_payload: bool = False,
+    verify_sha: bool = False,
+) -> dict[str, Any]:
+    """Verify all `.watch.gz` recordings in a bank directory."""
+    summary, _ = _verify_bank_directory_with_rows(
+        bank_dir,
+        expected_horizon=expected_horizon,
+        allow_long=allow_long,
+        full_payload=full_payload,
+        verify_sha=verify_sha,
+    )
+    return summary
 
 
 def install_long_bank(
@@ -502,7 +530,7 @@ def install_long_bank(
     """Verify and atomically install an opt-in long-session Watch bank."""
     if dest_dir.exists():
         raise FileExistsError(f"destination already exists: {dest_dir}")
-    summary = verify_bank_directory(
+    summary, verified_rows = _verify_bank_directory_with_rows(
         source_dir,
         expected_horizon=expected_horizon,
         allow_long=True,
@@ -541,13 +569,13 @@ def install_long_bank(
             )
         except Exception as exc:
             raise ValueError(f"invalid contract.json fields: {exc}") from exc
-        verified_pairs = sorted((int(r["index"]), int(r["seed"])) for r in summary["verified_rows"])
+        verified_pairs = sorted((int(r["index"]), int(r["seed"])) for r in verified_rows)
         if (
             contract.get("controller") != PRODUCT_CONTROLLER
             or contract.get("horizon") != expected_horizon
             or contract_pairs is None
             or len(contract_pairs) != expected_count
-            or any(r.get("allocation") != contract_alloc for r in summary["verified_rows"])
+            or any(r.get("allocation") != contract_alloc for r in verified_rows)
             or contract_pairs != verified_pairs
         ):
             raise ValueError("contract.json mismatch against verified bank recordings")
@@ -670,11 +698,11 @@ def audit_pilot_seeds(
         "pilot_horizon": pilot_horizon,
         "pilot_allocation": identity(pilot_contract),
         "pilot_rows": pilot_contract["rows"],
-        "installed_bank_dir": str(installed_bank_dir),
+        "installed_bank_dir": _repo_relpath(installed_bank_dir),
         "installed_subbank_namespaces": list(L1_OS_BANK_NAMESPACES),
         "installed_subbank_seed_count": len(subbank_seeds),
         "installed_disk_seed_count": len(disk_installed_seeds),
-        "default_bank_dir": str(default_bank_dir),
+        "default_bank_dir": _repo_relpath(default_bank_dir),
         "default_bank_seed_count": len(default_bank_seeds),
         "installed_namespace": installed_namespace,
         "installed_count": installed_count,
