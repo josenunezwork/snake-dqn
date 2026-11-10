@@ -11,6 +11,8 @@ from unittest.mock import Mock
 import pytest
 
 from tools.watch_long_sessions import (
+    ENV_INSTALLED_H6000_BANK,
+    INSTALLED_H6000_BANK_DEFAULT,
     PILOT_CHECKPOINT_FRAMES,
     PILOT_COUNT,
     PILOT_HORIZON,
@@ -682,31 +684,43 @@ def test_extrapolate_from_installed_bank_quantile_sampling_includes_largest(
     assert ext["decoded_headroom_below_long_cap_mib"]["superlinear_max"] > 0.0
 
 
-def test_pilot_seed_disjointness_and_package_spec() -> None:
+def test_pilot_seed_disjointness_and_package_spec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import tools.watch_long_sessions as wls
 
     assert wls.INSTALLED_H6000_BANK_DEFAULT == Path(
         "/Users/josenunez/Projects/ml/snake-dqn-artifacts/watch-replay-bank-live-132-l1os-installed"
     )
+    synth_bank = tmp_path / "synthetic_default_bank"
+    write_synthetic_session(
+        synth_bank,
+        namespace="test-pilot-default-bank-v1",
+        count=1,
+        index=0,
+        horizon=DEFAULT_HORIZON,
+        snake_lengths=(10, 8, 8, 8, 8, 8),
+        unique_frames=1,
+    )
+    monkeypatch.setenv(ENV_INSTALLED_H6000_BANK, str(synth_bank))
+    expected_rel = wls._repo_relpath(synth_bank)
+
     audit = audit_pilot_seeds()
     assert audit["pilot_namespace"] == PILOT_NAMESPACE
     assert audit["pilot_count"] == PILOT_COUNT
     assert audit["pilot_horizon"] == PILOT_HORIZON
+    assert audit["installed_bank_dir"] == expected_rel
+    assert audit["default_bank_dir"] == expected_rel
     assert audit["default_bank_present"] is True
+    assert audit["default_bank_seed_count"] == 1
     assert audit["seed_overlap_count"] == 0
     assert audit["disjoint_from_installed_132"] is True
     assert len(audit["pilot_rows"]) == 12
 
     spec = build_pilot_package_spec()
     assert spec["namespace"] == PILOT_NAMESPACE
-    assert (
-        spec["seed_disjointness"]["installed_bank_dir"]
-        == "../snake-dqn-artifacts/watch-replay-bank-live-132-l1os-installed"
-    )
-    assert (
-        spec["seed_disjointness"]["default_bank_dir"]
-        == "../snake-dqn-artifacts/watch-replay-bank-live-132-l1os-installed"
-    )
+    assert spec["seed_disjointness"]["installed_bank_dir"] == expected_rel
+    assert spec["seed_disjointness"]["default_bank_dir"] == expected_rel
     assert spec["seed_disjointness"]["default_bank_present"] is True
     assert spec["count"] == 12
     assert spec["horizon"] == 14400
@@ -740,10 +754,40 @@ def test_pilot_seed_disjointness_and_package_spec() -> None:
     assert "three_hour_session_guard_option" not in g4
 
 
+@pytest.mark.skipif(
+    not INSTALLED_H6000_BANK_DEFAULT.is_dir(),
+    reason="real 132-session H=6,000 bank not present on disk",
+)
+def test_real_installed_h6000_bank_disjointness(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tools.watch_long_sessions as wls
+
+    monkeypatch.delenv(ENV_INSTALLED_H6000_BANK, raising=False)
+    expected_rel = wls._repo_relpath(INSTALLED_H6000_BANK_DEFAULT)
+    audit = audit_pilot_seeds()
+    assert audit["installed_bank_dir"] == expected_rel
+    assert audit["default_bank_dir"] == expected_rel
+    assert audit["default_bank_present"] is True
+    assert audit["default_bank_seed_count"] == 132
+    assert audit["seed_overlap_count"] == 0
+    assert audit["disjoint_from_installed_132"] is True
+
+
 def test_audit_pilot_seeds_and_gate_thread_installed_bank_and_sessions_subdir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import tools.watch_long_sessions as wls
+
+    clean_default_bank = tmp_path / "clean_default_bank"
+    write_synthetic_session(
+        clean_default_bank,
+        namespace="test-clean-default-v1",
+        count=1,
+        index=0,
+        horizon=DEFAULT_HORIZON,
+        snake_lengths=(10, 8, 8, 8, 8, 8),
+        unique_frames=1,
+    )
+    monkeypatch.setenv(ENV_INSTALLED_H6000_BANK, str(clean_default_bank))
 
     # 1. sessions/ subdirectory layout is scanned by audit_pilot_seeds and detects collisions.
     nested_bank = tmp_path / "nested_bank"
@@ -807,6 +851,7 @@ def test_audit_pilot_seeds_and_gate_thread_installed_bank_and_sessions_subdir(
         unique_frames=1,
     )
     with monkeypatch.context() as mp:
+        mp.delenv(ENV_INSTALLED_H6000_BANK, raising=False)
         mp.setattr(wls, "INSTALLED_H6000_BANK_DEFAULT", fake_default_bank)
         with pytest.raises(ValueError, match="seed collision"):
             audit_pilot_seeds(installed_bank_dir=nested_bank)
@@ -937,3 +982,4 @@ def test_audit_pilot_seeds_and_gate_thread_installed_bank_and_sessions_subdir(
         gate_present = wls.run_mac_engineering_gate(installed_bank_dir=nested_bank)
         assert gate_present["verdict"] == "PASS"
         assert gate_present["checks"]["default_h6000_bank_present"] is True
+        assert wls.main(["gate", "--installed-bank", str(nested_bank)]) == 0
