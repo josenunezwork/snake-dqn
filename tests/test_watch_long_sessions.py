@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import shutil
 import time
 from pathlib import Path
 from unittest.mock import Mock
@@ -460,14 +462,135 @@ def test_verify_and_install_long_bank_tooling(
 
     # Corrupting .sha256 sidecar format must fail verify_bank_directory even with
     # full_payload=False.
-    (src_dir / "000000.watch.gz.sha256").write_text("not-a-valid-sha256  wrong.watch.gz\n")
+    bad_fmt_dir = tmp_path / "bad_fmt"
+    bad_fmt_dir.mkdir()
+    shutil.copy2(src_dir / "000000.watch.gz", bad_fmt_dir / "000000.watch.gz")
+    (bad_fmt_dir / "000000.watch.gz.sha256").write_text("not-a-valid-sha256  wrong.watch.gz\n")
+    (bad_fmt_dir / "000000.watch.gz.complete").write_text("complete\n")
     with pytest.raises(ValueError, match="invalid .sha256 sidecar format"):
         verify_bank_directory(
-            src_dir,
+            bad_fmt_dir,
             expected_horizon=LONG_HORIZON,
             allow_long=True,
             full_payload=False,
         )
+
+
+def test_install_long_bank_enforces_sha256_controller_allocation_and_contract(
+    tmp_path: Path,
+) -> None:
+    from tools.watch_long_sessions import PRODUCT_CONTROLLER, long_allocation, main
+
+    # 1. Truncated/corrupted payload with well-formed .sha256 must fail verify_bank_directory
+    # even when full_payload=False, and CLI install-long-bank rejects --header-only.
+    valid_dir = tmp_path / "valid_src"
+    for idx in range(2):
+        write_synthetic_session(
+            valid_dir,
+            namespace="test-strict-install-v1",
+            count=2,
+            index=idx,
+            horizon=LONG_HORIZON,
+            snake_lengths=(12, 10, 8, 8, 8, 8),
+            unique_frames=2,
+        )
+    corrupt_dir = tmp_path / "corrupt_payload"
+    corrupt_dir.mkdir()
+    raw_bytes = (valid_dir / "000000.watch.gz").read_bytes()
+    (corrupt_dir / "000000.watch.gz").write_bytes(raw_bytes[:-8] + b"\x00" * 8)
+    shutil.copy2(
+        valid_dir / "000000.watch.gz.sha256",
+        corrupt_dir / "000000.watch.gz.sha256",
+    )
+    (corrupt_dir / "000000.watch.gz.complete").write_text("complete\n")
+    with pytest.raises(ValueError, match="SHA mismatch"):
+        verify_bank_directory(
+            corrupt_dir,
+            expected_horizon=LONG_HORIZON,
+            allow_long=True,
+            full_payload=False,
+        )
+
+    with pytest.raises(SystemExit):
+        main(["install-long-bank", "--header-only", str(valid_dir), str(tmp_path / "cli_dest")])
+
+    # 2. Wrong controller (exact-stop-l1 instead of exact-stop-l1-os) is rejected.
+    wrong_ctrl_dir = tmp_path / "wrong_ctrl"
+    for idx in range(2):
+        write_synthetic_session(
+            wrong_ctrl_dir,
+            namespace="test-wrong-ctrl-v1",
+            count=2,
+            index=idx,
+            horizon=LONG_HORIZON,
+            controller="exact-stop-l1",
+            snake_lengths=(12, 10, 8, 8, 8, 8),
+            unique_frames=1,
+        )
+    with pytest.raises(ValueError, match="controller"):
+        install_long_bank(
+            wrong_ctrl_dir,
+            tmp_path / "dest_wrong_ctrl",
+            expected_count=2,
+            expected_horizon=LONG_HORIZON,
+        )
+
+    # 3. Heterogeneous allocations across sessions are rejected.
+    mixed_alloc_dir = tmp_path / "mixed_alloc"
+    write_synthetic_session(
+        mixed_alloc_dir,
+        namespace="test-alloc-a-v1",
+        count=2,
+        index=0,
+        horizon=LONG_HORIZON,
+        snake_lengths=(12, 10, 8, 8, 8, 8),
+        unique_frames=1,
+    )
+    write_synthetic_session(
+        mixed_alloc_dir,
+        namespace="test-alloc-b-v1",
+        count=2,
+        index=1,
+        horizon=LONG_HORIZON,
+        snake_lengths=(12, 10, 8, 8, 8, 8),
+        unique_frames=1,
+    )
+    with pytest.raises(ValueError, match="allocation"):
+        install_long_bank(
+            mixed_alloc_dir,
+            tmp_path / "dest_mixed_alloc",
+            expected_count=2,
+            expected_horizon=LONG_HORIZON,
+        )
+
+    # 4. Mismatched contract.json is rejected; matching contract.json installs cleanly.
+    bad_contract_dir = tmp_path / "bad_contract"
+    shutil.copytree(valid_dir, bad_contract_dir)
+    wrong_contract = {
+        **long_allocation("test-other-ns-v1", 2, PRODUCT_CONTROLLER, LONG_HORIZON),
+        "commit": "a" * 40,
+    }
+    (bad_contract_dir / "contract.json").write_text(json.dumps(wrong_contract), encoding="utf-8")
+    with pytest.raises(ValueError, match="contract.json"):
+        install_long_bank(
+            bad_contract_dir,
+            tmp_path / "dest_bad_contract",
+            expected_count=2,
+            expected_horizon=LONG_HORIZON,
+        )
+
+    good_contract = {
+        **long_allocation("test-strict-install-v1", 2, PRODUCT_CONTROLLER, LONG_HORIZON),
+        "commit": "a" * 40,
+    }
+    (valid_dir / "contract.json").write_text(json.dumps(good_contract), encoding="utf-8")
+    installed = install_long_bank(
+        valid_dir,
+        tmp_path / "dest_good_contract",
+        expected_count=2,
+        expected_horizon=LONG_HORIZON,
+    )
+    assert (Path(installed["installed_dir"]) / "contract.json").is_file()
 
 
 def test_extrapolate_from_installed_bank_quantile_sampling_includes_largest(

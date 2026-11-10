@@ -428,6 +428,10 @@ def verify_bank_directory(
                 horizons=horizons,
             )
         else:
+            with path.open("rb") as fh:
+                digest = hashlib.file_digest(fh, "sha256").hexdigest()
+            if sha_tokens != [digest, path.name]:
+                raise ValueError(f"SHA mismatch on {path.name}")
             header = peek_header(
                 path,
                 product=True,
@@ -454,6 +458,7 @@ def verify_bank_directory(
             {
                 "name": path.name,
                 "unit_id": uid,
+                "allocation": header.get("allocation"),
                 "index": idx,
                 "seed": seed,
                 "horizon": int(header["horizon"]),
@@ -477,6 +482,7 @@ def verify_bank_directory(
         "p95_compressed_bytes": sorted_sizes[min(n - 1, int(n * 0.95))],
         "max_compressed_bytes": sorted_sizes[-1],
         "verified_files": [row["name"] for row in verified_rows],
+        "verified_rows": verified_rows,
         "full_payload_verified": full_payload,
         "elapsed_seconds": elapsed,
     }
@@ -503,7 +509,43 @@ def install_long_bank(
         raise ValueError(f"expected {expected_count} sessions, found {summary['count']}")
     if summary["horizons"] != [expected_horizon]:
         raise ValueError(f"expected horizon {[expected_horizon]}, found {summary['horizons']}")
+    if summary["controllers"] != [PRODUCT_CONTROLLER]:
+        raise ValueError(
+            f"expected controller {[PRODUCT_CONTROLLER]}, found {summary['controllers']}"
+        )
+    if len(summary["allocations"]) != 1 or not summary["allocations"][0]:
+        raise ValueError(f"expected single non-empty allocation, found {summary['allocations']}")
     src_sessions = Path(summary["sessions_dir"])
+    contract_src = source_dir / "contract.json"
+    if not contract_src.is_file() and (src_sessions / "contract.json").is_file():
+        contract_src = src_sessions / "contract.json"
+    if contract_src.is_file():
+        try:
+            contract = json.loads(contract_src.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"invalid contract.json: {exc}") from exc
+        if not isinstance(contract, dict):
+            raise ValueError("contract.json must be a JSON object")
+        rows_raw = contract.get("rows")
+        try:
+            contract_alloc = identity(contract)
+            contract_pairs = (
+                sorted((int(r["index"]), int(r["seed"])) for r in rows_raw)
+                if isinstance(rows_raw, list)
+                else None
+            )
+        except Exception as exc:
+            raise ValueError(f"invalid contract.json fields: {exc}") from exc
+        verified_pairs = sorted((int(r["index"]), int(r["seed"])) for r in summary["verified_rows"])
+        if (
+            contract.get("controller") != PRODUCT_CONTROLLER
+            or contract.get("horizon") != expected_horizon
+            or contract_pairs is None
+            or len(contract_pairs) != expected_count
+            or any(r.get("allocation") != contract_alloc for r in summary["verified_rows"])
+            or contract_pairs != verified_pairs
+        ):
+            raise ValueError("contract.json mismatch against verified bank recordings")
     staging = dest_dir.parent / f".{dest_dir.name}.staging-{os.getpid()}"
     if staging.exists():
         shutil.rmtree(staging)
@@ -519,7 +561,6 @@ def install_long_bank(
                     os.link(item, target)
                 except OSError:
                     shutil.copy2(item, target)
-        contract_src = source_dir / "contract.json"
         if contract_src.is_file():
             shutil.copy2(contract_src, staging / "contract.json")
         os.replace(staging, dest_dir)
@@ -1368,7 +1409,6 @@ def main(argv: list[str] | None = None) -> int:
     install_p.add_argument("dest_dir", type=Path)
     install_p.add_argument("--count", type=int, default=PILOT_COUNT)
     install_p.add_argument("--horizon", type=int, default=LONG_HORIZON)
-    install_p.add_argument("--header-only", action="store_true")
 
     sub.add_parser(
         "pilot-spec", help="Print the 12-session H=14,400 G4 pilot package specification"
@@ -1394,7 +1434,7 @@ def main(argv: list[str] | None = None) -> int:
             args.dest_dir,
             expected_count=args.count,
             expected_horizon=args.horizon,
-            full_payload=not args.header_only,
+            full_payload=True,
         )
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0
