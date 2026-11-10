@@ -2421,8 +2421,9 @@ def test_closed_buffer_reader_raises_and_app_import_preserves_gc_thresholds(tmp_
     assert shell.last_error is None
     assert failures == []
 
-    # Every intended close path (_leave_watch_replay, bank rotation, bank/session shutdown)
-    # sets _intentional_close = True BEFORE releasing _mmap, and records zero failures.
+    # Session close paths (_leave_watch_replay, bank rotation) and natural EOF set
+    # _intentional_close = True BEFORE releasing _mmap, whereas ReplayBank uses plain close()
+    # so a bank-closed record handed to a session records a watch_replay_failure (R3).
     def _spy_close(rec: Recording, log: list[tuple[bool, bool]]) -> Recording:
         orig_close = rec.close
 
@@ -2449,6 +2450,13 @@ def test_closed_buffer_reader_raises_and_app_import_preserves_gc_thresholds(tmp_
     assert close_events == [(True, True), (True, True)]
     assert rot_b._mmap is None
 
+    eof_rec = _spy_close(Recording(unflagged_path, product=False), close_events)
+    while eof_rec.step():
+        pass
+    assert eof_rec._intentional_close is True
+    assert eof_rec._mmap is None
+    assert close_events == [(True, True), (True, True), (True, True)]
+
     queued_rec = _spy_close(Recording(unflagged_path, product=False), close_events)
     bank_dir = tmp_path / "intentional_bank"
     bank_dir.mkdir()
@@ -2457,9 +2465,20 @@ def test_closed_buffer_reader_raises_and_app_import_preserves_gc_thresholds(tmp_
     empty_bank._ready.put(queued_rec)
     shell._replay_bank = empty_bank
     shell.close(wait=True)
-    assert close_events == [(True, True), (True, True), (True, True)]
+    assert close_events == [(True, True), (True, True), (True, True), (False, True)]
+    assert queued_rec._intentional_close is False
     assert queued_rec._mmap is None
     assert failures == []
+
+    # Handing a bank-closed Recording to a session must record a replay step failure.
+    shell._watch_replay = queued_rec
+    shell.step()
+    assert shell._watch_replay is None
+    assert queued_rec._intentional_close is False
+    assert "Replay playback failed; using live B8" in (shell.last_error or "")
+    assert len(failures) == 1
+    assert failures[0]["stage"] == "step"
+    assert isinstance(failures[0]["error"], ReplayClosedError)
 
     # 2. F18 / N7: Check import-time GC preservation in a clean subprocess (no importlib.reload)
     # with a 120 s timeout for cold CI imports, plus lifespan threshold elevation/restoration.
