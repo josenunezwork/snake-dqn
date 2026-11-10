@@ -668,3 +668,87 @@ def test_pilot_seed_disjointness_and_package_spec() -> None:
     assert g4["base_timeout_minutes"] == 480
     assert g4["effective_timeout_minutes_2x_rule"] == 960
     assert "three_hour_session_guard_option" not in g4
+
+
+def test_audit_pilot_seeds_and_gate_thread_installed_bank_and_sessions_subdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tools.watch_long_sessions as wls
+
+    # 1. sessions/ subdirectory layout is scanned by audit_pilot_seeds and detects collisions.
+    nested_bank = tmp_path / "nested_bank"
+    write_synthetic_session(
+        nested_bank / "sessions",
+        namespace="test-disjoint-nested-v1",
+        count=1,
+        index=0,
+        horizon=DEFAULT_HORIZON,
+        snake_lengths=(10, 8, 8, 8, 8, 8),
+        unique_frames=1,
+    )
+    audit = audit_pilot_seeds(installed_bank_dir=nested_bank)
+    assert audit["installed_disk_seed_count"] == 1
+
+    colliding_bank = tmp_path / "colliding_bank"
+    write_synthetic_session(
+        colliding_bank / "sessions",
+        namespace=PILOT_NAMESPACE,
+        count=PILOT_COUNT,
+        index=0,
+        horizon=DEFAULT_HORIZON,
+        snake_lengths=(10, 8, 8, 8, 8, 8),
+        unique_frames=1,
+    )
+    with pytest.raises(ValueError, match="seed collision"):
+        build_pilot_package_spec(installed_bank_dir=colliding_bank)
+
+    # 2. run_mac_engineering_gate forwards installed_bank_dir to build_pilot_package_spec.
+    monkeypatch.setattr(
+        wls,
+        "run_short_local_generator_check",
+        lambda **_kw: {
+            "sessions_generated": 2,
+            "frames_replayed": [6, 6],
+            "resumed_bit_identical": True,
+        },
+    )
+    monkeypatch.setattr(
+        wls,
+        "run_h14400_scale_synthetic_gate",
+        lambda: {
+            "synthetic_h14400_session0": {
+                "within_max_compressed_128_mib": True,
+                "within_max_long_decoded_1228_8_mib": True,
+                "within_max_line_2048_kib": True,
+                "peak_line_kib": 35.0,
+            },
+            "verification_and_prefetch_timing": {
+                "cold_first_pick_production_seconds": 1.0,
+                "playback_duration_24fps_seconds": 600.0,
+                "prefetch_headroom_ratio": 10.0,
+                "full_verify_payload_slots_verified": 3,
+            },
+            "memory": {
+                "peak_python_heap_delta_mib": 4.0,
+                "pinned_mmap_3_slots_mib": 12.0,
+            },
+            "default_h6000_byte_identity_and_isolation": {
+                "default_rejects_h14400_header": True,
+                "default_rejects_h14400_peek": True,
+                "unselected_long_header_detected": True,
+                "unselected_long_header_skip_ms": 1.0,
+                "mixed_dir_default_served_horizon": DEFAULT_HORIZON,
+                "mixed_dir_skipped_long_without_verify": True,
+                "opt_in_first_horizon": LONG_HORIZON,
+                "opt_in_rotated_horizon": LONG_HORIZON,
+                "long_only_dual_bank_horizon": LONG_HORIZON,
+            },
+        },
+    )
+    monkeypatch.setattr(
+        wls,
+        "extrapolate_from_installed_bank",
+        lambda _dir: {"installed_bank_available": False},
+    )
+    with pytest.raises(ValueError, match="seed collision"):
+        wls.run_mac_engineering_gate(installed_bank_dir=colliding_bank)

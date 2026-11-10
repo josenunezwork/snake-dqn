@@ -620,7 +620,13 @@ def audit_pilot_seeds(
     # 4. If the installed 132-session bank is present on disk, verify against its 132 headers.
     disk_installed_seeds: set[int] = set()
     if installed_bank_dir.is_dir():
-        for path in sorted(installed_bank_dir.glob("*.watch.gz")):
+        sessions_dir = (
+            installed_bank_dir / "sessions"
+            if (installed_bank_dir / "sessions").is_dir()
+            and not any(installed_bank_dir.glob("*.watch.gz"))
+            else installed_bank_dir
+        )
+        for path in sorted(sessions_dir.glob("*.watch.gz")):
             hdr = peek_header(path, product=True)
             disk_installed_seeds.add(int(hdr["seed"]))
 
@@ -646,9 +652,12 @@ def audit_pilot_seeds(
     }
 
 
-def build_pilot_package_spec() -> dict[str, Any]:
+def build_pilot_package_spec(
+    *,
+    installed_bank_dir: Path = INSTALLED_H6000_BANK_DEFAULT,
+) -> dict[str, Any]:
     """Return the exact specification for the 12-session H=14,400 G4 pilot package."""
-    seed_audit = audit_pilot_seeds()
+    seed_audit = audit_pilot_seeds(installed_bank_dir=installed_bank_dir)
     return {
         "package_dir": "research/watch_replay_long_pilot",
         "purpose": (
@@ -1315,7 +1324,7 @@ def run_mac_engineering_gate(
     short_gen = run_short_local_generator_check(horizon=6, count=2)
     synth_gate = run_h14400_scale_synthetic_gate()
     extrapolation = extrapolate_from_installed_bank(installed_bank_dir)
-    pilot_spec = build_pilot_package_spec()
+    pilot_spec = build_pilot_package_spec(installed_bank_dir=installed_bank_dir)
 
     s0 = synth_gate["synthetic_h14400_session0"]
     timing = synth_gate["verification_and_prefetch_timing"]
