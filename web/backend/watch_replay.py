@@ -143,9 +143,13 @@ class _BufferReader(io.RawIOBase):
         return True
 
     def tell(self) -> int:
+        if self.closed or getattr(self._buf, "closed", False):
+            raise ValueError("I/O operation on closed buffer")
         return self._pos
 
     def seek(self, pos: int, whence: int = io.SEEK_SET) -> int:
+        if self.closed or getattr(self._buf, "closed", False):
+            raise ValueError("I/O operation on closed buffer")
         if whence == io.SEEK_SET:
             new_pos = pos
         elif whence == io.SEEK_CUR:
@@ -160,8 +164,8 @@ class _BufferReader(io.RawIOBase):
         return self._pos
 
     def readinto(self, b: Any) -> int:
-        if getattr(self._buf, "closed", False):
-            return 0
+        if self.closed or getattr(self._buf, "closed", False):
+            raise ValueError("I/O operation on closed buffer")
         avail = self._size - self._pos
         if avail <= 0:
             return 0

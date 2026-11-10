@@ -2235,3 +2235,64 @@ def test_replay_bank_and_session_close_release_queued_recordings(tmp_path):
     assert session._replay_bank is None
     assert bank._ready.empty()
     assert all(rec._mmap is None for rec in queued)
+
+
+def test_closed_buffer_reader_raises_and_app_import_preserves_gc_thresholds(tmp_path, monkeypatch):
+    import gc
+    import importlib
+    import io
+    import mmap
+
+    from fastapi.testclient import TestClient
+
+    import web.backend.app as app_mod
+    import web.backend.watch_replay as replay
+    from web.backend.watch_replay import _BufferReader
+
+    # 1. Multi-member gzip over _BufferReader must raise ValueError if underlying mmap closes
+    # instead of silently returning clean EOF at the member boundary.
+    two_members = gzip.compress(b"member1\n", mtime=0) + gzip.compress(b"member2\n", mtime=0)
+    mm = mmap.mmap(-1, len(two_members))
+    mm.write(two_members)
+    raw = _BufferReader(mm)
+    gz = gzip.GzipFile(
+        fileobj=io.BufferedReader(raw, buffer_size=len(gzip.compress(b"member1\n", mtime=0))),
+        mode="rb",
+    )
+    try:
+        assert gz.readline() == b"member1\n"
+        mm.close()
+        with pytest.raises(ValueError, match="closed"):
+            gz.readline()
+    finally:
+        if not mm.closed:
+            mm.close()
+
+    closed_raw = _BufferReader(b"abc")
+    closed_raw.close()
+    with pytest.raises(ValueError, match="closed"):
+        closed_raw.readinto(bytearray(3))
+
+    # 2. Importing/reloading web.backend.app must not mutate process-global GC thresholds;
+    # lifespan sets frame GC thresholds on entry and restores prior thresholds on exit.
+    prev_thresholds = gc.get_threshold()
+    prev_hub_session = app_mod.hub.session
+    prev_hub_store = app_mod.hub.store
+    prev_hub_task = app_mod.hub.engine_task
+    monkeypatch.setenv("SNAKE_SCORES_DB", str(tmp_path / "scores.db"))
+    monkeypatch.delenv("SNAKE_WATCH_SOURCE", raising=False)
+    try:
+        gc.set_threshold(700, 10, 10)
+        reloaded = importlib.reload(app_mod)
+        assert gc.get_threshold() == (700, 10, 10)
+        with TestClient(reloaded.app):
+            t0, t1, t2 = gc.get_threshold()
+            assert t0 >= replay.GC_GEN0_THRESHOLD
+            assert t1 >= replay.GC_GEN1_THRESHOLD
+            assert t2 >= replay.GC_GEN2_THRESHOLD
+        assert gc.get_threshold() == (700, 10, 10)
+    finally:
+        app_mod.hub.session = prev_hub_session
+        app_mod.hub.store = prev_hub_store
+        app_mod.hub.engine_task = prev_hub_task
+        gc.set_threshold(*prev_thresholds)

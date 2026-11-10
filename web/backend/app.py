@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import json
 import logging
 import os
@@ -36,7 +37,6 @@ from web.backend.watch_replay import _ensure_frame_gc_thresholds
 # thread per core oversubscribes the CPU against the event loop (measured ~3x
 # slowdown). Set at import so it applies under uvicorn regardless of launcher.
 torch.set_num_threads(1)
-_ensure_frame_gc_thresholds()
 
 logger = logging.getLogger(__name__)
 
@@ -149,11 +149,12 @@ hub = Hub()
 
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
+    prev_gc_thresholds = gc.get_threshold()
     _ensure_frame_gc_thresholds()
-    hub.store = ScoreStore(os.environ.get("SNAKE_SCORES_DB", DEFAULT_SCORES_DB))
-    hub.session = await asyncio.to_thread(GameSession)
-    hub.engine_task = asyncio.create_task(hub.engine_loop())
     try:
+        hub.store = ScoreStore(os.environ.get("SNAKE_SCORES_DB", DEFAULT_SCORES_DB))
+        hub.session = await asyncio.to_thread(GameSession)
+        hub.engine_task = asyncio.create_task(hub.engine_loop())
         yield
     finally:
         if hub.engine_task:
@@ -164,6 +165,8 @@ async def lifespan(app: FastAPI):
             hub.store.close()
         if hub.session is not None:
             await asyncio.to_thread(hub.session.close, True)
+        if gc.get_threshold()[0] != 0:
+            gc.set_threshold(*prev_gc_thresholds)
 
 
 app = FastAPI(title="snake-dqn web", lifespan=lifespan)
