@@ -318,18 +318,28 @@ def assess(
         try:
             if item.get("checkpoint") != "b8-s3":
                 raise ValueError("non-B8 Play telemetry")
-            roster_size = int(item["driven_ai"])
+            roster_mode = item.get("roster_mode", WATCH_ROSTER_ALL_B8)
+            driven_ai = int(item["driven_ai"])
+            roster_size_raw = item.get("roster_size")
+            roster_size = driven_ai if roster_size_raw is None else int(roster_size_raw)
             speed = float(item["speed"])
             update = float(item["update_ms"])
             if (
-                roster_size <= 0
+                roster_mode not in WATCH_ROSTERS
+                or roster_size <= 0
+                or driven_ai < 0
+                or (roster_mode == WATCH_ROSTER_ALL_B8 and driven_ai <= 0)
                 or update < 0
                 or not all(math.isfinite(value) for value in (speed, update))
                 or type(item.get("latency_eligible")) is not bool
             ):
                 raise ValueError("invalid Play tick values")
-            if speed == DEFAULT_SPEED and item["latency_eligible"]:
-                default_update_ms.setdefault(("play", "", roster_size), []).append(update)
+            if (
+                roster_mode == WATCH_ROSTER_ALL_B8
+                and speed == DEFAULT_SPEED
+                and item["latency_eligible"]
+            ):
+                default_update_ms.setdefault(("play", "", driven_ai), []).append(update)
         except (KeyError, TypeError, ValueError, OverflowError):
             faults.append("incomplete Play tick telemetry")
 

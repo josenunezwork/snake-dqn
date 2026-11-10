@@ -1201,3 +1201,61 @@ def test_replay_telemetry_snapshots_batch_attributes_at_batch_open(
     assert summaries[1]["roster_size"] == 12
     assert summaries[1]["controller"] == "mutated-controller"
     assert summaries[1]["speed"] == 12.0
+
+
+def test_mixed_play_ticks_do_not_fault_or_pollute_all_b8_play_latency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.game.ai_snake import AISnake
+    from web.backend import release_monitoring
+
+    emitted: list[dict] = []
+    monkeypatch.setattr(
+        release_monitoring,
+        "emit",
+        lambda event, **fields: emitted.append({"event": event, "timestamp": 1.0, **fields}),
+    )
+
+    b8_policy = object()
+    opp_policy = object()
+    human = SimpleNamespace(id=0, is_alive=True, is_human=True, policy=None)
+    b8_rival = AISnake.__new__(AISnake)
+    b8_rival.id = 1
+    b8_rival.is_alive = True
+    b8_rival.policy = b8_policy
+    frp_opps = []
+    for idx in range(2, 6):
+        opp = AISnake.__new__(AISnake)
+        opp.id = idx
+        opp.is_alive = True
+        opp.policy = opp_policy
+        frp_opps.append(opp)
+    game = SimpleNamespace(
+        snakes=[human, b8_rival, *frp_opps],
+        frame_death_causes={},
+        update=lambda **_kw: None,
+    )
+    session = _b8_session(game, mode=MODE_PLAY, warmup=0)
+    session.policy = b8_policy
+    session.play_roster = "mixed"
+    session.run_started = True
+    session.run_over = False
+    session.run_frames = 0
+    session._find_human = lambda: human
+
+    session._step_play()
+    assert len(emitted) == 1
+    assert emitted[0]["event"] == "play_tick"
+    assert emitted[0]["driven_ai"] == 1
+
+    healthy, messages, metrics = monitor.assess([*_healthy_records(), *emitted], [])
+    assert healthy and messages == []
+    assert emitted[0]["roster_mode"] == "mixed"
+    assert emitted[0]["roster_size"] == 5
+    assert "play1" not in metrics["latency_by_roster"]
+    assert "play5" not in metrics["latency_by_roster"]
+
+    # Malformed play_tick roster_mode still fails closed.
+    bad_play = {**emitted[0], "roster_mode": "unknown_roster"}
+    healthy, messages, _ = monitor.assess([*_healthy_records(), bad_play], [])
+    assert not healthy and "incomplete Play tick telemetry" in messages

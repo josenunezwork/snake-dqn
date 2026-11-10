@@ -128,18 +128,28 @@ def watch_tick(
 
 
 def play_tick(
-    *, checkpoint: str, driven_ai: int, speed: float, update_ms: float, latency_eligible: bool
+    *,
+    checkpoint: str,
+    driven_ai: int,
+    speed: float,
+    update_ms: float,
+    latency_eligible: bool,
+    roster_mode: str = "all_b8",
+    roster_size: int | None = None,
 ) -> None:
     """Record one B8 Play update for the separately qualified Play latency path."""
     try:
-        emit(
-            "play_tick",
-            checkpoint=checkpoint,
-            driven_ai=int(driven_ai),
-            speed=float(speed),
-            update_ms=float(update_ms),
-            latency_eligible=bool(latency_eligible),
-        )
+        fields: dict[str, Any] = {
+            "checkpoint": checkpoint,
+            "driven_ai": int(driven_ai),
+            "roster_mode": str(roster_mode),
+            "speed": float(speed),
+            "update_ms": float(update_ms),
+            "latency_eligible": bool(latency_eligible),
+        }
+        if roster_size is not None:
+            fields["roster_size"] = int(roster_size)
+        emit("play_tick", **fields)
     except Exception as exc:
         _log_telemetry_error(exc)
 

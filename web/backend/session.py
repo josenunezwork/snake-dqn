@@ -1569,6 +1569,8 @@ class GameSession:
                 play_tick,
                 checkpoint="b8-s3",
                 driven_ai=driven_ai_count(self.game.snakes, self.policy),
+                roster_mode=getattr(self, "play_roster", PLAY_ROSTER_ALL_B8),
+                roster_size=roster_ai_count(self.game.snakes),
                 speed=self.speed,
                 update_ms=update_ms,
                 latency_eligible=latency_eligible,
