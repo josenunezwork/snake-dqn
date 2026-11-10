@@ -955,12 +955,13 @@ class GameSession:
         self._log_play_roster(requested, None)
         return state
 
-    def _is_clean_mixed_watch6_b8(self) -> bool:
+    def _is_clean_mixed_watch6_b8(self, *, hero_id: Optional[int] = None) -> bool:
         """True only for the clean released 6-snake mixed-Watch6 b8-s3 serving world."""
         choice = getattr(self, "served_checkpoint", None)
         opponent = getattr(self, "watch_opponent_checkpoint", None)
         snakes = list(getattr(getattr(self, "game", None), "snakes", ()))
         safety_veto = getattr(self, "safety_veto", None)
+        effective_hero_id = self.hero_id if hero_id is None else hero_id
         return bool(
             self.mode == MODE_WATCH
             and GameConfig.MECHANICS_VERSION == 2
@@ -980,7 +981,7 @@ class GameSession:
             and not opponent.get("pin_problems")
             and getattr(self, "watch_opponent_policy", None) is not None
             and getattr(self, "obs_spec", None) in EGO2S_OBS_SPECS
-            and int(snakes[0].id) == int(self.hero_id)
+            and int(snakes[0].id) == int(effective_hero_id)
             and getattr(snakes[0], "policy", None) is getattr(self, "policy", None)
             and getattr(snakes[0], "safety_veto", None) is None
             and safety_veto is not None
@@ -1796,21 +1797,31 @@ class GameSession:
     def new_game(self) -> None:
         """Start a fresh game, re-enabling Watch replay after an explicit opt-out."""
         with self._lock:
-            self._replay_opted_out = False
-            if (
+            restore_replay_hero = bool(
                 self.mode == MODE_WATCH
                 and getattr(self, "_replay_bank", None) is not None
                 and self.obs_spec != RASTER31V3
                 and getattr(self.game, "snakes", None)
+            )
+            target_hero_id = int(self.game.snakes[0].id) if restore_replay_hero else None
+            if restore_replay_hero and (
+                self._is_clean_mixed_watch6_b8(hero_id=target_hero_id)
+                or self._is_b8_release_monitoring()
             ):
-                self.hero_id = int(self.game.snakes[0].id)
-                if self._is_clean_mixed_watch6_b8() or self._is_b8_release_monitoring():
-                    # Watch replay and B8 release monitoring both require obs_spec in
-                    # EGO2S_OBS_SPECS, which _build_impl backs exclusively with
-                    # Ego2sServingPolicy (epsilon property pinned to 0.0).
-                    assert (
-                        float(self.policy.epsilon) == 0.0
-                    ), "Watch replay / B8 release monitoring requires pinned epsilon == 0.0"
+                # Watch replay and B8 release monitoring both require obs_spec in
+                # EGO2S_OBS_SPECS, which _build_impl backs exclusively with
+                # Ego2sServingPolicy (epsilon property pinned to 0.0).
+                try:
+                    pinned_zero = float(self.policy.epsilon) == 0.0
+                except (AttributeError, TypeError, ValueError):
+                    pinned_zero = False
+                if not pinned_zero:
+                    raise RuntimeError(
+                        "Watch replay / B8 release monitoring requires pinned epsilon == 0.0"
+                    )
+            self._replay_opted_out = False
+            if target_hero_id is not None:
+                self.hero_id = target_hero_id
             self.reset_game()
 
     def save_weights(self) -> str:

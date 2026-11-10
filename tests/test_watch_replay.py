@@ -1651,20 +1651,57 @@ def test_new_game_restores_hero_for_replay_while_preserving_viewer_food_settings
 
         # Exhaust bank so new_game() falls back directly to live B8 Watch.
         session._replay_bank.close()
-        session._replay_bank = SimpleNamespace(pick=lambda: None, pending=False, error="exhausted")
+        session._replay_bank = SimpleNamespace(
+            pick=lambda: None, pending=False, error="exhausted", close=lambda: None
+        )
         session.new_game()
         assert session._watch_replay is None
         assert session._is_b8_release_monitoring() is True
         assert session.policy.epsilon == 0.0
 
-        # Guard: if an unpinned policy (epsilon != 0.0) were ever wired under
-        # B8 release monitoring + _replay_bank, new_game() fails closed on assertion.
+        # R4: If an unpinned policy (epsilon != 0.0) were ever wired under Watch replay
+        # or B8 release monitoring + _replay_bank, new_game() raises RuntimeError BEFORE
+        # mutating _replay_opted_out, hero_id, or resetting the game.
+        non_default_hero = int(session.game.snakes[2].id)
+        assert non_default_hero != int(session.game.snakes[0].id)
+        session.set_hero(non_default_hero)
+        session.set_epsilon(0.25)
+        session.step()
+        prev_frame = int(session.game.frame)
+        assert prev_frame > 0
+        assert session._replay_opted_out is True
+        assert session.hero_id == non_default_hero
+
+        resets: list[int] = []
+        orig_reset_game = session.reset_game
+        monkeypatch.setattr(
+            session,
+            "reset_game",
+            lambda: (resets.append(1), orig_reset_game())[1],
+        )
+
         real_policy = session.policy
+        orig_snake0_policy = session.game.snakes[0].policy
         session.policy = SimpleNamespace(epsilon=0.1)
         try:
-            with pytest.raises(AssertionError, match="pinned epsilon == 0.0"):
+            with pytest.raises(RuntimeError, match="pinned epsilon == 0.0"):
                 session.new_game()
+            assert session._replay_opted_out is True
+            assert session.hero_id == non_default_hero
+            assert int(session.game.frame) == prev_frame
+            assert resets == []
+
+            session._release_monitoring = False
+            session.game.snakes[0].policy = session.policy
+            with pytest.raises(RuntimeError, match="pinned epsilon == 0.0"):
+                session.new_game()
+            assert session._replay_opted_out is True
+            assert session.hero_id == non_default_hero
+            assert int(session.game.frame) == prev_frame
+            assert resets == []
         finally:
+            session._release_monitoring = True
+            session.game.snakes[0].policy = orig_snake0_policy
             session.policy = real_policy
             session._replay_bank = None
     finally:
