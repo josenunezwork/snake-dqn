@@ -1278,26 +1278,29 @@ class GameSession:
                             if self._watch_replay is not None and not self._replay_pending:
                                 stepped_record = self._watch_replay
                             hold_frame = True
-                except ReplayClosedError:
-                    try:
-                        self._close_watch_replay(active_replay)
-                    finally:
-                        if self._watch_replay is active_replay:
-                            self._watch_replay = None
-                        self._safe_telemetry(self._flush_watch_replay_telemetry)
                 except Exception as exc:
-                    try:
-                        self._close_watch_replay(active_replay)
-                    finally:
-                        self._watch_replay = None
-                        self.last_error = f"Replay playback failed; using live B8: {exc}"
-                        self._safe_telemetry(self._flush_watch_replay_telemetry)
-                        self._safe_telemetry(
-                            self._record_watch_replay_failure,
-                            active_replay,
-                            stage="step",
-                            exc=exc,
-                        )
+                    if isinstance(exc, ReplayClosedError) and bool(
+                        getattr(active_replay, "_intentional_close", False)
+                    ):
+                        try:
+                            self._close_watch_replay(active_replay, intentional=True)
+                        finally:
+                            if self._watch_replay is active_replay:
+                                self._watch_replay = None
+                            self._safe_telemetry(self._flush_watch_replay_telemetry)
+                    else:
+                        try:
+                            self._close_watch_replay(active_replay, intentional=False)
+                        finally:
+                            self._watch_replay = None
+                            self.last_error = f"Replay playback failed; using live B8: {exc}"
+                            self._safe_telemetry(self._flush_watch_replay_telemetry)
+                            self._safe_telemetry(
+                                self._record_watch_replay_failure,
+                                active_replay,
+                                stage="step",
+                                exc=exc,
+                            )
                 else:
                     if stepped_record is not None:
                         self._safe_telemetry(
@@ -1600,26 +1603,29 @@ class GameSession:
                 active_replay = self._watch_replay
                 try:
                     return active_replay.snapshot(self)
-                except ReplayClosedError:
-                    try:
-                        self._close_watch_replay(active_replay)
-                    finally:
-                        if self._watch_replay is active_replay:
-                            self._watch_replay = None
-                        self._safe_telemetry(self._flush_watch_replay_telemetry)
                 except Exception as exc:
-                    try:
-                        self._close_watch_replay(active_replay)
-                    finally:
-                        self._watch_replay = None
-                        self.last_error = f"Replay snapshot failed; using live B8: {exc}"
-                        self._safe_telemetry(self._flush_watch_replay_telemetry)
-                        self._safe_telemetry(
-                            self._record_watch_replay_failure,
-                            active_replay,
-                            stage="snapshot",
-                            exc=exc,
-                        )
+                    if isinstance(exc, ReplayClosedError) and bool(
+                        getattr(active_replay, "_intentional_close", False)
+                    ):
+                        try:
+                            self._close_watch_replay(active_replay, intentional=True)
+                        finally:
+                            if self._watch_replay is active_replay:
+                                self._watch_replay = None
+                            self._safe_telemetry(self._flush_watch_replay_telemetry)
+                    else:
+                        try:
+                            self._close_watch_replay(active_replay, intentional=False)
+                        finally:
+                            self._watch_replay = None
+                            self.last_error = f"Replay snapshot failed; using live B8: {exc}"
+                            self._safe_telemetry(self._flush_watch_replay_telemetry)
+                            self._safe_telemetry(
+                                self._record_watch_replay_failure,
+                                active_replay,
+                                stage="snapshot",
+                                exc=exc,
+                            )
             try:
                 return build_frame(self)
             except Exception as exc:
@@ -1629,7 +1635,12 @@ class GameSession:
 
     # -- controls -----------------------------------------------------------
     @staticmethod
-    def _close_watch_replay(record: Any) -> None:
+    def _close_watch_replay(record: Any, *, intentional: bool = True) -> None:
+        if intentional and record is not None:
+            try:
+                record._intentional_close = True
+            except AttributeError:
+                pass
         close = getattr(record, "close", None)
         if callable(close):
             close()

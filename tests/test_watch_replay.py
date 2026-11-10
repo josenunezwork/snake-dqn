@@ -2293,8 +2293,8 @@ def test_closed_buffer_reader_raises_and_app_import_preserves_gc_thresholds(tmp_
     with pytest.raises(ReplayClosedError, match="closed"):
         closed_raw.readinto(bytearray(3))
 
-    # F17: ReplayClosedError during step/snapshot stops replay cleanly without recording
-    # a replay_step_failure ROLLBACK trigger.
+    # N1: Only an intentionally flagged close is a quiet stop; an unflagged closed buffer
+    # goes through the normal failure path and records exactly one watch_replay_failure.
     failures: list[dict] = []
     monkeypatch.setattr(
         session_mod, "watch_replay_failure", lambda **kwargs: failures.append(kwargs)
@@ -2314,8 +2314,49 @@ def test_closed_buffer_reader_raises_and_app_import_preserves_gc_thresholds(tmp_
     )
     monkeypatch.setattr(session_mod, "watch_tick", lambda **_kwargs: None)
 
+    # Real Recording (> 8 KiB compressed so BufferedReader refills from _BufferReader):
+    # closing _mmap without _intentional_close records exactly one replay step failure.
+    unflagged_horizon = 16
+    unflagged_header = {
+        "schema": SCHEMA,
+        "controller": "exact-stop-l1-os",
+        "horizon": unflagged_horizon,
+        "world": "watch6-mechanics-v2-continuous-respawn",
+        "protocol_version": 2,
+        "checkpoint_shas": {"hero": B8_SHA, "opponents": FRP3_SHA},
+        "seed": 4242,
+        "unit_id": "unflagged_mmap",
+        "fixture": True,
+        "stats": {},
+    }
+    unflagged_bytes = canonical(unflagged_header) + b"".join(
+        canonical({**frame(i), "food": [[k, (k * 31 + i) % 500] for k in range(120)]})
+        for i in range(1, unflagged_horizon + 1)
+    )
+    unflagged_gz = gzip.compress(unflagged_bytes, compresslevel=0, mtime=0)
+    assert len(unflagged_gz) > 16_384
+    unflagged_path = tmp_path / "unflagged_mmap.watch.gz"
+    publish_immutable(unflagged_path, unflagged_gz)
+
+    real_unflagged = Recording(unflagged_path, product=False)
+    assert real_unflagged._intentional_close is False
+    assert real_unflagged._mmap is not None and not real_unflagged._mmap.closed
+    shell._watch_replay = real_unflagged
+    real_unflagged._mmap.close()
+    for _ in range(unflagged_horizon + 2):
+        shell.step()
+    assert shell._watch_replay is None
+    assert real_unflagged._intentional_close is False
+    assert "Replay playback failed; using live B8" in (shell.last_error or "")
+    assert len(failures) == 1
+    assert failures[0]["stage"] == "step"
+    assert isinstance(failures[0]["error"], ReplayClosedError)
+
     class _ClosingRecord:
         header = {"controller": "exact-stop-l1-os"}
+
+        def __init__(self, *, intentional: bool) -> None:
+            self._intentional_close = intentional
 
         def step(self) -> bool:
             raise ReplayClosedError("I/O operation on closed buffer")
@@ -2326,19 +2367,75 @@ def test_closed_buffer_reader_raises_and_app_import_preserves_gc_thresholds(tmp_
         def close(self) -> None:
             return
 
-    shell._watch_replay = _ClosingRecord()
-    shell.step()
-    assert shell._watch_replay is None
-    assert failures == []
-
+    # Unflagged snapshot close records exactly one snapshot failure.
     monkeypatch.setattr("web.backend.serialize.build_frame", lambda _s: {"ok": True})
-    shell._watch_replay = _ClosingRecord()
+    failures.clear()
+    shell.last_error = None
+    shell._watch_replay = _ClosingRecord(intentional=False)
     assert shell.snapshot() == {"ok": True}
     assert shell._watch_replay is None
+    assert "Replay snapshot failed; using live B8" in (shell.last_error or "")
+    assert len(failures) == 1
+    assert failures[0]["stage"] == "snapshot"
+    assert isinstance(failures[0]["error"], ReplayClosedError)
+
+    # Flagged close (step & snapshot) is a quiet stop and records zero failures.
+    failures.clear()
+    shell.last_error = None
+    shell._watch_replay = _ClosingRecord(intentional=True)
+    shell.step()
+    assert shell._watch_replay is None
+    assert shell.last_error is None
     assert failures == []
 
-    # 2. F18: Check import-time GC preservation in a clean subprocess (no importlib.reload)
-    # and check lifespan threshold elevation/restoration with a plain TestClient(app).
+    shell._watch_replay = _ClosingRecord(intentional=True)
+    assert shell.snapshot() == {"ok": True}
+    assert shell._watch_replay is None
+    assert shell.last_error is None
+    assert failures == []
+
+    # Every intended close path (_leave_watch_replay, bank rotation, bank/session shutdown)
+    # sets _intentional_close = True BEFORE releasing _mmap, and records zero failures.
+    def _spy_close(rec: Recording, log: list[tuple[bool, bool]]) -> Recording:
+        orig_close = rec.close
+
+        def _wrapped_close() -> None:
+            mm_open = rec._mmap is not None and not rec._mmap.closed
+            log.append((bool(rec._intentional_close), mm_open))
+            orig_close()
+
+        rec.close = _wrapped_close  # type: ignore[method-assign]
+        return rec
+
+    close_events: list[tuple[bool, bool]] = []
+    rot_a = _spy_close(Recording(unflagged_path, product=False), close_events)
+    rot_b = _spy_close(Recording(unflagged_path, product=False), close_events)
+    shell._watch_replay = rot_a
+    shell._replay_bank = SimpleNamespace(pick=lambda: rot_b, pending=False, error=None)
+    shell._select_watch_replay()
+    assert shell._watch_replay is rot_b
+    assert close_events == [(True, True)]
+    assert rot_a._mmap is None
+
+    shell._leave_watch_replay()
+    assert shell._watch_replay is None
+    assert close_events == [(True, True), (True, True)]
+    assert rot_b._mmap is None
+
+    queued_rec = _spy_close(Recording(unflagged_path, product=False), close_events)
+    bank_dir = tmp_path / "intentional_bank"
+    bank_dir.mkdir()
+    empty_bank = ReplayBank(bank_dir, shuffle_discovery=False)
+    assert pick_ready(empty_bank) is None
+    empty_bank._ready.put(queued_rec)
+    shell._replay_bank = empty_bank
+    shell.close(wait=True)
+    assert close_events == [(True, True), (True, True), (True, True)]
+    assert queued_rec._mmap is None
+    assert failures == []
+
+    # 2. F18 / N7: Check import-time GC preservation in a clean subprocess (no importlib.reload)
+    # with a 120 s timeout for cold CI imports, plus lifespan threshold elevation/restoration.
     proc = subprocess.run(
         [
             sys.executable,
@@ -2353,7 +2450,7 @@ def test_closed_buffer_reader_raises_and_app_import_preserves_gc_thresholds(tmp_
         check=False,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=120,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
