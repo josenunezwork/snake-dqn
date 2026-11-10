@@ -2189,6 +2189,11 @@ class GameSession:
                     watch_source="replay",
                     replay=replay.info(),
                 )
+                if getattr(self, "_play_roster_choice", None) is not None:
+                    state.update(
+                        play_roster=self._play_roster_choice,
+                        play_roster_reason=self.play_roster_reason,
+                    )
                 return state
             net_cfg = getattr(getattr(self.policy, "net", None), "config", None)
             n_scalars = net_cfg.get("n_scalars") if isinstance(net_cfg, Mapping) else None
@@ -2255,6 +2260,13 @@ class GameSession:
                 state.update(
                     {
                         "play_roster": self.play_roster,
+                        "play_roster_reason": self.play_roster_reason,
+                    }
+                )
+            elif self._play_roster_choice is not None:
+                state.update(
+                    {
+                        "play_roster": self._play_roster_choice,
                         "play_roster_reason": self.play_roster_reason,
                     }
                 )

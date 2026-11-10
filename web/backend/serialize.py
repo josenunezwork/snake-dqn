@@ -223,7 +223,7 @@ def _build_inspector_and_netviz(session) -> tuple[Optional[dict], Optional[dict]
 
     input_size = int(inp.size)
     state_list = [float(v) for v in inp]
-    if obs_spec == EGO2S_BV8 and input_size == 60:
+    if obs_spec == EGO2S_BV8 and input_size >= 60:
         # ego2s-bv8 packs 5 v8 diagnostics per action at 30:60 (action-major:
         # L, S, R, B-L, B-S, B-R); feature 0 of each 5-tuple is the capped
         # landing-area (free-space) score in [0, 1] for Left, Straight, Right.

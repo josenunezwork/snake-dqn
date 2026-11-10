@@ -786,19 +786,23 @@ class Recording:
 
     def snapshot(self, session: Any) -> dict:
         """Keep recorded inspector/roster, overlay only present playback controls."""
+        session_state = {
+            **self.frame["session"],
+            "playing": session.playing,
+            "speed": session.speed,
+            "speed_ceiling": session.speed_ceiling,
+            "error": session.last_error,
+            "watch_source": "replay",
+            "replay": self.info(),
+        }
+        if getattr(session, "_play_roster_choice", None) is not None:
+            session_state["play_roster"] = session._play_roster_choice
+            session_state["play_roster_reason"] = getattr(session, "play_roster_reason", None)
         return {
             **self.frame,
             "paused": not session.playing,
             "viewer_count": session.viewer_count,
-            "session": {
-                **self.frame["session"],
-                "playing": session.playing,
-                "speed": session.speed,
-                "speed_ceiling": session.speed_ceiling,
-                "error": session.last_error,
-                "watch_source": "replay",
-                "replay": self.info(),
-            },
+            "session": session_state,
         }
 
     def info(self) -> dict:
