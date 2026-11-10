@@ -1637,9 +1637,36 @@ def test_new_game_restores_hero_for_replay_while_preserving_viewer_food_settings
         assert session.game._effective_initial_food == 42
 
         # Opting out back into live Watch retains the viewer's food_target=42.
-        session.set_epsilon(0.1)
+        # N5: Replay deployments require obs_spec in EGO2S_OBS_SPECS, which always
+        # constructs Ego2sServingPolicy with epsilon pinned to 0.0. Even after
+        # set_epsilon(0.25) + new_game() + replay fallback to live B8, epsilon stays 0.0,
+        # and new_game() asserts that invariant.
+        from web.backend.ego2s_policy import Ego2sServingPolicy
+
+        assert isinstance(session.policy, Ego2sServingPolicy)
+        session.set_epsilon(0.25)
+        assert session.policy.epsilon == 0.0
         assert session._watch_replay is None
         assert session.control_state()["food_target"] == 42
+
+        # Exhaust bank so new_game() falls back directly to live B8 Watch.
+        session._replay_bank.close()
+        session._replay_bank = SimpleNamespace(pick=lambda: None, pending=False, error="exhausted")
+        session.new_game()
+        assert session._watch_replay is None
+        assert session._is_b8_release_monitoring() is True
+        assert session.policy.epsilon == 0.0
+
+        # Guard: if an unpinned policy (epsilon != 0.0) were ever wired under
+        # B8 release monitoring + _replay_bank, new_game() fails closed on assertion.
+        real_policy = session.policy
+        session.policy = SimpleNamespace(epsilon=0.1)
+        try:
+            with pytest.raises(AssertionError, match="pinned epsilon == 0.0"):
+                session.new_game()
+        finally:
+            session.policy = real_policy
+            session._replay_bank = None
     finally:
         session.close()
 

@@ -1804,6 +1804,13 @@ class GameSession:
                 and getattr(self.game, "snakes", None)
             ):
                 self.hero_id = int(self.game.snakes[0].id)
+                if self._is_clean_mixed_watch6_b8() or self._is_b8_release_monitoring():
+                    # Watch replay and B8 release monitoring both require obs_spec in
+                    # EGO2S_OBS_SPECS, which _build_impl backs exclusively with
+                    # Ego2sServingPolicy (epsilon property pinned to 0.0).
+                    assert (
+                        float(self.policy.epsilon) == 0.0
+                    ), "Watch replay / B8 release monitoring requires pinned epsilon == 0.0"
             self.reset_game()
 
     def save_weights(self) -> str:
