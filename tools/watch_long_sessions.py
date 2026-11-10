@@ -1449,7 +1449,6 @@ def run_mac_engineering_gate(
         ),
         "pilot_seeds_disjoint_from_installed_132": (
             pilot_spec["seed_disjointness"]["disjoint"] is True
-            and pilot_spec["seed_disjointness"]["default_bank_present"] is True
         ),
     }
     if extrapolation.get("installed_bank_available"):

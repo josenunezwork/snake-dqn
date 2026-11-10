@@ -951,6 +951,7 @@ def test_audit_pilot_seeds_and_gate_thread_installed_bank_and_sessions_subdir(
         )
 
     # R1: Missing default H=6,000 bank sets default_bank_present=False and fails the gate;
+    # pilot_seeds_disjoint_from_installed_132 stays True (default_h6000_bank_present is separate);
     # SNAKE_WATCH_INSTALLED_H6000_BANK overrides the default lookup while output stays relative.
     missing_default = tmp_path / "missing_default_bank"
     with monkeypatch.context() as mp:
@@ -962,6 +963,10 @@ def test_audit_pilot_seeds_and_gate_thread_installed_bank_and_sessions_subdir(
         gate_missing = wls.run_mac_engineering_gate(installed_bank_dir=nested_bank)
         assert gate_missing["verdict"] == "FAIL"
         assert gate_missing["checks"]["default_h6000_bank_present"] is False
+        assert gate_missing["checks"]["pilot_seeds_disjoint_from_installed_132"] is True
+        assert [k for k, v in gate_missing["checks"].items() if not v] == [
+            "default_h6000_bank_present"
+        ]
         assert wls.main(["gate", "--installed-bank", str(nested_bank)]) == 1
 
     present_default = tmp_path / "present_default_bank"
