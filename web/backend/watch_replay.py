@@ -830,6 +830,12 @@ class Recording:
         }
 
 
+def _close_record(record: Any) -> None:
+    close_rec = getattr(record, "close", None)
+    if callable(close_rec):
+        close_rec()
+
+
 class ReplayBank:
     """Verify once per SHA and prefetch rotations off the session/tick thread.
 
@@ -885,9 +891,7 @@ class ReplayBank:
                 record = self._ready.get_nowait()
             except queue.Empty:
                 break
-            close_rec = getattr(record, "close", None)
-            if callable(close_rec):
-                close_rec()
+            _close_record(record)
 
     def close(self) -> None:
         """Cancel verification/queue waits, reap the worker, and release queued recordings."""
@@ -990,34 +994,26 @@ class ReplayBank:
                         self.controller != REPLAY_CONTROLLER_ALL
                         and record.header["controller"] != self.controller
                     ):
-                        close_rec = getattr(record, "close", None)
-                        if callable(close_rec):
-                            close_rec()
+                        _close_record(record)
                         raise ValueError("replaced replay controller")
                     if (
                         opt_in_horizon
                         and "horizon" in getattr(record, "header", {})
                         and record.header["horizon"] not in self.horizons
                     ):
-                        close_rec = getattr(record, "close", None)
-                        if callable(close_rec):
-                            close_rec()
+                        _close_record(record)
                         raise ValueError("replaced replay horizon")
                     uid = record.header["unit_id"]
                     verified.append((path, uid))
                     if uid != last and uid not in seen:
                         if not self._enqueue(record):
-                            close_rec = getattr(record, "close", None)
-                            if callable(close_rec):
-                                close_rec()
+                            _close_record(record)
                             record = None
                             return
                         last = uid
                         seen.add(uid)
                     else:
-                        close_rec = getattr(record, "close", None)
-                        if callable(close_rec):
-                            close_rec()
+                        _close_record(record)
                     record = None
                 except InterruptedError:
                     record = None
@@ -1050,26 +1046,20 @@ class ReplayBank:
                         )
                         # A replaced file must retain its bank identity and controller filter.
                         if chosen.header["unit_id"] != uid:
-                            close_rec = getattr(chosen, "close", None)
-                            if callable(close_rec):
-                                close_rec()
+                            _close_record(chosen)
                             raise ValueError("replaced replay identity")
                         if (
                             self.controller != REPLAY_CONTROLLER_ALL
                             and chosen.header["controller"] != self.controller
                         ):
-                            close_rec = getattr(chosen, "close", None)
-                            if callable(close_rec):
-                                close_rec()
+                            _close_record(chosen)
                             raise ValueError("replaced replay controller")
                         if (
                             opt_in_horizon
                             and "horizon" in getattr(chosen, "header", {})
                             and chosen.header["horizon"] not in self.horizons
                         ):
-                            close_rec = getattr(chosen, "close", None)
-                            if callable(close_rec):
-                                close_rec()
+                            _close_record(chosen)
                             raise ValueError("replaced replay horizon")
                         break
                     except InterruptedError:
@@ -1083,9 +1073,7 @@ class ReplayBank:
                     continue
                 chosen_uid = chosen.header["unit_id"]
                 if not self._enqueue(chosen):
-                    close_rec = getattr(chosen, "close", None)
-                    if callable(close_rec):
-                        close_rec()
+                    _close_record(chosen)
                     chosen = None
                     return
                 chosen = None
