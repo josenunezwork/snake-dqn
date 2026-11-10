@@ -1290,7 +1290,8 @@ def test_registered_replay_window_p95_estimator_and_metric_only_over_trigger_cou
 ) -> None:
     from web.backend import release_monitoring
 
-    # F3: single source of truth across monitor, release_monitoring, and session.
+    # F3 / N2: local constant in web/backend avoids importing unshipped scripts/,
+    # pinned by three-way equality across monitor, release_monitoring, and session.
     assert (
         release_monitoring.REPLAY_UPDATE_P95_TRIGGER_MS
         == monitor.REPLAY_UPDATE_P95_TRIGGER_MS
@@ -1366,6 +1367,82 @@ def test_registered_replay_window_p95_estimator_and_metric_only_over_trigger_cou
     )
     assert healthy and messages == []
     assert metrics["replay_over_trigger_frames"] == 5184
+    assert metrics["replay_over_trigger_invalid"] == 0
+
+    # N3: Malformed over_trigger_frames must never fault, change verdict, truncate floats,
+    # or crash assess (bad type, bool, negative, > frames, float, Infinity, -Infinity, NaN).
+    bad_over_trigger_values: list[object] = [
+        "bad",
+        "12",
+        None,
+        True,
+        False,
+        [1],
+        {"count": 1},
+        -1,
+        601,
+        3.7,
+        3.0,
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+    ]
+    base_healthy_replay = _healthy_replay_records()
+    healthy_plain, plain_messages, plain_metrics = monitor.assess(
+        base_healthy_replay, [], now=8 * 86400
+    )
+    assert healthy_plain and plain_messages == []
+    assert plain_metrics["replay_over_trigger_frames"] == 0
+    assert plain_metrics["replay_over_trigger_invalid"] == 0
+
+    for idx, bad_value in enumerate(bad_over_trigger_values):
+        bad_record = {
+            **one_fast_600,
+            "frames": 600,
+            "over_trigger_frames": bad_value,
+            "first_timestamp": float(700_000 + idx * 600),
+            "timestamp": float(700_600 + idx * 600),
+        }
+        ok, msgs, bad_metrics = monitor.assess(
+            [*base_healthy_replay, bad_record], [], now=9 * 86400
+        )
+        assert ok is True, f"bad value {bad_value!r} changed verdict: {msgs}"
+        assert msgs == [], f"bad value {bad_value!r} added fault/message: {msgs}"
+        assert bad_metrics["replay_over_trigger_frames"] == 0
+        assert bad_metrics["replay_over_trigger_invalid"] == 1
+
+    combined_bad = [
+        {
+            **one_fast_600,
+            "frames": 600,
+            "over_trigger_frames": bad_value,
+            "first_timestamp": float(800_000 + idx * 600),
+            "timestamp": float(800_600 + idx * 600),
+        }
+        for idx, bad_value in enumerate(bad_over_trigger_values)
+    ]
+    valid_edge_batches = [
+        {
+            **one_fast_600,
+            "frames": 600,
+            "over_trigger_frames": 0,
+            "first_timestamp": 820_000.0,
+            "timestamp": 820_600.0,
+        },
+        {
+            **one_fast_600,
+            "frames": 600,
+            "over_trigger_frames": 17,
+            "first_timestamp": 820_600.0,
+            "timestamp": 821_200.0,
+        },
+    ]
+    ok, msgs, combined_metrics = monitor.assess(
+        [*base_healthy_replay, *combined_bad, *valid_edge_batches], [], now=10 * 86400
+    )
+    assert ok is True and msgs == []
+    assert combined_metrics["replay_over_trigger_frames"] == 17
+    assert combined_metrics["replay_over_trigger_invalid"] == len(bad_over_trigger_values)
 
     # Session flush still emits over_trigger_frames for telemetry reporting.
     summaries: list[dict] = []

@@ -184,6 +184,7 @@ def assess(
     timestamps: list[float] = []
     replay_frames = 0
     replay_over_trigger_frames = 0
+    replay_over_trigger_invalid = 0
     replay_summary_batches: list[tuple[int, float]] = []
     replay_raw_updates: list[float] = []
     replay_timestamps: list[float] = []
@@ -225,10 +226,6 @@ def assess(
                 raise ValueError("missing replay update latency")
             p95_val = None if p95_raw is None else float(p95_raw)
             update_val = None if update_raw is None else float(update_raw)
-            over_trigger_raw = item.get("over_trigger_frames")
-            if over_trigger_raw is not None and type(over_trigger_raw) is bool:
-                raise ValueError("invalid Watch replay telemetry values")
-            over_trigger = None if over_trigger_raw is None else int(over_trigger_raw)
             if (
                 frames <= 0
                 or roster_size <= 0
@@ -236,14 +233,9 @@ def assess(
                 or not all(math.isfinite(val) for val in (speed, timestamp, first_ts))
                 or (p95_val is not None and (not math.isfinite(p95_val) or p95_val < 0))
                 or (update_val is not None and (not math.isfinite(update_val) or update_val < 0))
-                or (over_trigger is not None and not (0 <= over_trigger <= frames))
             ):
                 raise ValueError("invalid Watch replay telemetry values")
             replay_frames += frames
-            if over_trigger is not None:
-                replay_over_trigger_frames += over_trigger
-            elif update_val is not None and update_val > REPLAY_UPDATE_P95_TRIGGER_MS:
-                replay_over_trigger_frames += 1
             replay_timestamps.extend((first_ts, timestamp))
             timestamps.extend((first_ts, timestamp))
             if p95_val is not None:
@@ -259,6 +251,15 @@ def assess(
                 replay_bank_exhaustions += max(1, int(item.get("bank_exhaustions", 0) or 0))
         except (KeyError, TypeError, ValueError, OverflowError):
             faults.append("incomplete Watch replay telemetry")
+            continue
+        if "over_trigger_frames" in item:
+            over_trigger_raw = item["over_trigger_frames"]
+            if type(over_trigger_raw) is int and 0 <= over_trigger_raw <= frames:
+                replay_over_trigger_frames += over_trigger_raw
+            else:
+                replay_over_trigger_invalid += 1
+        elif update_val is not None and update_val > REPLAY_UPDATE_P95_TRIGGER_MS:
+            replay_over_trigger_frames += 1
     for item in [*replay_failures, *replay_bank_exhausted]:
         ts = item.get("timestamp")
         if isinstance(ts, (int, float)) and math.isfinite(ts):
@@ -446,6 +447,7 @@ def assess(
         "replay_mode": replay_mode,
         "replay_frames": replay_frames,
         "replay_over_trigger_frames": replay_over_trigger_frames,
+        "replay_over_trigger_invalid": replay_over_trigger_invalid,
         "replay_update_p95_ms": replay_update_p95_ms,
         "replay_update_trigger_ms": REPLAY_UPDATE_P95_TRIGGER_MS,
         "replay_step_failures": replay_step_failures,
