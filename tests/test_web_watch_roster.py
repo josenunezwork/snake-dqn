@@ -649,3 +649,24 @@ def test_play_mixed_survives_reset_new_game_and_watch_switch():
     assert pending is not None
     assert pending["play_roster"] == "mixed"
     assert pending["play_opponents"] == 3
+
+
+def test_watch_switch_does_not_emit_stale_play_roster_and_frp3_hero_slices_vector61():
+    session = GameSession()
+    session.set_mode(MODE_PLAY)
+    session.set_play_roster("mixed")
+    assert session.control_state()["play_roster"] == "mixed"
+
+    session.set_mode(MODE_WATCH)
+    assert session.mode == MODE_WATCH
+    assert session._play_roster_choice == "mixed"
+    assert "play_roster" not in session.control_state()
+
+    # Inspecting an FRP3 opponent in live Mixed Watch uses vector61 free_space[58:61].
+    session.set_hero(int(session.game.snakes[1].id))
+    session.step()
+    snap = session.snapshot()
+    inspector = snap["inspector"]
+    assert inspector is not None
+    assert inspector["input_size"] == 61
+    assert inspector["free_space"] == inspector["state"][58:61]

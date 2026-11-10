@@ -2267,7 +2267,7 @@ class GameSession:
                         ),
                     }
                 )
-            elif self.mode == MODE_PLAY or self._play_roster_choice is not None:
+            elif self.mode == MODE_PLAY:
                 state.update(
                     {
                         "play_roster": self.play_roster,
