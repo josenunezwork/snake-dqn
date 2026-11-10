@@ -89,7 +89,7 @@ Campaign authority: [SUCCESS_CONTRACT.md](research/final_run_20261019/SUCCESS_CO
 | Document | Purpose |
 | --- | --- |
 | [STATUS.md](STATUS.md) | **Single source of truth** for current served state, standing owner rules, release pins, monitoring thresholds, and historical milestones. |
-| [REGISTERED_ITEMS.md](REGISTERED_ITEMS.md) | **Active frozen registry** of registered parameters, rollback bars, estimators, SHA-256 pins, seed namespaces, job caps, and frozen paths. |
+| [REGISTERED_ITEMS.md](REGISTERED_ITEMS.md) | **Active frozen registry** of registered parameters, rollback bars, code-contract notes, SHA-256 pins, seed namespaces, job caps, and frozen paths. |
 | [IMPLEMENTER_CHECKLIST.md](IMPLEMENTER_CHECKLIST.md) | **Preflight checklist** for implementers and reviewers (registered items, scope, hermetic tests, Mac thread/process caps, Colab GPU shake-out). |
 | [research/ROADMAP.md](research/ROADMAP.md) | **T34 closeout summary (2026-11-04 PT) & archived Round-27 research roadmap:** final shipped state (`watch-replay-bank-live-132-l1os-installed` with `exact-stop-l1-os` on Watch since 2026-11-06, upgrading `watch-replay-bank-live-132-l1`; `b8-s3` default + opt-in `Field: Classic B8 / Mixed` on Play), closing Mac-only evidence (`open-stop-h32-nb` gate `PASS`, search→bare distillation Stage 1B `CLOSED`, live search Part B `CLOSED`, Claim A `b8-head-closedloop` `KILL`), and archived Round-27 advisor synthesis. |
 | [README.md](README.md) | Per-document status guide (`Current`, `Historical`, `Superseded`) and reconciled historical discrepancies. |
