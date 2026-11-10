@@ -1345,10 +1345,7 @@ class GameSession:
                 finally:
                     if hero is not None and original_update is not None:
                         hero.update = original_update
-                if monitor_b8 and not (
-                    getattr(self, "_replay_bank", None) is not None
-                    and getattr(self, "_replay_opted_out", False)
-                ):
+                if monitor_b8:
                     update_ms = (time.perf_counter() - started) * 1000.0
                     latency_eligible = self._release_latency_warmup_remaining <= 0
                     self._release_latency_warmup_remaining -= 1

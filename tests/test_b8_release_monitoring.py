@@ -1337,16 +1337,13 @@ def test_replay_window_p95_retains_medium_partial_flushes_and_over_trigger_count
     # 3. Aggregated raw_updates (>= 20 samples) are retained rather than dropped as (1, val).
     assert monitor.replay_window_p95([(30, 1.0)], [80.0] * 30) == 80.0
 
-    # 4. Session flush emits over_trigger_frames, and explicit viewer opt-out in replay mode
-    # suppresses watch_tick on mutated non-fallback frames while keeping ego2s_exception active.
+    # 4. Session flush emits over_trigger_frames.
     summaries: list[dict] = []
-    ticks: list[dict] = []
     monkeypatch.setattr(session_mod, "roster_ai_count", lambda *_args: 6)
     monkeypatch.setattr(
         session_mod, "watch_replay_summary", lambda **kwargs: summaries.append(kwargs)
     )
     monkeypatch.setattr(session_mod, "watch_replay_active", lambda **_kwargs: None)
-    monkeypatch.setattr(session_mod, "watch_tick", lambda **kwargs: ticks.append(kwargs))
 
     hero = SimpleNamespace(id=0, is_alive=True, update=lambda *_a: None)
     game = SimpleNamespace(
@@ -1355,11 +1352,8 @@ def test_replay_window_p95_retains_medium_partial_flushes_and_over_trigger_count
         update=lambda **_kw: hero.update([], []),
     )
     session = _b8_session(game)
-    session.policy = SimpleNamespace(epsilon=0.0)
     session.watch_roster = "mixed"
     session.speed = 24.0
-    session._replay_bank = SimpleNamespace(pick=lambda: None, pending=False, error=None)
-    session._replay_opted_out = False
 
     session._record_watch_replay_step(
         SimpleNamespace(header={"controller": "exact-stop-l1-os"}), 50.0
@@ -1371,12 +1365,47 @@ def test_replay_window_p95_retains_medium_partial_flushes_and_over_trigger_count
     assert len(summaries) == 1
     assert summaries[0]["over_trigger_frames"] == 1
 
-    # Genuine live-fallback frame (_replay_opted_out=False) emits watch_tick.
+
+def test_replay_opt_out_preserves_live_b8_watch_tick_monitoring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _PinnedEgo2sPolicy:
+        @property
+        def epsilon(self) -> float:
+            return 0.0
+
+        @epsilon.setter
+        def epsilon(self, _value: float) -> None:
+            return
+
+    ticks: list[dict] = []
+    monkeypatch.setattr(session_mod, "roster_ai_count", lambda *_args: 6)
+    monkeypatch.setattr(session_mod, "watch_tick", lambda **kwargs: ticks.append(kwargs))
+
+    hero = SimpleNamespace(id=0, is_alive=True, update=lambda *_a: None)
+    game = SimpleNamespace(
+        snakes=[hero],
+        frame_death_causes={0: "wall"},
+        update=lambda **_kw: hero.update([], []),
+    )
+    session = _b8_session(game, warmup=0)
+    session.policy = _PinnedEgo2sPolicy()
+    session.watch_roster = "mixed"
+    session.speed = 12.0
+    session._replay_bank = SimpleNamespace(pick=lambda: None, pending=False, error=None)
+    session._replay_opted_out = False
+
     session.step()
     assert len(ticks) == 1
+    assert ticks[0]["decisions"] == 1
+    assert ticks[0]["deaths"] == 1
 
-    # Viewer opt-out (set_epsilon) does not emit live-fallback watch_tick.
+    # Viewer opt-out on the pinned-epsilon B8 policy still runs clean live B8 and must
+    # continue emitting watch_tick latency and hero-death telemetry.
     session.set_epsilon(0.5)
     assert session._replay_opted_out is True
+    assert session._is_b8_release_monitoring() is True
     session.step()
-    assert len(ticks) == 1
+    assert len(ticks) == 2
+    assert ticks[1]["decisions"] == 1
+    assert ticks[1]["deaths"] == 1
