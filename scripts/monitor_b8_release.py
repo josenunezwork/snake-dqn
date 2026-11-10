@@ -210,6 +210,9 @@ def assess(
         except (KeyError, TypeError, ValueError, OverflowError):
             faults.append("incomplete Watch replay telemetry")
     for item in replay_summaries:
+        frames: int | None = None
+        p95_val: float | None = None
+        update_val: float | None = None
         try:
             if item.get("checkpoint", "b8-s3") != "b8-s3":
                 faults.append("Watch replay telemetry checkpoint is not b8-s3")
@@ -252,14 +255,19 @@ def assess(
         except (KeyError, TypeError, ValueError, OverflowError):
             faults.append("incomplete Watch replay telemetry")
             continue
-        if "over_trigger_frames" in item:
-            over_trigger_raw = item["over_trigger_frames"]
-            if type(over_trigger_raw) is int and 0 <= over_trigger_raw <= frames:
-                replay_over_trigger_frames += over_trigger_raw
-            else:
-                replay_over_trigger_invalid += 1
-        elif update_val is not None and update_val > REPLAY_UPDATE_P95_TRIGGER_MS:
-            replay_over_trigger_frames += 1
+        if item.get("event") == "watch_replay_summary":
+            if "over_trigger_frames" in item:
+                over_trigger_raw = item["over_trigger_frames"]
+                if (
+                    frames is not None
+                    and type(over_trigger_raw) is int
+                    and 0 <= over_trigger_raw <= frames
+                ):
+                    replay_over_trigger_frames += over_trigger_raw
+                else:
+                    replay_over_trigger_invalid += 1
+            elif update_val is not None and update_val > REPLAY_UPDATE_P95_TRIGGER_MS:
+                replay_over_trigger_frames += 1
     for item in [*replay_failures, *replay_bank_exhausted]:
         ts = item.get("timestamp")
         if isinstance(ts, (int, float)) and math.isfinite(ts):

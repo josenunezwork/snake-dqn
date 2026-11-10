@@ -1444,6 +1444,58 @@ def test_registered_replay_window_p95_estimator_and_metric_only_over_trigger_cou
     assert combined_metrics["replay_over_trigger_frames"] == 17
     assert combined_metrics["replay_over_trigger_invalid"] == len(bad_over_trigger_values)
 
+    # R2: Non-summary records carrying over_trigger_frames (including as the first record)
+    # are ignored by the watch_replay_summary over_trigger_frames block, and older
+    # watch_replay_summary records lacking over_trigger_frames have update_val=None so
+    # high batch update_p95_ms is not counted as 1 frame.
+    non_summary_first_bad = {
+        "event": "watch_replay_tick",
+        "checkpoint": "b8-s3",
+        "roster_mode": "mixed",
+        "roster_size": 6,
+        "speed": 24.0,
+        "update_ms": 5.0,
+        "timestamp": 1.0,
+        "over_trigger_frames": "bad",
+    }
+    non_summary_tick_count = {
+        **non_summary_first_bad,
+        "timestamp": 2.0,
+        "over_trigger_frames": 1,
+    }
+    non_summary_active = {
+        "event": "watch_replay_active",
+        "checkpoint": "b8-s3",
+        "roster_mode": "mixed",
+        "roster_size": 6,
+        "speed": 24.0,
+        "timestamp": 0.5,
+        "over_trigger_frames": "bad",
+    }
+    ok, msgs, non_summary_metrics = monitor.assess(
+        [non_summary_first_bad, non_summary_active, non_summary_tick_count, *base_healthy_replay],
+        [],
+        now=9 * 86400,
+    )
+    assert ok is True and msgs == []
+    assert non_summary_metrics["replay_over_trigger_frames"] == 0
+    assert non_summary_metrics["replay_over_trigger_invalid"] == 0
+
+    legacy_fast = [
+        {k: v for k, v in batch.items() if k != "over_trigger_frames"} for batch in stealth_batches
+    ]
+    legacy_high_p95_no_key = {
+        k: v for k, v in stalled_batches[0].items() if k != "over_trigger_frames"
+    }
+    assert "over_trigger_frames" not in legacy_high_p95_no_key
+    assert "update_ms" not in legacy_high_p95_no_key
+    ok, msgs, legacy_metrics = monitor.assess(
+        [resolution, *legacy_fast, legacy_high_p95_no_key], [], now=8 * 86400
+    )
+    assert ok is True and msgs == []
+    assert legacy_metrics["replay_over_trigger_frames"] == 0
+    assert legacy_metrics["replay_over_trigger_invalid"] == 0
+
     # Session flush still emits over_trigger_frames for telemetry reporting.
     summaries: list[dict] = []
     monkeypatch.setattr(session_mod, "roster_ai_count", lambda *_args: 6)
