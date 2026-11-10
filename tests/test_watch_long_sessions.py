@@ -438,6 +438,15 @@ def test_verify_and_install_long_bank_tooling(
     monkeypatch.setattr("tools.watch_long_sessions.os.link", spy_link)
 
     dest_dir = tmp_path / "installed_long"
+    (src_dir / "contract.json").write_text(
+        json.dumps(
+            {
+                **watch_replay_long_allocation_for_test("test-install-long-v1", 2),
+                "commit": "a" * 40,
+            }
+        ),
+        encoding="utf-8",
+    )
     installed = install_long_bank(
         src_dir,
         dest_dir,
@@ -445,6 +454,7 @@ def test_verify_and_install_long_bank_tooling(
         expected_horizon=LONG_HORIZON,
         full_payload=False,
     )
+    assert installed["contract_verified"] is True
     assert Path(installed["installed_dir"]).is_dir()
     assert len(list(dest_dir.glob("*.watch.gz"))) == 2
     assert not (dest_dir / "000000.watch.gz.tmp").exists()
@@ -476,12 +486,20 @@ def test_verify_and_install_long_bank_tooling(
         )
 
 
+def watch_replay_long_allocation_for_test(namespace: str, count: int) -> dict:
+    from tools.watch_long_sessions import PRODUCT_CONTROLLER, long_allocation
+
+    return long_allocation(namespace, count, PRODUCT_CONTROLLER, LONG_HORIZON)
+
+
 def test_install_long_bank_enforces_sha256_controller_allocation_and_contract(
     tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     from tools.watch_long_sessions import PRODUCT_CONTROLLER, long_allocation, main
 
-    # 1. Truncated/corrupted payload with well-formed .sha256 must fail verify_bank_directory
+    # 1. Header-only verify_bank_directory(full_payload=False) stays lightweight and
+    # does NOT read/hash full payloads, while install_long_bank always enforces SHA-256
     # even when full_payload=False, and CLI install-long-bank rejects --header-only.
     valid_dir = tmp_path / "valid_src"
     for idx in range(2):
@@ -503,12 +521,22 @@ def test_install_long_bank_enforces_sha256_controller_allocation_and_contract(
         corrupt_dir / "000000.watch.gz.sha256",
     )
     (corrupt_dir / "000000.watch.gz.complete").write_text("complete\n")
+    header_only_summary = verify_bank_directory(
+        corrupt_dir,
+        expected_horizon=LONG_HORIZON,
+        allow_long=True,
+        full_payload=False,
+    )
+    assert header_only_summary["count"] == 1
+    assert header_only_summary["full_payload_verified"] is False
     with pytest.raises(ValueError, match="SHA mismatch"):
-        verify_bank_directory(
+        install_long_bank(
             corrupt_dir,
+            tmp_path / "dest_corrupt",
+            expected_count=1,
             expected_horizon=LONG_HORIZON,
-            allow_long=True,
             full_payload=False,
+            require_contract=False,
         )
 
     with pytest.raises(SystemExit):
@@ -563,7 +591,31 @@ def test_install_long_bank_enforces_sha256_controller_allocation_and_contract(
             expected_horizon=LONG_HORIZON,
         )
 
-    # 4. Mismatched contract.json is rejected; matching contract.json installs cleanly.
+    # 4. Missing contract.json fails closed by default; --no-contract explicitly overrides
+    # and records contract_verified=False; mismatched contract.json fails; matching passes.
+    with pytest.raises(ValueError, match="missing contract.json"):
+        install_long_bank(
+            valid_dir,
+            tmp_path / "dest_missing_contract",
+            expected_count=2,
+            expected_horizon=LONG_HORIZON,
+        )
+
+    capsys.readouterr()
+    rc = main(
+        [
+            "install-long-bank",
+            "--no-contract",
+            "--count",
+            "2",
+            str(valid_dir),
+            str(tmp_path / "dest_no_contract_cli"),
+        ]
+    )
+    assert rc == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["contract_verified"] is False
+
     bad_contract_dir = tmp_path / "bad_contract"
     shutil.copytree(valid_dir, bad_contract_dir)
     wrong_contract = {
@@ -590,6 +642,7 @@ def test_install_long_bank_enforces_sha256_controller_allocation_and_contract(
         expected_count=2,
         expected_horizon=LONG_HORIZON,
     )
+    assert installed["contract_verified"] is True
     assert (Path(installed["installed_dir"]) / "contract.json").is_file()
 
 

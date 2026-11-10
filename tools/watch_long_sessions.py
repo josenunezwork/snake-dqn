@@ -376,6 +376,7 @@ def verify_bank_directory(
     expected_horizon: int | None = None,
     allow_long: bool = True,
     full_payload: bool = False,
+    verify_sha: bool = False,
 ) -> dict[str, Any]:
     """Verify all `.watch.gz` recordings in a bank directory."""
     direct_files = sorted(bank_dir.glob("*.watch.gz"))
@@ -428,10 +429,11 @@ def verify_bank_directory(
                 horizons=horizons,
             )
         else:
-            with path.open("rb") as fh:
-                digest = hashlib.file_digest(fh, "sha256").hexdigest()
-            if sha_tokens != [digest, path.name]:
-                raise ValueError(f"SHA mismatch on {path.name}")
+            if verify_sha:
+                with path.open("rb") as fh:
+                    digest = hashlib.file_digest(fh, "sha256").hexdigest()
+                if sha_tokens != [digest, path.name]:
+                    raise ValueError(f"SHA mismatch on {path.name}")
             header = peek_header(
                 path,
                 product=True,
@@ -495,6 +497,7 @@ def install_long_bank(
     expected_count: int = PILOT_COUNT,
     expected_horizon: int = LONG_HORIZON,
     full_payload: bool = True,
+    require_contract: bool = True,
 ) -> dict[str, Any]:
     """Verify and atomically install an opt-in long-session Watch bank."""
     if dest_dir.exists():
@@ -504,6 +507,7 @@ def install_long_bank(
         expected_horizon=expected_horizon,
         allow_long=True,
         full_payload=full_payload,
+        verify_sha=True,
     )
     if summary["count"] != expected_count:
         raise ValueError(f"expected {expected_count} sessions, found {summary['count']}")
@@ -519,6 +523,7 @@ def install_long_bank(
     contract_src = source_dir / "contract.json"
     if not contract_src.is_file() and (src_sessions / "contract.json").is_file():
         contract_src = src_sessions / "contract.json"
+    contract_verified = False
     if contract_src.is_file():
         try:
             contract = json.loads(contract_src.read_text(encoding="utf-8"))
@@ -546,6 +551,9 @@ def install_long_bank(
             or contract_pairs != verified_pairs
         ):
             raise ValueError("contract.json mismatch against verified bank recordings")
+        contract_verified = True
+    elif require_contract:
+        raise ValueError(f"missing contract.json in {source_dir} (pass --no-contract to override)")
     staging = dest_dir.parent / f".{dest_dir.name}.staging-{os.getpid()}"
     if staging.exists():
         shutil.rmtree(staging)
@@ -570,6 +578,7 @@ def install_long_bank(
         raise
     return {
         **summary,
+        "contract_verified": contract_verified,
         "installed_dir": str(dest_dir),
     }
 
@@ -1418,6 +1427,11 @@ def main(argv: list[str] | None = None) -> int:
     install_p.add_argument("dest_dir", type=Path)
     install_p.add_argument("--count", type=int, default=PILOT_COUNT)
     install_p.add_argument("--horizon", type=int, default=LONG_HORIZON)
+    install_p.add_argument(
+        "--no-contract",
+        action="store_true",
+        help="Allow installing when contract.json is absent",
+    )
 
     sub.add_parser(
         "pilot-spec", help="Print the 12-session H=14,400 G4 pilot package specification"
@@ -1444,6 +1458,7 @@ def main(argv: list[str] | None = None) -> int:
             expected_count=args.count,
             expected_horizon=args.horizon,
             full_payload=True,
+            require_contract=not args.no_contract,
         )
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0
