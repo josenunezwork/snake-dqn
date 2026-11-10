@@ -1774,6 +1774,26 @@ class GameSession:
         """Start a fresh game, re-enabling Watch replay after an explicit opt-out."""
         with self._lock:
             self._replay_opted_out = False
+            if (
+                self.mode == MODE_WATCH
+                and getattr(self, "_replay_bank", None) is not None
+                and self.obs_spec != RASTER31V3
+            ):
+                if getattr(self.game, "snakes", None):
+                    self.hero_id = int(self.game.snakes[0].id)
+                if hasattr(self.policy, "epsilon"):
+                    self.policy.epsilon = 0.0
+                fm = getattr(self.game, "food_manager", None)
+                if fm is not None:
+                    default_max_food = int(GameConfig.MAX_FOOD)
+                    default_initial_food = int(GameConfig.INITIAL_FOOD)
+                    fm.max_food = default_max_food
+                    self.game._effective_max_food = default_max_food
+                    self.game._effective_initial_food = default_initial_food
+                    if fm.ambient_count > default_max_food:
+                        fm.trim_ambient(default_max_food)
+                    else:
+                        fm.maintain_count(self.game.snakes)
             self.reset_game()
 
     def save_weights(self) -> str:

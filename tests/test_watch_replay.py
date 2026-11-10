@@ -1573,6 +1573,59 @@ def test_set_hero_during_live_fallback_opts_out_and_cancels_pending_replay(tmp_p
         session.close()
 
 
+def test_new_game_restores_hero_epsilon_and_food_before_reenabling_replay(tmp_path, monkeypatch):
+    from src.core.game_config import GameConfig
+
+    for key in (
+        "SNAKE_SERVE_WATCH_ROSTER",
+        "SNAKE_SERVE_CHECKPOINT",
+        "SNAKE_SERVE_VETO_WATCH_HERO",
+        "SNAKE_SERVE_VETO_PLAY_AI",
+        "SNAKE_SERVE_VETO_VARIANT",
+        "SNAKE_WATCH_REPLAY_CONTROLLER",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    _install_local_release_fixtures(monkeypatch, tmp_path)
+
+    bank_dir = tmp_path / "bank"
+    bank_dir.mkdir()
+    for name in ("00_l2a", "01_l2b", "02_l2c"):
+        recording(bank_dir, name, controller="exact-stop-l2-prime")
+
+    monkeypatch.setenv("SNAKE_WATCH_SOURCE", "replay")
+    monkeypatch.setenv("SNAKE_WATCH_REPLAY_DIR", str(bank_dir))
+    monkeypatch.setenv("SNAKE_WATCH_REPLAY_CONTROLLER", "exact-stop-l2-prime")
+
+    session = GameSession()
+    try:
+        # Opt out via epsilon + food, then also re-target hero #1 while in live Watch.
+        session.set_epsilon(0.25)
+        session.set_food(42)
+        session.set_hero(1)
+        assert session._replay_opted_out is True
+        assert session._watch_replay is None
+        assert session.hero_id == 1
+        assert session.game.food_manager.max_food == 42
+
+        deadline = time.monotonic() + 10
+        while session._replay_bank._ready.empty() and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        # Calling new_game() directly must restore hero #0 and default food
+        # and re-enable Watch replay without requiring a manual set_hero(0).
+        session.new_game()
+        assert session._replay_opted_out is False
+        assert session.hero_id == int(session.game.snakes[0].id)
+        assert session.policy.epsilon == 0.0
+        assert session.game.food_manager.max_food == int(GameConfig.MAX_FOOD)
+        assert session.game._effective_max_food == int(GameConfig.MAX_FOOD)
+        assert session.game._effective_initial_food == int(GameConfig.INITIAL_FOOD)
+        assert session._watch_replay is not None
+        assert session.snapshot()["session"]["watch_source"] == "replay"
+    finally:
+        session.close()
+
+
 def test_set_mode_exception_in_watch_reselects_replay_under_clean_gate(tmp_path, monkeypatch):
     for key in (
         "SNAKE_SERVE_WATCH_ROSTER",
