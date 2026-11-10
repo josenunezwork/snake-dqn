@@ -14,8 +14,9 @@ import sys
 import time
 from typing import Any, Mapping
 
+from scripts.monitor_b8_release import REPLAY_UPDATE_P95_TRIGGER_MS
+
 LOG_PREFIX = "b8-release-monitor:"
-REPLAY_UPDATE_P95_TRIGGER_MS = 41.67
 logger = logging.getLogger(__name__)
 _TELEMETRY_ERROR_INTERVAL_S = 60.0
 _last_telemetry_error_ts = 0.0

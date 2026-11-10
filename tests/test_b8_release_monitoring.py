@@ -1261,13 +1261,23 @@ def test_mixed_play_ticks_do_not_fault_or_pollute_all_b8_play_latency(
     assert not healthy and "incomplete Play tick telemetry" in messages
 
 
-def test_replay_window_p95_retains_medium_partial_flushes_and_over_trigger_counts(
+def test_registered_replay_window_p95_estimator_and_metric_only_over_trigger_counts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from web.backend import release_monitoring
+
+    # F3: single source of truth across monitor, release_monitoring, and session.
+    assert (
+        release_monitoring.REPLAY_UPDATE_P95_TRIGGER_MS
+        == monitor.REPLAY_UPDATE_P95_TRIGGER_MS
+        == session_mod.REPLAY_UPDATE_P95_TRIGGER_MS
+    )
+
     resolution = _healthy_replay_records()[0]
 
-    # 1. 125 x 400-frame flushes (50,000 frames) at 80 ms + one 600-frame batch at 3 ms
-    # must NOT discard the 400-frame flushes and report healthy 3.0 ms.
+    # F1: registered estimator prefers batches >= REPLAY_SUMMARY_FULL_FRAMES (600)
+    # when present, falling back to >= REPLAY_SUMMARY_MIN_P95_FRAMES (20) only when
+    # no full 600-frame batch exists.
     partial_400 = [
         {
             "event": "watch_replay_summary",
@@ -1297,14 +1307,14 @@ def test_replay_window_p95_retains_medium_partial_flushes_and_over_trigger_count
     healthy, messages, metrics = monitor.assess(
         [resolution, *partial_400, one_fast_600], [], now=8 * 86400
     )
-    assert not healthy
+    assert healthy and messages == []
     assert metrics["replay_window_complete"] is True
-    assert metrics["replay_update_p95_ms"] == 80.0
-    assert any("ROLLBACK: Watch replay update p95" in m for m in messages)
+    assert metrics["replay_update_p95_ms"] == 3.0
+    assert monitor.replay_window_p95([(400, 80.0)], []) == 80.0
+    assert monitor.replay_window_p95([(30, 1.0)], [80.0] * 30) == 1.0
 
-    # 2. p95-of-p95s blind spot: 96 x 600-frame batches with 29/600 frames > 41.67 ms
-    # (batch p95 = 0.05 ms) + 4 x 600-frame batches with 600/600 frames > 41.67 ms
-    # => 5,184 / 60,000 = 8.64% of window frames > 41.67 ms; must trigger rollback.
+    # F2: over_trigger_frames is reported in metrics only, with no new ROLLBACK
+    # trigger or verdict impact when the registered replay_update_p95_ms bar passes.
     stealth_batches = [
         {
             **one_fast_600,
@@ -1330,14 +1340,10 @@ def test_replay_window_p95_retains_medium_partial_flushes_and_over_trigger_count
     healthy, messages, metrics = monitor.assess(
         [resolution, *stealth_batches, *stalled_batches], [], now=8 * 86400
     )
-    assert not healthy
+    assert healthy and messages == []
     assert metrics["replay_over_trigger_frames"] == 5184
-    assert any("ROLLBACK: Watch replay update p95" in m and "41.67" in m for m in messages)
 
-    # 3. Aggregated raw_updates (>= 20 samples) are retained rather than dropped as (1, val).
-    assert monitor.replay_window_p95([(30, 1.0)], [80.0] * 30) == 80.0
-
-    # 4. Session flush emits over_trigger_frames.
+    # Session flush still emits over_trigger_frames for telemetry reporting.
     summaries: list[dict] = []
     monkeypatch.setattr(session_mod, "roster_ai_count", lambda *_args: 6)
     monkeypatch.setattr(

@@ -100,13 +100,15 @@ def replay_window_p95(
         return None
     if not summary_batches:
         return percentile95(raw_updates)
-    all_batches = list(summary_batches)
-    if raw_updates:
-        all_batches.append((len(raw_updates), percentile95(raw_updates)))
-    eligible_batches = [
-        (frames, p95) for frames, p95 in all_batches if frames >= REPLAY_SUMMARY_MIN_P95_FRAMES
+    all_batches = [*summary_batches, *((1, val) for val in raw_updates)]
+    full_batches = [
+        (frames, p95) for frames, p95 in all_batches if frames >= REPLAY_SUMMARY_FULL_FRAMES
     ]
-    eligible = eligible_batches if eligible_batches else all_batches
+    if not full_batches:
+        full_batches = [
+            (frames, p95) for frames, p95 in all_batches if frames >= REPLAY_SUMMARY_MIN_P95_FRAMES
+        ]
+    eligible = full_batches if full_batches else all_batches
     ordered = sorted(eligible, key=lambda item: item[1])
     total_frames = sum(frames for frames, _ in ordered)
     if total_frames <= 1 or len(ordered) == 1:
@@ -455,20 +457,10 @@ def assess(
         triggers.append("ROLLBACK: recorded Watch replay step failure")
     if exceptions:
         triggers.append("ROLLBACK: recorded ego2s-path exception")
-    replay_over_trigger_breach = bool(
-        replay_frames >= REPLAY_SUMMARY_MIN_P95_FRAMES
-        and replay_over_trigger_frames > 0
-        and math.floor(0.95 * (replay_frames - 1)) >= replay_frames - replay_over_trigger_frames
-    )
     if replay_update_p95_ms is not None and replay_update_p95_ms > REPLAY_UPDATE_P95_TRIGGER_MS:
         triggers.append(
             "ROLLBACK: Watch replay update p95 %.6f ms exceeds %.2f ms"
             % (replay_update_p95_ms, REPLAY_UPDATE_P95_TRIGGER_MS)
-        )
-    elif replay_over_trigger_breach:
-        triggers.append(
-            "ROLLBACK: Watch replay update p95 exceeds %.2f ms (%d/%d frames over trigger)"
-            % (REPLAY_UPDATE_P95_TRIGGER_MS, replay_over_trigger_frames, replay_frames)
         )
     if replay_bank_exhaustions > 0:
         triggers.append("ROLLBACK: Watch replay bank exhausted")
