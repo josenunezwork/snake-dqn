@@ -583,6 +583,21 @@ def install_long_bank(
     }
 
 
+def _scan_bank_disk_seeds(bank_dir: Path) -> set[int]:
+    """Scan top-level and sessions/ subdirectory .watch.gz headers and return their seed union."""
+    seeds: set[int] = set()
+    if not bank_dir.is_dir():
+        return seeds
+    scan_dirs = [bank_dir]
+    if (bank_dir / "sessions").is_dir():
+        scan_dirs.append(bank_dir / "sessions")
+    for scan_dir in scan_dirs:
+        for path in sorted(scan_dir.glob("*.watch.gz")):
+            hdr = peek_header(path, product=True)
+            seeds.add(int(hdr["seed"]))
+    return seeds
+
+
 def audit_pilot_seeds(
     *,
     pilot_namespace: str = PILOT_NAMESPACE,
@@ -626,20 +641,26 @@ def audit_pilot_seeds(
         for idx in range(cap):
             prior_namespace_seeds.add(replay_seed_audit.seed_for(ns, idx))
 
-    # 4. If the installed 132-session bank is present on disk, verify against its 132 headers.
-    disk_installed_seeds: set[int] = set()
-    if installed_bank_dir.is_dir():
-        sessions_dir = (
-            installed_bank_dir / "sessions"
-            if (installed_bank_dir / "sessions").is_dir()
-            and not any(installed_bank_dir.glob("*.watch.gz"))
-            else installed_bank_dir
-        )
-        for path in sorted(sessions_dir.glob("*.watch.gz")):
-            hdr = peek_header(path, product=True)
-            disk_installed_seeds.add(int(hdr["seed"]))
+    # 4. If the installed bank (and default 132-session bank when distinct) is present on disk,
+    # verify against headers across both top-level and sessions/ layouts.
+    disk_installed_seeds = _scan_bank_disk_seeds(installed_bank_dir)
+    default_bank_dir = INSTALLED_H6000_BANK_DEFAULT
+    same_as_default = installed_bank_dir == default_bank_dir or (
+        installed_bank_dir.exists()
+        and default_bank_dir.exists()
+        and installed_bank_dir.resolve() == default_bank_dir.resolve()
+    )
+    default_bank_seeds = (
+        set(disk_installed_seeds) if same_as_default else _scan_bank_disk_seeds(default_bank_dir)
+    )
 
-    all_compared = subbank_seeds | alias_seeds | prior_namespace_seeds | disk_installed_seeds
+    all_compared = (
+        subbank_seeds
+        | alias_seeds
+        | prior_namespace_seeds
+        | disk_installed_seeds
+        | default_bank_seeds
+    )
     overlap = sorted(all_compared.intersection(pilot_seed_set))
     if overlap:
         raise ValueError(f"seed collision between pilot and prior/installed banks: {overlap}")
@@ -649,9 +670,12 @@ def audit_pilot_seeds(
         "pilot_horizon": pilot_horizon,
         "pilot_allocation": identity(pilot_contract),
         "pilot_rows": pilot_contract["rows"],
+        "installed_bank_dir": str(installed_bank_dir),
         "installed_subbank_namespaces": list(L1_OS_BANK_NAMESPACES),
         "installed_subbank_seed_count": len(subbank_seeds),
         "installed_disk_seed_count": len(disk_installed_seeds),
+        "default_bank_dir": str(default_bank_dir),
+        "default_bank_seed_count": len(default_bank_seeds),
         "installed_namespace": installed_namespace,
         "installed_count": installed_count,
         "installed_allocation": identity(alias_contract),
@@ -687,7 +711,10 @@ def build_pilot_package_spec(
         "seed_disjointness": {
             "compared_against_installed_subbanks": seed_audit["installed_subbank_namespaces"],
             "compared_against_alias": INSTALLED_H6000_NAMESPACE,
+            "installed_bank_dir": seed_audit["installed_bank_dir"],
             "installed_disk_seed_count": seed_audit["installed_disk_seed_count"],
+            "default_bank_dir": seed_audit["default_bank_dir"],
+            "default_bank_seed_count": seed_audit["default_bank_seed_count"],
             "total_prior_seeds_checked": seed_audit["total_prior_seeds_checked"],
             "overlap_count": seed_audit["seed_overlap_count"],
             "disjoint": seed_audit["disjoint_from_installed_132"],

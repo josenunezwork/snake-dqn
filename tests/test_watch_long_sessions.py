@@ -740,7 +740,51 @@ def test_audit_pilot_seeds_and_gate_thread_installed_bank_and_sessions_subdir(
         unique_frames=1,
     )
     audit = audit_pilot_seeds(installed_bank_dir=nested_bank)
+    assert audit["installed_bank_dir"] == str(nested_bank)
     assert audit["installed_disk_seed_count"] == 1
+    spec_nested = build_pilot_package_spec(installed_bank_dir=nested_bank)
+    assert spec_nested["seed_disjointness"]["installed_bank_dir"] == str(nested_bank)
+
+    # Mixed layout (both top-level *.watch.gz and sessions/*.watch.gz) scans the union,
+    # catching collisions inside sessions/ even when top-level files exist (F11).
+    mixed_layout_bank = tmp_path / "mixed_layout_bank"
+    write_synthetic_session(
+        mixed_layout_bank,
+        namespace="test-disjoint-top-v1",
+        count=1,
+        index=0,
+        horizon=DEFAULT_HORIZON,
+        snake_lengths=(10, 8, 8, 8, 8, 8),
+        unique_frames=1,
+    )
+    write_synthetic_session(
+        mixed_layout_bank / "sessions",
+        namespace=PILOT_NAMESPACE,
+        count=PILOT_COUNT,
+        index=0,
+        horizon=DEFAULT_HORIZON,
+        snake_lengths=(10, 8, 8, 8, 8, 8),
+        unique_frames=1,
+    )
+    with pytest.raises(ValueError, match="seed collision"):
+        audit_pilot_seeds(installed_bank_dir=mixed_layout_bank)
+
+    # Auditing a custom --installed-bank still checks INSTALLED_H6000_BANK_DEFAULT
+    # when present on disk (F12).
+    fake_default_bank = tmp_path / "fake_default_bank"
+    write_synthetic_session(
+        fake_default_bank,
+        namespace=PILOT_NAMESPACE,
+        count=PILOT_COUNT,
+        index=1,
+        horizon=DEFAULT_HORIZON,
+        snake_lengths=(10, 8, 8, 8, 8, 8),
+        unique_frames=1,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(wls, "INSTALLED_H6000_BANK_DEFAULT", fake_default_bank)
+        with pytest.raises(ValueError, match="seed collision"):
+            audit_pilot_seeds(installed_bank_dir=nested_bank)
 
     colliding_bank = tmp_path / "colliding_bank"
     write_synthetic_session(
