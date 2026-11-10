@@ -1259,3 +1259,124 @@ def test_mixed_play_ticks_do_not_fault_or_pollute_all_b8_play_latency(
     bad_play = {**emitted[0], "roster_mode": "unknown_roster"}
     healthy, messages, _ = monitor.assess([*_healthy_records(), bad_play], [])
     assert not healthy and "incomplete Play tick telemetry" in messages
+
+
+def test_replay_window_p95_retains_medium_partial_flushes_and_over_trigger_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resolution = _healthy_replay_records()[0]
+
+    # 1. 125 x 400-frame flushes (50,000 frames) at 80 ms + one 600-frame batch at 3 ms
+    # must NOT discard the 400-frame flushes and report healthy 3.0 ms.
+    partial_400 = [
+        {
+            "event": "watch_replay_summary",
+            "checkpoint": "b8-s3",
+            "roster_mode": "mixed",
+            "roster_size": 6,
+            "controller": "exact-stop-l1-os",
+            "speed": 24.0,
+            "frames": 400,
+            "update_p95_ms": 80.0,
+            "max_update_ms": 90.0,
+            "mean_update_ms": 75.0,
+            "first_timestamp": float(i * 400),
+            "timestamp": float((i + 1) * 400),
+        }
+        for i in range(125)
+    ]
+    one_fast_600 = {
+        **partial_400[0],
+        "frames": 600,
+        "update_p95_ms": 3.0,
+        "max_update_ms": 4.0,
+        "mean_update_ms": 2.0,
+        "first_timestamp": 50_000.0,
+        "timestamp": 50_600.0,
+    }
+    healthy, messages, metrics = monitor.assess(
+        [resolution, *partial_400, one_fast_600], [], now=8 * 86400
+    )
+    assert not healthy
+    assert metrics["replay_window_complete"] is True
+    assert metrics["replay_update_p95_ms"] == 80.0
+    assert any("ROLLBACK: Watch replay update p95" in m for m in messages)
+
+    # 2. p95-of-p95s blind spot: 96 x 600-frame batches with 29/600 frames > 41.67 ms
+    # (batch p95 = 0.05 ms) + 4 x 600-frame batches with 600/600 frames > 41.67 ms
+    # => 5,184 / 60,000 = 8.64% of window frames > 41.67 ms; must trigger rollback.
+    stealth_batches = [
+        {
+            **one_fast_600,
+            "update_p95_ms": 0.05,
+            "max_update_ms": 55.0,
+            "over_trigger_frames": 29,
+            "first_timestamp": float(i * 600),
+            "timestamp": float((i + 1) * 600),
+        }
+        for i in range(96)
+    ]
+    stalled_batches = [
+        {
+            **one_fast_600,
+            "update_p95_ms": 50.0,
+            "max_update_ms": 55.0,
+            "over_trigger_frames": 600,
+            "first_timestamp": float((96 + i) * 600),
+            "timestamp": float((97 + i) * 600),
+        }
+        for i in range(4)
+    ]
+    healthy, messages, metrics = monitor.assess(
+        [resolution, *stealth_batches, *stalled_batches], [], now=8 * 86400
+    )
+    assert not healthy
+    assert metrics["replay_over_trigger_frames"] == 5184
+    assert any("ROLLBACK: Watch replay update p95" in m and "41.67" in m for m in messages)
+
+    # 3. Aggregated raw_updates (>= 20 samples) are retained rather than dropped as (1, val).
+    assert monitor.replay_window_p95([(30, 1.0)], [80.0] * 30) == 80.0
+
+    # 4. Session flush emits over_trigger_frames, and explicit viewer opt-out in replay mode
+    # suppresses watch_tick on mutated non-fallback frames while keeping ego2s_exception active.
+    summaries: list[dict] = []
+    ticks: list[dict] = []
+    monkeypatch.setattr(session_mod, "roster_ai_count", lambda *_args: 6)
+    monkeypatch.setattr(
+        session_mod, "watch_replay_summary", lambda **kwargs: summaries.append(kwargs)
+    )
+    monkeypatch.setattr(session_mod, "watch_replay_active", lambda **_kwargs: None)
+    monkeypatch.setattr(session_mod, "watch_tick", lambda **kwargs: ticks.append(kwargs))
+
+    hero = SimpleNamespace(id=0, is_alive=True, update=lambda *_a: None)
+    game = SimpleNamespace(
+        snakes=[hero],
+        frame_death_causes={0: "wall"},
+        update=lambda **_kw: hero.update([], []),
+    )
+    session = _b8_session(game)
+    session.policy = SimpleNamespace(epsilon=0.0)
+    session.watch_roster = "mixed"
+    session.speed = 24.0
+    session._replay_bank = SimpleNamespace(pick=lambda: None, pending=False, error=None)
+    session._replay_opted_out = False
+
+    session._record_watch_replay_step(
+        SimpleNamespace(header={"controller": "exact-stop-l1-os"}), 50.0
+    )
+    session._record_watch_replay_step(
+        SimpleNamespace(header={"controller": "exact-stop-l1-os"}), 10.0
+    )
+    session._flush_watch_replay_telemetry()
+    assert len(summaries) == 1
+    assert summaries[0]["over_trigger_frames"] == 1
+
+    # Genuine live-fallback frame (_replay_opted_out=False) emits watch_tick.
+    session.step()
+    assert len(ticks) == 1
+
+    # Viewer opt-out (set_epsilon) does not emit live-fallback watch_tick.
+    session.set_epsilon(0.5)
+    assert session._replay_opted_out is True
+    session.step()
+    assert len(ticks) == 1

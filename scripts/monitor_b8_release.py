@@ -100,15 +100,13 @@ def replay_window_p95(
         return None
     if not summary_batches:
         return percentile95(raw_updates)
-    all_batches = [*summary_batches, *((1, val) for val in raw_updates)]
-    full_batches = [
-        (frames, p95) for frames, p95 in all_batches if frames >= REPLAY_SUMMARY_FULL_FRAMES
+    all_batches = list(summary_batches)
+    if raw_updates:
+        all_batches.append((len(raw_updates), percentile95(raw_updates)))
+    eligible_batches = [
+        (frames, p95) for frames, p95 in all_batches if frames >= REPLAY_SUMMARY_MIN_P95_FRAMES
     ]
-    if not full_batches:
-        full_batches = [
-            (frames, p95) for frames, p95 in all_batches if frames >= REPLAY_SUMMARY_MIN_P95_FRAMES
-        ]
-    eligible = full_batches if full_batches else all_batches
+    eligible = eligible_batches if eligible_batches else all_batches
     ordered = sorted(eligible, key=lambda item: item[1])
     total_frames = sum(frames for frames, _ in ordered)
     if total_frames <= 1 or len(ordered) == 1:
@@ -180,6 +178,7 @@ def assess(
     watch_timestamps: dict[tuple[str, int], list[float]] = {}
     timestamps: list[float] = []
     replay_frames = 0
+    replay_over_trigger_frames = 0
     replay_summary_batches: list[tuple[int, float]] = []
     replay_raw_updates: list[float] = []
     replay_timestamps: list[float] = []
@@ -221,6 +220,10 @@ def assess(
                 raise ValueError("missing replay update latency")
             p95_val = None if p95_raw is None else float(p95_raw)
             update_val = None if update_raw is None else float(update_raw)
+            over_trigger_raw = item.get("over_trigger_frames")
+            if over_trigger_raw is not None and type(over_trigger_raw) is bool:
+                raise ValueError("invalid Watch replay telemetry values")
+            over_trigger = None if over_trigger_raw is None else int(over_trigger_raw)
             if (
                 frames <= 0
                 or roster_size <= 0
@@ -228,9 +231,14 @@ def assess(
                 or not all(math.isfinite(val) for val in (speed, timestamp, first_ts))
                 or (p95_val is not None and (not math.isfinite(p95_val) or p95_val < 0))
                 or (update_val is not None and (not math.isfinite(update_val) or update_val < 0))
+                or (over_trigger is not None and not (0 <= over_trigger <= frames))
             ):
                 raise ValueError("invalid Watch replay telemetry values")
             replay_frames += frames
+            if over_trigger is not None:
+                replay_over_trigger_frames += over_trigger
+            elif update_val is not None and update_val > REPLAY_UPDATE_P95_TRIGGER_MS:
+                replay_over_trigger_frames += 1
             replay_timestamps.extend((first_ts, timestamp))
             timestamps.extend((first_ts, timestamp))
             if p95_val is not None:
@@ -432,6 +440,7 @@ def assess(
         "window_complete": window_complete,
         "replay_mode": replay_mode,
         "replay_frames": replay_frames,
+        "replay_over_trigger_frames": replay_over_trigger_frames,
         "replay_update_p95_ms": replay_update_p95_ms,
         "replay_update_trigger_ms": REPLAY_UPDATE_P95_TRIGGER_MS,
         "replay_step_failures": replay_step_failures,
@@ -446,10 +455,20 @@ def assess(
         triggers.append("ROLLBACK: recorded Watch replay step failure")
     if exceptions:
         triggers.append("ROLLBACK: recorded ego2s-path exception")
+    replay_over_trigger_breach = bool(
+        replay_frames >= REPLAY_SUMMARY_MIN_P95_FRAMES
+        and replay_over_trigger_frames > 0
+        and math.floor(0.95 * (replay_frames - 1)) >= replay_frames - replay_over_trigger_frames
+    )
     if replay_update_p95_ms is not None and replay_update_p95_ms > REPLAY_UPDATE_P95_TRIGGER_MS:
         triggers.append(
             "ROLLBACK: Watch replay update p95 %.6f ms exceeds %.2f ms"
             % (replay_update_p95_ms, REPLAY_UPDATE_P95_TRIGGER_MS)
+        )
+    elif replay_over_trigger_breach:
+        triggers.append(
+            "ROLLBACK: Watch replay update p95 exceeds %.2f ms (%d/%d frames over trigger)"
+            % (REPLAY_UPDATE_P95_TRIGGER_MS, replay_over_trigger_frames, replay_frames)
         )
     if replay_bank_exhaustions > 0:
         triggers.append("ROLLBACK: Watch replay bank exhausted")

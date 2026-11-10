@@ -37,6 +37,7 @@ from src.model.obs_spec import DEFAULT_OBS_SPEC, EGO2S_OBS_SPECS, RASTER31V2, RA
 from src.training.apex_policy import ApexPolicy
 from web.backend.checkpoints import resolve_checkpoint_name
 from web.backend.release_monitoring import (
+    REPLAY_UPDATE_P95_TRIGGER_MS,
     _log_telemetry_error,
     ego2s_exception,
     mixed_roster_fallback,
@@ -1344,7 +1345,10 @@ class GameSession:
                 finally:
                     if hero is not None and original_update is not None:
                         hero.update = original_update
-                if monitor_b8:
+                if monitor_b8 and not (
+                    getattr(self, "_replay_bank", None) is not None
+                    and getattr(self, "_replay_opted_out", False)
+                ):
                     update_ms = (time.perf_counter() - started) * 1000.0
                     latency_eligible = self._release_latency_warmup_remaining <= 0
                     self._release_latency_warmup_remaining -= 1
@@ -1463,6 +1467,7 @@ class GameSession:
             lower = math.floor(pos)
             upper = math.ceil(pos)
             p95_ms = ordered[lower] + (ordered[upper] - ordered[lower]) * (pos - lower)
+            over_trigger = sum(1 for ms in ordered if ms > REPLAY_UPDATE_P95_TRIGGER_MS)
             self._safe_telemetry(
                 watch_replay_summary,
                 checkpoint="b8-s3",
@@ -1474,6 +1479,7 @@ class GameSession:
                 update_p95_ms=p95_ms,
                 max_update_ms=ordered[-1],
                 mean_update_ms=sum(ordered) / len(ordered),
+                over_trigger_frames=over_trigger,
                 first_timestamp=first_ts,
             )
         except Exception as exc:

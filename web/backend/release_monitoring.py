@@ -15,6 +15,7 @@ import time
 from typing import Any, Mapping
 
 LOG_PREFIX = "b8-release-monitor:"
+REPLAY_UPDATE_P95_TRIGGER_MS = 41.67
 logger = logging.getLogger(__name__)
 _TELEMETRY_ERROR_INTERVAL_S = 60.0
 _last_telemetry_error_ts = 0.0
@@ -203,6 +204,7 @@ def watch_replay_summary(
     update_p95_ms: float,
     max_update_ms: float,
     mean_update_ms: float = 0.0,
+    over_trigger_frames: int | None = None,
     first_timestamp: float | None = None,
 ) -> None:
     """Record aggregated Watch replay playback telemetry without per-frame logging."""
@@ -218,6 +220,8 @@ def watch_replay_summary(
             "max_update_ms": round(float(max_update_ms), 4),
             "mean_update_ms": round(float(mean_update_ms), 4),
         }
+        if over_trigger_frames is not None:
+            fields["over_trigger_frames"] = int(over_trigger_frames)
         if first_timestamp is not None:
             fields["first_timestamp"] = float(first_timestamp)
         emit("watch_replay_summary", **fields)
