@@ -76,16 +76,24 @@ from web.backend.watch_replay import (
 
 PRODUCT_CONTROLLER = "exact-stop-l1-os"
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-INSTALLED_H6000_BANK_DEFAULT = (
-    REPO_ROOT.parent / "snake-dqn-artifacts" / "watch-replay-bank-live-132-l1os-installed"
+ENV_INSTALLED_H6000_BANK = "SNAKE_WATCH_INSTALLED_H6000_BANK"
+REPO_ROOT = Path(os.path.abspath(__file__)).parents[1]
+INSTALLED_H6000_BANK_DEFAULT = Path(
+    "/Users/josenunez/Projects/ml/snake-dqn-artifacts/watch-replay-bank-live-132-l1os-installed"
 )
+
+
+def _resolve_default_installed_bank() -> Path:
+    """Return the default installed H=6,000 bank path, allowing an env override."""
+    override = os.environ.get(ENV_INSTALLED_H6000_BANK, "").strip()
+    return Path(override) if override else INSTALLED_H6000_BANK_DEFAULT
 
 
 def _repo_relpath(path: Path) -> str:
     """Format a path relative to REPO_ROOT using portable POSIX separators."""
-    resolved = path.resolve() if path.exists() else (REPO_ROOT / path).resolve()
-    return Path(os.path.relpath(resolved, REPO_ROOT.resolve())).as_posix()
+    base = os.path.abspath(REPO_ROOT)
+    target = os.path.abspath(path if path.is_absolute() else REPO_ROOT / path)
+    return Path(os.path.relpath(target, base)).as_posix()
 
 
 INSTALLED_H6000_NAMESPACE = "watch-replay-bank-live-132-l1os-v1"
@@ -633,10 +641,13 @@ def audit_pilot_seeds(
     pilot_horizon: int = PILOT_HORIZON,
     installed_namespace: str = INSTALLED_H6000_NAMESPACE,
     installed_count: int = INSTALLED_H6000_COUNT,
-    installed_bank_dir: Path = INSTALLED_H6000_BANK_DEFAULT,
+    installed_bank_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Verify that the 12-session H=14,400 pilot seeds are disjoint from all installed H=6,000
     bank seeds and all historical Watch/T34 study namespaces."""
+    default_bank_dir = _resolve_default_installed_bank()
+    if installed_bank_dir is None:
+        installed_bank_dir = default_bank_dir
     pilot_contract = long_allocation(
         pilot_namespace, pilot_count, PRODUCT_CONTROLLER, pilot_horizon
     )
@@ -672,8 +683,7 @@ def audit_pilot_seeds(
     # 4. If the installed bank (and default 132-session bank when distinct) is present on disk,
     # verify against headers across both top-level and sessions/ layouts.
     disk_installed_seeds = _scan_bank_disk_seeds(installed_bank_dir)
-    default_bank_dir = INSTALLED_H6000_BANK_DEFAULT
-    same_as_default = installed_bank_dir == default_bank_dir or (
+    same_as_default = os.path.abspath(installed_bank_dir) == os.path.abspath(default_bank_dir) or (
         installed_bank_dir.exists()
         and default_bank_dir.exists()
         and installed_bank_dir.resolve() == default_bank_dir.resolve()
@@ -681,6 +691,7 @@ def audit_pilot_seeds(
     default_bank_seeds = (
         set(disk_installed_seeds) if same_as_default else _scan_bank_disk_seeds(default_bank_dir)
     )
+    default_bank_present = default_bank_dir.is_dir() and len(default_bank_seeds) > 0
 
     all_compared = (
         subbank_seeds
@@ -703,6 +714,7 @@ def audit_pilot_seeds(
         "installed_subbank_seed_count": len(subbank_seeds),
         "installed_disk_seed_count": len(disk_installed_seeds),
         "default_bank_dir": _repo_relpath(default_bank_dir),
+        "default_bank_present": default_bank_present,
         "default_bank_seed_count": len(default_bank_seeds),
         "installed_namespace": installed_namespace,
         "installed_count": installed_count,
@@ -715,7 +727,7 @@ def audit_pilot_seeds(
 
 def build_pilot_package_spec(
     *,
-    installed_bank_dir: Path = INSTALLED_H6000_BANK_DEFAULT,
+    installed_bank_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Return the exact specification for the 12-session H=14,400 G4 pilot package."""
     seed_audit = audit_pilot_seeds(installed_bank_dir=installed_bank_dir)
@@ -742,6 +754,7 @@ def build_pilot_package_spec(
             "installed_bank_dir": seed_audit["installed_bank_dir"],
             "installed_disk_seed_count": seed_audit["installed_disk_seed_count"],
             "default_bank_dir": seed_audit["default_bank_dir"],
+            "default_bank_present": seed_audit["default_bank_present"],
             "default_bank_seed_count": seed_audit["default_bank_seed_count"],
             "total_prior_seeds_checked": seed_audit["total_prior_seeds_checked"],
             "overlap_count": seed_audit["seed_overlap_count"],
@@ -843,11 +856,13 @@ def build_pilot_package_spec(
 
 
 def extrapolate_from_installed_bank(
-    installed_dir: Path = INSTALLED_H6000_BANK_DEFAULT,
+    installed_dir: Path | None = None,
     *,
     sample_sessions_for_frame_curve: int = 6,
 ) -> dict[str, Any]:
     """Measure the installed H=6,000 bank and extrapolate compressed/decoded sizes to H=14,400."""
+    if installed_dir is None:
+        installed_dir = _resolve_default_installed_bank()
     if not installed_dir.exists():
         return {"installed_bank_available": False, "path": str(installed_dir)}
     summary = verify_bank_directory(
@@ -1381,10 +1396,12 @@ def run_h14400_scale_synthetic_gate() -> dict[str, Any]:
 
 def run_mac_engineering_gate(
     *,
-    installed_bank_dir: Path = INSTALLED_H6000_BANK_DEFAULT,
+    installed_bank_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Execute the complete 0-unit Mac engineering gate for opt-in H=14,400 Watch sessions."""
     started = time.perf_counter()
+    if installed_bank_dir is None:
+        installed_bank_dir = _resolve_default_installed_bank()
     short_gen = run_short_local_generator_check(horizon=6, count=2)
     synth_gate = run_h14400_scale_synthetic_gate()
     extrapolation = extrapolate_from_installed_bank(installed_bank_dir)
@@ -1427,8 +1444,12 @@ def run_mac_engineering_gate(
             and iso["opt_in_rotated_horizon"] == LONG_HORIZON
             and iso["long_only_dual_bank_horizon"] == LONG_HORIZON
         ),
+        "default_h6000_bank_present": (
+            pilot_spec["seed_disjointness"]["default_bank_present"] is True
+        ),
         "pilot_seeds_disjoint_from_installed_132": (
             pilot_spec["seed_disjointness"]["disjoint"] is True
+            and pilot_spec["seed_disjointness"]["default_bank_present"] is True
         ),
     }
     if extrapolation.get("installed_bank_available"):
@@ -1465,7 +1486,7 @@ def main(argv: list[str] | None = None) -> int:
     gate_p.add_argument(
         "--installed-bank",
         type=Path,
-        default=INSTALLED_H6000_BANK_DEFAULT,
+        default=None,
         help="Path to the installed 132-session H=6,000 bank for empirical extrapolation",
     )
 

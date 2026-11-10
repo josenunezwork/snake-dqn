@@ -683,10 +683,16 @@ def test_extrapolate_from_installed_bank_quantile_sampling_includes_largest(
 
 
 def test_pilot_seed_disjointness_and_package_spec() -> None:
+    import tools.watch_long_sessions as wls
+
+    assert wls.INSTALLED_H6000_BANK_DEFAULT == Path(
+        "/Users/josenunez/Projects/ml/snake-dqn-artifacts/watch-replay-bank-live-132-l1os-installed"
+    )
     audit = audit_pilot_seeds()
     assert audit["pilot_namespace"] == PILOT_NAMESPACE
     assert audit["pilot_count"] == PILOT_COUNT
     assert audit["pilot_horizon"] == PILOT_HORIZON
+    assert audit["default_bank_present"] is True
     assert audit["seed_overlap_count"] == 0
     assert audit["disjoint_from_installed_132"] is True
     assert len(audit["pilot_rows"]) == 12
@@ -701,6 +707,7 @@ def test_pilot_seed_disjointness_and_package_spec() -> None:
         spec["seed_disjointness"]["default_bank_dir"]
         == "../snake-dqn-artifacts/watch-replay-bank-live-132-l1os-installed"
     )
+    assert spec["seed_disjointness"]["default_bank_present"] is True
     assert spec["count"] == 12
     assert spec["horizon"] == 14400
     assert spec["checkpoints"]["cadence_frames"] == PILOT_CHECKPOINT_FRAMES
@@ -863,7 +870,70 @@ def test_audit_pilot_seeds_and_gate_thread_installed_bank_and_sessions_subdir(
     monkeypatch.setattr(
         wls,
         "extrapolate_from_installed_bank",
-        lambda _dir: {"installed_bank_available": False},
+        lambda _dir=None: {"installed_bank_available": False},
     )
     with pytest.raises(ValueError, match="seed collision"):
         wls.run_mac_engineering_gate(installed_bank_dir=colliding_bank)
+
+    # R1: Importing from a nested checkout not sibling to snake-dqn-artifacts still
+    # points INSTALLED_H6000_BANK_DEFAULT to the original absolute default path from main.
+    import importlib.util
+
+    nested_copy = tmp_path / "deep" / "nested_checkout" / "tools" / "watch_long_sessions.py"
+    nested_copy.parent.mkdir(parents=True)
+    shutil.copy2(Path(wls.__file__), nested_copy)
+    spec_mod = importlib.util.spec_from_file_location("_wls_nested_test", nested_copy)
+    assert spec_mod is not None and spec_mod.loader is not None
+    nested_mod = importlib.util.module_from_spec(spec_mod)
+    spec_mod.loader.exec_module(nested_mod)
+    assert nested_mod.INSTALLED_H6000_BANK_DEFAULT == wls.INSTALLED_H6000_BANK_DEFAULT
+
+    # R1: _repo_relpath uses os.path.abspath (not resolve()) so symlinked artifact
+    # directories keep their portable lexical path instead of following symlinks.
+    real_target = tmp_path / "elsewhere" / "real_bank"
+    real_target.mkdir(parents=True)
+    sym_parent = tmp_path / "sym_artifacts"
+    sym_parent.mkdir(parents=True)
+    sym_bank = sym_parent / "watch-replay-bank-live-132-l1os-installed"
+    sym_bank.symlink_to(real_target)
+    checkout_dir = tmp_path / "checkout"
+    checkout_dir.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setattr(wls, "REPO_ROOT", checkout_dir)
+        assert (
+            wls._repo_relpath(sym_bank)
+            == "../sym_artifacts/watch-replay-bank-live-132-l1os-installed"
+        )
+
+    # R1: Missing default H=6,000 bank sets default_bank_present=False and fails the gate;
+    # SNAKE_WATCH_INSTALLED_H6000_BANK overrides the default lookup while output stays relative.
+    missing_default = tmp_path / "missing_default_bank"
+    with monkeypatch.context() as mp:
+        mp.setenv(wls.ENV_INSTALLED_H6000_BANK, str(missing_default))
+        audit_missing = audit_pilot_seeds(installed_bank_dir=nested_bank)
+        assert audit_missing["default_bank_present"] is False
+        assert audit_missing["default_bank_seed_count"] == 0
+        assert audit_missing["default_bank_dir"] == wls._repo_relpath(missing_default)
+        gate_missing = wls.run_mac_engineering_gate(installed_bank_dir=nested_bank)
+        assert gate_missing["verdict"] == "FAIL"
+        assert gate_missing["checks"]["default_h6000_bank_present"] is False
+        assert wls.main(["gate", "--installed-bank", str(nested_bank)]) == 1
+
+    present_default = tmp_path / "present_default_bank"
+    write_synthetic_session(
+        present_default,
+        namespace="test-present-default-v1",
+        count=1,
+        index=0,
+        horizon=DEFAULT_HORIZON,
+        snake_lengths=(10, 8, 8, 8, 8, 8),
+        unique_frames=1,
+    )
+    with monkeypatch.context() as mp:
+        mp.setenv(wls.ENV_INSTALLED_H6000_BANK, str(present_default))
+        audit_present = audit_pilot_seeds(installed_bank_dir=nested_bank)
+        assert audit_present["default_bank_present"] is True
+        assert audit_present["default_bank_seed_count"] == 1
+        gate_present = wls.run_mac_engineering_gate(installed_bank_dir=nested_bank)
+        assert gate_present["verdict"] == "PASS"
+        assert gate_present["checks"]["default_h6000_bank_present"] is True
