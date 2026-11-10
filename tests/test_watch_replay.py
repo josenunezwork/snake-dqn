@@ -1573,9 +1573,9 @@ def test_set_hero_during_live_fallback_opts_out_and_cancels_pending_replay(tmp_p
         session.close()
 
 
-def test_new_game_restores_hero_epsilon_and_food_before_reenabling_replay(tmp_path, monkeypatch):
-    from src.core.game_config import GameConfig
-
+def test_new_game_restores_hero_for_replay_while_preserving_viewer_food_settings(
+    tmp_path, monkeypatch
+):
     for key in (
         "SNAKE_SERVE_WATCH_ROSTER",
         "SNAKE_SERVE_CHECKPOINT",
@@ -1598,8 +1598,7 @@ def test_new_game_restores_hero_epsilon_and_food_before_reenabling_replay(tmp_pa
 
     session = GameSession()
     try:
-        # Opt out via epsilon + food, then also re-target hero #1 while in live Watch.
-        session.set_epsilon(0.25)
+        # Opt out via food + hero while in live Watch.
         session.set_food(42)
         session.set_hero(1)
         assert session._replay_opted_out is True
@@ -1611,17 +1610,36 @@ def test_new_game_restores_hero_epsilon_and_food_before_reenabling_replay(tmp_pa
         while session._replay_bank._ready.empty() and time.monotonic() < deadline:
             time.sleep(0.01)
 
-        # Calling new_game() directly must restore hero #0 and default food
-        # and re-enable Watch replay without requiring a manual set_hero(0).
+        pre_reset_food_mutations: list[str] = []
+        orig_trim = session.game.food_manager.trim_ambient
+        orig_maintain = session.game.food_manager.maintain_count
+        monkeypatch.setattr(
+            session.game.food_manager,
+            "trim_ambient",
+            lambda *a, **kw: pre_reset_food_mutations.append("trim") or orig_trim(*a, **kw),
+        )
+        monkeypatch.setattr(
+            session.game.food_manager,
+            "maintain_count",
+            lambda *a, **kw: pre_reset_food_mutations.append("maintain") or orig_maintain(*a, **kw),
+        )
+
+        # Calling new_game() restores hero #0 so Watch replay resumes, without
+        # mutating food RNG before reset_game() (F13) or wiping viewer food settings (F14).
         session.new_game()
+        assert pre_reset_food_mutations == []
         assert session._replay_opted_out is False
         assert session.hero_id == int(session.game.snakes[0].id)
-        assert session.policy.epsilon == 0.0
-        assert session.game.food_manager.max_food == int(GameConfig.MAX_FOOD)
-        assert session.game._effective_max_food == int(GameConfig.MAX_FOOD)
-        assert session.game._effective_initial_food == int(GameConfig.INITIAL_FOOD)
         assert session._watch_replay is not None
         assert session.snapshot()["session"]["watch_source"] == "replay"
+        assert session.game.food_manager.max_food == 42
+        assert session.game._effective_max_food == 42
+        assert session.game._effective_initial_food == 42
+
+        # Opting out back into live Watch retains the viewer's food_target=42.
+        session.set_epsilon(0.1)
+        assert session._watch_replay is None
+        assert session.control_state()["food_target"] == 42
     finally:
         session.close()
 
