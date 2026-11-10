@@ -2257,18 +2257,20 @@ def test_replay_bank_and_session_close_release_queued_recordings(tmp_path):
 
 def test_closed_buffer_reader_raises_and_app_import_preserves_gc_thresholds(tmp_path, monkeypatch):
     import gc
-    import importlib
     import io
     import mmap
+    import subprocess
+    import sys
 
     from fastapi.testclient import TestClient
 
     import web.backend.app as app_mod
+    import web.backend.session as session_mod
     import web.backend.watch_replay as replay
-    from web.backend.watch_replay import _BufferReader
+    from web.backend.watch_replay import ReplayClosedError, _BufferReader
 
-    # 1. Multi-member gzip over _BufferReader must raise ValueError if underlying mmap closes
-    # instead of silently returning clean EOF at the member boundary.
+    # 1. Multi-member gzip over _BufferReader raises ReplayClosedError (a ValueError)
+    # if underlying mmap closes instead of silently returning clean EOF at a member boundary.
     two_members = gzip.compress(b"member1\n", mtime=0) + gzip.compress(b"member2\n", mtime=0)
     mm = mmap.mmap(-1, len(two_members))
     mm.write(two_members)
@@ -2280,7 +2282,7 @@ def test_closed_buffer_reader_raises_and_app_import_preserves_gc_thresholds(tmp_
     try:
         assert gz.readline() == b"member1\n"
         mm.close()
-        with pytest.raises(ValueError, match="closed"):
+        with pytest.raises(ReplayClosedError, match="closed"):
             gz.readline()
     finally:
         if not mm.closed:
@@ -2288,11 +2290,73 @@ def test_closed_buffer_reader_raises_and_app_import_preserves_gc_thresholds(tmp_
 
     closed_raw = _BufferReader(b"abc")
     closed_raw.close()
-    with pytest.raises(ValueError, match="closed"):
+    with pytest.raises(ReplayClosedError, match="closed"):
         closed_raw.readinto(bytearray(3))
 
-    # 2. Importing/reloading web.backend.app must not mutate process-global GC thresholds;
-    # lifespan sets frame GC thresholds on entry and restores prior thresholds on exit.
+    # F17: ReplayClosedError during step/snapshot stops replay cleanly without recording
+    # a replay_step_failure ROLLBACK trigger.
+    failures: list[dict] = []
+    monkeypatch.setattr(
+        session_mod, "watch_replay_failure", lambda **kwargs: failures.append(kwargs)
+    )
+    shell = shell_session()
+    shell._release_monitoring = True
+    shell.served_checkpoint = {"name": "b8-s3"}
+    shell.obs_spec = "ego2s-bv8"
+    shell.watch_roster = "mixed"
+    shell.hero_id = 0
+    shell._release_latency_warmup_remaining = 0
+    shell.game = SimpleNamespace(
+        snakes=[],
+        frame_death_causes={},
+        update=lambda **_kw: None,
+        food_manager=SimpleNamespace(max_food=10, trim_ambient=lambda *_a: None),
+    )
+    monkeypatch.setattr(session_mod, "watch_tick", lambda **_kwargs: None)
+
+    class _ClosingRecord:
+        header = {"controller": "exact-stop-l1-os"}
+
+        def step(self) -> bool:
+            raise ReplayClosedError("I/O operation on closed buffer")
+
+        def snapshot(self, _sess) -> dict:
+            raise ReplayClosedError("I/O operation on closed buffer")
+
+        def close(self) -> None:
+            return
+
+    shell._watch_replay = _ClosingRecord()
+    shell.step()
+    assert shell._watch_replay is None
+    assert failures == []
+
+    monkeypatch.setattr("web.backend.serialize.build_frame", lambda _s: {"ok": True})
+    shell._watch_replay = _ClosingRecord()
+    assert shell.snapshot() == {"ok": True}
+    assert shell._watch_replay is None
+    assert failures == []
+
+    # 2. F18: Check import-time GC preservation in a clean subprocess (no importlib.reload)
+    # and check lifespan threshold elevation/restoration with a plain TestClient(app).
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import gc; gc.set_threshold(700, 10, 10); "
+                "import web.backend.app; "
+                "assert gc.get_threshold() == (700, 10, 10), gc.get_threshold()"
+            ),
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
     prev_thresholds = gc.get_threshold()
     prev_hub_session = app_mod.hub.session
     prev_hub_store = app_mod.hub.store
@@ -2301,13 +2365,33 @@ def test_closed_buffer_reader_raises_and_app_import_preserves_gc_thresholds(tmp_
     monkeypatch.delenv("SNAKE_WATCH_SOURCE", raising=False)
     try:
         gc.set_threshold(700, 10, 10)
-        reloaded = importlib.reload(app_mod)
-        assert gc.get_threshold() == (700, 10, 10)
-        with TestClient(reloaded.app):
+        with TestClient(app_mod.app):
             t0, t1, t2 = gc.get_threshold()
             assert t0 >= replay.GC_GEN0_THRESHOLD
             assert t1 >= replay.GC_GEN1_THRESHOLD
             assert t2 >= replay.GC_GEN2_THRESHOLD
+        assert gc.get_threshold() == (700, 10, 10)
+
+        # F19: If GameSession() raises inside lifespan, a pre-existing hub.session is NOT
+        # closed in finally and the startup exception is not masked.
+        stale_closed = False
+
+        def _fail_if_stale_closed(*_args):
+            nonlocal stale_closed
+            stale_closed = True
+            raise AssertionError("stale hub.session closed on GameSession startup failure")
+
+        app_mod.hub.session = SimpleNamespace(close=_fail_if_stale_closed)
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                app_mod,
+                "GameSession",
+                lambda: (_ for _ in ()).throw(RuntimeError("startup boom")),
+            )
+            with pytest.raises(RuntimeError, match="startup boom"):
+                with TestClient(app_mod.app):
+                    pass
+        assert stale_closed is False
         assert gc.get_threshold() == (700, 10, 10)
     finally:
         app_mod.hub.session = prev_hub_session

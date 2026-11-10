@@ -79,6 +79,7 @@ from web.backend.served_checkpoint import (
     resolve_served_checkpoint,
 )
 from web.backend.serving_speed import driven_ai_count, roster_ai_count, speed_ceiling
+from web.backend.watch_replay import ReplayClosedError
 
 # The three ways to drive the shared game.
 MODE_WATCH = "watch"  # AI plays itself; we observe.
@@ -1277,6 +1278,13 @@ class GameSession:
                             if self._watch_replay is not None and not self._replay_pending:
                                 stepped_record = self._watch_replay
                             hold_frame = True
+                except ReplayClosedError:
+                    try:
+                        self._close_watch_replay(active_replay)
+                    finally:
+                        if self._watch_replay is active_replay:
+                            self._watch_replay = None
+                        self._safe_telemetry(self._flush_watch_replay_telemetry)
                 except Exception as exc:
                     try:
                         self._close_watch_replay(active_replay)
@@ -1592,6 +1600,13 @@ class GameSession:
                 active_replay = self._watch_replay
                 try:
                     return active_replay.snapshot(self)
+                except ReplayClosedError:
+                    try:
+                        self._close_watch_replay(active_replay)
+                    finally:
+                        if self._watch_replay is active_replay:
+                            self._watch_replay = None
+                        self._safe_telemetry(self._flush_watch_replay_telemetry)
                 except Exception as exc:
                     try:
                         self._close_watch_replay(active_replay)

@@ -128,6 +128,10 @@ def _decode_json_object(line: bytes) -> dict:
     return value
 
 
+class ReplayClosedError(ValueError):
+    """Raised when reading, seeking, or querying a closed replay buffer."""
+
+
 class _BufferReader(io.RawIOBase):
     """Zero-copy readable stream over bytes or an anonymous mmap buffer."""
 
@@ -144,12 +148,12 @@ class _BufferReader(io.RawIOBase):
 
     def tell(self) -> int:
         if self.closed or getattr(self._buf, "closed", False):
-            raise ValueError("I/O operation on closed buffer")
+            raise ReplayClosedError("I/O operation on closed buffer")
         return self._pos
 
     def seek(self, pos: int, whence: int = io.SEEK_SET) -> int:
         if self.closed or getattr(self._buf, "closed", False):
-            raise ValueError("I/O operation on closed buffer")
+            raise ReplayClosedError("I/O operation on closed buffer")
         if whence == io.SEEK_SET:
             new_pos = pos
         elif whence == io.SEEK_CUR:
@@ -165,7 +169,7 @@ class _BufferReader(io.RawIOBase):
 
     def readinto(self, b: Any) -> int:
         if self.closed or getattr(self._buf, "closed", False):
-            raise ValueError("I/O operation on closed buffer")
+            raise ReplayClosedError("I/O operation on closed buffer")
         avail = self._size - self._pos
         if avail <= 0:
             return 0
