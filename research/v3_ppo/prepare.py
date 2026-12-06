@@ -213,6 +213,7 @@ class PreparePacketOptions:
     explicit_eval_estimated_seconds: bool = False
     measured_packed_bytes_per_world: int | None = None
     measured_checkpoint_bytes: int | None = None
+    historical_pool: tuple[Path, ...] = ()
     attempt: str = "attempt-01"
     allow_unmerged_commit: bool = False
 
@@ -244,6 +245,7 @@ class _ValidatedPacketContext:
     canary_block: dict[str, Any] | None
     canary_eval_metrics: dict[str, Any] | None
     canary_eval_smoke: dict[str, Any] | None = None
+    historical_pool_spec: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -323,6 +325,7 @@ def runtime_source_paths(commit: str) -> list[str]:
         "exports.py",
         "job.py",
         "job.sh",
+        "league.py",
         "net.py",
         "ppo.py",
         "requirements.txt",
@@ -362,6 +365,7 @@ def runtime_source_paths(commit: str) -> list[str]:
     core_v3_ppo_names = v3_ppo_names - {
         "anchor_eval.py",
         "arena_eval.py",
+        "league.py",
         "scripted_opponents.py",
     }
     required_relpaths = (
@@ -781,6 +785,44 @@ def _extract_canary_eval_smoke_metrics(canary_receipt: Path | str) -> dict[str, 
     return dict(smoke)
 
 
+def _resolve_historical_pool_spec(opts: PreparePacketOptions) -> dict[str, Any] | None:
+    """Validate and losslessly pack ``--historical-pool`` checkpoints into memory."""
+    if not opts.historical_pool:
+        return None
+    if opts.mode not in ("train", "canary"):
+        raise ValueError(
+            f"--historical-pool is only supported in --mode train or --mode canary, "
+            f"got --mode {opts.mode}"
+        )
+    ckpt_paths = discover_eval_checkpoints(opts.historical_pool, min_checkpoints=1)
+    loaded_records, ref_game_dict, _ = _load_and_validate_checkpoint_records(ckpt_paths)
+    seen_sha: set[str] = set()
+    unique_records: list[dict[str, Any]] = []
+    for rec in loaded_records:
+        sha = str(rec["src_sha256"])
+        if sha not in seen_sha:
+            seen_sha.add(sha)
+            unique_records.append(rec)
+    labels = resolve_unique_labels([Path(rec["src_path"]) for rec in unique_records], None)
+    bundle_records = [
+        extract_eval_policy_bundle_record(
+            Path(rec.get("input_path") or rec["src_path"]), weights_only=True
+        )
+        for rec in unique_records
+    ]
+    bundle_bytes, bundle_summary = pack_eval_policy_bundle_records(bundle_records)
+    return {
+        "records": unique_records,
+        "labels": labels,
+        "net_sizes": tuple(str(rec["net_size"]) for rec in unique_records),
+        "game_config": dict(ref_game_dict or {}),
+        "bundle_records": bundle_records,
+        "bundle_bytes": bundle_bytes,
+        "bundle_summary": bundle_summary,
+        "raw_total_bytes": sum(int(rec["raw_size_bytes"]) for rec in unique_records),
+    }
+
+
 def _stage_validate_options(opts: PreparePacketOptions) -> _ValidatedPacketContext:
     """Stage 1: Validate mode/GPU/commit/paths/canary-receipt and resolve prior artifacts."""
     if opts.mode not in PREPARE_MODES:
@@ -901,6 +943,25 @@ def _stage_validate_options(opts: PreparePacketOptions) -> _ValidatedPacketConte
             "--allow-recipe-change requires a prior checkpoint continuation "
             "(--prior-output-dir containing a verified checkpoint)"
         )
+    hist_pool_spec = _resolve_historical_pool_spec(opts)
+    if hist_pool_spec is not None:
+        if "research/v3_ppo/arena_eval.py" not in source_paths:
+            raise ValueError(
+                f"Pinned commit {resolved_commit} is missing research/v3_ppo/arena_eval.py "
+                "required for --historical-pool bundle packing"
+            )
+        if "research/v3_ppo/league.py" not in source_paths:
+            raise ValueError(
+                f"Pinned commit {resolved_commit} is missing research/v3_ppo/league.py "
+                "required for --historical-pool"
+            )
+        if prior.staged_base_cfg is not None and (
+            hist_pool_spec["game_config"] != prior.staged_base_cfg.game_config.to_dict()
+        ):
+            raise ValueError(
+                "Incompatible game_config between --historical-pool checkpoints and "
+                "--prior-output-dir checkpoint"
+            )
 
     canary_block: dict[str, Any] | None = None
     canary_eval_metrics: dict[str, Any] | None = None
@@ -929,6 +990,7 @@ def _stage_validate_options(opts: PreparePacketOptions) -> _ValidatedPacketConte
         canary_block=canary_block,
         canary_eval_metrics=canary_eval_metrics,
         canary_eval_smoke=canary_eval_smoke,
+        historical_pool_spec=hist_pool_spec,
     )
 
 
@@ -1348,6 +1410,20 @@ def _size_train_mode(
             reference_label="ckpt",
             candidate_label="requested",
         )
+        if (
+            ctx.prior.chosen_checkpoint is not None
+            and ctx.prior.chosen_checkpoint.get("kind") == "full"
+            and (
+                staged_base_cfg.resolved_learner_slots != cfg_obj.resolved_learner_slots
+                or staged_base_cfg.league_enabled != cfg_obj.league_enabled
+                or staged_base_cfg.league_historical_slots != cfg_obj.league_historical_slots
+                or staged_base_cfg.league_scripted_slots != cfg_obj.league_scripted_slots
+            )
+        ):
+            raise ValueError(
+                "Changing learner_slots or league_*_slots on continuation requires a LIGHT "
+                "checkpoint (not a simulator FULL checkpoint)."
+            )
         chosen_u = int((ctx.prior.chosen_checkpoint or {}).get("updates_completed", 0))
         recipe_change_rec = (
             build_recipe_change_record(
@@ -1365,7 +1441,44 @@ def _size_train_mode(
                 new_record=recipe_change_rec,
             )
 
-    memory_estimate = validate_memory_budget(cfg_obj, ctx.gpu_norm)
+    if cfg_obj.league_enabled and "research/v3_ppo/league.py" not in ctx.source_paths:
+        raise ValueError(
+            f"Pinned commit {ctx.resolved_commit} is missing research/v3_ppo/league.py "
+            "required for opponent league"
+        )
+    if (
+        any(op in ("head_evader", "cut_off") for op in cfg_obj.resolved_league_scripted_opponents)
+        and "research/v3_ppo/scripted_opponents.py" not in ctx.source_paths
+    ):
+        raise ValueError(
+            f"Pinned commit {ctx.resolved_commit} is missing research/v3_ppo/scripted_opponents.py "
+            "required for head_evader / cut_off league_scripted_opponents"
+        )
+    if ctx.historical_pool_spec is not None:
+        if int(cfg_obj.league_historical_slots) <= 0:
+            raise ValueError(
+                "--historical-pool requires league_historical_slots > 0 in the training recipe"
+            )
+        if ctx.historical_pool_spec["game_config"] != cfg_obj.game_config.to_dict():
+            raise ValueError(
+                "Incompatible game_config between --historical-pool checkpoints and training config"
+            )
+    elif (
+        int(cfg_obj.league_historical_slots) > 0
+        and int(cfg_obj.league_self_snapshot_every_updates) <= 0
+    ):
+        raise ValueError(
+            "league_historical_slots > 0 requires --historical-pool checkpoints and/or "
+            "league_self_snapshot_every_updates > 0"
+        )
+
+    memory_estimate = validate_memory_budget(
+        cfg_obj,
+        ctx.gpu_norm,
+        historical_pool_net_sizes=(
+            ctx.historical_pool_spec["net_sizes"] if ctx.historical_pool_spec is not None else None
+        ),
+    )
     minibatch_remainder = check_minibatch_divisibility(cfg_obj)
 
     eff_world_bytes = _resolve_measured_world_bytes(opts, cfg_obj)
@@ -1381,6 +1494,8 @@ def _size_train_mode(
         int(ctx.prior.chosen_checkpoint["size_bytes"])
         if ctx.prior.kind == "checkpoint" and ctx.prior.chosen_checkpoint is not None
         else 0
+    ) + (
+        len(ctx.historical_pool_spec["bundle_bytes"]) if ctx.historical_pool_spec is not None else 0
     )
     wall_headroom = estimate_train_wall_headroom(
         cfg_obj,
@@ -2677,6 +2792,8 @@ def _stage_export_caps(
         int(ctx.prior.chosen_checkpoint["size_bytes"])
         if ctx.prior.kind == "checkpoint" and ctx.prior.chosen_checkpoint is not None
         else 0
+    ) + (
+        len(ctx.historical_pool_spec["bundle_bytes"]) if ctx.historical_pool_spec is not None else 0
     )
     wall_headroom = validate_train_wall_headroom(
         cfg_obj,
@@ -2853,6 +2970,56 @@ def _stage_inputs(
         ledger["eval_policies"] = eval_entries
         if capped.sized.anchor_ledger_spec is not None:
             ledger["anchor_eval"] = dict(capped.sized.anchor_ledger_spec)
+
+    if ctx.historical_pool_spec is not None:
+        pool_rel_dest = "historical_pool.bundle.pt"
+        dst_pool_bundle = pkt_inputs_dir / pool_rel_dest
+        pool_bytes = ctx.historical_pool_spec["bundle_bytes"]
+        pool_summary = ctx.historical_pool_spec["bundle_summary"]
+        pool_sha = write_create_only_artifact(dst_pool_bundle, pool_bytes)
+        pool_size = int(pool_summary["size_bytes"])
+        inputs_list.append(
+            {"path": str(dst_pool_bundle), "dest": pool_rel_dest, "sha256": pool_sha}
+        )
+        ledger["historical_pool_bundle"] = {
+            "schema": V3_EVAL_POLICY_BUNDLE_SCHEMA,
+            "relpath": pool_rel_dest,
+            "sha256": pool_sha,
+            "size_bytes": pool_size,
+            "num_policies": len(ctx.historical_pool_spec["records"]),
+            "weights_only": True,
+        }
+        ledger["verified_units"].append(
+            {
+                "unit_id": "historical_pool_bundle",
+                "relpath": pool_rel_dest,
+                "sha256": pool_sha,
+                "size_bytes": pool_size,
+            }
+        )
+        pool_entries: list[dict[str, Any]] = []
+        for idx_p, (rec, lbl, pol_meta) in enumerate(
+            zip(
+                ctx.historical_pool_spec["records"],
+                ctx.historical_pool_spec["labels"],
+                pool_summary["policies"],
+            )
+        ):
+            pool_entries.append(
+                {
+                    "index": int(idx_p),
+                    "label": str(lbl),
+                    "relpath": pool_rel_dest,
+                    "bundle_policy_index": int(pol_meta["policy_index"]),
+                    "sha256": pool_sha,
+                    "policy_sha256": str(pol_meta["policy_sha256"]),
+                    "source_checkpoint_path": str(rec["src_path"]),
+                    "source_checkpoint_sha256": str(rec["src_sha256"]),
+                    "raw_checkpoint_size_bytes": int(rec["raw_size_bytes"]),
+                    "weights_only": True,
+                }
+            )
+        ledger["historical_pool_policies"] = pool_entries
 
     if ctx.prior.kind == "eval_candidates":
         for cand_json in ctx.prior.eval_candidate_paths:
@@ -3218,6 +3385,40 @@ def _stage_write_manifest(
             file=sys.stderr,
             flush=True,
         )
+        if ctx.historical_pool_spec is not None:
+            pool_upload_est = _estimate_eval_packet_upload(
+                staged_file_sizes,
+                is_canary=(opts.mode == "canary"),
+            )
+            if not bool(pool_upload_est["fits_transfer_cap"]):
+                pool_records = ctx.historical_pool_spec["bundle_records"]
+                other_sizes = [
+                    int(Path(inp["path"]).stat().st_size)
+                    for inp in staged.inputs_list
+                    if inp.get("dest") != "historical_pool.bundle.pt"
+                ]
+                fit_k = 0
+                for k_try in range(1, len(pool_records) + 1):
+                    sub_b, _ = pack_eval_policy_bundle_records(pool_records[:k_try])
+                    est_try = _estimate_eval_packet_upload(
+                        [len(sub_b), *other_sizes],
+                        is_canary=(opts.mode == "canary"),
+                    )
+                    if bool(est_try["fits_transfer_cap"]):
+                        fit_k = k_try
+                    else:
+                        break
+                cap_sec = float(pool_upload_est["transfer_cap_seconds"])
+                raise ValueError(
+                    f"Refusing {opts.mode} packet: historical_pool staged upload is "
+                    f"{staged_upload_bytes:,} bytes ({staged_upload_bytes / 1_000_000.0:.2f} MB "
+                    f"across {staged_upload_file_count} files, "
+                    f"{pool_upload_est['staging_control_calls']} staging control calls), "
+                    f"estimated at {pool_upload_est['estimated_upload_seconds']:.2f} s, "
+                    f"exceeding the {cap_sec:.1f} s Colab CLI transfer cap; "
+                    f"at most {fit_k} of the {len(pool_records)} historical pool checkpoints "
+                    "would fit."
+                )
         if opts.mode == "canary" and est_upload_seconds > CANARY_MAX_ESTIMATED_UPLOAD_SECONDS:
             raise ValueError(
                 f"Refusing canary packet: staged upload is {staged_upload_bytes:,} bytes "
@@ -3373,6 +3574,21 @@ def _stage_write_manifest(
             summary["eval_canary_upload"]["anchor_capacity"] = sized.anchor_capacity
     if sized.anchor_capacity is not None:
         summary["anchor_capacity"] = sized.anchor_capacity
+    if ctx.historical_pool_spec is not None:
+        pool_up = _estimate_eval_packet_upload(
+            staged_file_sizes,
+            is_canary=(opts.mode == "canary"),
+        )
+        summary["historical_pool_upload"] = {
+            "num_policies": len(ctx.historical_pool_spec["records"]),
+            "labels": list(ctx.historical_pool_spec["labels"]),
+            "raw_checkpoints_total_bytes": int(ctx.historical_pool_spec["raw_total_bytes"]),
+            "bundle_size_bytes": int(ctx.historical_pool_spec["bundle_summary"]["size_bytes"]),
+            "staged_inputs_total_bytes": staged_upload_bytes,
+            "staged_inputs_file_count": staged_upload_file_count,
+            "estimated_upload_seconds": round(float(pool_up["estimated_upload_seconds"]), 2),
+            "transfer_cap_seconds": float(pool_up["transfer_cap_seconds"]),
+        }
     return summary
 
 
@@ -3460,6 +3676,7 @@ def prepare_v3_ppo_packet(
     explicit_eval_estimated_seconds: bool = False,
     measured_packed_bytes_per_world: int | None = None,
     measured_checkpoint_bytes: int | None = None,
+    historical_pool: Sequence[Path | str] = (),
     attempt: str = "attempt-01",
     allow_unmerged_commit: bool = False,
 ) -> dict[str, Any]:
@@ -3539,6 +3756,7 @@ def prepare_v3_ppo_packet(
         explicit_eval_estimated_seconds=explicit_eval_estimated_seconds,
         measured_packed_bytes_per_world=measured_packed_bytes_per_world,
         measured_checkpoint_bytes=measured_checkpoint_bytes,
+        historical_pool=tuple(Path(p) for p in historical_pool),
         attempt=attempt,
         allow_unmerged_commit=allow_unmerged_commit,
     )
@@ -3787,6 +4005,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--measured-packed-bytes-per-world", type=int, default=None)
     parser.add_argument("--measured-checkpoint-bytes", type=int, default=None)
+    parser.add_argument(
+        "--historical-pool",
+        nargs="+",
+        type=Path,
+        default=None,
+        help=(
+            "Checkpoint file(s), directory, or .txt/.json list staged into "
+            "historical_pool.bundle.pt for opponent league training."
+        ),
+    )
     parser.add_argument("--attempt", type=str, default="attempt-01")
     parser.add_argument("--allow-unmerged-commit", action="store_true")
     return parser
@@ -3896,6 +4124,7 @@ def options_from_cli_args(
         explicit_eval_estimated_seconds=explicit_eval_estimated_seconds,
         measured_packed_bytes_per_world=args.measured_packed_bytes_per_world,
         measured_checkpoint_bytes=args.measured_checkpoint_bytes,
+        historical_pool=tuple(args.historical_pool or ()),
         attempt=args.attempt,
         allow_unmerged_commit=bool(args.allow_unmerged_commit),
     )

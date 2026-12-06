@@ -325,6 +325,49 @@ def validate_staged_ledger_resume(
 _validate_staged_ledger_resume = validate_staged_ledger_resume
 
 
+def validate_staged_historical_pool(
+    *,
+    input_dir: Path | None,
+    ledger_path: Path | None,
+) -> dict[str, Any] | None:
+    """Validate optional staged ``historical_pool_bundle`` in ``input_dir`` from ``ledger_path``."""
+    if ledger_path is None or not Path(ledger_path).is_file():
+        return None
+    ledger = json.loads(Path(ledger_path).read_text(encoding="utf-8"))
+    if ledger.get("namespace") not in (None, V3_PPO_NAMESPACE):
+        raise ValueError(
+            f"Foreign ledger namespace {ledger.get('namespace')!r} != {V3_PPO_NAMESPACE!r}"
+        )
+    bundle_entry = ledger.get("historical_pool_bundle")
+    if not isinstance(bundle_entry, dict):
+        return None
+    if input_dir is None:
+        raise ValueError("ledger specifies historical_pool_bundle, but input_dir is None")
+    in_dir = Path(input_dir)
+    rel = str(bundle_entry["relpath"])
+    bundle_path = in_dir / rel
+    if not bundle_path.is_file():
+        raise FileNotFoundError(f"Missing staged historical pool bundle at {bundle_path}")
+    actual_sha = sha256_file(bundle_path)
+    if actual_sha != bundle_entry.get("sha256"):
+        raise ValueError(
+            f"Staged historical pool bundle SHA-256 mismatch: "
+            f"{actual_sha} != {bundle_entry.get('sha256')}"
+        )
+    policies_list = ledger.get("historical_pool_policies")
+    if not isinstance(policies_list, list) or not policies_list:
+        raise ValueError(
+            "ledger historical_pool_bundle requires non-empty historical_pool_policies"
+        )
+    return {
+        "bundle_path": bundle_path,
+        "relpath": rel,
+        "sha256": actual_sha,
+        "size_bytes": int(bundle_path.stat().st_size),
+        "policies": list(policies_list),
+    }
+
+
 def select_best_resume_candidate(
     *,
     work_ckpts: Path,

@@ -78,17 +78,21 @@ def compute_step_reward(
 ) -> torch.Tensor:
     """Compute per-seat step reward ``(E, N)`` in ``float32`` from ``StepInfo`` and ``cfg``.
 
-    Mirrors ``arena_ppo``'s survival length-integral reward (`reward_alive_length_coef * L_t`)
-    and adds v3 ``StepInfo`` dense growth/boost-shed delta (`reward_length_delta_coef *
-    (length - prev_length)` on surviving steps), kill credit (`reward_kill_coef * kill_credit`
-    on surviving steps), and a dying-snake-only death penalty (`-reward_death_penalty` where
-    ``acted & info.died``).
+    Supports three ``reward_death_mode`` modes (default ``"flat"`` is bit-identical to legacy):
+      - ``"flat"``: dying ticks pay ``-reward_death_penalty`` regardless of snake length.
+      - ``"length"``: dying ticks pay
+        ``-(reward_death_penalty + reward_death_length_coef * max(0, prev_length - L0))`` where
+        ``L0 = cfg.resolved_reward_death_min_length`` (default ``game_config.start_length``).
+      - ``"potential"``: Ng et al. (1999) potential-based shaping with ``Phi(s) = c * L(s)`` when
+        alive and ``Phi(dead) = 0`` (``c = cfg.reward_death_length_coef``), adding
+        ``c * (gamma * length - prev_length)`` on surviving steps and ``-c * prev_length`` on
+        dying steps on top of ``-reward_death_penalty``.
 
     Note on simultaneous kills + death: ``GameV3Sim`` awards ``StepInfo.kill_credit`` even when
     the killer dies on the same tick (game rule). In ``compute_step_reward``, dying ticks pay
-    strictly ``-reward_death_penalty`` with no positive kill bonus so mutual head-on suicide
-    collisions are never subsidized; evaluation telemetry (`eval.py`) counts all ``acted``
-    kills including simultaneous deaths. Non-acting slots (`~acted`) receive exact ``0.0``.
+    strictly the death reward with no positive kill bonus so mutual head-on suicide collisions
+    are never subsidized; evaluation telemetry (`eval.py`) counts all ``acted`` kills including
+    simultaneous deaths. Non-acting slots (`~acted`) receive exact ``0.0``.
     """
     died = acted & info.died
     survived = acted & (~info.died)
@@ -104,7 +108,23 @@ def compute_step_reward(
         + float(cfg.reward_kill_coef) * kills_f
     )
     zeros = torch.zeros_like(post_len_f)
-    death_reward = torch.full_like(post_len_f, -float(cfg.reward_death_penalty))
+    death_mode = cfg.reward_death_mode
+    if death_mode == "flat":
+        death_reward = torch.full_like(post_len_f, -float(cfg.reward_death_penalty))
+    elif death_mode == "length":
+        prev_len_f = info.prev_length.to(torch.float32)
+        l0 = float(cfg.resolved_reward_death_min_length)
+        excess_len = (prev_len_f - l0).clamp_min(0.0)
+        death_reward = -(
+            float(cfg.reward_death_penalty) + float(cfg.reward_death_length_coef) * excess_len
+        )
+    elif death_mode == "potential":
+        prev_len_f = info.prev_length.to(torch.float32)
+        pot_c = float(cfg.reward_death_length_coef)
+        survive_reward = survive_reward + pot_c * (float(cfg.gamma) * post_len_f - prev_len_f)
+        death_reward = -(float(cfg.reward_death_penalty) + pot_c * prev_len_f)
+    else:
+        raise ValueError(f"Unsupported reward_death_mode {death_mode!r}")
     return torch.where(survived, survive_reward, torch.where(died, death_reward, zeros))
 
 

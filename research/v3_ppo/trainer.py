@@ -6,7 +6,7 @@ import inspect
 import io
 import random
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +22,8 @@ from research.arena_ppo.runtime import (
     synchronize_device,
     verify_completed_artifact,
 )
-from research.game_v3.obs import LearnerIndex, allocate_obs_batch, build_obs
+from research.game_v3.obs import LearnerIndex, ObservationBatch, allocate_obs_batch, build_obs
+from research.game_v3.rng import rng_u63_np
 from research.game_v3.sim import GameV3Sim
 from research.v3_ppo.buffer import Uint8RolloutBuffer, assert_obs_batch_matches_layout
 from research.v3_ppo.checkpoint_io import (
@@ -49,14 +50,25 @@ from research.v3_ppo.eval import (
     compute_step_reward,
     derive_world_seeds,
     evaluate_policy,
+    preserve_rng_state,
     scripted_opponent_actions,
 )
 from research.v3_ppo.exports import write_create_only_artifact, write_create_only_json
+from research.v3_ppo.league import (
+    HistoricalPoolMember,
+    LeagueManager,
+    LeagueSeatLayout,
+    build_league_seat_layout,
+    load_historical_pool_members,
+)
 from research.v3_ppo.net import (
     EgoMultiScaleNet,
     EgoMultiScaleNetConfig,
     symlog_two_hot_loss,
 )
+
+WORLD_STAGGER_PHASE_STREAM_ID: int = 7201
+WORLD_RESET_SEED_STREAM_ID: int = 7202
 
 
 class StopRequestedError(RuntimeError):
@@ -130,6 +142,7 @@ class V3PPOTrainer:
         device: str | torch.device = "cpu",
         learner_mask: torch.Tensor | None = None,
         mature_sim_state: dict[str, Any] | None = None,
+        historical_pool: Sequence[HistoricalPoolMember] | Sequence[Path | str] | None = None,
     ) -> None:
         self.cfg = cfg
         self.obs_layout = obs_layout_from_game_config(cfg.game_config)
@@ -157,7 +170,10 @@ class V3PPOTrainer:
         if mature_sim_state is not None:
             self.sim.load_state_dict(mature_sim_state)
 
+        seat_layout: LeagueSeatLayout | None = None
         if learner_mask is not None:
+            if cfg.league_enabled:
+                raise ValueError("Custom learner_mask cannot be combined with league_*_slots > 0")
             if learner_mask.shape != (self.sim.E, self.sim.N) or learner_mask.dtype != torch.bool:
                 raise ValueError(
                     f"learner_mask must be bool of shape {(self.sim.E, self.sim.N)}, "
@@ -165,6 +181,18 @@ class V3PPOTrainer:
                 )
             mask_dev = learner_mask.to(device=self.device)
             self._is_prefix_all_learners = bool(mask_dev.all().item())
+        elif cfg.league_enabled:
+            seat_layout = build_league_seat_layout(
+                seed=cfg.seed,
+                num_envs=self.sim.E,
+                num_snakes=self.sim.N,
+                learner_slots=cfg.resolved_learner_slots,
+                historical_slots=cfg.league_historical_slots,
+                scripted_slots=cfg.league_scripted_slots,
+                device=self.device,
+            )
+            mask_dev = seat_layout.learner_mask
+            self._is_prefix_all_learners = False
         else:
             k_slots = cfg.resolved_learner_slots
             mask_dev = torch.zeros((self.sim.E, self.sim.N), dtype=torch.bool, device=self.device)
@@ -244,6 +272,90 @@ class V3PPOTrainer:
         self.episode_return_acc = torch.zeros((self.M,), dtype=torch.float32, device=self.device)
         self.last_rollout_mean_ep_return: float = 0.0
         self.last_eval_metrics: dict[str, Any] | None = None
+        self.world_resets_executed: int = 0
+        self._world_age_cpu: np.ndarray | None = None
+        self._world_reset_count_cpu: np.ndarray = np.zeros((self.sim.E,), dtype=np.int64)
+        if int(cfg.world_reset_age_ticks) > 0:
+            if mature_sim_state is not None:
+                self._world_age_cpu = (
+                    self.sim.world_ticks.detach().cpu().numpy().astype(np.int64, copy=True)
+                )
+            else:
+                self._apply_staggered_world_phases(salt=0)
+
+        self.league: LeagueManager | None = None
+        if seat_layout is not None:
+            init_members: list[HistoricalPoolMember] = []
+            if historical_pool:
+                first_item = historical_pool[0]
+                if isinstance(first_item, HistoricalPoolMember):
+                    init_members = list(historical_pool)  # type: ignore[arg-type]
+                else:
+                    with preserve_rng_state():
+                        ckpt_paths = [Path(p) for p in historical_pool]  # type: ignore[arg-type]
+                        init_members = load_historical_pool_members(
+                            cfg=cfg,
+                            obs_layout=self.obs_layout,
+                            device=self.device,
+                            checkpoint_paths=ckpt_paths,
+                        )
+            with preserve_rng_state():
+                self.league = LeagueManager(
+                    cfg=cfg,
+                    sim=self.sim,
+                    seat_layout=seat_layout,
+                    obs_layout=self.obs_layout,
+                    initial_members=init_members,
+                )
+
+    def _apply_staggered_world_phases(self, *, salt: int) -> None:
+        """Spread ``sim.world_ticks`` and ``_world_age_cpu`` uniformly across ``[0, A)``."""
+        age_cap = int(self.cfg.world_reset_age_ticks)
+        if age_cap <= 0:
+            self._world_age_cpu = None
+            return
+        e_cnt = int(self.sim.E)
+        raw_phases = (np.arange(e_cnt, dtype=np.int64) * age_cap) // e_cnt
+        draws = rng_u63_np(
+            int(self.cfg.seed),
+            WORLD_STAGGER_PHASE_STREAM_ID,
+            int(salt),
+            np.arange(e_cnt, dtype=np.int64),
+        )
+        perm = np.argsort(draws, kind="mergesort")
+        phases = raw_phases[perm].astype(np.int64, copy=True)
+        self._world_age_cpu = phases
+        with torch.no_grad():
+            self.sim.world_ticks.copy_(
+                torch.as_tensor(phases, dtype=torch.int64, device=self.device)
+            )
+
+    @torch.no_grad()
+    def _values_for_obs_batch(self, obs: ObservationBatch) -> torch.Tensor:
+        """Evaluate scalar value predictions for an arbitrary ``ObservationBatch``."""
+        m_total = int(obs.raster_s1.shape[0])
+        if m_total == 0:
+            return torch.empty((0,), dtype=torch.float32, device=self.device)
+        chunk = max(1, min(m_total, self.cfg.resolved_actor_chunk_learners))
+        if chunk == m_total:
+            return self.model(
+                obs.raster_s1,
+                obs.raster_s4,
+                obs.raster_s16,
+                obs.scalars,
+                action_mask=obs.action_mask,
+            ).value
+        values = torch.empty((m_total,), dtype=torch.float32, device=self.device)
+        for start in range(0, m_total, chunk):
+            end = min(m_total, start + chunk)
+            values[start:end] = self.model(
+                obs.raster_s1[start:end],
+                obs.raster_s4[start:end],
+                obs.raster_s16[start:end],
+                obs.scalars[start:end],
+                action_mask=obs.action_mask[start:end],
+            ).value
+        return values
 
     @torch.no_grad()
     def _act_learners_chunked(
@@ -334,6 +446,14 @@ class V3PPOTrainer:
 
         env_idx = self.learner_index.env_idx
         slot_idx = self.learner_index.slot_idx
+        age_cap = int(self.cfg.world_reset_age_ticks)
+        reset_boot_records: list[tuple[int, torch.Tensor, torch.Tensor]] = []
+
+        if self.league is not None:
+            self.league.ensure_non_empty_pool(
+                self.raw_model, updates_completed=self.updates_completed
+            )
+            self.league.begin_rollout_stats()
 
         for t in range(self.cfg.rollout_len):
             if should_stop is not None and should_stop():
@@ -368,7 +488,15 @@ class V3PPOTrainer:
                 obs_t.action_mask,
                 greedy=False,
             )
-            if self._is_prefix_all_learners:
+            if self.league is not None:
+                world_actions = torch.zeros(
+                    (self.sim.E, self.sim.N), dtype=torch.long, device=self.device
+                )
+                world_actions[env_idx, slot_idx] = learner_actions
+                self.obs_builds_executed += self.league.fill_opponent_actions(
+                    self.sim, world_actions
+                )
+            elif self._is_prefix_all_learners:
                 world_actions = learner_actions.view(self.sim.E, self.sim.N)
             else:
                 world_actions = scripted_opponent_actions(self.sim, self.cfg.opponent_policy)
@@ -382,6 +510,12 @@ class V3PPOTrainer:
             is_rollout_end = t == (self.cfg.rollout_len - 1)
             info = self.sim.step(world_actions, truncate=is_rollout_end)
             step_rew_es = compute_step_reward(info, acted_es, self.cfg)
+            if self.league is not None:
+                self.league.record_step_stats(
+                    info=info,
+                    acted_es=acted_es,
+                    learner_index=self.learner_index,
+                )
             if stage_timing:
                 synchronize_device(self.device)
                 sim_sec += time.perf_counter() - t_sim0
@@ -390,6 +524,29 @@ class V3PPOTrainer:
             died_m = acted_m & info.died[env_idx, slot_idx]
             survived_m = acted_m & (~info.died[env_idx, slot_idx])
             trunc_m = survived_m & info.truncated[env_idx, slot_idx]
+
+            reset_envs: np.ndarray | None = None
+            reset_world_mask: torch.Tensor | None = None
+            reset_learner_m: torch.Tensor | None = None
+            if age_cap > 0 and self._world_age_cpu is not None:
+                self._world_age_cpu += 1
+                due_envs = np.nonzero(self._world_age_cpu >= age_cap)[0]
+                if due_envs.size > 0:
+                    reset_envs = due_envs
+                    reset_mask_np = np.zeros((self.sim.E,), dtype=bool)
+                    reset_mask_np[due_envs] = True
+                    reset_world_mask = torch.as_tensor(
+                        reset_mask_np, dtype=torch.bool, device=self.device
+                    )
+                    reset_learner_m = reset_world_mask[env_idx]
+                    trunc_m = trunc_m | (survived_m & reset_learner_m)
+                    sub_index = LearnerIndex(
+                        self.sim, self.learner_index.mask & reset_world_mask[:, None]
+                    )
+                    sub_obs = build_obs(self.sim, learner_index=sub_index)
+                    self.obs_builds_executed += 1
+                    v_pre_reset = self._values_for_obs_batch(sub_obs)
+                    reset_boot_records.append((t, torch.where(reset_learner_m)[0], v_pre_reset))
 
             self.buffer.actions[t] = learner_actions.to(torch.uint8)
             self.buffer.log_probs[t] = log_probs
@@ -413,6 +570,30 @@ class V3PPOTrainer:
                 self.episode_return_acc,
             )
 
+            if (
+                reset_envs is not None
+                and reset_world_mask is not None
+                and reset_learner_m is not None
+                and self._world_age_cpu is not None
+            ):
+                self.episode_return_acc = torch.where(
+                    reset_learner_m, zeros_m, self.episode_return_acc
+                )
+                self._world_reset_count_cpu[reset_envs] += 1
+                seed_slots = (
+                    reset_envs.astype(np.int64) * 1_000_003
+                    + self._world_reset_count_cpu[reset_envs]
+                )
+                seed_draws = rng_u63_np(
+                    int(self.cfg.seed), WORLD_RESET_SEED_STREAM_ID, 0, seed_slots
+                )
+                reset_seeds = [int(v) if int(v) != 0 else 1 for v in seed_draws.tolist()]
+                self.sim.reset_worlds(reset_world_mask, seeds=reset_seeds)
+                self._world_age_cpu[reset_envs] = 0
+                self.world_resets_executed += int(reset_envs.size)
+                if self.league is not None:
+                    self.league.resample_worlds(reset_envs)
+
         if stage_timing:
             synchronize_device(self.device)
             t_obs_boot = time.perf_counter()
@@ -433,11 +614,25 @@ class V3PPOTrainer:
             synchronize_device(self.device)
             forward_sec += time.perf_counter() - t_fwd_boot
 
+        trunc_bootstrap: torch.Tensor | None = None
+        if reset_boot_records:
+            trunc_bootstrap = torch.empty(
+                (self.cfg.rollout_len, self.M), dtype=torch.float32, device=self.device
+            )
+            if self.cfg.rollout_len > 1:
+                trunc_bootstrap[:-1].copy_(self.buffer.values[1:])
+            trunc_bootstrap[-1].copy_(last_values)
+            for t_rec, m_idx_rec, v_pre_rec in reset_boot_records:
+                trunc_bootstrap[t_rec, m_idx_rec] = v_pre_rec
+
         self.buffer.compute_gae(
             last_values=last_values,
             gamma=self.cfg.gamma,
             gae_lambda=self.cfg.gae_lambda,
+            trunc_bootstrap=trunc_bootstrap,
         )
+        if self.league is not None:
+            self.league.finalize_rollout_stats()
 
         alive_now = self.sim.alive[env_idx, slot_idx]
         alive_cnt = alive_now.to(torch.float32).sum().clamp_min(1.0)
@@ -703,6 +898,12 @@ class V3PPOTrainer:
         """
         coll = self.collect_rollout(should_stop=should_stop, stage_timing=stage_timing)
         ppo_stats, learn_sec = self.ppo_update(should_stop=should_stop)
+        added_snapshot: HistoricalPoolMember | None = None
+        if self.league is not None:
+            with preserve_rng_state():
+                added_snapshot = self.league.maybe_step_update_hooks(
+                    self.raw_model, updates_completed=self.updates_completed
+                )
         collect_sec = float(coll["collect_seconds"])
         total_sec = max(1.0e-9, collect_sec + learn_sec)
         agent_steps = self.cfg.rollout_len * self.sim.E * self.sim.N
@@ -727,6 +928,12 @@ class V3PPOTrainer:
             out["sim_seconds"] = round(float(coll["sim_seconds"]), 6)
             out["obs_seconds"] = round(float(coll["obs_seconds"]), 6)
             out["forward_seconds"] = round(float(coll["forward_seconds"]), 6)
+        if self.league is not None:
+            out["league_pool_size"] = len(self.league.pool)
+            if added_snapshot is not None:
+                out["league_snapshot_added"] = added_snapshot.label
+        if int(self.cfg.world_reset_age_ticks) > 0:
+            out["world_resets_executed"] = int(self.world_resets_executed)
         return out
 
     def run_evaluation(
@@ -789,6 +996,13 @@ class V3PPOTrainer:
         }
         if self.cfg.recipe_change_history:
             out["recipe_change_history"] = [dict(r) for r in self.cfg.recipe_change_history]
+        if self.league is not None:
+            out["league_state"] = self.league.state_dict()
+        if int(self.cfg.world_reset_age_ticks) > 0:
+            out["world_reset_state"] = {
+                "world_resets_executed": int(self.world_resets_executed),
+                "world_reset_count": self._world_reset_count_cpu.tolist(),
+            }
         return out
 
     def save_light_checkpoint(self, path: Path, *, restart_generation: int | None = None) -> str:
@@ -940,6 +1154,7 @@ class V3PPOTrainer:
         *,
         restore_rng: bool,
         allow_recipe_change: bool = False,
+        require_matching_learner_mask: bool = True,
     ) -> dict[str, Any] | None:
         ckpt_cfg = V3PPOConfig.from_dict(ckpt["config"])
         assert_resume_config_compatible(
@@ -960,7 +1175,7 @@ class V3PPOTrainer:
                 )
 
         saved_mask = ckpt.get("learner_mask")
-        if isinstance(saved_mask, torch.Tensor):
+        if require_matching_learner_mask and isinstance(saved_mask, torch.Tensor):
             if not torch.equal(
                 saved_mask.to(device=self.device, dtype=torch.bool), self.learner_index.mask
             ):
@@ -1003,6 +1218,17 @@ class V3PPOTrainer:
                 torch.cuda.set_rng_state_all(rng["torch_cuda"])
             if isinstance(rng.get("perm_gen"), torch.Tensor):
                 self.perm_gen.set_state(rng["perm_gen"])
+
+        if self.league is not None and isinstance(ckpt.get("league_state"), dict):
+            self.league.load_state_dict(ckpt["league_state"])
+        if int(self.cfg.world_reset_age_ticks) > 0 and isinstance(
+            ckpt.get("world_reset_state"), dict
+        ):
+            wrs = ckpt["world_reset_state"]
+            self.world_resets_executed = int(wrs.get("world_resets_executed", 0))
+            saved_rc = wrs.get("world_reset_count")
+            if isinstance(saved_rc, list) and len(saved_rc) == self.sim.E:
+                self._world_reset_count_cpu = np.asarray(saved_rc, dtype=np.int64)
 
         recipe_change = build_recipe_change_record(
             update=int(self.updates_completed),
@@ -1047,6 +1273,10 @@ class V3PPOTrainer:
             )
             self.sim.load_state_dict(merged_sim_sd)
             self.sim.clean_step_streak = int(clean_streak)
+            if int(self.cfg.world_reset_age_ticks) > 0:
+                self._world_age_cpu = (
+                    self.sim.world_ticks.detach().cpu().numpy().astype(np.int64, copy=True)
+                )
             self.episode_return_acc.copy_(
                 light_ckpt["episode_return_acc"].to(device=self.device, dtype=torch.float32)
             )
@@ -1077,6 +1307,7 @@ class V3PPOTrainer:
                 ckpt,
                 restore_rng=restore_rng,
                 allow_recipe_change=allow_recipe_change,
+                require_matching_learner_mask=(not allow_recipe_change),
             )
             fresh_seeds = derive_world_seeds(
                 self.cfg.seed,
@@ -1090,6 +1321,8 @@ class V3PPOTrainer:
                     device=self.device,
                     seeds=fresh_seeds,
                 )
+            if int(self.cfg.world_reset_age_ticks) > 0:
+                self._apply_staggered_world_phases(salt=1000 + int(self.updates_completed))
             self.episode_return_acc.zero_()
             self._bootstrap_obs_valid = False
             print(

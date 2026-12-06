@@ -162,6 +162,21 @@ def parse_opponent_policies(
 FullExportMode = Literal["none", "final", "periodic"]
 VALID_FULL_EXPORT_MODES: tuple[FullExportMode, ...] = ("none", "final", "periodic")
 
+LeagueSamplingMode = Literal["uniform", "pfsp"]
+VALID_LEAGUE_SAMPLING_MODES: tuple[LeagueSamplingMode, ...] = ("uniform", "pfsp")
+
+LeaguePoolEviction = Literal["fifo", "reservoir"]
+VALID_LEAGUE_POOL_EVICTIONS: tuple[LeaguePoolEviction, ...] = ("fifo", "reservoir")
+
+DEFAULT_LEAGUE_SCRIPTED_OPPONENTS: tuple[OpponentPolicy, ...] = (
+    "cut_off",
+    "head_evader",
+    "food_seeking",
+)
+
+RewardDeathMode = Literal["flat", "length", "potential"]
+VALID_REWARD_DEATH_MODES: tuple[RewardDeathMode, ...] = ("flat", "length", "potential")
+
 # Rollout targets/flags per learner-step:
 # actions (u8: 1) + log_probs, values, rewards, advantages, returns (5 * f32: 20)
 # + died, truncated, acted (3 * bool: 3) = 24 bytes.
@@ -499,6 +514,9 @@ RECIPE_OVERRIDE_KEYS: tuple[str, ...] = (
     "reward_length_delta_coef",
     "reward_kill_coef",
     "reward_death_penalty",
+    "reward_death_mode",
+    "reward_death_length_coef",
+    "reward_death_min_length",
     "gamma",
     "gae_lambda",
     "entropy_coef",
@@ -507,6 +525,17 @@ RECIPE_OVERRIDE_KEYS: tuple[str, ...] = (
     "minibatch_size",
     "rollout_len",
     "clip_ratio",
+    "league_learner_slots",
+    "league_historical_slots",
+    "league_scripted_slots",
+    "league_scripted_opponents",
+    "league_sampling",
+    "league_pfsp_power",
+    "league_self_snapshot_every_updates",
+    "league_max_pool_size",
+    "league_pool_eviction",
+    "league_resample_every_updates",
+    "world_reset_age_ticks",
 )
 
 _V3_PPO_INT_FIELDS: tuple[str, ...] = (
@@ -527,10 +556,17 @@ _V3_PPO_INT_FIELDS: tuple[str, ...] = (
     "eval_ticks",
     "eval_seed",
     "seed",
+    "league_historical_slots",
+    "league_scripted_slots",
+    "league_self_snapshot_every_updates",
+    "league_max_pool_size",
+    "league_resample_every_updates",
+    "world_reset_age_ticks",
 )
 
 _V3_PPO_OPTIONAL_INT_FIELDS: tuple[str, ...] = (
     "learner_slots",
+    "league_learner_slots",
     "minibatch_size",
     "actor_chunk_learners",
     "eval_learner_slots",
@@ -551,6 +587,8 @@ _V3_PPO_FLOAT_FIELDS: tuple[str, ...] = (
     "reward_length_delta_coef",
     "reward_kill_coef",
     "reward_death_penalty",
+    "reward_death_length_coef",
+    "league_pfsp_power",
     "light_checkpoint_interval_sec",
     "full_checkpoint_interval_sec",
     "light_resume_margin_minutes",
@@ -608,6 +646,22 @@ class V3PPOConfig:
     reward_length_delta_coef: float = 0.1
     reward_kill_coef: float = 0.5
     reward_death_penalty: float = 1.0
+    reward_death_mode: RewardDeathMode = "flat"
+    reward_death_length_coef: float = 0.0
+    reward_death_min_length: float | None = None
+
+    # Opt-in opponent league & staggered world resets (defaults = off / pure self-play)
+    league_learner_slots: int | None = None
+    league_historical_slots: int = 0
+    league_scripted_slots: int = 0
+    league_scripted_opponents: tuple[OpponentPolicy, ...] = ()
+    league_sampling: LeagueSamplingMode = "uniform"
+    league_pfsp_power: float = 2.0
+    league_self_snapshot_every_updates: int = 0
+    league_max_pool_size: int = 12
+    league_pool_eviction: LeaguePoolEviction = "fifo"
+    league_resample_every_updates: int = 1
+    world_reset_age_ticks: int = 0
 
     # Schedule, two-tier atomic checkpointing (every LIGHT exported at
     # `light_checkpoint_interval_sec` default 30 min; `full_exports` defaults to `"none"` so no
@@ -677,11 +731,30 @@ class V3PPOConfig:
                 )
             if isinstance(self.max_update_seconds, int):
                 object.__setattr__(self, "max_update_seconds", float(self.max_update_seconds))
+        if self.reward_death_min_length is not None:
+            if isinstance(self.reward_death_min_length, bool) or not isinstance(
+                self.reward_death_min_length, (int, float)
+            ):
+                raise ConfigTypeError(
+                    "reward_death_min_length must be a float or None, "
+                    f"got {self.reward_death_min_length!r}"
+                )
+            if isinstance(self.reward_death_min_length, int):
+                object.__setattr__(
+                    self, "reward_death_min_length", float(self.reward_death_min_length)
+                )
         for bool_name in _V3_PPO_BOOL_FIELDS:
             bv = getattr(self, bool_name)
             if not isinstance(bv, bool):
                 raise ConfigTypeError(f"{bool_name} must be a bool, got {bv!r}")
-        for str_name in ("opponent_policy", "net_size", "full_exports"):
+        for str_name in (
+            "opponent_policy",
+            "net_size",
+            "full_exports",
+            "reward_death_mode",
+            "league_sampling",
+            "league_pool_eviction",
+        ):
             sv = getattr(self, str_name)
             if not isinstance(sv, str):
                 raise ConfigTypeError(f"{str_name} must be a str, got {sv!r}")
@@ -689,6 +762,12 @@ class V3PPOConfig:
             self.eval_opponents, field_name="eval_opponents", allow_empty=False
         )
         object.__setattr__(self, "eval_opponents", norm_eval_opponents)
+        norm_league_scripted = parse_opponent_policies(
+            self.league_scripted_opponents,
+            field_name="league_scripted_opponents",
+            allow_empty=True,
+        )
+        object.__setattr__(self, "league_scripted_opponents", norm_league_scripted)
         if not isinstance(self.recipe_change_history, (list, tuple)):
             raise ConfigTypeError(
                 "recipe_change_history must be a list or tuple, "
@@ -764,6 +843,13 @@ class V3PPOConfig:
                 raise ValueError(
                     f"learner_slots must be in [1, {n_snakes}] or None, got {self.learner_slots}"
                 )
+        if self.league_learner_slots is not None:
+            lls = int(self.league_learner_slots)
+            if not (1 <= lls <= n_snakes):
+                raise ValueError(
+                    f"league_learner_slots must be in [1, {n_snakes}] or None, "
+                    f"got {self.league_learner_slots}"
+                )
         if self.opponent_policy not in VALID_OPPONENT_POLICIES:
             raise ValueError(
                 f"opponent_policy must be one of {VALID_OPPONENT_POLICIES}, "
@@ -801,6 +887,8 @@ class V3PPOConfig:
             "reward_length_delta_coef",
             "reward_kill_coef",
             "reward_death_penalty",
+            "reward_death_length_coef",
+            "league_pfsp_power",
         ):
             val = float(getattr(self, coef_name))
             if not math.isfinite(val):
@@ -811,6 +899,87 @@ class V3PPOConfig:
             raise ValueError(
                 "reward_death_penalty must be >= 0 (subtracted as -reward_death_penalty on death); "
                 f"got {self.reward_death_penalty}"
+            )
+        if self.reward_death_mode not in VALID_REWARD_DEATH_MODES:
+            raise ValueError(
+                f"reward_death_mode must be one of {VALID_REWARD_DEATH_MODES}, "
+                f"got {self.reward_death_mode!r}"
+            )
+        if float(self.reward_death_length_coef) < 0.0:
+            raise ValueError(
+                f"reward_death_length_coef must be >= 0, got {self.reward_death_length_coef}"
+            )
+        if self.reward_death_min_length is not None and (
+            not math.isfinite(self.reward_death_min_length)
+            or float(self.reward_death_min_length) < 0.0
+        ):
+            raise ValueError(
+                "reward_death_min_length must be finite and >= 0 or None, "
+                f"got {self.reward_death_min_length}"
+            )
+        if int(self.league_historical_slots) < 0:
+            raise ValueError(
+                f"league_historical_slots must be >= 0, got {self.league_historical_slots}"
+            )
+        if int(self.league_scripted_slots) < 0:
+            raise ValueError(
+                f"league_scripted_slots must be >= 0, got {self.league_scripted_slots}"
+            )
+        opp_league_slots = int(self.league_historical_slots) + int(self.league_scripted_slots)
+        if opp_league_slots > 0:
+            if opp_league_slots >= n_snakes:
+                raise ValueError(
+                    f"league_historical_slots + league_scripted_slots ({opp_league_slots}) "
+                    f"must be < num_snakes ({n_snakes}) so at least 1 learner seat remains"
+                )
+            explicit_ls = (
+                int(self.league_learner_slots)
+                if self.league_learner_slots is not None
+                else (int(self.learner_slots) if self.learner_slots is not None else None)
+            )
+            if (
+                self.learner_slots is not None
+                and self.league_learner_slots is not None
+                and int(self.learner_slots) != int(self.league_learner_slots)
+            ):
+                raise ValueError(
+                    f"Conflicting learner_slots ({self.learner_slots}) and "
+                    f"league_learner_slots ({self.league_learner_slots})"
+                )
+            if explicit_ls is not None and explicit_ls + opp_league_slots != n_snakes:
+                raise ValueError(
+                    f"When opponent league is enabled, learner seats ({explicit_ls}) + "
+                    f"league_historical_slots ({self.league_historical_slots}) + "
+                    f"league_scripted_slots ({self.league_scripted_slots}) must equal "
+                    f"num_snakes ({n_snakes})"
+                )
+        if self.league_sampling not in VALID_LEAGUE_SAMPLING_MODES:
+            raise ValueError(
+                f"league_sampling must be one of {VALID_LEAGUE_SAMPLING_MODES}, "
+                f"got {self.league_sampling!r}"
+            )
+        if float(self.league_pfsp_power) < 0.0:
+            raise ValueError(f"league_pfsp_power must be >= 0, got {self.league_pfsp_power}")
+        if int(self.league_self_snapshot_every_updates) < 0:
+            raise ValueError(
+                "league_self_snapshot_every_updates must be >= 0, "
+                f"got {self.league_self_snapshot_every_updates}"
+            )
+        if int(self.league_max_pool_size) < 1:
+            raise ValueError(f"league_max_pool_size must be >= 1, got {self.league_max_pool_size}")
+        if self.league_pool_eviction not in VALID_LEAGUE_POOL_EVICTIONS:
+            raise ValueError(
+                f"league_pool_eviction must be one of {VALID_LEAGUE_POOL_EVICTIONS}, "
+                f"got {self.league_pool_eviction!r}"
+            )
+        if int(self.league_resample_every_updates) < 1:
+            raise ValueError(
+                "league_resample_every_updates must be >= 1, "
+                f"got {self.league_resample_every_updates}"
+            )
+        if int(self.world_reset_age_ticks) < 0:
+            raise ValueError(
+                f"world_reset_age_ticks must be >= 0, got {self.world_reset_age_ticks}"
             )
         if int(self.total_updates) < 0:
             raise ValueError(f"total_updates must be >= 0, got {self.total_updates}")
@@ -916,13 +1085,40 @@ class V3PPOConfig:
         return int(self.game_config.num_snakes)
 
     @property
+    def league_enabled(self) -> bool:
+        """Whether mixed-seat opponent league training is enabled."""
+        return (int(self.league_historical_slots) + int(self.league_scripted_slots)) > 0
+
+    @property
     def resolved_learner_slots(self) -> int:
         """Active learner snakes per world ``K`` (`N` by default)."""
-        return (
-            int(self.game_config.num_snakes)
-            if self.learner_slots is None
-            else int(self.learner_slots)
-        )
+        if self.learner_slots is not None:
+            return int(self.learner_slots)
+        if self.league_learner_slots is not None:
+            return int(self.league_learner_slots)
+        if self.league_enabled:
+            return (
+                int(self.game_config.num_snakes)
+                - int(self.league_historical_slots)
+                - int(self.league_scripted_slots)
+            )
+        return int(self.game_config.num_snakes)
+
+    @property
+    def resolved_league_scripted_opponents(self) -> tuple[OpponentPolicy, ...]:
+        """Effective scripted opponent roster when ``league_scripted_slots > 0``."""
+        if self.league_scripted_opponents:
+            return tuple(self.league_scripted_opponents)
+        if int(self.league_scripted_slots) > 0:
+            return DEFAULT_LEAGUE_SCRIPTED_OPPONENTS
+        return ()
+
+    @property
+    def resolved_reward_death_min_length(self) -> float:
+        """Effective reference length ``L0`` for ``reward_death_mode == 'length'``."""
+        if self.reward_death_min_length is not None:
+            return float(self.reward_death_min_length)
+        return float(self.game_config.start_length)
 
     @property
     def total_learners(self) -> int:
@@ -975,6 +1171,13 @@ class V3PPOConfig:
             out["eval_opponents"] = list(self.eval_opponents)
         else:
             out.pop("eval_opponents", None)
+        if self.league_scripted_opponents:
+            out["league_scripted_opponents"] = list(self.league_scripted_opponents)
+        else:
+            out.pop("league_scripted_opponents", None)
+        for opt_key, default_val in _DEFAULT_OMITTED_V3_PPO_FIELDS:
+            if getattr(self, opt_key) == default_val:
+                out.pop(opt_key, None)
         return out
 
     @classmethod
@@ -1000,6 +1203,30 @@ class V3PPOConfig:
         if unknown:
             raise ConfigTypeError(f"Unknown V3PPOConfig keys: {unknown}")
         return cls(game_config=game_cfg, **raw)
+
+
+_DEFAULT_OMITTED_V3_PPO_FIELDS: tuple[tuple[str, Any], ...] = (
+    ("reward_death_mode", "flat"),
+    ("reward_death_length_coef", 0.0),
+    ("reward_death_min_length", None),
+    ("league_learner_slots", None),
+    ("league_historical_slots", 0),
+    ("league_scripted_slots", 0),
+    ("league_sampling", "uniform"),
+    ("league_pfsp_power", 2.0),
+    ("league_self_snapshot_every_updates", 0),
+    ("league_max_pool_size", 12),
+    ("league_pool_eviction", "fifo"),
+    ("league_resample_every_updates", 1),
+    ("world_reset_age_ticks", 0),
+)
+
+
+def _json_recipe_field_value(val: Any) -> Any:
+    """Convert tuple sequence fields (e.g. ``league_scripted_opponents``) to JSON lists."""
+    if isinstance(val, tuple):
+        return list(val)
+    return val
 
 
 def parse_recipe_overrides(
@@ -1050,7 +1277,21 @@ def parse_recipe_overrides(
             f"allowed keys are {list(RECIPE_OVERRIDE_KEYS)}"
         )
 
-    return {key: parsed[key] for key in RECIPE_OVERRIDE_KEYS if key in parsed}
+    out_parsed: dict[str, Any] = {}
+    for key in RECIPE_OVERRIDE_KEYS:
+        if key not in parsed:
+            continue
+        val = parsed[key]
+        if key == "league_scripted_opponents":
+            val = list(
+                parse_opponent_policies(
+                    val,
+                    field_name="league_scripted_opponents",
+                    allow_empty=True,
+                )
+            )
+        out_parsed[key] = val
+    return out_parsed
 
 
 def _validate_recipe_field_value(field_name: str, value: Any, *, context: str) -> None:
@@ -1098,7 +1339,7 @@ def extract_eval_policy_config_dict(cfg: V3PPOConfig) -> dict[str, Any]:
         "game_config": cfg.game_config.to_dict(),
     }
     for key in EVAL_POLICY_CONFIG_KEYS:
-        out[key] = getattr(cfg, key)
+        out[key] = _json_recipe_field_value(getattr(cfg, key))
     if cfg.recipe_change_history:
         out["recipe_change_history"] = [dict(entry) for entry in cfg.recipe_change_history]
     return out
@@ -1106,7 +1347,7 @@ def extract_eval_policy_config_dict(cfg: V3PPOConfig) -> dict[str, Any]:
 
 def extract_recipe_dict(cfg: V3PPOConfig) -> dict[str, Any]:
     """Return all allow-listed recipe fields of ``cfg`` in canonical ``RECIPE_OVERRIDE_KEYS`` order."""
-    return {key: getattr(cfg, key) for key in RECIPE_OVERRIDE_KEYS}
+    return {key: _json_recipe_field_value(getattr(cfg, key)) for key in RECIPE_OVERRIDE_KEYS}
 
 
 def recipe_overrides_from_default(
@@ -1122,8 +1363,10 @@ def recipe_overrides_from_default(
             if int(cfg.resolved_minibatch_size) != int(ref.resolved_minibatch_size):
                 out[key] = int(cfg.resolved_minibatch_size)
         else:
-            if getattr(cfg, key) != getattr(ref, key):
-                out[key] = getattr(cfg, key)
+            cur_val = _json_recipe_field_value(getattr(cfg, key))
+            ref_val = _json_recipe_field_value(getattr(ref, key))
+            if cur_val != ref_val:
+                out[key] = cur_val
     return out
 
 
@@ -1307,8 +1550,8 @@ def recipe_config_diff(
     """Return ``{key: (reference_val, candidate_val)}`` for changed allow-listed recipe keys."""
     diffs: dict[str, tuple[Any, Any]] = {}
     for key in RECIPE_OVERRIDE_KEYS:
-        ref_val = getattr(reference, key)
-        cand_val = getattr(candidate, key)
+        ref_val = _json_recipe_field_value(getattr(reference, key))
+        cand_val = _json_recipe_field_value(getattr(candidate, key))
         if ref_val != cand_val:
             diffs[key] = (ref_val, cand_val)
     return diffs
@@ -1380,8 +1623,18 @@ def immutable_config_diff(
     for key in sorted(set(ref_dict) | set(cand_dict)):
         if key in RESUME_MUTABLE_CONFIG_KEYS or key == "schema" or key in allowed_recipe:
             continue
-        if ref_dict.get(key) != cand_dict.get(key):
-            diffs[key] = (ref_dict.get(key), cand_dict.get(key))
+        ref_val = (
+            ref_dict[key]
+            if key in ref_dict
+            else _json_recipe_field_value(getattr(reference, key, None))
+        )
+        cand_val = (
+            cand_dict[key]
+            if key in cand_dict
+            else _json_recipe_field_value(getattr(candidate, key, None))
+        )
+        if ref_val != cand_val:
+            diffs[key] = (ref_val, cand_val)
     return diffs
 
 
@@ -1539,7 +1792,12 @@ def estimate_eval_overhead_bytes(cfg: V3PPOConfig) -> int:
     return int(eval_sim["sim_peak_bytes"] + eval_obs_bytes)
 
 
-def estimate_training_memory(cfg: V3PPOConfig, *, gpu: str | None = None) -> dict[str, Any]:
+def estimate_training_memory(
+    cfg: V3PPOConfig,
+    *,
+    gpu: str | None = None,
+    historical_pool_net_sizes: Sequence[NetSize] | None = None,
+) -> dict[str, Any]:
     """Return complete memory breakdown for ``cfg`` (including actor chunk & eval) and GPU fit."""
     sim_mem = estimate_sim_memory_bytes(cfg.game_config, cfg.num_envs)
     buf_mem = estimate_rollout_buffer_bytes(
@@ -1570,6 +1828,48 @@ def estimate_training_memory(cfg: V3PPOConfig, *, gpu: str | None = None) -> dic
     )
     eval_overhead_bytes = estimate_eval_overhead_bytes(cfg)
 
+    league_pool_weights_bytes = 0
+    league_obs_bytes = 0
+    league_fwd_temp_bytes = 0
+    pool_sizes = list(historical_pool_net_sizes) if historical_pool_net_sizes is not None else []
+    if pool_sizes and len(pool_sizes) > int(cfg.league_max_pool_size):
+        raise ValueError(
+            f"Refusing configuration: historical_pool has {len(pool_sizes)} checkpoints, "
+            f"exceeding league_max_pool_size={cfg.league_max_pool_size}."
+        )
+    if int(cfg.league_historical_slots) > 0:
+        max_pool_count = (
+            int(cfg.league_max_pool_size)
+            if int(cfg.league_self_snapshot_every_updates) > 0 or not pool_sizes
+            else len(pool_sizes)
+        )
+        initial_weight_bytes = sum(
+            get_net_preset(ns).memory_model_param_count * 4 for ns in pool_sizes
+        )
+        rem_slots = max(0, max_pool_count - len(pool_sizes))
+        league_pool_weights_bytes = initial_weight_bytes + (
+            rem_slots * preset.memory_model_param_count * 4
+        )
+        layout = obs_layout_from_game_config(cfg.game_config)
+        hist_total_rows = int(cfg.num_envs) * int(cfg.league_historical_slots)
+        league_obs_bytes = hist_total_rows * layout.obs_batch_bytes_per_row
+        max_hist_net: NetSize = (
+            "M"
+            if (
+                any(ns == "M" for ns in pool_sizes)
+                or (int(cfg.league_self_snapshot_every_updates) > 0 and cfg.net_size == "M")
+            )
+            else "S"
+        )
+        hist_chunk_rows = min(max(1, hist_total_rows), default_actor_chunk_learners(max_hist_net))
+        league_fwd_temp_bytes = estimate_actor_chunk_temp_bytes(
+            actor_chunk_rows=hist_chunk_rows,
+            net_size=max_hist_net,
+            amp=bool(cfg.amp),
+            game_cfg=cfg.game_config,
+        )
+    league_resident_bytes = league_pool_weights_bytes + league_obs_bytes
+
     # Peak VRAM is the maximum across two mutually exclusive runtime phases:
     #   1) Rollout + PPO learner (`sim_peak_bytes` + buffer + model/opt + max(learner, actor_chunk))
     #   2) Periodic evaluation (`sim_persistent_bytes` + buffer + model/opt + eval_sim + eval_fwd)
@@ -1577,7 +1877,8 @@ def estimate_training_memory(cfg: V3PPOConfig, *, gpu: str | None = None) -> dic
         sim_mem["sim_peak_bytes"]
         + buf_mem["total_rollout_storage_bytes"]
         + model_and_opt_bytes
-        + max(learner_act_bytes, actor_chunk_temp_bytes)
+        + league_resident_bytes
+        + max(learner_act_bytes, actor_chunk_temp_bytes, league_fwd_temp_bytes)
         + _OBS_BUILD_TEMP_BYTES
         + _CUDA_RUNTIME_RESERVE_BYTES
     )
@@ -1594,6 +1895,7 @@ def estimate_training_memory(cfg: V3PPOConfig, *, gpu: str | None = None) -> dic
             sim_mem["sim_persistent_bytes"]
             + buf_mem["total_rollout_storage_bytes"]
             + model_and_opt_bytes
+            + league_resident_bytes
             + eval_overhead_bytes
             + eval_fwd_temp_bytes
             + _OBS_BUILD_TEMP_BYTES
@@ -1625,6 +1927,10 @@ def estimate_training_memory(cfg: V3PPOConfig, *, gpu: str | None = None) -> dic
         "estimated_peak_gb": round(estimated_peak_bytes / 1.0e9, 3),
         "estimated_peak_gib": round(estimated_peak_bytes / float(1024**3), 3),
     }
+    if cfg.league_enabled:
+        result["league_pool_weights_bytes"] = int(league_pool_weights_bytes)
+        result["league_obs_bytes"] = int(league_obs_bytes)
+        result["league_fwd_temp_bytes"] = int(league_fwd_temp_bytes)
     if gpu is not None:
         gpu_norm = gpu.strip().upper()
         if gpu_norm not in GPU_VRAM_BUDGET_BYTES:
@@ -1640,20 +1946,40 @@ def estimate_training_memory(cfg: V3PPOConfig, *, gpu: str | None = None) -> dic
     return result
 
 
-def validate_memory_budget(cfg: V3PPOConfig, gpu: str) -> dict[str, Any]:
+def validate_memory_budget(
+    cfg: V3PPOConfig,
+    gpu: str,
+    *,
+    historical_pool_net_sizes: Sequence[NetSize] | None = None,
+) -> dict[str, Any]:
     """Validate that ``cfg`` fits within ``gpu``'s VRAM budget; raise ``ValueError`` if not."""
-    est = estimate_training_memory(cfg, gpu=gpu)
+    est = estimate_training_memory(
+        cfg,
+        gpu=gpu,
+        historical_pool_net_sizes=historical_pool_net_sizes,
+    )
     if not est["fits_gpu_budget"]:
+        league_res_bytes = int(est.get("league_pool_weights_bytes", 0)) + int(
+            est.get("league_obs_bytes", 0)
+        )
+        league_fwd_bytes = int(est.get("league_fwd_temp_bytes", 0))
         learner_rt_gb = (
             est["model_and_opt_bytes"]
+            + league_res_bytes
             + max(
                 est["learner_overhead_bytes"] - est["model_and_opt_bytes"],
                 est["actor_chunk_temp_bytes"],
+                league_fwd_bytes,
             )
             + est["eval_overhead_bytes"]
             + est["obs_build_temp_bytes"]
             + est["cuda_runtime_reserve_bytes"]
         ) / 1e9
+        league_clause = (
+            f", league_pool_weights={est.get('league_pool_weights_bytes', 0) / 1e9:.2f} GB"
+            if league_res_bytes > 0
+            else ""
+        )
         raise ValueError(
             f"Refusing configuration that exceeds {est['gpu']} memory budget "
             f"({est['estimated_peak_gb']:.2f} GB estimated peak > "
@@ -1662,8 +1988,9 @@ def validate_memory_budget(cfg: V3PPOConfig, gpu: str) -> dict[str, Any]:
             f"rollout_len={cfg.rollout_len}, net_size={cfg.net_size} "
             f"(sim_peak={est['sim_peak_bytes'] / 1e9:.2f} GB, "
             f"rollout_storage={est['total_rollout_storage_bytes'] / 1e9:.2f} GB, "
-            f"learner+actor+eval+runtime={learner_rt_gb:.2f} GB). "
-            "Reduce num_envs, learner_slots, or rollout_len, or choose a larger GPU."
+            f"learner+actor+eval+runtime={learner_rt_gb:.2f} GB{league_clause}). "
+            "Reduce num_envs, learner_slots, league_max_pool_size, or rollout_len, "
+            "or choose a larger GPU."
         )
     return est
 
