@@ -1,6 +1,6 @@
 # snake-dqn Project & Documentation Index
 
-Snapshot: **2026-11-11 PT**. This page says what the project is, where things live and how to run them. Current state and binding rules: [STATUS.md](STATUS.md). Release history and monitoring thresholds: [STATUS_ARCHIVE.md](STATUS_ARCHIVE.md).
+Snapshot: **2026-12-05 PT**. This page says what the project is, where things live and how to run them. Current state and binding rules: [STATUS.md](STATUS.md). Release history and monitoring thresholds: [STATUS_ARCHIVE.md](STATUS_ARCHIVE.md).
 For a plain-language map of everything this project has learned, see [FINDINGS.md](FINDINGS.md).
 
 ---
@@ -21,7 +21,7 @@ Three model stacks coexist in [`src/`](../src/):
 | **Apex MLP** | `ApexNetwork` (`vector61`: 58-D rays/scalars + 3 free-space features), optionally wrapped by `v8` safety veto | Live Python `GameState` / SIMD `vector61` | **Frozen** for new governed studies; `frp3-s12 + v8` serves as the 5 Watch opponents and rollback target |
 | **Raster / PQN** | `RasterDuelingNetwork` (`raster31v2` tactical + strategic rasters + 26 scalars) | NumPy `BatchSim` | Historical July redesign prototype ([blueprint](ml_redesign_blueprint_2026-07.md)); not promoted |
 
-A fourth line of work started 2026-11-10 and is the main track now: from-scratch PPO self-play on GPU simulators. It lives under `research/`, not `src/`: [`research/arena_ppo`](../research/arena_ppo/README.md) (old grid game), [`research/game_v3`](../research/game_v3/README.md) (new continuous-heading game) and [`research/v3_ppo`](../research/v3_ppo/README.md) (its trainer). Nothing from it is served.
+A fourth line of work started 2026-11-10 and is the main track now: from-scratch PPO self-play on GPU simulators. It lives under `research/`, not `src/`: [`research/arena_ppo`](../research/arena_ppo/README.md) (old grid game), [`research/game_v3`](../research/game_v3/README.md) (new continuous-heading game) and [`research/v3_ppo`](../research/v3_ppo/README.md) (its trainer; merged, with a fixed-opponent evaluation since 2026-11-13). Nothing from it is served. Training is running on Colab as of 2026-12-05; see [STATUS.md](STATUS.md).
 
 ---
 
