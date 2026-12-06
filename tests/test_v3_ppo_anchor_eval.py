@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import copy
+import hashlib
 import json
 import shutil
 from pathlib import Path
@@ -16,9 +18,12 @@ from research.arena_ppo.runtime import sha256_file
 from research.colab_cli import canary as colab_canary
 from research.colab_cli import schema as colab_schema
 from research.colab_cli import supervisor as colab_supervisor
-from research.game_v3.config import NUM_ACTIONS, GameV3Config
+from research.game_v3.config import NUM_ACTIONS, NUM_TURN_LEVELS, GameV3Config
 from research.game_v3.scripted import food_seeking_actions
 from research.game_v3.sim import GameV3Sim
+from research.v3_ppo import anchor_eval as anchor_eval_mod
+from research.v3_ppo.anchor_combine import combine_anchor_results
+from research.v3_ppo.anchor_combine import main as anchor_combine_main
 from research.v3_ppo.anchor_eval import (
     DEFAULT_ANCHOR_BURNIN_TICKS,
     DEFAULT_ANCHOR_LEARNER_SLOTS,
@@ -26,6 +31,7 @@ from research.v3_ppo.anchor_eval import (
     DEFAULT_ANCHOR_SCRIPTED_OPPONENTS,
     DEFAULT_ANCHOR_WINDOW_TICKS,
     V3_ANCHOR_EVAL_SCHEMA,
+    _compute_pairwise_anchor_comparisons,
     _summarize_single_anchor_candidate,
     build_anchor_seat_assignment,
     candidate_unit_id,
@@ -34,24 +40,33 @@ from research.v3_ppo.anchor_eval import (
     parse_anchor_scripted_opponents,
 )
 from research.v3_ppo.arena_eval import (
+    DEFAULT_EVAL_SEED,
+    V3_WEIGHTS_ONLY_EVAL_BUNDLE_SCHEMA,
     load_eval_policy,
     load_eval_policy_bundle,
 )
 from research.v3_ppo.arena_eval import main as arena_eval_main
 from research.v3_ppo.config import (
     DEFAULT_TRAIN_EVAL_OPPONENTS,
+    V3_PPO_NAMESPACE,
     V3PPOConfig,
     assert_resume_config_compatible,
+    extract_eval_policy_config_dict,
+    extract_recipe_dict,
+    obs_layout_from_game_config,
+    recipe_overrides_from_default,
 )
 from research.v3_ppo.eval import _SimWorldSlice, evaluate_policy
 from research.v3_ppo.job import build_arg_parser as build_train_arg_parser
 from research.v3_ppo.job import resolve_effective_train_config
+from research.v3_ppo.net import EgoMultiScaleNet, EgoMultiScaleNetConfig
 from research.v3_ppo.prepare import (
     ROOT,
     _train_eval_cost_scale_vs_default,
     prepare_v3_ppo_packet,
 )
 from research.v3_ppo.scripted_opponents import cut_off_actions, head_evader_actions
+from research.v3_ppo.trainer import seed_everything
 from tests.test_v3_ppo_arena_eval import (
     _make_tiny_light_checkpoint,
     _strip_wall_times,
@@ -582,7 +597,7 @@ def test_prepare_anchor_capacity_print_60min_refusal_and_canary_binding(
         torch.save(payload, p)
         refs_m.append(p)
 
-    # 1. 4 S candidates + 2 M references at default 7,500 ticks exceeds calibrated 60.0 min -> REFUSED!
+    # 1. 4 S candidates + 2 M references at default 7,500 ticks > calibrated 60.0 min -> REFUSED!
     capsys.readouterr()
     with pytest.raises(ValueError, match=r"at most 2 candidates fit 60\.0 min"):
         prepare_v3_ppo_packet(
@@ -605,7 +620,7 @@ def test_prepare_anchor_capacity_print_60min_refusal_and_canary_binding(
     assert "48w=" in err_refused
     assert "64w=" in err_refused
 
-    # 1b. 2 S candidates + 2 M references at defaults SUCCEEDS and reports calibrated 24/48/64w capacity!
+    # 1b. 2 S candidates + 2 M references at defaults SUCCEEDS and reports 24/48/64w capacity!
     ok_2s = prepare_v3_ppo_packet(
         tmp_path / "pkt_anchor_2s_ok",
         commit="HEAD",
@@ -802,8 +817,9 @@ def test_train_eval_config_defaults_unchanged_and_custom_prepare(tmp_path: Path)
 
 def test_anchor_v2_temperatures_telemetry_pairwise_and_multi_temp_independence(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Temperatures, telemetry, paired bootstrap, and multi-temp candidate independence hold."""
+    """Temperatures, opt-in telemetry, paired bootstrap, and multi-temp independence hold."""
     ckpt_x, _ = _make_tiny_light_checkpoint(
         tmp_path, name="cand_x", net_size="S", seed=910, arena_radius=70.0, num_snakes=6
     )
@@ -819,6 +835,35 @@ def test_anchor_v2_temperatures_telemetry_pairwise_and_multi_temp_independence(
     sha_x = sha256_file(ckpt_x)
     sha_y = sha256_file(ckpt_y)
 
+    # 0. Telemetry is opt-in (default False): classify_step_deaths is NOT invoked by default.
+    def _forbid_classify(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("classify_step_deaths must not run when telemetry=False")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(anchor_eval_mod, "classify_step_deaths", _forbid_classify)
+        default_no_tel = evaluate_anchor(
+            [pol_x],
+            [ref_r],
+            scripted_opponents=("cut_off",),
+            num_envs=3,
+            learner_slots=2,
+            burnin_ticks=20,
+            window_ticks=80,
+            greedy=True,
+            seed=20261206,
+            bootstrap_samples=200,
+        )
+    assert default_no_tel["telemetry"] is False
+    cand_no_tel = default_no_tel["results_by_sha256"][sha_x]
+    assert "telemetry" not in cand_no_tel
+    assert "window_arena_mass" in cand_no_tel["per_world"]
+    assert "boost_agent_steps" not in cand_no_tel["per_world"]
+    assert "death_length_sum" not in cand_no_tel["per_world"]
+    assert "deaths_by_cause" not in cand_no_tel["per_world"]
+    assert "## Candidate Death-Cause & Behaviour Telemetry" not in format_anchor_markdown(
+        default_no_tel
+    )
+
     # 1. T=0 + ref_T=0 matches greedy=True bit-for-bit; T=0 alone keeps reference at T=1.0
     greedy_legacy = evaluate_anchor(
         [pol_x],
@@ -829,9 +874,11 @@ def test_anchor_v2_temperatures_telemetry_pairwise_and_multi_temp_independence(
         burnin_ticks=20,
         window_ticks=80,
         greedy=True,
+        telemetry=True,
         seed=20261206,
         bootstrap_samples=200,
     )
+    assert cand_no_tel["metrics"] == greedy_legacy["results_by_sha256"][sha_x]["metrics"]
     temp_both_zero = evaluate_anchor(
         [pol_x],
         [ref_r],
@@ -842,6 +889,7 @@ def test_anchor_v2_temperatures_telemetry_pairwise_and_multi_temp_independence(
         window_ticks=80,
         temperature=0.0,
         reference_temperature=0.0,
+        telemetry=True,
         seed=20261206,
         bootstrap_samples=200,
     )
@@ -871,6 +919,7 @@ def test_anchor_v2_temperatures_telemetry_pairwise_and_multi_temp_independence(
             burnin_ticks=25,
             window_ticks=120,
             temperature=t_val,
+            telemetry=True,
             seed=20261207,
             bootstrap_samples=200,
         )
@@ -887,6 +936,7 @@ def test_anchor_v2_temperatures_telemetry_pairwise_and_multi_temp_independence(
         burnin_ticks=25,
         window_ticks=120,
         temperatures="1.0,0.25,0",
+        telemetry=True,
         seed=20261207,
         bootstrap_samples=200,
     )
@@ -899,6 +949,7 @@ def test_anchor_v2_temperatures_telemetry_pairwise_and_multi_temp_independence(
         burnin_ticks=25,
         window_ticks=120,
         temperatures="1.0,0.25,0",
+        telemetry=True,
         seed=20261207,
         bootstrap_samples=200,
     )
@@ -1186,3 +1237,902 @@ def test_prepare_anchor_v2_flags_canary_and_multi_temp_continuation(tmp_path: Pa
     assert res_2["eval_config"]["num_candidates_reused"] == 2
     assert res_2["eval_config"]["num_candidates_computed"] == 2
     assert res_2["pairwise_comparisons"] == res_1["pairwise_comparisons"]
+
+
+def test_anchor_telemetry_opt_in_prepare_passthrough_and_reuse_guard(tmp_path: Path) -> None:
+    """`--anchor-telemetry` is off by default, wired through `prepare`, and guards unit reuse."""
+    c1, _ = _make_tiny_light_checkpoint(
+        tmp_path, name="tel_c1", net_size="S", seed=1201, arena_radius=65.0, num_snakes=6
+    )
+    c2, _ = _make_tiny_light_checkpoint(
+        tmp_path, name="tel_c2", net_size="S", seed=1202, arena_radius=65.0, num_snakes=6
+    )
+    r1, _ = _make_tiny_light_checkpoint(
+        tmp_path, name="tel_r1", net_size="S", seed=1203, arena_radius=65.0, num_snakes=6
+    )
+
+    # Default packet omits telemetry env/ledger keys and outputs no telemetry block.
+    pkt_off = tmp_path / "pkt_tel_off"
+    out_off = tmp_path / "out_tel_off"
+    prep_off = prepare_v3_ppo_packet(
+        pkt_off,
+        commit="HEAD",
+        mode="eval",
+        gpu="L4",
+        eval_mode="anchor",
+        eval_candidates=(c1, c2),
+        eval_references=(r1,),
+        anchor_worlds=2,
+        anchor_learner_slots=1,
+        eval_burnin_ticks=6,
+        eval_window_ticks=12,
+        assume_ms_per_tick=20.0,
+        allow_missing_canary_receipt=True,
+        output_dir=out_off,
+        allow_unmerged_commit=True,
+    )
+    mf_off = json.loads((pkt_off / "dispatch-manifest.json").read_text(encoding="utf-8"))
+    ledger_off = json.loads((pkt_off / "verified-ledger.json").read_text(encoding="utf-8"))
+    assert "V3_PPO_ANCHOR_TELEMETRY" not in mf_off["env"]
+    assert "telemetry" not in ledger_off["anchor_eval"]
+    assert "telemetry" not in prep_off["eval_plan"]
+
+    rc_off = arena_eval_main(
+        [
+            "--input-dir",
+            str(pkt_off / "inputs"),
+            "--ledger",
+            str(pkt_off / "inputs" / "verified-ledger.json"),
+            "--anchor-worlds",
+            "2",
+            "--anchor-learner-slots",
+            "1",
+            "--burnin-ticks",
+            "6",
+            "--window-ticks",
+            "12",
+            "--bootstrap-samples",
+            "40",
+            "--device",
+            "cpu",
+            "--output-dir",
+            str(out_off),
+        ]
+    )
+    assert rc_off == 0
+    res_off = json.loads((out_off / "eval_result.json").read_text(encoding="utf-8"))
+    assert res_off["telemetry"] is False
+    assert all("telemetry" not in c for c in res_off["candidates"])
+    assert "## Candidate Death-Cause & Behaviour Telemetry" not in (
+        out_off / "summary.md"
+    ).read_text(encoding="utf-8")
+
+    # Refuses reusing a non-telemetry prior unit when --anchor-telemetry is requested.
+    with pytest.raises(ValueError, match="lacks 'telemetry' required by --anchor-telemetry"):
+        prepare_v3_ppo_packet(
+            tmp_path / "pkt_tel_bad_reuse",
+            commit="HEAD",
+            mode="eval",
+            gpu="L4",
+            eval_mode="anchor",
+            eval_candidates=(c1, c2),
+            eval_references=(r1,),
+            anchor_worlds=2,
+            anchor_learner_slots=1,
+            anchor_telemetry=True,
+            eval_burnin_ticks=6,
+            eval_window_ticks=12,
+            prior_output_dir=out_off,
+            assume_ms_per_tick=20.0,
+            allow_missing_canary_receipt=True,
+            output_dir=tmp_path / "out_tel_bad_reuse",
+            allow_unmerged_commit=True,
+        )
+
+    # Canary + eval with anchor_telemetry=True pass V3_PPO_ANCHOR_TELEMETRY=1 and ledger flag.
+    pkt_can_on = tmp_path / "pkt_can_tel_on"
+    prepare_v3_ppo_packet(
+        pkt_can_on,
+        commit="HEAD",
+        mode="canary",
+        gpu="L4",
+        eval_mode="anchor",
+        eval_candidates=(c1,),
+        eval_references=(r1,),
+        anchor_learner_slots=1,
+        anchor_telemetry=True,
+        output_dir=tmp_path / "out_can_tel_on",
+        allow_unmerged_commit=True,
+    )
+    mf_can_on = json.loads((pkt_can_on / "dispatch-manifest.json").read_text(encoding="utf-8"))
+    assert mf_can_on["env"]["V3_PPO_ANCHOR_TELEMETRY"] == "1"
+
+    pkt_on = tmp_path / "pkt_tel_on"
+    out_on = tmp_path / "out_tel_on"
+    prep_on = prepare_v3_ppo_packet(
+        pkt_on,
+        commit="HEAD",
+        mode="eval",
+        gpu="L4",
+        eval_mode="anchor",
+        eval_candidates=(c1, c2),
+        eval_references=(r1,),
+        anchor_worlds=2,
+        anchor_learner_slots=1,
+        anchor_telemetry=True,
+        eval_burnin_ticks=6,
+        eval_window_ticks=12,
+        assume_ms_per_tick=20.0,
+        allow_missing_canary_receipt=True,
+        output_dir=out_on,
+        allow_unmerged_commit=True,
+    )
+    mf_on = json.loads((pkt_on / "dispatch-manifest.json").read_text(encoding="utf-8"))
+    ledger_on = json.loads((pkt_on / "verified-ledger.json").read_text(encoding="utf-8"))
+    assert mf_on["env"]["V3_PPO_ANCHOR_TELEMETRY"] == "1"
+    assert ledger_on["anchor_eval"]["telemetry"] is True
+    assert prep_on["eval_plan"]["telemetry"] is True
+
+    # Ledger telemetry=True activates telemetry in arena_eval even before CLI flag is added.
+    rc_on = arena_eval_main(
+        [
+            "--input-dir",
+            str(pkt_on / "inputs"),
+            "--ledger",
+            str(pkt_on / "inputs" / "verified-ledger.json"),
+            "--anchor-worlds",
+            "2",
+            "--anchor-learner-slots",
+            "1",
+            "--burnin-ticks",
+            "6",
+            "--window-ticks",
+            "12",
+            "--bootstrap-samples",
+            "40",
+            "--device",
+            "cpu",
+            "--output-dir",
+            str(out_on),
+        ]
+    )
+    assert rc_on == 0
+    res_on = json.loads((out_on / "eval_result.json").read_text(encoding="utf-8"))
+    assert res_on["telemetry"] is True
+    assert all("telemetry" in c for c in res_on["candidates"])
+    assert "## Candidate Death-Cause & Behaviour Telemetry" in (out_on / "summary.md").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_anchor_pairwise_missing_window_arena_mass_null_ci_and_summary_flag() -> None:
+    """Reused legacy results lacking `per_world.window_arena_mass` get `null` CI and a MD flag."""
+    cands_full = [
+        {
+            "label": "legacy_main",
+            "checkpoint_sha256": "aa" * 32,
+            "temperature": 1.0,
+            "net_size": "S",
+            "metrics": {
+                "window_arena_mass_share": 0.55,
+                "window_arena_mass_share_ci95": [0.50, 0.60],
+                "final_arena_mass_share": 0.54,
+                "final_arena_mass_share_ci95": [0.49, 0.59],
+                "time_averaged_length": 40.0,
+                "time_averaged_length_ci95": [36.0, 44.0],
+                "alive_at_end": 8,
+                "candidate_seats_total": 8,
+                "alive_at_end_rate": 1.0,
+                "alive_at_end_rate_ci95": [1.0, 1.0],
+                "alive_at_end_length": 42.0,
+                "alive_at_end_length_ci95": [38.0, 46.0],
+                "deaths": 2,
+                "deaths_per_1k_agent_steps": 1.0,
+                "deaths_per_1k_ci95": [0.5, 1.5],
+                "deaths_by_opponent": 2,
+                "deaths_by_opponent_per_1k_agent_steps": 1.0,
+                "deaths_by_opponent_per_1k_ci95": [0.5, 1.5],
+                "kills": 3,
+                "kills_per_1k_agent_steps": 1.5,
+                "kills_per_1k_ci95": [1.0, 2.0],
+                "kill_death_ratio": 1.4,
+                "kill_death_ratio_ci95": [1.0, 1.8],
+                "kill_death_ratio_kills": 3,
+                "kill_death_ratio_deaths": 2,
+            },
+            "by_opponent": [],
+            "non_opponent_deaths": {},
+            "per_world": {
+                "survived_length_sum": [500, 600, 550, 550],
+                "window_arena_mass": [1000, 1000, 1000, 1000],
+                "final_candidate_mass": [100, 120, 110, 102],
+                "final_arena_mass": [200, 200, 200, 200],
+            },
+        },
+        {
+            "label": "new_cand_b",
+            "checkpoint_sha256": "bb" * 32,
+            "temperature": 1.0,
+            "net_size": "S",
+            "metrics": {
+                "window_arena_mass_share": 0.50,
+                "window_arena_mass_share_ci95": [0.46, 0.54],
+                "final_arena_mass_share": 0.50,
+                "final_arena_mass_share_ci95": [0.45, 0.55],
+                "time_averaged_length": 36.0,
+                "time_averaged_length_ci95": [33.0, 39.0],
+                "alive_at_end": 8,
+                "candidate_seats_total": 8,
+                "alive_at_end_rate": 1.0,
+                "alive_at_end_rate_ci95": [1.0, 1.0],
+                "alive_at_end_length": 38.0,
+                "alive_at_end_length_ci95": [34.0, 42.0],
+                "deaths": 2,
+                "deaths_per_1k_agent_steps": 1.0,
+                "deaths_per_1k_ci95": [0.5, 1.5],
+                "deaths_by_opponent": 2,
+                "deaths_by_opponent_per_1k_agent_steps": 1.0,
+                "deaths_by_opponent_per_1k_ci95": [0.5, 1.5],
+                "kills": 2,
+                "kills_per_1k_agent_steps": 1.0,
+                "kills_per_1k_ci95": [0.5, 1.5],
+                "kill_death_ratio": 1.0,
+                "kill_death_ratio_ci95": [0.8, 1.2],
+                "kill_death_ratio_kills": 2,
+                "kill_death_ratio_deaths": 2,
+            },
+            "by_opponent": [],
+            "non_opponent_deaths": {},
+            "per_world": {
+                "survived_length_sum": [460, 540, 480, 520],
+                "window_arena_mass": [1000, 1000, 1000, 1000],
+                "final_candidate_mass": [95, 105, 98, 102],
+                "final_arena_mass": [200, 200, 200, 200],
+            },
+        },
+        {
+            "label": "new_cand_c",
+            "checkpoint_sha256": "cc" * 32,
+            "temperature": 0.25,
+            "net_size": "S",
+            "metrics": {
+                "window_arena_mass_share": 0.45,
+                "window_arena_mass_share_ci95": [0.41, 0.49],
+                "final_arena_mass_share": 0.45,
+                "final_arena_mass_share_ci95": [0.40, 0.50],
+                "time_averaged_length": 32.0,
+                "time_averaged_length_ci95": [29.0, 35.0],
+                "alive_at_end": 8,
+                "candidate_seats_total": 8,
+                "alive_at_end_rate": 1.0,
+                "alive_at_end_rate_ci95": [1.0, 1.0],
+                "alive_at_end_length": 34.0,
+                "alive_at_end_length_ci95": [30.0, 38.0],
+                "deaths": 3,
+                "deaths_per_1k_agent_steps": 1.5,
+                "deaths_per_1k_ci95": [1.0, 2.0],
+                "deaths_by_opponent": 3,
+                "deaths_by_opponent_per_1k_agent_steps": 1.5,
+                "deaths_per_1k_agent_steps_opp": 1.5,
+                "deaths_by_opponent_per_1k_ci95": [1.0, 2.0],
+                "kills": 1,
+                "kills_per_1k_agent_steps": 0.5,
+                "kills_per_1k_ci95": [0.2, 0.8],
+                "kill_death_ratio": 0.43,
+                "kill_death_ratio_ci95": [0.2, 0.7],
+                "kill_death_ratio_kills": 1,
+                "kill_death_ratio_deaths": 3,
+            },
+            "by_opponent": [],
+            "non_opponent_deaths": {},
+            "per_world": {
+                "survived_length_sum": [420, 480, 440, 460],
+                "window_arena_mass": [1000, 1000, 1000, 1000],
+                "final_candidate_mass": [88, 92, 90, 90],
+                "final_arena_mass": [200, 200, 200, 200],
+            },
+        },
+    ]
+    pairs_baseline = _compute_pairwise_anchor_comparisons(
+        cands_full,
+        headline_metric="window",
+        seed=20261112,
+        bootstrap_samples=500,
+        learner_slots=2,
+        num_snakes=6,
+    )
+    bc_baseline = next(
+        p
+        for p in pairs_baseline
+        if p["candidate_a"] == "new_cand_b" and p["candidate_b"] == "new_cand_c"
+    )
+
+    cands_legacy = copy.deepcopy(cands_full)
+    del cands_legacy[0]["per_world"]["window_arena_mass"]
+    pairs_legacy = _compute_pairwise_anchor_comparisons(
+        cands_legacy,
+        headline_metric="window",
+        seed=20261112,
+        bootstrap_samples=500,
+        learner_slots=2,
+        num_snakes=6,
+    )
+    assert len(pairs_legacy) == 3
+    ab_pair = pairs_legacy[0]
+    ac_pair = pairs_legacy[1]
+    bc_pair = pairs_legacy[2]
+
+    for null_pr in (ab_pair, ac_pair):
+        assert null_pr["diff_ci95"] is None
+        assert null_pr["mean_world_diff_a_minus_b"] is None
+        assert null_pr["mean_world_diff_ci95"] is None
+        assert null_pr["worlds_a_ahead"] is None
+        assert null_pr["worlds_b_ahead"] is None
+        assert null_pr["worlds_tied"] is None
+        assert null_pr["missing_per_world_arena_mass"] == ["legacy_main"]
+    assert ab_pair["diff_a_minus_b"] == pytest.approx(0.05)
+    assert ac_pair["diff_a_minus_b"] == pytest.approx(0.10)
+    # Unaffected pair (B, C) retains its exact paired bootstrap CI!
+    assert bc_pair == bc_baseline
+
+    doc_legacy = {
+        "code_commit": "test",
+        "device": "cpu",
+        "greedy": False,
+        "headline_metric": "window_arena_mass_share",
+        "temperatures": [1.0, 0.25],
+        "reference_temperature": 1.0,
+        "seed": 20261112,
+        "bootstrap_samples": 500,
+        "wall_seconds": 1.0,
+        "eval_config": {
+            "num_envs": 4,
+            "burnin_ticks": 10,
+            "window_ticks": 30,
+            "total_ticks_per_candidate": 40,
+            "learner_slots": 2,
+            "num_snakes": 6,
+            "num_candidates_completed": 3,
+            "num_candidates_requested": 3,
+        },
+        "reference_pool": {"opponents": []},
+        "candidates": cands_legacy,
+        "pairwise_comparisons": pairs_legacy,
+    }
+    md_legacy = format_anchor_markdown(doc_legacy)
+    assert "[null — missing window_arena_mass]" in md_legacy
+    assert (
+        "> **Note:** Paired 95% world-bootstrap interval is `null` for pair(s) involving "
+        "reused prior result(s) lacking `per_world.window_arena_mass` (`legacy_main`)."
+    ) in md_legacy
+
+
+def test_anchor_combine_cli_cross_session_pairing_and_mismatch_refusal(tmp_path: Path) -> None:
+    """`anchor_combine` merges compatible sessions identically to 1 session & refuses mismatches."""
+    ckpt_g1, _ = _make_tiny_light_checkpoint(
+        tmp_path, name="g1_pol", net_size="S", seed=1301, arena_radius=70.0, num_snakes=6
+    )
+    ckpt_plat, _ = _make_tiny_light_checkpoint(
+        tmp_path, name="plateau_pol", net_size="S", seed=1302, arena_radius=70.0, num_snakes=6
+    )
+    ckpt_ref1, _ = _make_tiny_light_checkpoint(
+        tmp_path, name="ref_1", net_size="S", seed=1303, arena_radius=70.0, num_snakes=6
+    )
+    ckpt_ref2, _ = _make_tiny_light_checkpoint(
+        tmp_path, name="ref_2", net_size="S", seed=1304, arena_radius=70.0, num_snakes=6
+    )
+
+    sess_g1 = tmp_path / "sess_g1" / "output" / "exports"
+    sess_plat = tmp_path / "sess_plat" / "output" / "exports"
+    sess_both = tmp_path / "sess_both"
+    common_cli = [
+        "--mode",
+        "anchor",
+        "--references",
+        str(ckpt_ref1),
+        str(ckpt_ref2),
+        "--anchor-scripted",
+        "cut_off,head_evader",
+        "--anchor-worlds",
+        "3",
+        "--anchor-learner-slots",
+        "2",
+        "--burnin-ticks",
+        "8",
+        "--window-ticks",
+        "24",
+        "--anchor-temperatures",
+        "1.0,0.25",
+        "--anchor-seed",
+        "20261112",
+        "--anchor-telemetry",
+        "--bootstrap-samples",
+        "120",
+        "--device",
+        "cpu",
+    ]
+    assert (
+        arena_eval_main(
+            [
+                *common_cli,
+                "--candidates",
+                str(ckpt_g1),
+                "--labels",
+                "g1",
+                "--output-dir",
+                str(sess_g1),
+            ]
+        )
+        == 0
+    )
+    assert (
+        arena_eval_main(
+            [
+                *common_cli,
+                "--candidates",
+                str(ckpt_plat),
+                "--labels",
+                "plateau",
+                "--output-dir",
+                str(sess_plat),
+            ]
+        )
+        == 0
+    )
+    assert (
+        arena_eval_main(
+            [
+                *common_cli,
+                "--candidates",
+                str(ckpt_g1),
+                str(ckpt_plat),
+                "--labels",
+                "g1",
+                "plateau",
+                "--output-dir",
+                str(sess_both),
+            ]
+        )
+        == 0
+    )
+
+    combined_out = tmp_path / "combined_out"
+    # Pass top-level session roots (exercising .../output/exports/eval_result.json resolution).
+    rc_comb = anchor_combine_main(
+        [str(combined_out), str(tmp_path / "sess_g1"), str(tmp_path / "sess_plat")]
+    )
+    assert rc_comb == 0
+    assert (combined_out / "summary.md").is_file()
+    assert (combined_out / "summary.md.sha256").is_file()
+    assert (combined_out / "summary.md.complete").is_file()
+    assert (combined_out / "eval_result.json").is_file()
+    assert (combined_out / "eval_result.json.sha256").is_file()
+    assert (combined_out / "eval_result.json.complete").is_file()
+
+    comb_doc = json.loads((combined_out / "eval_result.json").read_text(encoding="utf-8"))
+    both_doc = json.loads((sess_both / "eval_result.json").read_text(encoding="utf-8"))
+    assert comb_doc["standings"] == both_doc["standings"]
+    assert comb_doc["pairwise_comparisons"] == both_doc["pairwise_comparisons"]
+    assert len(comb_doc["pairwise_comparisons"]) == 6
+    # Specifically answers g1@T=0.25 vs plateau@T=1.0!
+    cross_pair = [
+        p
+        for p in comb_doc["pairwise_comparisons"]
+        if {p["candidate_a"], p["candidate_b"]} == {"g1@T=0.25", "plateau@T=1.0"}
+    ]
+    assert len(cross_pair) == 1
+    assert cross_pair[0]["diff_ci95"] is not None
+    comb_md = (combined_out / "summary.md").read_text(encoding="utf-8")
+    assert "`g1@T=0.25`" in comb_md and "`plateau@T=1.0`" in comb_md
+    assert "## Candidate Death-Cause & Behaviour Telemetry" in comb_md
+
+    # Refuses overwriting existing output dir artifacts
+    with pytest.raises(FileExistsError):
+        combine_anchor_results(combined_out, [sess_g1, sess_plat])
+
+    # Refuses mismatched seed, worlds, references, scripted opponents, and aborted sessions
+    base_json = json.loads((sess_plat / "eval_result.json").read_text(encoding="utf-8"))
+    bad_cases: list[tuple[str, Any, str]] = [
+        ("bad_seed", lambda d: d.__setitem__("seed", 999999), "seed"),
+        ("bad_worlds", lambda d: d["eval_config"].__setitem__("num_envs", 6), "num_envs"),
+        (
+            "bad_refs",
+            lambda d: d["reference_pool"]["references"].reverse(),
+            "reference_sha256s",
+        ),
+        (
+            "bad_scripted",
+            lambda d: (
+                d["reference_pool"].__setitem__("scripted_opponents", ["cut_off"]),
+                d["eval_config"].__setitem__("scripted_opponents", ["cut_off"]),
+            ),
+            "scripted_opponents",
+        ),
+        ("bad_aborted", lambda d: d.__setitem__("aborted", True), "aborted=True"),
+    ]
+    for case_name, mutator, err_sub in bad_cases:
+        bad_dir = tmp_path / case_name
+        bad_dir.mkdir(parents=True)
+        bad_doc = copy.deepcopy(base_json)
+        mutator(bad_doc)
+        (bad_dir / "eval_result.json").write_text(
+            json.dumps(bad_doc, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match=err_sub):
+            combine_anchor_results(tmp_path / f"out_{case_name}", [sess_g1, bad_dir])
+
+
+def test_anchor_cli_temperature_exclusion_and_prepare_api_seed_conflict(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`arena_eval` parser.errors on dual temp flags; `prepare` API catches seed conflicts."""
+    c1, _ = _make_tiny_light_checkpoint(
+        tmp_path, name="val_c1", net_size="S", seed=1401, arena_radius=65.0, num_snakes=6
+    )
+    r1, _ = _make_tiny_light_checkpoint(
+        tmp_path, name="val_r1", net_size="S", seed=1402, arena_radius=65.0, num_snakes=6
+    )
+
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc_info:
+        arena_eval_main(
+            [
+                "--mode",
+                "anchor",
+                "--candidates",
+                str(c1),
+                "--references",
+                str(r1),
+                "--anchor-temperature",
+                "0.5",
+                "--anchor-temperatures",
+                "1.0,0.25",
+                "--device",
+                "cpu",
+                "--output-dir",
+                str(tmp_path / "bad_dual_temp"),
+            ]
+        )
+    assert exc_info.value.code == 2
+    err_txt = capsys.readouterr().err
+    assert "--anchor-temperatures" in err_txt and "--anchor-temperature" in err_txt
+
+    # Python API catches explicit eval_seed == DEFAULT_EVAL_SEED conflicting with anchor_seed!
+    with pytest.raises(ValueError, match="Conflicting eval_seed=20261112 and anchor_seed=20269999"):
+        prepare_v3_ppo_packet(
+            tmp_path / "pkt_seed_conflict",
+            commit="HEAD",
+            mode="eval",
+            gpu="L4",
+            eval_mode="anchor",
+            eval_candidates=(c1,),
+            eval_references=(r1,),
+            anchor_learner_slots=2,
+            eval_seed=DEFAULT_EVAL_SEED,
+            anchor_seed=20269999,
+            assume_ms_per_tick=20.0,
+            allow_missing_canary_receipt=True,
+            output_dir=tmp_path / "out_seed_conflict",
+            allow_unmerged_commit=True,
+        )
+
+    # When eval_seed is left unset (None), anchor_seed applies cleanly.
+    ok_seed = prepare_v3_ppo_packet(
+        tmp_path / "pkt_seed_ok",
+        commit="HEAD",
+        mode="eval",
+        gpu="L4",
+        eval_mode="anchor",
+        eval_candidates=(c1,),
+        eval_references=(r1,),
+        anchor_learner_slots=2,
+        anchor_seed=20269999,
+        assume_ms_per_tick=20.0,
+        allow_missing_canary_receipt=True,
+        output_dir=tmp_path / "out_seed_ok",
+        allow_unmerged_commit=True,
+    )
+    mf_seed = json.loads(Path(ok_seed["manifest_path"]).read_text(encoding="utf-8"))
+    assert mf_seed["env"]["V3_PPO_EVAL_SEED"] == "20269999"
+
+
+def test_prepare_anchor_scales_canary_timing_to_48_64_worlds_and_notes_model_change(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Measured canary ms/tick scales 48w & 64w capacity rows and notes model estimate change."""
+    c1 = _write_synthetic_light_checkpoint_fast(
+        tmp_path / "sc_c1" / "light_u0000100.pt", net_size="S", seed=1501
+    )
+    r1 = _write_synthetic_light_checkpoint_fast(
+        tmp_path / "sc_r1" / "light_u0000200.pt", net_size="S", seed=1502
+    )
+
+    capsys.readouterr()
+    can_info = prepare_v3_ppo_packet(
+        tmp_path / "pkt_scale_canary",
+        commit="HEAD",
+        mode="canary",
+        gpu="L4",
+        eval_mode="anchor",
+        eval_candidates=(c1,),
+        eval_references=(r1,),
+        output_dir=tmp_path / "out_scale_canary",
+        allow_unmerged_commit=True,
+    )
+    err_can = capsys.readouterr().err
+    can_cap = can_info["anchor_capacity"]
+    assert can_cap["canary_stage_model_estimate_changed"] is True
+    assert "recalibrated eager" in can_cap["estimate_note"]
+    assert "canary_stage_model_changed=" in err_can
+    w48_model_ms = can_cap["by_worlds"]["48"]["small_with_current_references"]["ms_per_tick"]
+    w64_model_ms = can_cap["by_worlds"]["64"]["small_with_current_references"]["ms_per_tick"]
+    base_model_ms = can_cap["canary_stage_model_ms_per_tick"]
+
+    # Fast (0.5x) vs slow (1.5x) measured ms/tick scales 48w & 64w proportionally!
+    capsys.readouterr()
+    fast_info = prepare_v3_ppo_packet(
+        tmp_path / "pkt_scale_fast",
+        commit="HEAD",
+        mode="eval",
+        gpu="L4",
+        eval_mode="anchor",
+        eval_candidates=(c1,),
+        eval_references=(r1,),
+        assume_ms_per_tick=round(0.5 * base_model_ms, 4),
+        allow_missing_canary_receipt=True,
+        output_dir=tmp_path / "out_scale_fast",
+        allow_unmerged_commit=True,
+    )
+    err_fast = capsys.readouterr().err
+    fast_cap = fast_info["anchor_capacity"]
+    assert fast_cap["measured_changed_from_canary_model"] is True
+    assert fast_cap["timing_scale_vs_model"] == pytest.approx(0.5, rel=1e-3)
+    assert "Canary-stage model estimate changed" in fast_cap["estimate_note"]
+    assert "scale=0.500x" in err_fast
+    assert fast_cap["by_worlds"]["48"]["small_with_current_references"][
+        "ms_per_tick"
+    ] == pytest.approx(0.5 * w48_model_ms, rel=1e-3)
+    assert fast_cap["by_worlds"]["64"]["small_with_current_references"][
+        "ms_per_tick"
+    ] == pytest.approx(0.5 * w64_model_ms, rel=1e-3)
+    assert (
+        fast_cap["by_worlds"]["48"]["small_with_current_references"]["fit_effective"]
+        > can_cap["by_worlds"]["48"]["small_with_current_references"]["fit_effective"]
+    )
+    assert (
+        fast_cap["by_worlds"]["64"]["small_with_current_references"]["fit_effective"]
+        > can_cap["by_worlds"]["64"]["small_with_current_references"]["fit_effective"]
+    )
+
+
+def _write_deterministic_golden_eval_bundle(
+    dst: Path,
+    *,
+    canonical_src_path: str,
+    canonical_src_sha: str,
+    seed: int,
+    updates: int,
+) -> Path:
+    seed_everything(seed)
+    cfg = V3PPOConfig(game_config=GameV3Config(arena_radius=600.0, num_snakes=24))
+    net = EgoMultiScaleNet(
+        EgoMultiScaleNetConfig.from_size(
+            "S",
+            use_channels_last=bool(cfg.use_channels_last),
+            use_bf16_autocast=False,
+            fast_preprocess=bool(cfg.fast_learner_ops),
+        )
+    )
+    sd = {
+        k: v.detach().cpu().clone(memory_format=torch.preserve_format)
+        for k, v in net.state_dict().items()
+    }
+    counters = {
+        "updates_completed": updates,
+        "world_steps_collected": updates * 64,
+        "agent_steps_collected": updates * 1536,
+        "learner_steps_collected": updates * 512,
+    }
+    bundle = {
+        "schema": V3_WEIGHTS_ONLY_EVAL_BUNDLE_SCHEMA,
+        "namespace": V3_PPO_NAMESPACE,
+        "source_checkpoint_path": canonical_src_path,
+        "source_checkpoint_sha256": canonical_src_sha,
+        "source_checkpoint_size_bytes": 123456,
+        "source_checkpoint_schema": "v3-ppo-light-checkpoint/v1",
+        "net_size": "S",
+        "obs_layout": obs_layout_from_game_config(cfg.game_config).to_dict(),
+        "game_config": cfg.game_config.to_dict(),
+        "action_space": {
+            "num_actions": int(cfg.game_config.num_actions),
+            "num_turn_levels": int(NUM_TURN_LEVELS),
+        },
+        "config": extract_eval_policy_config_dict(cfg),
+        "training_recipe": extract_recipe_dict(cfg),
+        "recipe_overrides_from_default": recipe_overrides_from_default(cfg),
+        "recipe_change_history": [],
+        "counters": counters,
+        **counters,
+        "model_state_dict": sd,
+    }
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(bundle, dst)
+    return dst
+
+
+def test_default_anchor_packet_matches_main_139433e4_golden_sha256s(tmp_path: Path) -> None:
+    """Default-argument anchor packets match golden manifest & ledger SHA256s from main 139433e4."""
+    main_commit = "139433e4b1c060e2e3f4173ddd4a2db3cd829f81"
+    golden_bundle_sha = "d0ed5c21ef63fbbef41b26c8d8b3d3401f11abd8c2e383309f164aa909cda65a"
+    golden_ledger_sha = "43f67a663620f247d21349702533dbd4e0a97045d79f97cc2ee50fba672d2697"
+    golden_canary_manifest_sha = "d40e14390aaa1ccd0bf72ab9ed762fd5dee132dcbff8129c049c9a4aef27441e"
+    golden_eval_manifest_sha = "8b82a9408aa2030555acc851e15b857720e688e5cc39c2775ffd06cce2a32ee9"
+
+    scratch = tmp_path.resolve()
+
+    def _norm_sha256(path: Path, extra_subs: tuple[tuple[str, str], ...] = ()) -> str:
+        txt = path.read_text(encoding="utf-8")
+        for s in (str(scratch), str(tmp_path)):
+            txt = txt.replace(s, "<SCRATCH>")
+        for src_s, dst_s in extra_subs:
+            txt = txt.replace(src_s, dst_s)
+        return hashlib.sha256(txt.encode("utf-8")).hexdigest()
+
+    c1 = _write_deterministic_golden_eval_bundle(
+        scratch / "ckpts" / "cand_a.eval.pt",
+        canonical_src_path=(
+            "/golden/v3-ppo-train-a100-cand-a/output/exports/checkpoints/light_u0000100.pt"
+        ),
+        canonical_src_sha="11" * 32,
+        seed=101,
+        updates=100,
+    )
+    c2 = _write_deterministic_golden_eval_bundle(
+        scratch / "ckpts" / "cand_b.eval.pt",
+        canonical_src_path=(
+            "/golden/v3-ppo-train-a100-cand-b/output/exports/checkpoints/light_u0000200.pt"
+        ),
+        canonical_src_sha="22" * 32,
+        seed=202,
+        updates=200,
+    )
+    r1 = _write_deterministic_golden_eval_bundle(
+        scratch / "ckpts" / "ref_a.eval.pt",
+        canonical_src_path=(
+            "/golden/v3-ppo-train-l4-ref-a/output/exports/checkpoints/light_u0000300.pt"
+        ),
+        canonical_src_sha="33" * 32,
+        seed=303,
+        updates=300,
+    )
+
+    canary_pkt = scratch / "pkt_canary"
+    canary_out = scratch / "out_canary"
+    prepare_v3_ppo_packet(
+        canary_pkt,
+        commit=main_commit,
+        mode="canary",
+        eval_candidates=(c1, c2),
+        eval_references=(r1,),
+        output_dir=canary_out,
+    )
+    assert _norm_sha256(canary_pkt / "dispatch-manifest.json") == golden_canary_manifest_sha
+    assert _norm_sha256(canary_pkt / "verified-ledger.json") == golden_ledger_sha
+    assert _norm_sha256(canary_pkt / "inputs" / "verified-ledger.json") == golden_ledger_sha
+    assert sha256_file(canary_pkt / "inputs" / "policies_bundle.eval.pt") == golden_bundle_sha
+
+    canary_mf = json.loads((canary_pkt / "dispatch-manifest.json").read_text(encoding="utf-8"))
+    exports_dir = canary_out / "exports"
+    exports_dir.mkdir(parents=True, exist_ok=True)
+    for rel_exp in canary_mf["required_exports"]:
+        fp = exports_dir / rel_exp
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        if rel_exp == "canary_checks.json":
+            checks_doc = {
+                "eval_canary_smoke": {
+                    "smoke_mode": "anchor",
+                    "timed_worlds": 24,
+                    "ms_per_tick": 92.5,
+                }
+            }
+            fp.write_text(json.dumps(checks_doc, sort_keys=True) + "\n", encoding="utf-8")
+        elif rel_exp.endswith(".json"):
+            fp.write_text('{"ok": true}\n', encoding="utf-8")
+        else:
+            fp.write_text("# Canary\n", encoding="utf-8")
+
+    saved_mf = canary_out / "manifest.json"
+    saved_mf.write_text(json.dumps(canary_mf, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    (canary_out / "upload-measurement.json").write_text(
+        json.dumps(
+            {
+                "elapsed_seconds": 2.0,
+                "transfer_seconds": 0.5,
+                "source_delivery_seconds": 0.8,
+                "staging_completed": True,
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    (canary_out / "hardware.json").write_text(
+        json.dumps({"hardware": {"kind": "L4"}}, sort_keys=True), encoding="utf-8"
+    )
+    export_inv = [
+        {
+            "path": fp.relative_to(exports_dir).as_posix(),
+            "size": fp.stat().st_size,
+            "sha256": sha256_file(fp),
+        }
+        for fp in sorted(exports_dir.rglob("*"))
+        if fp.is_file()
+    ]
+    colab_schema.validate_export_inventory(canary_mf, export_inv)
+    transfers = [
+        {
+            "direction": "upload",
+            "remote": f"/content/snake-cli/gen-golden-01/inputs/{inp['dest']}",
+            "status": "verified",
+            "size_bytes": Path(inp["path"]).stat().st_size,
+            "sha256": inp["sha256"],
+        }
+        for inp in canary_mf["inputs"]
+    ]
+    rcpt_obj: dict[str, Any] = {
+        "status": "PASS",
+        "stop_verified": True,
+        "error": None,
+        "cleanup_error": None,
+        "failure_class": None,
+        "commit": canary_mf["commit"],
+        "job_id": canary_mf["job_id"],
+        "generation": "gen-golden-01",
+        "manifest_sha256": sha256_file(saved_mf),
+        "exports": export_inv,
+        "transfers": transfers,
+        "terminal": {
+            "job_id": canary_mf["job_id"],
+            "generation": "gen-golden-01",
+            "returncode": 0,
+            "status": "completed",
+            "export_scanner": {"name": "runtime._exports", "inventory": export_inv},
+            "canary_observations": [
+                {
+                    "cuda_decisions": 12,
+                    "device": "cuda:0",
+                    "package": "research/v3_ppo",
+                    "caller": "research/v3_ppo/ruler.py:_verify_cardinal6_canary_decisions",
+                    "operation": "Tensor.argmax",
+                    "shape": [2, 6, 6],
+                    "root": "/content/snake-cli/gen-golden-01",
+                }
+            ],
+        },
+    }
+    rcpt_obj["canary_evidence"] = colab_canary.evidence(canary_mf, rcpt_obj, canary_out, ROOT)
+    rcpt_path = canary_out / "receipt.json"
+    rcpt_path.write_text(json.dumps(rcpt_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    rcpt_sha = sha256_file(rcpt_path)
+
+    eval_pkt = scratch / "pkt_eval"
+    prepare_v3_ppo_packet(
+        eval_pkt,
+        commit=main_commit,
+        mode="eval",
+        eval_candidates=(c1, c2),
+        eval_references=(r1,),
+        canary_receipt=rcpt_path,
+        output_dir=scratch / "out_eval",
+    )
+    assert (
+        _norm_sha256(
+            eval_pkt / "dispatch-manifest.json",
+            ((rcpt_sha, "<SCRATCH_CANARY_RECEIPT_SHA256>"),),
+        )
+        == golden_eval_manifest_sha
+    )
+    assert _norm_sha256(eval_pkt / "verified-ledger.json") == golden_ledger_sha
+    assert _norm_sha256(eval_pkt / "inputs" / "verified-ledger.json") == golden_ledger_sha
+    assert sha256_file(eval_pkt / "inputs" / "policies_bundle.eval.pt") == golden_bundle_sha

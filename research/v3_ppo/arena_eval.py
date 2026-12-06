@@ -4692,17 +4692,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"Deterministic evaluation seed for --mode anchor (default: {DEFAULT_EVAL_SEED}).",
     )
-    parser.add_argument(
+    anchor_temp_group = parser.add_mutually_exclusive_group()
+    anchor_temp_group.add_argument(
         "--anchor-temperature",
         type=float,
         default=None,
         help="Candidate action temperature for --mode anchor (default: 1.0; 0 = greedy argmax).",
     )
-    parser.add_argument(
+    anchor_temp_group.add_argument(
         "--anchor-temperatures",
         type=str,
         default=None,
-        help="Comma-separated candidate temperatures to evaluate in --mode anchor (e.g. 1.0,0.25,0).",
+        help=(
+            "Comma-separated candidate temperatures to evaluate in --mode anchor "
+            "(e.g. 1.0,0.25,0)."
+        ),
     )
     parser.add_argument(
         "--anchor-reference-temperature",
@@ -4715,6 +4719,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=("window", "final"),
         default=None,
         help="Headline mass-share metric and sort key in --mode anchor (default: window).",
+    )
+    parser.add_argument(
+        "--anchor-telemetry",
+        action="store_true",
+        help=(
+            "Enable per-candidate death-cause and behaviour telemetry in --mode anchor "
+            "(default: off)."
+        ),
     )
     parser.add_argument(
         "--long-game",
@@ -4972,6 +4984,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             or args.anchor_temperatures is not None
             or args.anchor_reference_temperature is not None
             or args.anchor_headline_metric is not None
+            or bool(args.anchor_telemetry)
         ):
             parser.error("--anchor-* flags are only supported in --mode anchor")
 
@@ -4987,6 +5000,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             DEFAULT_ANCHOR_WINDOW_TICKS,
             evaluate_anchor,
             parse_anchor_scripted_opponents,
+            parse_anchor_temperatures,
+            validate_anchor_temperature,
         )
 
         if (
@@ -5001,12 +5016,36 @@ def main(argv: Sequence[str] | None = None) -> int:
             and int(args.anchor_learner_slots) != int(args.learner_slots)
         ):
             parser.error("Conflicting --learner-slots and --anchor-learner-slots values supplied")
+        if args.anchor_temperature is not None and args.anchor_temperatures is not None:
+            parser.error("Specify either --anchor-temperature or --anchor-temperatures, not both")
+        if args.greedy and (
+            args.anchor_temperature is not None
+            or args.anchor_temperatures is not None
+            or args.anchor_reference_temperature is not None
+        ):
+            parser.error(
+                "Cannot combine --greedy with --anchor-temperature(s) or "
+                "--anchor-reference-temperature; use --anchor-temperature 0 instead"
+            )
+        try:
+            parse_anchor_temperatures(
+                temperature=args.anchor_temperature,
+                temperatures=args.anchor_temperatures,
+            )
+            if args.anchor_reference_temperature is not None:
+                validate_anchor_temperature(
+                    args.anchor_reference_temperature,
+                    field_name="anchor_reference_temperature",
+                )
+        except ValueError as exc:
+            parser.error(str(exc))
 
         verified_candidates: dict[str, Path] = {}
         ledger_ls: int | None = None
         ledger_temps: Sequence[float | int | str] | None = None
         ledger_ref_temp: float | None = None
         ledger_headline: str | None = None
+        ledger_telemetry: bool = False
         if args.ledger is not None and args.candidates is None and args.references is None:
             assert args.input_dir is not None
             ledger_doc = json.loads(Path(args.ledger).read_text(encoding="utf-8"))
@@ -5024,6 +5063,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ledger_ref_temp = float(anchor_spec_doc["reference_temperature"])
             if anchor_spec_doc.get("headline_metric") is not None:
                 ledger_headline = str(anchor_spec_doc["headline_metric"])
+            ledger_telemetry = bool(anchor_spec_doc.get("telemetry", False))
             (
                 anchor_cands,
                 anchor_refs,
@@ -5120,6 +5160,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.anchor_headline_metric is not None
             else (ledger_headline or DEFAULT_ANCHOR_HEADLINE_METRIC)
         )
+        eff_telemetry = bool(args.anchor_telemetry) or bool(ledger_telemetry)
         with SignalStopFlag() as stop_flag:
             result = evaluate_anchor(
                 anchor_cands,
@@ -5142,6 +5183,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 temperatures=eff_temperatures,
                 reference_temperature=eff_ref_temp,
                 headline_metric=eff_headline,
+                telemetry=eff_telemetry,
                 seed=eff_seed,
                 bootstrap_samples=int(args.bootstrap_samples),
                 arena_radius=args.arena_radius,

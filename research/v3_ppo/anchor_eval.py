@@ -76,6 +76,7 @@ DEFAULT_ANCHOR_SCRIPTED_OPPONENTS: tuple[OpponentPolicy, ...] = ("cut_off", "hea
 DEFAULT_ANCHOR_TEMPERATURE: float = 1.0
 DEFAULT_ANCHOR_REFERENCE_TEMPERATURE: float = 1.0
 DEFAULT_ANCHOR_HEADLINE_METRIC: str = "window"
+DEFAULT_ANCHOR_TELEMETRY: bool = False
 VALID_ANCHOR_HEADLINE_METRICS: tuple[str, ...] = ("window", "final")
 
 ANCHOR_CANDIDATE_REUSE_KEY_FIELDS: tuple[str, ...] = (
@@ -162,7 +163,7 @@ def parse_anchor_temperatures(
     temperature: float | int | str | None = None,
     temperatures: str | Sequence[float | int | str] | None = None,
 ) -> tuple[float, ...]:
-    """Parse single ``--anchor-temperature`` or CSV ``--anchor-temperatures`` (default ``(1.0,)``)."""
+    """Parse ``--anchor-temperature`` or CSV ``--anchor-temperatures`` (default ``(1.0,)``)."""
     if temperature is not None and temperatures is not None:
         raise ValueError("Specify either anchor_temperature or anchor_temperatures, not both")
     if temperature is not None:
@@ -328,6 +329,8 @@ def validate_anchor_candidate_unit_reuse(
     unit_id: str,
     unit_payload: Mapping[str, Any],
     expected_key: Mapping[str, Any],
+    *,
+    require_telemetry: bool = False,
 ) -> None:
     """Raise ``ValueError`` if ``unit_payload`` disagrees with ``expected_key`` on any field."""
     if unit_payload.get("namespace") not in (None, V3_PPO_NAMESPACE):
@@ -352,6 +355,13 @@ def validate_anchor_candidate_unit_reuse(
             f"{k}={got!r} != expected {exp!r}" for k, (got, exp) in mismatches.items()
         )
         raise ValueError(f"Staged/existing candidate unit {unit_id} reuse-key mismatch: {detail}")
+    if require_telemetry:
+        cand_res = unit_payload.get("candidate_result")
+        if not isinstance(cand_res, Mapping) or not isinstance(cand_res.get("telemetry"), Mapping):
+            raise ValueError(
+                f"Staged/existing candidate unit {unit_id} lacks 'telemetry' required by "
+                "--anchor-telemetry"
+            )
 
 
 def build_anchor_seat_assignment(
@@ -499,6 +509,7 @@ def evaluate_single_anchor_candidate(
     greedy: bool = False,
     temperature: float = DEFAULT_ANCHOR_TEMPERATURE,
     reference_temperature: float = DEFAULT_ANCHOR_REFERENCE_TEMPERATURE,
+    telemetry: bool = DEFAULT_ANCHOR_TELEMETRY,
     seed: int = DEFAULT_EVAL_SEED,
     bootstrap_samples: int = DEFAULT_BOOTSTRAP_SAMPLES,
     deterministic: bool = True,
@@ -629,24 +640,30 @@ def evaluate_single_anchor_candidate(
         ]
 
         # Zero-host-sync per-world accumulators over the post-burn-in window.
+        eff_telemetry = bool(telemetry)
         acted_steps_wr = torch.zeros((e_cnt, num_roles), dtype=torch.int64, device=dev)
         survived_ticks_wr = torch.zeros((e_cnt, num_roles), dtype=torch.int64, device=dev)
         survived_len_sum_wr = torch.zeros((e_cnt, num_roles), dtype=torch.int64, device=dev)
         deaths_wr = torch.zeros((e_cnt, num_roles), dtype=torch.int64, device=dev)
         kills_wr = torch.zeros((e_cnt, num_roles), dtype=torch.int64, device=dev)
-        boost_steps_wr = torch.zeros((e_cnt, num_roles), dtype=torch.int64, device=dev)
-        death_len_sum_wr = torch.zeros((e_cnt, num_roles), dtype=torch.int64, device=dev)
 
         kill_cols = num_roles + 1  # killer_role 0..R-1, plus R = wall
         kill_mat_1d = torch.zeros((e_cnt * num_roles * kill_cols,), dtype=torch.int64, device=dev)
-        cand_death_cause_by_killer_1d = torch.zeros(
-            (e_cnt * kill_cols * 4,), dtype=torch.int64, device=dev
-        )
         world_ids_en = torch.arange(e_cnt, dtype=torch.int64, device=dev)[:, None].expand(
             e_cnt, n_cnt
         )
         zeros_en_i64 = torch.zeros((e_cnt, n_cnt), dtype=torch.int64, device=dev)
-        cand_seat_mask = seat_role == 0
+        boost_steps_wr: torch.Tensor | None = None
+        death_len_sum_wr: torch.Tensor | None = None
+        cand_death_cause_by_killer_1d: torch.Tensor | None = None
+        cand_seat_mask: torch.Tensor | None = None
+        if eff_telemetry:
+            boost_steps_wr = torch.zeros((e_cnt, num_roles), dtype=torch.int64, device=dev)
+            death_len_sum_wr = torch.zeros((e_cnt, num_roles), dtype=torch.int64, device=dev)
+            cand_death_cause_by_killer_1d = torch.zeros(
+                (e_cnt * kill_cols * 4,), dtype=torch.int64, device=dev
+            )
+            cand_seat_mask = seat_role == 0
 
         world_actions_flat = torch.full((e_cnt * n_cnt,), 2, dtype=torch.long, device=dev)
         last_progress_mono = time.perf_counter()
@@ -700,7 +717,7 @@ def evaluate_single_anchor_candidate(
                 )
 
             in_window = tick >= burnin
-            if in_window:
+            if eff_telemetry and in_window:
                 pre_hx = sim.head_pos[:, :, 0].clone()
                 pre_hy = sim.head_pos[:, :, 1].clone()
                 pre_theta = sim.theta.clone()
@@ -722,18 +739,6 @@ def evaluate_single_anchor_candidate(
                 )
                 deaths_wr.scatter_add_(1, seat_role, died_es.to(torch.int64))
 
-                boosting_es = (
-                    acted_es
-                    & (world_actions >= NUM_TURN_LEVELS)
-                    & (pre_len > int(game_cfg.min_boost_length))
-                )
-                boost_steps_wr.scatter_add_(1, seat_role, boosting_es.to(torch.int64))
-                death_len_sum_wr.scatter_add_(
-                    1,
-                    seat_role,
-                    torch.where(died_es, info.prev_length.to(torch.int64), zeros_en_i64),
-                )
-
                 ks = info.killer_id
                 killer_role = seat_role.gather(1, ks.clamp(0, n_cnt - 1).to(torch.int64))
                 non_friendly_kill = died_es & (ks >= 0) & (killer_role != seat_role)
@@ -752,28 +757,44 @@ def evaluate_single_anchor_candidate(
                     accumulate=True,
                 )
 
-                causes = classify_step_deaths(
-                    sim,
-                    acted_es=acted_es,
-                    world_actions=world_actions,
-                    pre_hx=pre_hx,
-                    pre_hy=pre_hy,
-                    pre_theta=pre_theta,
-                    pre_len=pre_len,
-                    pre_accum=pre_accum,
-                    pre_boost_ticks=pre_boost_ticks,
-                    died=info.died,
-                    killer_id=info.killer_id,
-                )
-                cand_died_es = died_es & cand_seat_mask
-                ck_key = ((world_ids_en * kill_cols + killer_col) * 4 + causes.clamp(0, 3)).reshape(
-                    -1
-                )
-                cand_death_cause_by_killer_1d.index_put_(
-                    (ck_key,),
-                    cand_died_es.reshape(-1).to(torch.int64),
-                    accumulate=True,
-                )
+                if eff_telemetry:
+                    assert boost_steps_wr is not None
+                    assert death_len_sum_wr is not None
+                    assert cand_death_cause_by_killer_1d is not None
+                    assert cand_seat_mask is not None
+                    boosting_es = (
+                        acted_es
+                        & (world_actions >= NUM_TURN_LEVELS)
+                        & (pre_len > int(game_cfg.min_boost_length))
+                    )
+                    boost_steps_wr.scatter_add_(1, seat_role, boosting_es.to(torch.int64))
+                    death_len_sum_wr.scatter_add_(
+                        1,
+                        seat_role,
+                        torch.where(died_es, info.prev_length.to(torch.int64), zeros_en_i64),
+                    )
+                    causes = classify_step_deaths(
+                        sim,
+                        acted_es=acted_es,
+                        world_actions=world_actions,
+                        pre_hx=pre_hx,
+                        pre_hy=pre_hy,
+                        pre_theta=pre_theta,
+                        pre_len=pre_len,
+                        pre_accum=pre_accum,
+                        pre_boost_ticks=pre_boost_ticks,
+                        died=info.died,
+                        killer_id=info.killer_id,
+                    )
+                    cand_died_es = died_es & cand_seat_mask
+                    ck_key = (
+                        (world_ids_en * kill_cols + killer_col) * 4 + causes.clamp(0, 3)
+                    ).reshape(-1)
+                    cand_death_cause_by_killer_1d.index_put_(
+                        (ck_key,),
+                        cand_died_es.reshape(-1).to(torch.int64),
+                        accumulate=True,
+                    )
 
         end_alive = sim.alive & (~sim.truncated_pending)
         alive_at_end_wr = torch.zeros((e_cnt, num_roles), dtype=torch.int64, device=dev)
@@ -793,12 +814,16 @@ def evaluate_single_anchor_candidate(
     surv_len_np = survived_len_sum_wr.cpu().numpy()
     deaths_np = deaths_wr.cpu().numpy()
     kills_np = kills_wr.cpu().numpy()
-    boost_steps_np = boost_steps_wr.cpu().numpy()
-    death_len_sum_np = death_len_sum_wr.cpu().numpy()
     alive_at_end_np = alive_at_end_wr.cpu().numpy()
     final_mass_np = final_mass_wr.cpu().numpy()
     kill_mat_np = kill_mat_1d.view(e_cnt, num_roles, kill_cols).cpu().numpy()
-    cand_ck_np = cand_death_cause_by_killer_1d.view(e_cnt, kill_cols, 4).cpu().numpy()
+    boost_steps_np = boost_steps_wr.cpu().numpy() if boost_steps_wr is not None else None
+    death_len_sum_np = death_len_sum_wr.cpu().numpy() if death_len_sum_wr is not None else None
+    cand_ck_np = (
+        cand_death_cause_by_killer_1d.view(e_cnt, kill_cols, 4).cpu().numpy()
+        if cand_death_cause_by_killer_1d is not None
+        else None
+    )
 
     return _summarize_single_anchor_candidate(
         candidate=candidate,
@@ -824,6 +849,7 @@ def evaluate_single_anchor_candidate(
         alive_at_end_np=alive_at_end_np,
         final_mass_np=final_mass_np,
         kill_mat_np=kill_mat_np,
+        telemetry_enabled=eff_telemetry,
         boost_steps_np=boost_steps_np,
         death_len_sum_np=death_len_sum_np,
         cand_death_cause_by_killer_np=cand_ck_np,
@@ -855,6 +881,7 @@ def _summarize_single_anchor_candidate(
     alive_at_end_np: np.ndarray,
     final_mass_np: np.ndarray,
     kill_mat_np: np.ndarray,
+    telemetry_enabled: bool | None = None,
     boost_steps_np: np.ndarray | None = None,
     death_len_sum_np: np.ndarray | None = None,
     cand_death_cause_by_killer_np: np.ndarray | None = None,
@@ -1139,182 +1166,213 @@ def _summarize_single_anchor_candidate(
         reference_temperature=(1.0 if greedy else eff_ref_temp),
     )
 
-    c_boost_w = (
-        boost_steps_np[:, 0].astype(np.int64)
-        if boost_steps_np is not None
-        else np.zeros_like(c_acted_w, dtype=np.int64)
+    eff_telemetry = (
+        bool(telemetry_enabled)
+        if telemetry_enabled is not None
+        else any(
+            arr is not None
+            for arr in (boost_steps_np, death_len_sum_np, cand_death_cause_by_killer_np)
+        )
     )
-    c_death_len_w = (
-        death_len_sum_np[:, 0].astype(np.int64)
-        if death_len_sum_np is not None
-        else np.zeros_like(c_deaths_w, dtype=np.int64)
-    )
-    kill_cols = num_roles + 1
-    if cand_death_cause_by_killer_np is not None:
-        ck_np = cand_death_cause_by_killer_np.astype(np.int64)
-    else:
-        ck_np = np.zeros((e_cnt, kill_cols, 4), dtype=np.int64)
-        ck_np[:, :num_roles, 0] = kill_mat_np[:, 0, :num_roles]
-        ck_np[:, num_roles, 1] = kill_mat_np[:, 0, num_roles]
-
-    cause_body_w = ck_np[:, :, 0].sum(axis=1)
-    cause_wall_w = ck_np[:, :, 1].sum(axis=1)
-    cause_own_w = ck_np[:, :, 2].sum(axis=1)
-    cause_head_on_w = ck_np[:, :, 3].sum(axis=1)
-
-    cause_opp_body = int(ck_np[:, 1:num_roles, 0].sum())
-    cause_clone_body = int(ck_np[:, 0, 0].sum())
-    cause_opp_head_on = int(ck_np[:, 1:num_roles, 3].sum())
-    cause_clone_head_on = int(ck_np[:, 0, 3].sum())
-
-    cause_body = int(cause_body_w.sum())
-    cause_wall = int(cause_wall_w.sum())
-    cause_own = int(cause_own_w.sum())
-    cause_head_on = int(cause_head_on_w.sum())
-
-    cause_body_1k, cause_body_1k_ci = _bootstrap_world_ratio_ci(
-        cause_body_w, c_acted_w, bs_idx=bs_idx, scale=1000.0, decimals=4
-    )
-    cause_wall_1k, cause_wall_1k_ci = _bootstrap_world_ratio_ci(
-        cause_wall_w, c_acted_w, bs_idx=bs_idx, scale=1000.0, decimals=4
-    )
-    cause_own_1k, cause_own_1k_ci = _bootstrap_world_ratio_ci(
-        cause_own_w, c_acted_w, bs_idx=bs_idx, scale=1000.0, decimals=4
-    )
-    cause_head_on_1k, cause_head_on_1k_ci = _bootstrap_world_ratio_ci(
-        cause_head_on_w, c_acted_w, bs_idx=bs_idx, scale=1000.0, decimals=4
-    )
-
-    num_refs = len(references)
-    if num_refs > 0:
-        ref_deaths_w = kill_mat_np[:, 0, 1 : 1 + num_refs].sum(axis=1)
-    else:
-        ref_deaths_w = np.zeros((e_cnt,), dtype=np.int64)
-    if len(scripted_opponents) > 0:
-        scripted_deaths_w = kill_mat_np[:, 0, 1 + num_refs : num_roles].sum(axis=1)
-    else:
-        scripted_deaths_w = np.zeros((e_cnt,), dtype=np.int64)
-
-    ref_deaths_tot = int(ref_deaths_w.sum())
-    scripted_deaths_tot = int(scripted_deaths_w.sum())
-    ref_d_1k, ref_d_1k_ci = _bootstrap_world_ratio_ci(
-        ref_deaths_w, c_acted_w, bs_idx=bs_idx, scale=1000.0, decimals=4
-    )
-    scripted_d_1k, scripted_d_1k_ci = _bootstrap_world_ratio_ci(
-        scripted_deaths_w, c_acted_w, bs_idx=bs_idx, scale=1000.0, decimals=4
-    )
-
-    by_ref_policy_deaths: dict[str, int] = {}
-    by_scripted_deaths: dict[str, int] = {}
-    for desc in opp_descs:
-        r_id = int(desc["role_id"])
-        d_cnt = int(kill_mat_np[:, 0, r_id].sum())
-        if desc["kind"] == "reference_policy":
-            by_ref_policy_deaths[str(desc["label"])] = (
-                by_ref_policy_deaths.get(str(desc["label"]), 0) + d_cnt
-            )
-        else:
-            by_scripted_deaths[str(desc["label"])] = (
-                by_scripted_deaths.get(str(desc["label"]), 0) + d_cnt
-            )
-
-    tot_boost_steps = int(c_boost_w.sum())
-    boost_share, boost_share_ci = _bootstrap_world_ratio_ci(
-        c_boost_w, c_acted_w, bs_idx=bs_idx, zero_den_default=0.0, decimals=6
-    )
-    tot_death_len = int(c_death_len_w.sum())
-    mean_death_len, mean_death_len_ci = _bootstrap_world_ratio_ci(
-        c_death_len_w, c_deaths_w, bs_idx=bs_idx, zero_den_default=0.0, decimals=4
-    )
-
-    def _death_share(cnt: int) -> float:
-        return round(float(cnt) / float(tot_deaths), 6) if tot_deaths > 0 else 0.0
-
-    telemetry = {
-        "own_body_lethal_in_sim": False,
-        "deaths_total": tot_deaths,
-        "deaths_by_cause": {
-            "wall": {
-                "deaths": cause_wall,
-                "share_of_deaths": _death_share(cause_wall),
-                "deaths_per_1k_agent_steps": cause_wall_1k,
-                "deaths_per_1k_ci95": cause_wall_1k_ci,
-            },
-            "enemy_body": {
-                "deaths": cause_body,
-                "from_opponents": cause_opp_body,
-                "from_clones": cause_clone_body,
-                "share_of_deaths": _death_share(cause_body),
-                "deaths_per_1k_agent_steps": cause_body_1k,
-                "deaths_per_1k_ci95": cause_body_1k_ci,
-            },
-            "own_body": {
-                "deaths": cause_own,
-                "share_of_deaths": _death_share(cause_own),
-                "deaths_per_1k_agent_steps": cause_own_1k,
-                "deaths_per_1k_ci95": cause_own_1k_ci,
-            },
-            "head_on": {
-                "deaths": cause_head_on,
-                "from_opponents": cause_opp_head_on,
-                "from_clones": cause_clone_head_on,
-                "share_of_deaths": _death_share(cause_head_on),
-                "deaths_per_1k_agent_steps": cause_head_on_1k,
-                "deaths_per_1k_ci95": cause_head_on_1k_ci,
-            },
-        },
-        "deaths_by_killer_type": {
-            "reference_policy": {
-                "deaths": ref_deaths_tot,
-                "share_of_deaths": _death_share(ref_deaths_tot),
-                "deaths_per_1k_agent_steps": ref_d_1k,
-                "deaths_per_1k_ci95": ref_d_1k_ci,
-                "by_policy": by_ref_policy_deaths,
-            },
-            "scripted": {
-                "deaths": scripted_deaths_tot,
-                "share_of_deaths": _death_share(scripted_deaths_tot),
-                "deaths_per_1k_agent_steps": scripted_d_1k,
-                "deaths_per_1k_ci95": scripted_d_1k_ci,
-                "by_scripted": by_scripted_deaths,
-            },
-            "clone_candidate": {
-                "deaths": friendly_d,
-                "share_of_deaths": _death_share(friendly_d),
-                "deaths_per_1k_agent_steps": friendly_d_1k,
-                "deaths_per_1k_ci95": friendly_d_1k_ci,
-            },
-            "wall": {
-                "deaths": wall_d,
-                "share_of_deaths": _death_share(wall_d),
-                "deaths_per_1k_agent_steps": wall_d_1k,
-                "deaths_per_1k_ci95": wall_d_1k_ci,
-            },
-        },
-        "kills_split": {
-            "kills_of_opponents": tot_opp_kills,
-            "kills_of_opponents_per_1k_agent_steps": kills_per_1k,
-            "kills_of_opponents_per_1k_ci95": kills_per_1k_ci,
-            "kills_of_clones": friendly_d,
-            "kills_of_clones_per_1k_agent_steps": friendly_d_1k,
-            "kills_of_clones_per_1k_ci95": friendly_d_1k_ci,
-        },
-        "boosting": {
-            "boost_agent_steps": tot_boost_steps,
-            "acted_agent_steps": tot_acted,
-            "boost_tick_share": boost_share,
-            "boost_tick_share_ci95": boost_share_ci,
-        },
-        "length_at_death": {
-            "deaths": tot_deaths,
-            "total_length_at_death": tot_death_len,
-            "mean_length_at_death": mean_death_len,
-            "mean_length_at_death_ci95": mean_death_len_ci,
-        },
+    telemetry: dict[str, Any] | None = None
+    per_world: dict[str, Any] = {
+        "acted_agent_steps": [int(x) for x in c_acted_w.tolist()],
+        "survived_agent_steps": [int(x) for x in c_surv_ticks_w.tolist()],
+        "survived_length_sum": [int(x) for x in c_surv_len_w.tolist()],
+        "window_arena_mass": [int(x) for x in window_arena_mass_w.tolist()],
+        "deaths": [int(x) for x in c_deaths_w.tolist()],
+        "deaths_by_opponent": [int(x) for x in c_opp_deaths_w.tolist()],
+        "kills": [int(x) for x in c_opp_kills_w.tolist()],
+        "alive_at_end": [int(x) for x in c_alive_end_w.tolist()],
+        "final_candidate_mass": [int(x) for x in c_final_mass_w.tolist()],
+        "final_arena_mass": [int(x) for x in final_arena_mass_w.tolist()],
     }
 
+    if eff_telemetry:
+        c_boost_w = (
+            boost_steps_np[:, 0].astype(np.int64)
+            if boost_steps_np is not None
+            else np.zeros_like(c_acted_w, dtype=np.int64)
+        )
+        c_death_len_w = (
+            death_len_sum_np[:, 0].astype(np.int64)
+            if death_len_sum_np is not None
+            else np.zeros_like(c_deaths_w, dtype=np.int64)
+        )
+        kill_cols = num_roles + 1
+        if cand_death_cause_by_killer_np is not None:
+            ck_np = cand_death_cause_by_killer_np.astype(np.int64)
+        else:
+            ck_np = np.zeros((e_cnt, kill_cols, 4), dtype=np.int64)
+            ck_np[:, :num_roles, 0] = kill_mat_np[:, 0, :num_roles]
+            ck_np[:, num_roles, 1] = kill_mat_np[:, 0, num_roles]
+
+        cause_body_w = ck_np[:, :, 0].sum(axis=1)
+        cause_wall_w = ck_np[:, :, 1].sum(axis=1)
+        cause_own_w = ck_np[:, :, 2].sum(axis=1)
+        cause_head_on_w = ck_np[:, :, 3].sum(axis=1)
+
+        cause_opp_body = int(ck_np[:, 1:num_roles, 0].sum())
+        cause_clone_body = int(ck_np[:, 0, 0].sum())
+        cause_opp_head_on = int(ck_np[:, 1:num_roles, 3].sum())
+        cause_clone_head_on = int(ck_np[:, 0, 3].sum())
+
+        cause_body = int(cause_body_w.sum())
+        cause_wall = int(cause_wall_w.sum())
+        cause_own = int(cause_own_w.sum())
+        cause_head_on = int(cause_head_on_w.sum())
+
+        cause_body_1k, cause_body_1k_ci = _bootstrap_world_ratio_ci(
+            cause_body_w, c_acted_w, bs_idx=bs_idx, scale=1000.0, decimals=4
+        )
+        cause_wall_1k, cause_wall_1k_ci = _bootstrap_world_ratio_ci(
+            cause_wall_w, c_acted_w, bs_idx=bs_idx, scale=1000.0, decimals=4
+        )
+        cause_own_1k, cause_own_1k_ci = _bootstrap_world_ratio_ci(
+            cause_own_w, c_acted_w, bs_idx=bs_idx, scale=1000.0, decimals=4
+        )
+        cause_head_on_1k, cause_head_on_1k_ci = _bootstrap_world_ratio_ci(
+            cause_head_on_w, c_acted_w, bs_idx=bs_idx, scale=1000.0, decimals=4
+        )
+
+        num_refs = len(references)
+        if num_refs > 0:
+            ref_deaths_w = kill_mat_np[:, 0, 1 : 1 + num_refs].sum(axis=1)
+        else:
+            ref_deaths_w = np.zeros((e_cnt,), dtype=np.int64)
+        if len(scripted_opponents) > 0:
+            scripted_deaths_w = kill_mat_np[:, 0, 1 + num_refs : num_roles].sum(axis=1)
+        else:
+            scripted_deaths_w = np.zeros((e_cnt,), dtype=np.int64)
+
+        ref_deaths_tot = int(ref_deaths_w.sum())
+        scripted_deaths_tot = int(scripted_deaths_w.sum())
+        ref_d_1k, ref_d_1k_ci = _bootstrap_world_ratio_ci(
+            ref_deaths_w, c_acted_w, bs_idx=bs_idx, scale=1000.0, decimals=4
+        )
+        scripted_d_1k, scripted_d_1k_ci = _bootstrap_world_ratio_ci(
+            scripted_deaths_w, c_acted_w, bs_idx=bs_idx, scale=1000.0, decimals=4
+        )
+
+        by_ref_policy_deaths: dict[str, int] = {}
+        by_scripted_deaths: dict[str, int] = {}
+        for desc in opp_descs:
+            r_id = int(desc["role_id"])
+            d_cnt = int(kill_mat_np[:, 0, r_id].sum())
+            if desc["kind"] == "reference_policy":
+                by_ref_policy_deaths[str(desc["label"])] = (
+                    by_ref_policy_deaths.get(str(desc["label"]), 0) + d_cnt
+                )
+            else:
+                by_scripted_deaths[str(desc["label"])] = (
+                    by_scripted_deaths.get(str(desc["label"]), 0) + d_cnt
+                )
+
+        tot_boost_steps = int(c_boost_w.sum())
+        boost_share, boost_share_ci = _bootstrap_world_ratio_ci(
+            c_boost_w, c_acted_w, bs_idx=bs_idx, zero_den_default=0.0, decimals=6
+        )
+        tot_death_len = int(c_death_len_w.sum())
+        mean_death_len, mean_death_len_ci = _bootstrap_world_ratio_ci(
+            c_death_len_w, c_deaths_w, bs_idx=bs_idx, zero_den_default=0.0, decimals=4
+        )
+
+        def _death_share(cnt: int) -> float:
+            return round(float(cnt) / float(tot_deaths), 6) if tot_deaths > 0 else 0.0
+
+        telemetry = {
+            "own_body_lethal_in_sim": False,
+            "deaths_total": tot_deaths,
+            "deaths_by_cause": {
+                "wall": {
+                    "deaths": cause_wall,
+                    "share_of_deaths": _death_share(cause_wall),
+                    "deaths_per_1k_agent_steps": cause_wall_1k,
+                    "deaths_per_1k_ci95": cause_wall_1k_ci,
+                },
+                "enemy_body": {
+                    "deaths": cause_body,
+                    "from_opponents": cause_opp_body,
+                    "from_clones": cause_clone_body,
+                    "share_of_deaths": _death_share(cause_body),
+                    "deaths_per_1k_agent_steps": cause_body_1k,
+                    "deaths_per_1k_ci95": cause_body_1k_ci,
+                },
+                "own_body": {
+                    "deaths": cause_own,
+                    "share_of_deaths": _death_share(cause_own),
+                    "deaths_per_1k_agent_steps": cause_own_1k,
+                    "deaths_per_1k_ci95": cause_own_1k_ci,
+                },
+                "head_on": {
+                    "deaths": cause_head_on,
+                    "from_opponents": cause_opp_head_on,
+                    "from_clones": cause_clone_head_on,
+                    "share_of_deaths": _death_share(cause_head_on),
+                    "deaths_per_1k_agent_steps": cause_head_on_1k,
+                    "deaths_per_1k_ci95": cause_head_on_1k_ci,
+                },
+            },
+            "deaths_by_killer_type": {
+                "reference_policy": {
+                    "deaths": ref_deaths_tot,
+                    "share_of_deaths": _death_share(ref_deaths_tot),
+                    "deaths_per_1k_agent_steps": ref_d_1k,
+                    "deaths_per_1k_ci95": ref_d_1k_ci,
+                    "by_policy": by_ref_policy_deaths,
+                },
+                "scripted": {
+                    "deaths": scripted_deaths_tot,
+                    "share_of_deaths": _death_share(scripted_deaths_tot),
+                    "deaths_per_1k_agent_steps": scripted_d_1k,
+                    "deaths_per_1k_ci95": scripted_d_1k_ci,
+                    "by_scripted": by_scripted_deaths,
+                },
+                "clone_candidate": {
+                    "deaths": friendly_d,
+                    "share_of_deaths": _death_share(friendly_d),
+                    "deaths_per_1k_agent_steps": friendly_d_1k,
+                    "deaths_per_1k_ci95": friendly_d_1k_ci,
+                },
+                "wall": {
+                    "deaths": wall_d,
+                    "share_of_deaths": _death_share(wall_d),
+                    "deaths_per_1k_agent_steps": wall_d_1k,
+                    "deaths_per_1k_ci95": wall_d_1k_ci,
+                },
+            },
+            "kills_split": {
+                "kills_of_opponents": tot_opp_kills,
+                "kills_of_opponents_per_1k_agent_steps": kills_per_1k,
+                "kills_of_opponents_per_1k_ci95": kills_per_1k_ci,
+                "kills_of_clones": friendly_d,
+                "kills_of_clones_per_1k_agent_steps": friendly_d_1k,
+                "kills_of_clones_per_1k_ci95": friendly_d_1k_ci,
+            },
+            "boosting": {
+                "boost_agent_steps": tot_boost_steps,
+                "acted_agent_steps": tot_acted,
+                "boost_tick_share": boost_share,
+                "boost_tick_share_ci95": boost_share_ci,
+            },
+            "length_at_death": {
+                "deaths": tot_deaths,
+                "total_length_at_death": tot_death_len,
+                "mean_length_at_death": mean_death_len,
+                "mean_length_at_death_ci95": mean_death_len_ci,
+            },
+        }
+        per_world["boost_agent_steps"] = [int(x) for x in c_boost_w.tolist()]
+        per_world["death_length_sum"] = [int(x) for x in c_death_len_w.tolist()]
+        per_world["deaths_by_cause"] = {
+            "wall": [int(x) for x in cause_wall_w.tolist()],
+            "enemy_body": [int(x) for x in cause_body_w.tolist()],
+            "own_body": [int(x) for x in cause_own_w.tolist()],
+            "head_on": [int(x) for x in cause_head_on_w.tolist()],
+        }
+
     total_ticks = int(burnin_ticks) + int(window_ticks)
-    return {
+    cand_doc: dict[str, Any] = {
         "unit_id": uid,
         "checkpoint_sha256": candidate.source_checkpoint_sha256,
         "label": candidate.label,
@@ -1327,7 +1385,6 @@ def _summarize_single_anchor_candidate(
         "wall_seconds": round(float(wall_seconds), 4),
         "ms_per_tick": round(1000.0 * float(wall_seconds) / float(max(1, total_ticks)), 4),
         "metrics": metrics,
-        "telemetry": telemetry,
         "by_opponent": by_opponent_list,
         "by_opponent_map": by_opponent_map,
         "non_opponent_deaths": {
@@ -1344,27 +1401,11 @@ def _summarize_single_anchor_candidate(
                 "deaths_per_1k_ci95": wall_d_1k_ci,
             },
         },
-        "per_world": {
-            "acted_agent_steps": [int(x) for x in c_acted_w.tolist()],
-            "survived_agent_steps": [int(x) for x in c_surv_ticks_w.tolist()],
-            "survived_length_sum": [int(x) for x in c_surv_len_w.tolist()],
-            "window_arena_mass": [int(x) for x in window_arena_mass_w.tolist()],
-            "boost_agent_steps": [int(x) for x in c_boost_w.tolist()],
-            "deaths": [int(x) for x in c_deaths_w.tolist()],
-            "death_length_sum": [int(x) for x in c_death_len_w.tolist()],
-            "deaths_by_opponent": [int(x) for x in c_opp_deaths_w.tolist()],
-            "deaths_by_cause": {
-                "wall": [int(x) for x in cause_wall_w.tolist()],
-                "enemy_body": [int(x) for x in cause_body_w.tolist()],
-                "own_body": [int(x) for x in cause_own_w.tolist()],
-                "head_on": [int(x) for x in cause_head_on_w.tolist()],
-            },
-            "kills": [int(x) for x in c_opp_kills_w.tolist()],
-            "alive_at_end": [int(x) for x in c_alive_end_w.tolist()],
-            "final_candidate_mass": [int(x) for x in c_final_mass_w.tolist()],
-            "final_arena_mass": [int(x) for x in final_arena_mass_w.tolist()],
-        },
+        "per_world": per_world,
     }
+    if telemetry is not None:
+        cand_doc["telemetry"] = telemetry
+    return cand_doc
 
 
 def _compute_pairwise_anchor_comparisons(
@@ -1383,22 +1424,42 @@ def _compute_pairwise_anchor_comparisons(
     metric_key = "window_arena_mass_share" if eff_headline == "window" else "final_arena_mass_share"
     zero_def = float(learner_slots) / float(max(1, num_snakes))
 
-    world_num_den: list[tuple[np.ndarray, np.ndarray]] = []
+    world_num_den: list[tuple[np.ndarray | None, np.ndarray | None, float]] = []
+    inferred_e_cnt = 0
     for row in ordered_candidates:
-        pw = row.get("per_world", {})
+        pw = row.get("per_world")
+        pw_map = pw if isinstance(pw, Mapping) else {}
+        for probe_k in ("survived_length_sum", "final_candidate_mass", "acted_agent_steps"):
+            probe_arr = pw_map.get(probe_k)
+            if isinstance(probe_arr, Sequence) and not isinstance(probe_arr, (str, bytes)):
+                if len(probe_arr) > 0:
+                    inferred_e_cnt = max(inferred_e_cnt, len(probe_arr))
         if eff_headline == "window":
-            num_w = np.asarray(pw.get("survived_length_sum", []), dtype=np.float64)
-            if "window_arena_mass" in pw:
-                den_w = np.asarray(pw["window_arena_mass"], dtype=np.float64)
-            else:
-                share_pt = max(1e-9, float(row["metrics"]["window_arena_mass_share"]))
-                den_w = num_w / share_pt
+            raw_num = pw_map.get("survived_length_sum")
+            raw_den = pw_map.get("window_arena_mass")
+            if raw_num is not None and raw_den is not None:
+                num_w = np.asarray(raw_num, dtype=np.float64)
+                den_w = np.asarray(raw_den, dtype=np.float64)
+                if num_w.ndim == 1 and num_w.shape == den_w.shape and int(num_w.shape[0]) > 0:
+                    tot_n, tot_d = float(num_w.sum()), float(den_w.sum())
+                    share_pt = (tot_n / tot_d) if tot_d > 0.0 else zero_def
+                    world_num_den.append((num_w, den_w, share_pt))
+                    continue
+            world_num_den.append((None, None, float(row["metrics"]["window_arena_mass_share"])))
         else:
-            num_w = np.asarray(pw.get("final_candidate_mass", []), dtype=np.float64)
-            den_w = np.asarray(pw.get("final_arena_mass", []), dtype=np.float64)
-        world_num_den.append((num_w, den_w))
+            raw_num = pw_map.get("final_candidate_mass")
+            raw_den = pw_map.get("final_arena_mass")
+            if raw_num is not None and raw_den is not None:
+                num_w = np.asarray(raw_num, dtype=np.float64)
+                den_w = np.asarray(raw_den, dtype=np.float64)
+                if num_w.ndim == 1 and num_w.shape == den_w.shape and int(num_w.shape[0]) > 0:
+                    tot_n, tot_d = float(num_w.sum()), float(den_w.sum())
+                    share_pt = (tot_n / tot_d) if tot_d > 0.0 else zero_def
+                    world_num_den.append((num_w, den_w, share_pt))
+                    continue
+            world_num_den.append((None, None, float(row["metrics"]["final_arena_mass_share"])))
 
-    e_cnt = int(world_num_den[0][0].shape[0])
+    e_cnt = inferred_e_cnt
     n_bs = max(0, int(bootstrap_samples))
     if e_cnt > 1 and n_bs > 0:
         rng = np.random.Generator(
@@ -1408,22 +1469,63 @@ def _compute_pairwise_anchor_comparisons(
     else:
         bs_idx = None
 
+    req_mass_field = "window_arena_mass" if eff_headline == "window" else "final_arena_mass"
     pairs: list[dict[str, Any]] = []
     for i in range(len(ordered_candidates)):
         cand_a = ordered_candidates[i]
-        num_a, den_a = world_num_den[i]
-        tot_na, tot_da = float(num_a.sum()), float(den_a.sum())
-        share_a = (tot_na / tot_da) if tot_da > 0.0 else zero_def
-        w_share_a = np.where(den_a > 0.0, num_a / np.maximum(den_a, 1e-12), zero_def)
+        num_a, den_a, share_a = world_num_den[i]
+        has_pw_a = (
+            num_a is not None and den_a is not None and e_cnt > 0 and int(num_a.shape[0]) == e_cnt
+        )
+        w_share_a = (
+            np.where(den_a > 0.0, num_a / np.maximum(den_a, 1e-12), zero_def)
+            if (has_pw_a and num_a is not None and den_a is not None)
+            else None
+        )
 
         for j in range(i + 1, len(ordered_candidates)):
             cand_b = ordered_candidates[j]
-            num_b, den_b = world_num_den[j]
-            tot_nb, tot_db = float(num_b.sum()), float(den_b.sum())
-            share_b = (tot_nb / tot_db) if tot_db > 0.0 else zero_def
-            w_share_b = np.where(den_b > 0.0, num_b / np.maximum(den_b, 1e-12), zero_def)
-
+            num_b, den_b, share_b = world_num_den[j]
+            has_pw_b = (
+                num_b is not None
+                and den_b is not None
+                and e_cnt > 0
+                and int(num_b.shape[0]) == e_cnt
+            )
             diff_pt = round(share_a - share_b, 6)
+
+            if not (has_pw_a and has_pw_b):
+                missing_lbls = [
+                    str(c["label"]) for c, ok in ((cand_a, has_pw_a), (cand_b, has_pw_b)) if not ok
+                ]
+                pairs.append(
+                    {
+                        "metric": metric_key,
+                        "candidate_a": str(cand_a["label"]),
+                        "candidate_b": str(cand_b["label"]),
+                        "candidate_a_sha256": str(cand_a["checkpoint_sha256"]),
+                        "candidate_b_sha256": str(cand_b["checkpoint_sha256"]),
+                        "candidate_a_temperature": float(cand_a.get("temperature", 1.0)),
+                        "candidate_b_temperature": float(cand_b.get("temperature", 1.0)),
+                        "score_a": round(share_a, 6),
+                        "score_b": round(share_b, 6),
+                        "diff_a_minus_b": diff_pt,
+                        "diff_ci95": None,
+                        "mean_world_diff_a_minus_b": None,
+                        "mean_world_diff_ci95": None,
+                        "num_worlds": e_cnt,
+                        "worlds_a_ahead": None,
+                        "worlds_b_ahead": None,
+                        "worlds_tied": None,
+                        "ci_unavailable_reason": f"missing per_world.{req_mass_field}",
+                        "missing_per_world_arena_mass": missing_lbls,
+                    }
+                )
+                continue
+
+            assert num_a is not None and den_a is not None and w_share_a is not None
+            assert num_b is not None and den_b is not None
+            w_share_b = np.where(den_b > 0.0, num_b / np.maximum(den_b, 1e-12), zero_def)
             w_diff = w_share_a - w_share_b
             mean_w_diff = round(float(w_diff.mean()), 6) if e_cnt > 0 else 0.0
             worlds_a_gt_b = int((w_diff > 1e-15).sum())
@@ -1485,6 +1587,7 @@ def evaluate_anchor(
     temperatures: str | Sequence[float | int | str] | None = None,
     reference_temperature: float | None = None,
     headline_metric: str = DEFAULT_ANCHOR_HEADLINE_METRIC,
+    telemetry: bool = DEFAULT_ANCHOR_TELEMETRY,
     seed: int = DEFAULT_EVAL_SEED,
     bootstrap_samples: int = DEFAULT_BOOTSTRAP_SAMPLES,
     deterministic: bool = True,
@@ -1597,7 +1700,12 @@ def evaluate_anchor(
         if uid in verified_map:
             v_file = Path(verified_map[uid])
             v_payload = json.loads(v_file.read_text(encoding="utf-8"))
-            validate_anchor_candidate_unit_reuse(uid, v_payload, expected_reuse_by_uid[uid])
+            validate_anchor_candidate_unit_reuse(
+                uid,
+                v_payload,
+                expected_reuse_by_uid[uid],
+                require_telemetry=bool(telemetry),
+            )
 
     cand_out_dir: Path | None = None
     if output_dir is not None:
@@ -1618,7 +1726,12 @@ def evaluate_anchor(
 
         if uid in verified_map:
             v_payload = json.loads(Path(verified_map[uid]).read_text(encoding="utf-8"))
-            validate_anchor_candidate_unit_reuse(uid, v_payload, exp_rk)
+            validate_anchor_candidate_unit_reuse(
+                uid,
+                v_payload,
+                exp_rk,
+                require_telemetry=bool(telemetry),
+            )
             cand_entry = dict(v_payload["candidate_result"])
             # Update display label if explicit labels or multi-temp tags apply while keeping sha256.
             cand_entry["label"] = entry_lbl
@@ -1658,6 +1771,7 @@ def evaluate_anchor(
                 greedy=greedy,
                 temperature=(1.0 if greedy else cand_t),
                 reference_temperature=(1.0 if greedy else eff_ref_temp),
+                telemetry=bool(telemetry),
                 seed=seed,
                 bootstrap_samples=bootstrap_samples,
                 deterministic=deterministic,
@@ -1773,6 +1887,7 @@ def evaluate_anchor(
         "device": str(dev),
         "greedy": bool(greedy),
         "headline_metric": primary_key,
+        "telemetry": bool(telemetry),
         "temperatures": reported_temps,
         "reference_temperature": reported_ref_t,
         "seed": int(seed),
@@ -1788,6 +1903,7 @@ def evaluate_anchor(
             "temperatures": reported_temps,
             "reference_temperature": reported_ref_t,
             "headline_metric": primary_key,
+            "telemetry": bool(telemetry),
             "num_references": len(references),
             "scripted_opponents": scripted_names,
             "num_envs": e_cnt,
@@ -1966,20 +2082,50 @@ def format_anchor_markdown(result: Mapping[str, Any]) -> str:
                 "| :--- | :--- | ---: | ---: | ---: | ---: | :---: |",
             ]
         )
+        missing_mass_labels: list[str] = []
+        seen_missing_lbls: set[str] = set()
+        req_mass_field = "window_arena_mass" if eff_headline == "window" else "final_arena_mass"
         for pr in pairs:
             d_pt = 100.0 * float(pr["diff_a_minus_b"])
-            d_ci = pr["diff_ci95"]
-            wd_pt = 100.0 * float(pr["mean_world_diff_a_minus_b"])
-            wd_ci = pr["mean_world_diff_ci95"]
-            lines.append(
-                f"| `{pr['candidate_a']}` | `{pr['candidate_b']}` | "
-                f"{100.0 * float(pr['score_a']):.2f}% | "
-                f"{100.0 * float(pr['score_b']):.2f}% | "
-                f"{d_pt:+.2f}% [{100.0 * float(d_ci[0]):+.2f}%, "
-                f"{100.0 * float(d_ci[1]):+.2f}%] | "
-                f"{wd_pt:+.2f}% [{100.0 * float(wd_ci[0]):+.2f}%, "
-                f"{100.0 * float(wd_ci[1]):+.2f}%] | "
-                f"{pr['worlds_a_ahead']}/{pr['worlds_b_ahead']}/{pr['worlds_tied']} |"
+            d_ci = pr.get("diff_ci95")
+            if d_ci is None:
+                for m_lbl in pr.get("missing_per_world_arena_mass", ()):
+                    if str(m_lbl) not in seen_missing_lbls:
+                        seen_missing_lbls.add(str(m_lbl))
+                        missing_mass_labels.append(str(m_lbl))
+                lines.append(
+                    f"| `{pr['candidate_a']}` | `{pr['candidate_b']}` | "
+                    f"{100.0 * float(pr['score_a']):.2f}% | "
+                    f"{100.0 * float(pr['score_b']):.2f}% | "
+                    f"{d_pt:+.2f}% [null — missing {req_mass_field}] | "
+                    "— | — |"
+                )
+            else:
+                wd_pt = 100.0 * float(pr["mean_world_diff_a_minus_b"])
+                wd_ci = pr["mean_world_diff_ci95"]
+                lines.append(
+                    f"| `{pr['candidate_a']}` | `{pr['candidate_b']}` | "
+                    f"{100.0 * float(pr['score_a']):.2f}% | "
+                    f"{100.0 * float(pr['score_b']):.2f}% | "
+                    f"{d_pt:+.2f}% [{100.0 * float(d_ci[0]):+.2f}%, "
+                    f"{100.0 * float(d_ci[1]):+.2f}%] | "
+                    f"{wd_pt:+.2f}% [{100.0 * float(wd_ci[0]):+.2f}%, "
+                    f"{100.0 * float(wd_ci[1]):+.2f}%] | "
+                    f"{pr['worlds_a_ahead']}/{pr['worlds_b_ahead']}/{pr['worlds_tied']} |"
+                )
+        if any(pr.get("diff_ci95") is None for pr in pairs):
+            lbl_clause = (
+                f" ({', '.join(f'`{lbl}`' for lbl in missing_mass_labels)})"
+                if missing_mass_labels
+                else ""
+            )
+            lines.extend(
+                [
+                    "",
+                    f"> **Note:** Paired 95% world-bootstrap interval is `null` for pair(s) "
+                    f"involving reused prior result(s) lacking `per_world.{req_mass_field}`"
+                    f"{lbl_clause}.",
+                ]
             )
 
     if any("telemetry" in c for c in ordered_cands):

@@ -1844,6 +1844,9 @@ def _canary_stage_eval_smoke(
                     anchor_spec_doc.get("headline_metric", DEFAULT_ANCHOR_HEADLINE_METRIC),
                 )
             )
+            eff_smoke_telemetry = str(
+                env_map.get("V3_PPO_ANCHOR_TELEMETRY", "")
+            ).strip() == "1" or bool(anchor_spec_doc.get("telemetry", False))
             eff_anchor_ls = (
                 int(learner_slots)
                 if learner_slots is not None
@@ -1892,6 +1895,7 @@ def _canary_stage_eval_smoke(
                     temperature=smoke_temp_kw,
                     reference_temperature=smoke_ref_temp_kw,
                     headline_metric=eff_smoke_headline,
+                    telemetry=eff_smoke_telemetry,
                     seed=seed,
                     bootstrap_samples=10,
                     should_stop=_smoke_should_stop,
@@ -1915,6 +1919,7 @@ def _canary_stage_eval_smoke(
                 temperature=smoke_temp_kw,
                 reference_temperature=smoke_ref_temp_kw,
                 headline_metric=eff_smoke_headline,
+                telemetry=eff_smoke_telemetry,
                 seed=seed,
                 bootstrap_samples=20,
                 should_stop=_smoke_should_stop,

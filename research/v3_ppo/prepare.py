@@ -202,11 +202,12 @@ class PreparePacketOptions:
     anchor_temperatures: str | Sequence[float | int | str] | None = None
     anchor_reference_temperature: float | None = None
     anchor_headline_metric: str | None = None
+    anchor_telemetry: bool = False
     eval_burnin_ticks: int | None = None
     eval_window_ticks: int | None = None
     eval_mass_bin_ticks: int = DEFAULT_H2H_MASS_BIN_TICKS
     eval_world_age_bins: int = DEFAULT_LONG_GAME_WORLD_AGE_BINS
-    eval_seed: int = DEFAULT_EVAL_SEED
+    eval_seed: int | None = None
     eval_greedy: bool = False
     eval_sequential_pairs: bool = False
     eval_max_pairs_per_batch: int | None = None
@@ -870,6 +871,7 @@ def _stage_validate_options(opts: PreparePacketOptions) -> _ValidatedPacketConte
         or opts.anchor_temperatures is not None
         or opts.anchor_reference_temperature is not None
         or opts.anchor_headline_metric is not None
+        or bool(opts.anchor_telemetry)
     )
     if has_anchor_v2_opt:
         if opts.mode not in ("eval", "canary") or not is_anchor_req:
@@ -895,7 +897,7 @@ def _stage_validate_options(opts: PreparePacketOptions) -> _ValidatedPacketConte
             )
         if (
             opts.anchor_seed is not None
-            and int(opts.eval_seed) != DEFAULT_EVAL_SEED
+            and opts.eval_seed is not None
             and int(opts.anchor_seed) != int(opts.eval_seed)
         ):
             raise ValueError(
@@ -1071,6 +1073,8 @@ def _size_canary_mode(
                 extra_env["V3_PPO_ANCHOR_HEADLINE_METRIC"] = str(
                     anchor_ledger_spec["headline_metric"]
                 )
+            if anchor_ledger_spec.get("telemetry"):
+                extra_env["V3_PPO_ANCHOR_TELEMETRY"] = "1"
             anchor_capacity = _compute_anchor_capacity_summary(
                 gpu_norm=ctx.gpu_norm,
                 candidate_net_sizes=layout["candidate_net_sizes"],
@@ -1087,6 +1091,7 @@ def _size_canary_mode(
                 prior_unit_sizes=[int(p.stat().st_size) for p in ctx.prior.eval_candidate_paths],
                 is_canary=True,
                 temperatures_per_checkpoint=int(layout.get("temperatures_per_checkpoint", 1)),
+                timing_source="canary_stage_model",
             )
             _print_anchor_capacity_stderr(anchor_capacity)
         required_exports = [*CANARY_REQUIRED_EXPORTS, *EVAL_REQUIRED_EXPORTS]
@@ -1878,6 +1883,8 @@ def _compute_anchor_capacity_summary(
     prior_unit_sizes: Sequence[int],
     is_canary: bool,
     temperatures_per_checkpoint: int = 1,
+    timing_source: str = "canary_stage_model",
+    measured_envs: int | None = None,
 ) -> dict[str, Any]:
     """Compute candidate capacity for the packet AND at 24, 48, and 64 worlds."""
     transfer_cap = (
@@ -1891,19 +1898,36 @@ def _compute_anchor_capacity_summary(
         if candidate_net_sizes
         else "S"
     )
-    pkt_ms = (
-        float(measured_or_assumed_ms_per_tick)
-        if measured_or_assumed_ms_per_tick is not None
-        else _estimate_anchor_ms_per_tick(
-            gpu_norm,
-            num_envs=eff_envs,
-            num_snakes=n_snakes,
-            learner_slots=eff_learner_slots,
-            cand_net_size=worst_cand_net,
-            ref_net_sizes=reference_net_sizes,
-            scripted_opponents=scripted_opponents,
-        )
+    eff_measured_envs = int(eff_envs) if measured_envs is None else max(1, int(measured_envs))
+    canary_stage_model_ms = _estimate_anchor_ms_per_tick(
+        gpu_norm,
+        num_envs=eff_measured_envs,
+        num_snakes=n_snakes,
+        learner_slots=eff_learner_slots,
+        cand_net_size=worst_cand_net,
+        ref_net_sizes=reference_net_sizes,
+        scripted_opponents=scripted_opponents,
     )
+    pkt_model_ms = _estimate_anchor_ms_per_tick(
+        gpu_norm,
+        num_envs=eff_envs,
+        num_snakes=n_snakes,
+        learner_slots=eff_learner_slots,
+        cand_net_size=worst_cand_net,
+        ref_net_sizes=reference_net_sizes,
+        scripted_opponents=scripted_opponents,
+    )
+    if measured_or_assumed_ms_per_tick is not None:
+        timing_scale = float(measured_or_assumed_ms_per_tick) / max(1e-6, canary_stage_model_ms)
+        pkt_ms = (
+            float(measured_or_assumed_ms_per_tick)
+            if eff_measured_envs == int(eff_envs)
+            else max(0.01, round(pkt_model_ms * timing_scale, 4))
+        )
+    else:
+        timing_scale = 1.0
+        pkt_ms = pkt_model_ms
+
     packet_cap = _count_fitting_anchor_candidates(
         cand_net_sizes_seq=candidate_net_sizes,
         fallback_cand_net=worst_cand_net,
@@ -1924,53 +1948,29 @@ def _compute_anchor_capacity_summary(
     def_session_min = float(EVAL_DEFAULT_SESSION_MINUTES)
     def_scripted = DEFAULT_ANCHOR_SCRIPTED_OPPONENTS
 
-    delta_from_model = 0.0
-    if measured_or_assumed_ms_per_tick is not None and eff_learner_slots == def_ls:
-        model_base = _estimate_anchor_ms_per_tick(
+    def _scaled_ms(model_val: float) -> float:
+        return max(0.01, round(float(model_val) * timing_scale, 4))
+
+    def _world_grid_entry(w_cnt: int) -> dict[str, Any]:
+        s_cur_model_ms = _estimate_anchor_ms_per_tick(
             gpu_norm,
-            num_envs=eff_envs,
+            num_envs=w_cnt,
             num_snakes=n_snakes,
             learner_slots=def_ls,
-            cand_net_size=worst_cand_net,
+            cand_net_size="S",
             ref_net_sizes=reference_net_sizes,
             scripted_opponents=scripted_opponents,
         )
-        delta_from_model = float(measured_or_assumed_ms_per_tick) - model_base
-
-    def _world_grid_entry(w_cnt: int) -> dict[str, Any]:
-        s_cur_ms = max(
-            1.0,
-            round(
-                _estimate_anchor_ms_per_tick(
-                    gpu_norm,
-                    num_envs=w_cnt,
-                    num_snakes=n_snakes,
-                    learner_slots=def_ls,
-                    cand_net_size="S",
-                    ref_net_sizes=reference_net_sizes,
-                    scripted_opponents=scripted_opponents,
-                )
-                + (delta_from_model if w_cnt == eff_envs else 0.0),
-                4,
-            ),
+        m_cur_model_ms = _estimate_anchor_ms_per_tick(
+            gpu_norm,
+            num_envs=w_cnt,
+            num_snakes=n_snakes,
+            learner_slots=def_ls,
+            cand_net_size="M",
+            ref_net_sizes=reference_net_sizes,
+            scripted_opponents=scripted_opponents,
         )
-        m_cur_ms = max(
-            1.0,
-            round(
-                _estimate_anchor_ms_per_tick(
-                    gpu_norm,
-                    num_envs=w_cnt,
-                    num_snakes=n_snakes,
-                    learner_slots=def_ls,
-                    cand_net_size="M",
-                    ref_net_sizes=reference_net_sizes,
-                    scripted_opponents=scripted_opponents,
-                )
-                + (delta_from_model if w_cnt == eff_envs else 0.0),
-                4,
-            ),
-        )
-        s_2s_ms = _estimate_anchor_ms_per_tick(
+        s_2s_model_ms = _estimate_anchor_ms_per_tick(
             gpu_norm,
             num_envs=w_cnt,
             num_snakes=n_snakes,
@@ -1979,7 +1979,7 @@ def _compute_anchor_capacity_summary(
             ref_net_sizes=("S", "S"),
             scripted_opponents=def_scripted,
         )
-        m_2m_ms = _estimate_anchor_ms_per_tick(
+        m_2m_model_ms = _estimate_anchor_ms_per_tick(
             gpu_norm,
             num_envs=w_cnt,
             num_snakes=n_snakes,
@@ -1988,59 +1988,103 @@ def _compute_anchor_capacity_summary(
             ref_net_sizes=("M", "M"),
             scripted_opponents=def_scripted,
         )
+        s_cur_ms = _scaled_ms(s_cur_model_ms)
+        m_cur_ms = _scaled_ms(m_cur_model_ms)
+        s_2s_ms = _scaled_ms(s_2s_model_ms)
+        m_2m_ms = _scaled_ms(m_2m_model_ms)
         return {
             "num_envs": w_cnt,
-            "small_with_current_references": _count_fitting_anchor_candidates(
-                cand_net_sizes_seq=(),
-                fallback_cand_net="S",
-                ref_net_sizes=reference_net_sizes,
-                use_weights_only=True,
-                ms_per_tick=s_cur_ms,
-                ticks_per_cand=def_ticks,
-                safety_factor=safety_factor,
-                session_cap_min=def_session_min,
-                transfer_cap_sec=float(colab_transfer_policy.DEFAULT_TRANSFER_SECONDS),
-            ),
-            "medium_with_current_references": _count_fitting_anchor_candidates(
-                cand_net_sizes_seq=(),
-                fallback_cand_net="M",
-                ref_net_sizes=reference_net_sizes,
-                use_weights_only=True,
-                ms_per_tick=m_cur_ms,
-                ticks_per_cand=def_ticks,
-                safety_factor=safety_factor,
-                session_cap_min=def_session_min,
-                transfer_cap_sec=float(colab_transfer_policy.DEFAULT_TRANSFER_SECONDS),
-            ),
-            "small_with_2S_references": _count_fitting_anchor_candidates(
-                cand_net_sizes_seq=(),
-                fallback_cand_net="S",
-                ref_net_sizes=("S", "S"),
-                use_weights_only=True,
-                ms_per_tick=s_2s_ms,
-                ticks_per_cand=def_ticks,
-                safety_factor=safety_factor,
-                session_cap_min=def_session_min,
-                transfer_cap_sec=float(colab_transfer_policy.DEFAULT_TRANSFER_SECONDS),
-            ),
-            "medium_with_2M_references": _count_fitting_anchor_candidates(
-                cand_net_sizes_seq=(),
-                fallback_cand_net="M",
-                ref_net_sizes=("M", "M"),
-                use_weights_only=True,
-                ms_per_tick=m_2m_ms,
-                ticks_per_cand=def_ticks,
-                safety_factor=safety_factor,
-                session_cap_min=def_session_min,
-                transfer_cap_sec=float(colab_transfer_policy.DEFAULT_TRANSFER_SECONDS),
-            ),
+            "timing_scale_vs_model": round(timing_scale, 6),
+            "small_with_current_references": {
+                **_count_fitting_anchor_candidates(
+                    cand_net_sizes_seq=(),
+                    fallback_cand_net="S",
+                    ref_net_sizes=reference_net_sizes,
+                    use_weights_only=True,
+                    ms_per_tick=s_cur_ms,
+                    ticks_per_cand=def_ticks,
+                    safety_factor=safety_factor,
+                    session_cap_min=def_session_min,
+                    transfer_cap_sec=float(colab_transfer_policy.DEFAULT_TRANSFER_SECONDS),
+                ),
+                "model_ms_per_tick": round(s_cur_model_ms, 4),
+            },
+            "medium_with_current_references": {
+                **_count_fitting_anchor_candidates(
+                    cand_net_sizes_seq=(),
+                    fallback_cand_net="M",
+                    ref_net_sizes=reference_net_sizes,
+                    use_weights_only=True,
+                    ms_per_tick=m_cur_ms,
+                    ticks_per_cand=def_ticks,
+                    safety_factor=safety_factor,
+                    session_cap_min=def_session_min,
+                    transfer_cap_sec=float(colab_transfer_policy.DEFAULT_TRANSFER_SECONDS),
+                ),
+                "model_ms_per_tick": round(m_cur_model_ms, 4),
+            },
+            "small_with_2S_references": {
+                **_count_fitting_anchor_candidates(
+                    cand_net_sizes_seq=(),
+                    fallback_cand_net="S",
+                    ref_net_sizes=("S", "S"),
+                    use_weights_only=True,
+                    ms_per_tick=s_2s_ms,
+                    ticks_per_cand=def_ticks,
+                    safety_factor=safety_factor,
+                    session_cap_min=def_session_min,
+                    transfer_cap_sec=float(colab_transfer_policy.DEFAULT_TRANSFER_SECONDS),
+                ),
+                "model_ms_per_tick": round(s_2s_model_ms, 4),
+            },
+            "medium_with_2M_references": {
+                **_count_fitting_anchor_candidates(
+                    cand_net_sizes_seq=(),
+                    fallback_cand_net="M",
+                    ref_net_sizes=("M", "M"),
+                    use_weights_only=True,
+                    ms_per_tick=m_2m_ms,
+                    ticks_per_cand=def_ticks,
+                    safety_factor=safety_factor,
+                    session_cap_min=def_session_min,
+                    transfer_cap_sec=float(colab_transfer_policy.DEFAULT_TRANSFER_SECONDS),
+                ),
+                "model_ms_per_tick": round(m_2m_model_ms, 4),
+            },
         }
 
     by_worlds = {str(w): _world_grid_entry(w) for w in (24, 48, 64)}
     w24 = by_worlds["24"]
+    measured_differs = (
+        measured_or_assumed_ms_per_tick is not None
+        and abs(float(measured_or_assumed_ms_per_tick) - canary_stage_model_ms) > 1e-6
+    )
+    if measured_or_assumed_ms_per_tick is not None and timing_source in (
+        "canary_measured",
+        "assumed_override",
+    ):
+        estimate_note = (
+            f"Canary-stage model estimate changed: recalibrated eager GPU model predicted "
+            f"{canary_stage_model_ms:.2f} ms/tick at {eff_measured_envs}w, {timing_source} "
+            f"observed {float(measured_or_assumed_ms_per_tick):.2f} ms/tick "
+            f"(scale {timing_scale:.3f}x applied to 24/48/64w capacity rows)."
+        )
+    else:
+        estimate_note = (
+            f"Canary-stage model estimate changed to recalibrated eager L4/A100 launch+sim "
+            f"timing ({canary_stage_model_ms:.2f} ms/tick at {eff_envs}w, replacing pre-v2 "
+            "6ms-launch model; 24/48/64w rows scale once canary ms/tick is measured)."
+        )
 
     return {
         "gpu": gpu_norm,
+        "timing_source": timing_source,
+        "canary_stage_model_ms_per_tick": round(canary_stage_model_ms, 4),
+        "packet_ms_per_tick": round(pkt_ms, 4),
+        "timing_scale_vs_model": round(timing_scale, 6),
+        "canary_stage_model_estimate_changed": True,
+        "measured_changed_from_canary_model": bool(measured_differs),
+        "estimate_note": estimate_note,
         "defaults": {
             "num_envs": def_envs,
             "learner_slots": def_ls,
@@ -2079,6 +2123,14 @@ def _print_anchor_capacity_stderr(cap: Mapping[str, Any]) -> None:
                 f"{wm['fit_effective']}M@{wm['ms_per_tick']:.1f}ms"
             )
     worlds_clause = f"; fit_by_worlds({', '.join(w_parts)})" if w_parts else ""
+    t_src = str(cap.get("timing_source", "canary_stage_model"))
+    t_scale = float(cap.get("timing_scale_vs_model", 1.0))
+    model_ms = float(cap.get("canary_stage_model_ms_per_tick", pkt["ms_per_tick"]))
+    pkt_ms = float(cap.get("packet_ms_per_tick", pkt["ms_per_tick"]))
+    note_clause = (
+        f"; timing_source={t_src}, canary_stage_model_changed="
+        f"{model_ms:.1f}ms->{pkt_ms:.1f}ms(scale={t_scale:.3f}x,recalibrated_eager_model)"
+    )
     print(
         f"V3_PPO_ANCHOR_CAPACITY gpu={cap['gpu']} "
         f"defaults(envs={defs['num_envs']},burnin={defs['burnin_ticks']},"
@@ -2094,7 +2146,7 @@ def _print_anchor_capacity_stderr(cap: Mapping[str, Any]) -> None:
         f"(60m={m_cur['fit_session_cap']}, upload={m_cur['fit_upload_cap']}) / "
         f"{m_hom['fit_effective']} with_2M_refs "
         f"(60m={m_hom['fit_session_cap']}, upload={m_hom['fit_upload_cap']})"
-        f"{worlds_clause}",
+        f"{worlds_clause}{note_clause}",
         file=sys.stderr,
         flush=True,
     )
@@ -2115,7 +2167,11 @@ def _resolve_and_validate_eval_layout(
     ) = _resolve_eval_policy_specs(opts)
     n_snakes = int(eval_game_cfg.num_snakes)
 
-    eff_eval_seed = int(opts.anchor_seed) if opts.anchor_seed is not None else int(opts.eval_seed)
+    eff_eval_seed = (
+        int(opts.anchor_seed)
+        if opts.anchor_seed is not None
+        else (int(opts.eval_seed) if opts.eval_seed is not None else int(DEFAULT_EVAL_SEED))
+    )
     eff_anchor_temps = parse_anchor_temperatures(opts.anchor_temperature, opts.anchor_temperatures)
     eff_anchor_ref_temp = (
         DEFAULT_ANCHOR_REFERENCE_TEMPERATURE
@@ -2231,7 +2287,7 @@ def _resolve_and_validate_eval_layout(
                 burnin_ticks=eff_burnin,
                 window_ticks=eff_window,
                 greedy=bool(opts.eval_greedy),
-                seed=int(opts.eval_seed),
+                seed=eff_eval_seed,
                 policy_a_sha256=str(policy_specs[idx_a]["src_sha256"]),
                 policy_b_sha256=str(policy_specs[idx_b]["src_sha256"]),
             )
@@ -2283,7 +2339,12 @@ def _resolve_and_validate_eval_layout(
                 reference_temperature=(1.0 if opts.eval_greedy else eff_anchor_ref_temp),
             )
             parsed_cand = json.loads(cand_json.read_text(encoding="utf-8"))
-            validate_anchor_candidate_unit_reuse(uid, parsed_cand, expected_rk)
+            validate_anchor_candidate_unit_reuse(
+                uid,
+                parsed_cand,
+                expected_rk,
+                require_telemetry=bool(opts.anchor_telemetry),
+            )
 
     budget_bytes = int(GPU_VRAM_BUDGET_BYTES[ctx.gpu_norm])
     net_sizes: list[NetSize] = [sp["net_size"] for sp in policy_specs]
@@ -2398,6 +2459,8 @@ def _resolve_and_validate_eval_layout(
             anchor_ledger_spec["reference_temperature"] = float(eff_anchor_ref_temp)
         if eff_anchor_headline != DEFAULT_ANCHOR_HEADLINE_METRIC:
             anchor_ledger_spec["headline_metric"] = eff_anchor_headline
+        if opts.anchor_telemetry:
+            anchor_ledger_spec["telemetry"] = True
     else:
         total_pairs = 1
         remaining_pairs = 1
@@ -2573,6 +2636,15 @@ def _size_eval_mode(
     anchor_capacity: dict[str, Any] | None = None
     if eff_eval_mode == "anchor":
         assert anchor_ledger_spec is not None
+        measured_worlds = (
+            int(ctx.canary_eval_smoke["timed_worlds"])
+            if (
+                timing_source == "canary_measured"
+                and ctx.canary_eval_smoke is not None
+                and int(ctx.canary_eval_smoke.get("timed_worlds", 0)) > 0
+            )
+            else eff_envs
+        )
         anchor_capacity = _compute_anchor_capacity_summary(
             gpu_norm=ctx.gpu_norm,
             candidate_net_sizes=layout["candidate_net_sizes"],
@@ -2589,7 +2661,11 @@ def _size_eval_mode(
             prior_unit_sizes=prior_unit_sizes,
             is_canary=False,
             temperatures_per_checkpoint=int(layout.get("temperatures_per_checkpoint", 1)),
+            timing_source=timing_source,
+            measured_envs=measured_worlds,
         )
+        if measured_worlds != eff_envs:
+            base_ms_per_tick = float(anchor_capacity["packet"]["ms_per_tick"])
         _print_anchor_capacity_stderr(anchor_capacity)
 
     ticks_per_match = int(eff_burnin + eff_window)
@@ -2649,7 +2725,7 @@ def _size_eval_mode(
     eff_fast = True if opts.fast_learner_ops is None else bool(opts.fast_learner_ops)
     batched_pairs_flag = eff_eval_mode == "round-robin" and not bool(opts.eval_sequential_pairs)
 
-    eff_eval_seed = int(layout.get("eff_eval_seed", opts.eval_seed))
+    eff_eval_seed = int(layout["eff_eval_seed"])
     extra_env: dict[str, str] = {
         "V3_PPO_EVAL_MODE": eff_eval_mode,
         "V3_PPO_EVAL_NUM_ENVS": str(eff_envs),
@@ -2689,6 +2765,8 @@ def _size_eval_mode(
             )
         if "headline_metric" in anchor_ledger_spec:
             extra_env["V3_PPO_ANCHOR_HEADLINE_METRIC"] = str(anchor_ledger_spec["headline_metric"])
+        if anchor_ledger_spec.get("telemetry"):
+            extra_env["V3_PPO_ANCHOR_TELEMETRY"] = "1"
     if opts.compile_model:
         extra_env["V3_PPO_COMPILE"] = "1"
     if not eff_fast:
@@ -2740,6 +2818,8 @@ def _size_eval_mode(
             eval_plan["reference_temperature"] = float(anchor_ledger_spec["reference_temperature"])
         if "headline_metric" in anchor_ledger_spec:
             eval_plan["headline_metric"] = str(anchor_ledger_spec["headline_metric"])
+        if anchor_ledger_spec.get("telemetry"):
+            eval_plan["telemetry"] = True
     if anchor_capacity is not None:
         eval_plan["anchor_capacity"] = anchor_capacity
     if ctx.canary_eval_smoke is not None:
@@ -3622,11 +3702,12 @@ def prepare_v3_ppo_packet(
     anchor_temperatures: str | Sequence[float | int | str] | None = None,
     anchor_reference_temperature: float | None = None,
     anchor_headline_metric: str | None = None,
+    anchor_telemetry: bool = False,
     eval_burnin_ticks: int | None = None,
     eval_window_ticks: int | None = None,
     eval_mass_bin_ticks: int = DEFAULT_H2H_MASS_BIN_TICKS,
     eval_world_age_bins: int = DEFAULT_LONG_GAME_WORLD_AGE_BINS,
-    eval_seed: int = DEFAULT_EVAL_SEED,
+    eval_seed: int | None = None,
     eval_greedy: bool = False,
     eval_sequential_pairs: bool = False,
     eval_max_pairs_per_batch: int | None = None,
@@ -3708,6 +3789,7 @@ def prepare_v3_ppo_packet(
         anchor_temperatures=anchor_temperatures,
         anchor_reference_temperature=anchor_reference_temperature,
         anchor_headline_metric=anchor_headline_metric,
+        anchor_telemetry=anchor_telemetry,
         eval_burnin_ticks=eval_burnin_ticks,
         eval_window_ticks=eval_window_ticks,
         eval_mass_bin_ticks=eval_mass_bin_ticks,
@@ -3917,13 +3999,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"Evaluation seed for --eval-mode anchor (default: {DEFAULT_EVAL_SEED}).",
     )
-    parser.add_argument(
+    anchor_temp_group = parser.add_mutually_exclusive_group()
+    anchor_temp_group.add_argument(
         "--anchor-temperature",
         type=float,
         default=None,
         help="Candidate action temperature for --eval-mode anchor (default: 1.0; 0 = greedy).",
     )
-    parser.add_argument(
+    anchor_temp_group.add_argument(
         "--anchor-temperatures",
         type=str,
         default=None,
@@ -3940,6 +4023,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=("window", "final"),
         default=None,
         help="Headline metric and sort key for --eval-mode anchor (default: window).",
+    )
+    parser.add_argument(
+        "--anchor-telemetry",
+        action="store_true",
+        help=(
+            "Enable per-candidate death-cause and behaviour telemetry in --eval-mode anchor "
+            "(default: off)."
+        ),
     )
     parser.add_argument(
         "--eval-burnin-ticks", "--burnin-ticks", dest="eval_burnin_ticks", type=int, default=None
@@ -4049,9 +4140,6 @@ def options_from_cli_args(
         if parser is not None:
             parser.error(msg)
         raise ValueError(msg)
-    resolved_cli_seed = (
-        int(args.eval_seed) if args.eval_seed is not None else int(DEFAULT_EVAL_SEED)
-    )
     ppo_cfg: V3PPOConfig | None = None
     explicit_total_updates = False
     explicit_eval_estimated_seconds = False
@@ -4125,11 +4213,12 @@ def options_from_cli_args(
         anchor_temperatures=args.anchor_temperatures,
         anchor_reference_temperature=args.anchor_reference_temperature,
         anchor_headline_metric=args.anchor_headline_metric,
+        anchor_telemetry=bool(args.anchor_telemetry),
         eval_burnin_ticks=args.eval_burnin_ticks,
         eval_window_ticks=args.eval_window_ticks,
         eval_mass_bin_ticks=args.eval_mass_bin_ticks,
         eval_world_age_bins=args.eval_world_age_bins,
-        eval_seed=resolved_cli_seed,
+        eval_seed=args.eval_seed,
         eval_greedy=bool(args.eval_greedy),
         eval_sequential_pairs=bool(args.eval_sequential_pairs),
         eval_max_pairs_per_batch=args.eval_max_pairs_per_batch,
