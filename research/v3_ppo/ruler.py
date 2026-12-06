@@ -1788,13 +1788,22 @@ def _canary_stage_eval_smoke(
                     eval_res = batch_h2h[0]
         elif eval_mode == "anchor":
             from research.v3_ppo.anchor_eval import (
+                DEFAULT_ANCHOR_HEADLINE_METRIC,
                 DEFAULT_ANCHOR_LEARNER_SLOTS,
+                DEFAULT_ANCHOR_REFERENCE_TEMPERATURE,
                 candidate_unit_id,
                 evaluate_anchor,
                 parse_anchor_scripted_opponents,
+                parse_anchor_temperatures,
+                validate_anchor_temperature,
             )
             from research.v3_ppo.arena_eval import load_staged_ledger_anchor_inputs
 
+            anchor_spec_doc = (
+                ledger_obj.get("anchor_eval")
+                if isinstance(ledger_obj.get("anchor_eval"), Mapping)
+                else {}
+            )
             (
                 anchor_cands,
                 anchor_refs,
@@ -1812,6 +1821,29 @@ def _canary_stage_eval_smoke(
             )
             if env_map.get("V3_PPO_ANCHOR_SCRIPTED"):
                 anchor_scripted = parse_anchor_scripted_opponents(env_map["V3_PPO_ANCHOR_SCRIPTED"])
+            raw_smoke_temps: str | Sequence[float | int | str] | None = env_map.get(
+                "V3_PPO_ANCHOR_TEMPERATURES"
+            ) or anchor_spec_doc.get("temperatures")
+            eff_smoke_temps = (
+                (1.0,) if greedy else parse_anchor_temperatures(temperatures=raw_smoke_temps)
+            )
+            raw_smoke_ref_t = env_map.get(
+                "V3_PPO_ANCHOR_REFERENCE_TEMPERATURE",
+                anchor_spec_doc.get("reference_temperature"),
+            )
+            eff_smoke_ref_t = (
+                DEFAULT_ANCHOR_REFERENCE_TEMPERATURE
+                if (greedy or raw_smoke_ref_t is None or str(raw_smoke_ref_t).strip() == "")
+                else validate_anchor_temperature(
+                    raw_smoke_ref_t, field_name="reference_temperature"
+                )
+            )
+            eff_smoke_headline = str(
+                env_map.get(
+                    "V3_PPO_ANCHOR_HEADLINE_METRIC",
+                    anchor_spec_doc.get("headline_metric", DEFAULT_ANCHOR_HEADLINE_METRIC),
+                )
+            )
             eff_anchor_ls = (
                 int(learner_slots)
                 if learner_slots is not None
@@ -1822,10 +1854,25 @@ def _canary_stage_eval_smoke(
             pending_cands = [
                 c
                 for c in anchor_cands
-                if candidate_unit_id(c.source_checkpoint_sha256) not in verified_cands
+                if any(
+                    candidate_unit_id(
+                        c.source_checkpoint_sha256,
+                        temperature=(1.0 if greedy else t_val),
+                        reference_temperature=(1.0 if greedy else eff_smoke_ref_t),
+                    )
+                    not in verified_cands
+                    for t_val in eff_smoke_temps
+                )
             ]
             if not pending_cands:
                 pending_cands = anchor_cands[:1]
+
+            smoke_cand_temp = next(
+                (t_val for t_val in eff_smoke_temps if t_val != 1.0),
+                eff_smoke_temps[0],
+            )
+            smoke_temp_kw: float | None = None if greedy else smoke_cand_temp
+            smoke_ref_temp_kw: float | None = None if greedy else eff_smoke_ref_t
 
             # Warm up one short game for each distinct candidate net size present.
             seen_warmup_nets: set[str] = set()
@@ -1842,6 +1889,9 @@ def _canary_stage_eval_smoke(
                     burnin_ticks=0,
                     window_ticks=warmup_window,
                     greedy=greedy,
+                    temperature=smoke_temp_kw,
+                    reference_temperature=smoke_ref_temp_kw,
+                    headline_metric=eff_smoke_headline,
                     seed=seed,
                     bootstrap_samples=10,
                     should_stop=_smoke_should_stop,
@@ -1862,6 +1912,9 @@ def _canary_stage_eval_smoke(
                 burnin_ticks=timed_burnin,
                 window_ticks=timed_window,
                 greedy=greedy,
+                temperature=smoke_temp_kw,
+                reference_temperature=smoke_ref_temp_kw,
+                headline_metric=eff_smoke_headline,
                 seed=seed,
                 bootstrap_samples=20,
                 should_stop=_smoke_should_stop,

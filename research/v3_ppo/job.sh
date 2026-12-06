@@ -167,6 +167,15 @@ elif [ "$MODE" = "eval" ]; then
   if [ -n "${V3_PPO_ANCHOR_SCRIPTED:-}" ]; then
     EVAL_ARGS+=(--anchor-scripted "$V3_PPO_ANCHOR_SCRIPTED")
   fi
+  if [ -n "${V3_PPO_ANCHOR_TEMPERATURES:-}" ]; then
+    EVAL_ARGS+=(--anchor-temperatures "$V3_PPO_ANCHOR_TEMPERATURES")
+  fi
+  if [ -n "${V3_PPO_ANCHOR_REFERENCE_TEMPERATURE:-}" ]; then
+    EVAL_ARGS+=(--anchor-reference-temperature "$V3_PPO_ANCHOR_REFERENCE_TEMPERATURE")
+  fi
+  if [ -n "${V3_PPO_ANCHOR_HEADLINE_METRIC:-}" ]; then
+    EVAL_ARGS+=(--anchor-headline-metric "$V3_PPO_ANCHOR_HEADLINE_METRIC")
+  fi
   if [ -n "${V3_PPO_EVAL_WORLD_AGE_BINS:-}" ]; then
     EVAL_ARGS+=(--num-world-age-bins "$V3_PPO_EVAL_WORLD_AGE_BINS")
   fi

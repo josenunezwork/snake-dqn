@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import sys
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -632,12 +633,22 @@ class EgoMultiScaleNet(nn.Module):
         *,
         action_mask: torch.Tensor,
         greedy: bool = False,
+        temperature: float = 1.0,
         generator: torch.Generator | None = None,
         hidden_state: torch.Tensor | None = None,
         episode_starts: torch.Tensor | None = None,
         compute_values: bool = True,
     ) -> ActOutput:
         """Sample or select greedy legal actions with exact zero probability on masked boost."""
+        if (
+            isinstance(temperature, bool)
+            or not math.isfinite(float(temperature))
+            or float(temperature) < 0.0
+        ):
+            raise ValueError(f"temperature must be finite and >= 0.0, got {temperature!r}")
+        eff_temp = float(temperature)
+        eff_greedy = bool(greedy) or eff_temp == 0.0
+
         dev = raster_s1.device
         with self._autocast_ctx(dev):
             trunk, next_hidden = self.encode_trunk(
@@ -658,11 +669,18 @@ class EgoMultiScaleNet(nn.Module):
             trunk_f32 = trunk.float()
             raw_logits = self.policy_head(trunk_f32)
             masked_logits, safe_mask = self.mask_policy_logits(raw_logits, action_mask)
-            log_probs_all = F.log_softmax(masked_logits, dim=-1)
-            probs = F.softmax(masked_logits, dim=-1).masked_fill(~safe_mask, 0.0)
-            probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+            if eff_greedy or eff_temp == 1.0:
+                log_probs_all = F.log_softmax(masked_logits, dim=-1)
+                probs = F.softmax(masked_logits, dim=-1).masked_fill(~safe_mask, 0.0)
+                probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+            else:
+                shifted_logits = masked_logits - masked_logits.amax(dim=-1, keepdim=True)
+                scaled_logits = (shifted_logits / eff_temp).masked_fill(~safe_mask, MASK_FILL_VALUE)
+                log_probs_all = F.log_softmax(scaled_logits, dim=-1)
+                probs = F.softmax(scaled_logits, dim=-1).masked_fill(~safe_mask, 0.0)
+                probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
 
-            if greedy:
+            if eff_greedy:
                 actions = masked_logits.argmax(dim=-1)
             elif generator is not None and generator.device.type == "cpu" and dev.type != "cpu":
                 actions_cpu = torch.multinomial(

@@ -39,14 +39,20 @@ from research.colab_cli import transfers as colab_transfers
 from research.game_v3.config import GameV3Config
 from research.v3_ppo.anchor_eval import (
     DEFAULT_ANCHOR_BURNIN_TICKS,
+    DEFAULT_ANCHOR_HEADLINE_METRIC,
     DEFAULT_ANCHOR_LEARNER_SLOTS,
     DEFAULT_ANCHOR_NUM_ENVS,
+    DEFAULT_ANCHOR_REFERENCE_TEMPERATURE,
     DEFAULT_ANCHOR_SCRIPTED_OPPONENTS,
     DEFAULT_ANCHOR_WINDOW_TICKS,
     build_anchor_candidate_reuse_key,
     candidate_unit_id,
+    format_anchor_temperature,
+    normalize_anchor_headline_metric,
     parse_anchor_scripted_opponents,
+    parse_anchor_temperatures,
     validate_anchor_candidate_unit_reuse,
+    validate_anchor_temperature,
 )
 from research.v3_ppo.arena_eval import (
     DEFAULT_EVAL_SEED,
@@ -189,6 +195,13 @@ class PreparePacketOptions:
     eval_labels: tuple[str, ...] | None = None
     eval_reference_labels: tuple[str, ...] | None = None
     anchor_scripted: str | None = None
+    anchor_worlds: int | None = None
+    anchor_learner_slots: int | None = None
+    anchor_seed: int | None = None
+    anchor_temperature: float | None = None
+    anchor_temperatures: str | Sequence[float | int | str] | None = None
+    anchor_reference_temperature: float | None = None
+    anchor_headline_metric: str | None = None
     eval_burnin_ticks: int | None = None
     eval_window_ticks: int | None = None
     eval_mass_bin_ticks: int = DEFAULT_H2H_MASS_BIN_TICKS
@@ -846,7 +859,65 @@ def _stage_validate_options(opts: PreparePacketOptions) -> _ValidatedPacketConte
             f"Pinned commit {resolved_commit} is missing research/v3_ppo/arena_eval.py "
             "required for --mode eval"
         )
-    is_anchor_req = opts.eval_mode == "anchor" or bool(opts.eval_candidates)
+    is_anchor_req = opts.eval_mode == "anchor" or (
+        opts.eval_mode is None and bool(opts.eval_candidates)
+    )
+    has_anchor_v2_opt = (
+        opts.anchor_worlds is not None
+        or opts.anchor_learner_slots is not None
+        or opts.anchor_seed is not None
+        or opts.anchor_temperature is not None
+        or opts.anchor_temperatures is not None
+        or opts.anchor_reference_temperature is not None
+        or opts.anchor_headline_metric is not None
+    )
+    if has_anchor_v2_opt:
+        if opts.mode not in ("eval", "canary") or not is_anchor_req:
+            raise ValueError(
+                "--anchor-* options are only supported with --mode {eval,canary} in anchor mode"
+            )
+        if (
+            opts.anchor_worlds is not None
+            and opts.num_envs is not None
+            and int(opts.anchor_worlds) != int(opts.num_envs)
+        ):
+            raise ValueError(
+                f"Conflicting num_envs={opts.num_envs} and anchor_worlds={opts.anchor_worlds}"
+            )
+        if (
+            opts.anchor_learner_slots is not None
+            and opts.learner_slots is not None
+            and int(opts.anchor_learner_slots) != int(opts.learner_slots)
+        ):
+            raise ValueError(
+                f"Conflicting learner_slots={opts.learner_slots} and "
+                f"anchor_learner_slots={opts.anchor_learner_slots}"
+            )
+        if (
+            opts.anchor_seed is not None
+            and int(opts.eval_seed) != DEFAULT_EVAL_SEED
+            and int(opts.anchor_seed) != int(opts.eval_seed)
+        ):
+            raise ValueError(
+                f"Conflicting eval_seed={opts.eval_seed} and anchor_seed={opts.anchor_seed}"
+            )
+        parse_anchor_temperatures(opts.anchor_temperature, opts.anchor_temperatures)
+        if opts.anchor_reference_temperature is not None:
+            validate_anchor_temperature(
+                opts.anchor_reference_temperature,
+                field_name="anchor_reference_temperature",
+            )
+        if opts.anchor_headline_metric is not None:
+            normalize_anchor_headline_metric(opts.anchor_headline_metric)
+        if opts.eval_greedy and (
+            opts.anchor_temperature is not None
+            or opts.anchor_temperatures is not None
+            or opts.anchor_reference_temperature is not None
+        ):
+            raise ValueError(
+                "Cannot combine --greedy with --anchor-temperature(s) / "
+                "--anchor-reference-temperature; use --anchor-temperature 0 instead."
+            )
     if is_anchor_req and "research/v3_ppo/anchor_eval.py" not in source_paths:
         raise ValueError(
             f"Pinned commit {resolved_commit} is missing research/v3_ppo/anchor_eval.py "
@@ -988,6 +1059,18 @@ def _size_canary_mode(
             anchor_ledger_spec = dict(layout["anchor_ledger_spec"])
             scripted_ops = anchor_ledger_spec["scripted_opponents"]
             extra_env["V3_PPO_ANCHOR_SCRIPTED"] = ",".join(scripted_ops) if scripted_ops else "none"
+            if "temperatures" in anchor_ledger_spec:
+                extra_env["V3_PPO_ANCHOR_TEMPERATURES"] = ",".join(
+                    format_anchor_temperature(float(t)) for t in anchor_ledger_spec["temperatures"]
+                )
+            if "reference_temperature" in anchor_ledger_spec:
+                extra_env["V3_PPO_ANCHOR_REFERENCE_TEMPERATURE"] = format_anchor_temperature(
+                    float(anchor_ledger_spec["reference_temperature"])
+                )
+            if "headline_metric" in anchor_ledger_spec:
+                extra_env["V3_PPO_ANCHOR_HEADLINE_METRIC"] = str(
+                    anchor_ledger_spec["headline_metric"]
+                )
             anchor_capacity = _compute_anchor_capacity_summary(
                 gpu_norm=ctx.gpu_norm,
                 candidate_net_sizes=layout["candidate_net_sizes"],
@@ -1003,6 +1086,7 @@ def _size_canary_mode(
                 measured_or_assumed_ms_per_tick=None,
                 prior_unit_sizes=[int(p.stat().st_size) for p in ctx.prior.eval_candidate_paths],
                 is_canary=True,
+                temperatures_per_checkpoint=int(layout.get("temperatures_per_checkpoint", 1)),
             )
             _print_anchor_capacity_stderr(anchor_capacity)
         required_exports = [*CANARY_REQUIRED_EXPORTS, *EVAL_REQUIRED_EXPORTS]
@@ -1672,10 +1756,10 @@ def _estimate_anchor_ms_per_tick(
     ref_net_sizes: Sequence[NetSize],
     scripted_opponents: Sequence[OpponentPolicy],
 ) -> float:
-    """Calibrated GPU per-tick estimate for anchor evaluation (anchored to L4/A100 canary logs)."""
+    """Calibrated GPU per-tick estimate for anchor evaluation (anchored to L4/A100 eval logs)."""
     gpu_scale_map = {"L4": 1.00, "A100": 0.48, "H100": 0.30}
     gpu_scale = float(gpu_scale_map.get(str(gpu_norm).strip().upper(), 1.00))
-    row_ms_map: dict[str, float] = {"S": 0.040, "M": 0.088, "L": 0.165}
+    row_ms_map: dict[str, float] = {"S": 0.018, "M": 0.042, "L": 0.095}
 
     e_cnt = max(1, int(num_envs))
     n_cnt = max(1, int(num_snakes))
@@ -1692,9 +1776,10 @@ def _estimate_anchor_ms_per_tick(
         for r_net in ref_net_sizes:
             ref_ms += float(e_cnt) * seats_per_opp * row_ms_map[str(r_net)]
 
-    has_hard_scripted = any(op in ("cut_off", "head_evader") for op in scripted_opponents)
-    world_sim_ms = float(e_cnt) * (0.45 if has_hard_scripted else 0.32)
-    launch_ms = 6.0
+    num_hard_scripted = sum(1 for op in scripted_opponents if op in ("cut_off", "head_evader"))
+    num_easy_scripted = len(scripted_opponents) - num_hard_scripted
+    world_sim_ms = float(e_cnt) * (1.15 if num_hard_scripted > 0 else 0.80)
+    launch_ms = 38.0 + 11.5 * float(num_hard_scripted) + 3.0 * float(num_easy_scripted)
     return round(gpu_scale * (launch_ms + world_sim_ms + cand_ms + ref_ms), 4)
 
 
@@ -1719,26 +1804,31 @@ def _count_fitting_anchor_candidates(
     session_cap_min: float,
     transfer_cap_sec: float,
     prior_unit_sizes: Sequence[int] = (),
+    temperatures_per_checkpoint: int = 1,
     max_probe: int = 128,
 ) -> dict[str, Any]:
-    """Compute how many candidates fit ``session_cap_min`` and ``transfer_cap_sec``."""
+    """Compute how many candidate entries fit ``session_cap_min`` and ``transfer_cap_sec``."""
     ref_bundle_b = sum(
         _est_compressed_policy_bytes(rn, use_weights_only=use_weights_only) for rn in ref_net_sizes
     )
     cand_sec = float(ticks_per_cand) * (float(ms_per_tick) / 1000.0) * float(safety_factor)
     max_session_sec = float(session_cap_min) * 60.0
+    t_per_ckpt = max(1, int(temperatures_per_checkpoint))
 
     fit_session_k = 0
     fit_upload_k = 0
     fit_both_k = 0
     cand_bundle_b = 0
+    num_unique_cand_ckpts = 0
     for k in range(1, max_probe + 1):
         c_net = (
             cand_net_sizes_seq[k - 1] if (k - 1) < len(cand_net_sizes_seq) else fallback_cand_net
         )
-        cand_bundle_b += _est_compressed_policy_bytes(c_net, use_weights_only=use_weights_only)
+        if (k - 1) % t_per_ckpt == 0:
+            cand_bundle_b += _est_compressed_policy_bytes(c_net, use_weights_only=use_weights_only)
+            num_unique_cand_ckpts += 1
         bundle_b = 4096 + ref_bundle_b + cand_bundle_b
-        ledger_b = 4096 + 320 * (len(ref_net_sizes) + k)
+        ledger_b = 4096 + 320 * (len(ref_net_sizes) + num_unique_cand_ckpts)
         up_est = estimate_eval_upload_time(
             [bundle_b, ledger_b, *prior_unit_sizes],
             transfer_cap_seconds=float(transfer_cap_sec),
@@ -1787,8 +1877,9 @@ def _compute_anchor_capacity_summary(
     measured_or_assumed_ms_per_tick: float | None,
     prior_unit_sizes: Sequence[int],
     is_canary: bool,
+    temperatures_per_checkpoint: int = 1,
 ) -> dict[str, Any]:
-    """Compute candidate capacity for the packet AND for all-small / all-medium lists at defaults."""
+    """Compute candidate capacity for the packet AND at 24, 48, and 64 worlds."""
     transfer_cap = (
         float(colab_canary.MAX_UPLOAD_SECONDS)
         if is_canary
@@ -1824,6 +1915,7 @@ def _compute_anchor_capacity_summary(
         session_cap_min=session_cap_min,
         transfer_cap_sec=transfer_cap,
         prior_unit_sizes=prior_unit_sizes,
+        temperatures_per_checkpoint=temperatures_per_checkpoint,
     )
 
     def_ticks = int(DEFAULT_ANCHOR_BURNIN_TICKS + DEFAULT_ANCHOR_WINDOW_TICKS)
@@ -1832,34 +1924,11 @@ def _compute_anchor_capacity_summary(
     def_session_min = float(EVAL_DEFAULT_SESSION_MINUTES)
     def_scripted = DEFAULT_ANCHOR_SCRIPTED_OPPONENTS
 
-    # All-small & all-medium at defaults against current references AND homogeneous 2-ref pool.
-    s_with_cur_refs_ms = _estimate_anchor_ms_per_tick(
-        gpu_norm,
-        num_envs=def_envs,
-        num_snakes=n_snakes,
-        learner_slots=def_ls,
-        cand_net_size="S",
-        ref_net_sizes=reference_net_sizes,
-        scripted_opponents=scripted_opponents,
-    )
-    m_with_cur_refs_ms = _estimate_anchor_ms_per_tick(
-        gpu_norm,
-        num_envs=def_envs,
-        num_snakes=n_snakes,
-        learner_slots=def_ls,
-        cand_net_size="M",
-        ref_net_sizes=reference_net_sizes,
-        scripted_opponents=scripted_opponents,
-    )
-    # If caller/canary provided a measured ms/tick at default envs/ls, anchor the S/M delta to it!
-    if (
-        measured_or_assumed_ms_per_tick is not None
-        and eff_envs == def_envs
-        and eff_learner_slots == def_ls
-    ):
+    delta_from_model = 0.0
+    if measured_or_assumed_ms_per_tick is not None and eff_learner_slots == def_ls:
         model_base = _estimate_anchor_ms_per_tick(
             gpu_norm,
-            num_envs=def_envs,
+            num_envs=eff_envs,
             num_snakes=n_snakes,
             learner_slots=def_ls,
             cand_net_size=worst_cand_net,
@@ -1867,72 +1936,108 @@ def _compute_anchor_capacity_summary(
             scripted_opponents=scripted_opponents,
         )
         delta_from_model = float(measured_or_assumed_ms_per_tick) - model_base
-        s_with_cur_refs_ms = max(1.0, round(s_with_cur_refs_ms + delta_from_model, 4))
-        m_with_cur_refs_ms = max(1.0, round(m_with_cur_refs_ms + delta_from_model, 4))
 
-    all_small_with_refs = _count_fitting_anchor_candidates(
-        cand_net_sizes_seq=(),
-        fallback_cand_net="S",
-        ref_net_sizes=reference_net_sizes,
-        use_weights_only=True,
-        ms_per_tick=s_with_cur_refs_ms,
-        ticks_per_cand=def_ticks,
-        safety_factor=safety_factor,
-        session_cap_min=def_session_min,
-        transfer_cap_sec=float(colab_transfer_policy.DEFAULT_TRANSFER_SECONDS),
-    )
-    all_medium_with_refs = _count_fitting_anchor_candidates(
-        cand_net_sizes_seq=(),
-        fallback_cand_net="M",
-        ref_net_sizes=reference_net_sizes,
-        use_weights_only=True,
-        ms_per_tick=m_with_cur_refs_ms,
-        ticks_per_cand=def_ticks,
-        safety_factor=safety_factor,
-        session_cap_min=def_session_min,
-        transfer_cap_sec=float(colab_transfer_policy.DEFAULT_TRANSFER_SECONDS),
-    )
+    def _world_grid_entry(w_cnt: int) -> dict[str, Any]:
+        s_cur_ms = max(
+            1.0,
+            round(
+                _estimate_anchor_ms_per_tick(
+                    gpu_norm,
+                    num_envs=w_cnt,
+                    num_snakes=n_snakes,
+                    learner_slots=def_ls,
+                    cand_net_size="S",
+                    ref_net_sizes=reference_net_sizes,
+                    scripted_opponents=scripted_opponents,
+                )
+                + (delta_from_model if w_cnt == eff_envs else 0.0),
+                4,
+            ),
+        )
+        m_cur_ms = max(
+            1.0,
+            round(
+                _estimate_anchor_ms_per_tick(
+                    gpu_norm,
+                    num_envs=w_cnt,
+                    num_snakes=n_snakes,
+                    learner_slots=def_ls,
+                    cand_net_size="M",
+                    ref_net_sizes=reference_net_sizes,
+                    scripted_opponents=scripted_opponents,
+                )
+                + (delta_from_model if w_cnt == eff_envs else 0.0),
+                4,
+            ),
+        )
+        s_2s_ms = _estimate_anchor_ms_per_tick(
+            gpu_norm,
+            num_envs=w_cnt,
+            num_snakes=n_snakes,
+            learner_slots=def_ls,
+            cand_net_size="S",
+            ref_net_sizes=("S", "S"),
+            scripted_opponents=def_scripted,
+        )
+        m_2m_ms = _estimate_anchor_ms_per_tick(
+            gpu_norm,
+            num_envs=w_cnt,
+            num_snakes=n_snakes,
+            learner_slots=def_ls,
+            cand_net_size="M",
+            ref_net_sizes=("M", "M"),
+            scripted_opponents=def_scripted,
+        )
+        return {
+            "num_envs": w_cnt,
+            "small_with_current_references": _count_fitting_anchor_candidates(
+                cand_net_sizes_seq=(),
+                fallback_cand_net="S",
+                ref_net_sizes=reference_net_sizes,
+                use_weights_only=True,
+                ms_per_tick=s_cur_ms,
+                ticks_per_cand=def_ticks,
+                safety_factor=safety_factor,
+                session_cap_min=def_session_min,
+                transfer_cap_sec=float(colab_transfer_policy.DEFAULT_TRANSFER_SECONDS),
+            ),
+            "medium_with_current_references": _count_fitting_anchor_candidates(
+                cand_net_sizes_seq=(),
+                fallback_cand_net="M",
+                ref_net_sizes=reference_net_sizes,
+                use_weights_only=True,
+                ms_per_tick=m_cur_ms,
+                ticks_per_cand=def_ticks,
+                safety_factor=safety_factor,
+                session_cap_min=def_session_min,
+                transfer_cap_sec=float(colab_transfer_policy.DEFAULT_TRANSFER_SECONDS),
+            ),
+            "small_with_2S_references": _count_fitting_anchor_candidates(
+                cand_net_sizes_seq=(),
+                fallback_cand_net="S",
+                ref_net_sizes=("S", "S"),
+                use_weights_only=True,
+                ms_per_tick=s_2s_ms,
+                ticks_per_cand=def_ticks,
+                safety_factor=safety_factor,
+                session_cap_min=def_session_min,
+                transfer_cap_sec=float(colab_transfer_policy.DEFAULT_TRANSFER_SECONDS),
+            ),
+            "medium_with_2M_references": _count_fitting_anchor_candidates(
+                cand_net_sizes_seq=(),
+                fallback_cand_net="M",
+                ref_net_sizes=("M", "M"),
+                use_weights_only=True,
+                ms_per_tick=m_2m_ms,
+                ticks_per_cand=def_ticks,
+                safety_factor=safety_factor,
+                session_cap_min=def_session_min,
+                transfer_cap_sec=float(colab_transfer_policy.DEFAULT_TRANSFER_SECONDS),
+            ),
+        }
 
-    pure_s_ms = _estimate_anchor_ms_per_tick(
-        gpu_norm,
-        num_envs=def_envs,
-        num_snakes=n_snakes,
-        learner_slots=def_ls,
-        cand_net_size="S",
-        ref_net_sizes=("S", "S"),
-        scripted_opponents=def_scripted,
-    )
-    pure_m_ms = _estimate_anchor_ms_per_tick(
-        gpu_norm,
-        num_envs=def_envs,
-        num_snakes=n_snakes,
-        learner_slots=def_ls,
-        cand_net_size="M",
-        ref_net_sizes=("M", "M"),
-        scripted_opponents=def_scripted,
-    )
-    all_small_homogeneous = _count_fitting_anchor_candidates(
-        cand_net_sizes_seq=(),
-        fallback_cand_net="S",
-        ref_net_sizes=("S", "S"),
-        use_weights_only=True,
-        ms_per_tick=pure_s_ms,
-        ticks_per_cand=def_ticks,
-        safety_factor=safety_factor,
-        session_cap_min=def_session_min,
-        transfer_cap_sec=float(colab_transfer_policy.DEFAULT_TRANSFER_SECONDS),
-    )
-    all_medium_homogeneous = _count_fitting_anchor_candidates(
-        cand_net_sizes_seq=(),
-        fallback_cand_net="M",
-        ref_net_sizes=("M", "M"),
-        use_weights_only=True,
-        ms_per_tick=pure_m_ms,
-        ticks_per_cand=def_ticks,
-        safety_factor=safety_factor,
-        session_cap_min=def_session_min,
-        transfer_cap_sec=float(colab_transfer_policy.DEFAULT_TRANSFER_SECONDS),
-    )
+    by_worlds = {str(w): _world_grid_entry(w) for w in (24, 48, 64)}
+    w24 = by_worlds["24"]
 
     return {
         "gpu": gpu_norm,
@@ -1946,21 +2051,34 @@ def _compute_anchor_capacity_summary(
             "transfer_cap_seconds": float(colab_transfer_policy.DEFAULT_TRANSFER_SECONDS),
         },
         "packet": packet_cap,
-        "all_small_at_defaults_with_current_references": all_small_with_refs,
-        "all_medium_at_defaults_with_current_references": all_medium_with_refs,
-        "all_small_at_defaults_with_2S_references": all_small_homogeneous,
-        "all_medium_at_defaults_with_2M_references": all_medium_homogeneous,
+        "all_small_at_defaults_with_current_references": w24["small_with_current_references"],
+        "all_medium_at_defaults_with_current_references": w24["medium_with_current_references"],
+        "all_small_at_defaults_with_2S_references": w24["small_with_2S_references"],
+        "all_medium_at_defaults_with_2M_references": w24["medium_with_2M_references"],
+        "by_worlds": by_worlds,
     }
 
 
 def _print_anchor_capacity_stderr(cap: Mapping[str, Any]) -> None:
-    """Print mandatory all-small and all-medium default anchor capacity report to stderr."""
+    """Print mandatory 24/48/64-world small and medium anchor capacity report to stderr."""
     defs = cap["defaults"]
     pkt = cap["packet"]
     s_cur = cap["all_small_at_defaults_with_current_references"]
     m_cur = cap["all_medium_at_defaults_with_current_references"]
     s_hom = cap["all_small_at_defaults_with_2S_references"]
     m_hom = cap["all_medium_at_defaults_with_2M_references"]
+    by_w = cap.get("by_worlds", {})
+    w_parts: list[str] = []
+    for w_key in ("24", "48", "64"):
+        if w_key in by_w:
+            w_row = by_w[w_key]
+            ws = w_row["small_with_current_references"]
+            wm = w_row["medium_with_current_references"]
+            w_parts.append(
+                f"{w_key}w={ws['fit_effective']}S@{ws['ms_per_tick']:.1f}ms/"
+                f"{wm['fit_effective']}M@{wm['ms_per_tick']:.1f}ms"
+            )
+    worlds_clause = f"; fit_by_worlds({', '.join(w_parts)})" if w_parts else ""
     print(
         f"V3_PPO_ANCHOR_CAPACITY gpu={cap['gpu']} "
         f"defaults(envs={defs['num_envs']},burnin={defs['burnin_ticks']},"
@@ -1975,7 +2093,8 @@ def _print_anchor_capacity_stderr(cap: Mapping[str, Any]) -> None:
         f"all_medium_at_defaults={m_cur['fit_effective']} with_current_refs "
         f"(60m={m_cur['fit_session_cap']}, upload={m_cur['fit_upload_cap']}) / "
         f"{m_hom['fit_effective']} with_2M_refs "
-        f"(60m={m_hom['fit_session_cap']}, upload={m_hom['fit_upload_cap']})",
+        f"(60m={m_hom['fit_session_cap']}, upload={m_hom['fit_upload_cap']})"
+        f"{worlds_clause}",
         file=sys.stderr,
         flush=True,
     )
@@ -1996,8 +2115,21 @@ def _resolve_and_validate_eval_layout(
     ) = _resolve_eval_policy_specs(opts)
     n_snakes = int(eval_game_cfg.num_snakes)
 
+    eff_eval_seed = int(opts.anchor_seed) if opts.anchor_seed is not None else int(opts.eval_seed)
+    eff_anchor_temps = parse_anchor_temperatures(opts.anchor_temperature, opts.anchor_temperatures)
+    eff_anchor_ref_temp = (
+        DEFAULT_ANCHOR_REFERENCE_TEMPERATURE
+        if opts.anchor_reference_temperature is None
+        else validate_anchor_temperature(
+            opts.anchor_reference_temperature,
+            field_name="anchor_reference_temperature",
+        )
+    )
+    eff_anchor_headline = normalize_anchor_headline_metric(opts.anchor_headline_metric)
+
     if eff_eval_mode == "anchor":
-        eff_envs = DEFAULT_ANCHOR_NUM_ENVS if opts.num_envs is None else int(opts.num_envs)
+        req_anchor_envs = opts.anchor_worlds if opts.anchor_worlds is not None else opts.num_envs
+        eff_envs = DEFAULT_ANCHOR_NUM_ENVS if req_anchor_envs is None else int(req_anchor_envs)
         eff_burnin = (
             DEFAULT_ANCHOR_BURNIN_TICKS
             if opts.eval_burnin_ticks is None
@@ -2008,8 +2140,13 @@ def _resolve_and_validate_eval_layout(
             if opts.eval_window_ticks is None
             else int(opts.eval_window_ticks)
         )
+        req_anchor_ls = (
+            opts.anchor_learner_slots
+            if opts.anchor_learner_slots is not None
+            else opts.learner_slots
+        )
         eff_learner_slots = (
-            DEFAULT_ANCHOR_LEARNER_SLOTS if opts.learner_slots is None else int(opts.learner_slots)
+            DEFAULT_ANCHOR_LEARNER_SLOTS if req_anchor_ls is None else int(req_anchor_ls)
         )
     elif eff_eval_mode == "long-game":
         eff_envs = DEFAULT_LONG_GAME_NUM_ENVS if opts.num_envs is None else int(opts.num_envs)
@@ -2111,18 +2248,25 @@ def _resolve_and_validate_eval_layout(
         cand_records = anchor_meta["candidate_records"]
         ref_records = anchor_meta["reference_records"]
         scripted_ops = anchor_meta["scripted_opponents"]
-        valid_cands = {
-            candidate_unit_id(str(rec["src_sha256"])): str(rec["src_sha256"])
-            for rec in cand_records
-        }
+        valid_cands: dict[str, tuple[str, float]] = {}
+        for rec in cand_records:
+            src_sha = str(rec["src_sha256"])
+            for cand_t in eff_anchor_temps:
+                uid_t = candidate_unit_id(
+                    src_sha,
+                    temperature=(1.0 if opts.eval_greedy else cand_t),
+                    reference_temperature=(1.0 if opts.eval_greedy else eff_anchor_ref_temp),
+                )
+                valid_cands[uid_t] = (src_sha, cand_t)
         ref_shas = [str(rec["src_sha256"]) for rec in ref_records]
         for cand_json in ctx.prior.eval_candidate_paths:
             uid = cand_json.stem
             if uid not in valid_cands:
                 raise ValueError(
                     f"Prior anchor candidate artifact {cand_json} ({uid!r}) does not belong to "
-                    f"{len(cand_records)}-candidate anchor allocation"
+                    f"{len(valid_cands)}-entry anchor allocation"
                 )
+            exp_cand_sha, exp_cand_t = valid_cands[uid]
             expected_rk = build_anchor_candidate_reuse_key(
                 arena_radius=float(eval_game_cfg.arena_radius),
                 num_envs=eff_envs,
@@ -2131,10 +2275,12 @@ def _resolve_and_validate_eval_layout(
                 burnin_ticks=eff_burnin,
                 window_ticks=eff_window,
                 greedy=bool(opts.eval_greedy),
-                seed=int(opts.eval_seed),
-                candidate_sha256=valid_cands[uid],
+                seed=eff_eval_seed,
+                candidate_sha256=exp_cand_sha,
                 reference_sha256s=ref_shas,
                 scripted_opponents=scripted_ops,
+                temperature=(1.0 if opts.eval_greedy else exp_cand_t),
+                reference_temperature=(1.0 if opts.eval_greedy else eff_anchor_ref_temp),
             )
             parsed_cand = json.loads(cand_json.read_text(encoding="utf-8"))
             validate_anchor_candidate_unit_reuse(uid, parsed_cand, expected_rk)
@@ -2200,14 +2346,20 @@ def _resolve_and_validate_eval_layout(
         assert anchor_meta is not None
         cand_records = anchor_meta["candidate_records"]
         ref_records = anchor_meta["reference_records"]
-        cand_net_sizes = [rec["net_size"] for rec in cand_records]
+        cand_net_sizes = [rec["net_size"] for rec in cand_records for _ in eff_anchor_temps]
         ref_net_sizes = [rec["net_size"] for rec in ref_records]
         reused_cand_ids = {p.stem for p in ctx.prior.eval_candidate_paths}
-        total_pairs = len(cand_records)
+        total_pairs = len(cand_records) * len(eff_anchor_temps)
         remaining_pairs = sum(
             1
             for rec in cand_records
-            if candidate_unit_id(str(rec["src_sha256"])) not in reused_cand_ids
+            for cand_t in eff_anchor_temps
+            if candidate_unit_id(
+                str(rec["src_sha256"]),
+                temperature=(1.0 if opts.eval_greedy else cand_t),
+                reference_temperature=(1.0 if opts.eval_greedy else eff_anchor_ref_temp),
+            )
+            not in reused_cand_ids
         )
         eff_pairs_per_batch = 1
         num_batches = remaining_pairs
@@ -2240,6 +2392,12 @@ def _resolve_and_validate_eval_layout(
             "scripted_opponents": list(anchor_meta["scripted_opponents"]),
             "learner_slots": int(eff_learner_slots),
         }
+        if not opts.eval_greedy and eff_anchor_temps != (1.0,):
+            anchor_ledger_spec["temperatures"] = [float(t) for t in eff_anchor_temps]
+        if not opts.eval_greedy and eff_anchor_ref_temp != 1.0:
+            anchor_ledger_spec["reference_temperature"] = float(eff_anchor_ref_temp)
+        if eff_anchor_headline != DEFAULT_ANCHOR_HEADLINE_METRIC:
+            anchor_ledger_spec["headline_metric"] = eff_anchor_headline
     else:
         total_pairs = 1
         remaining_pairs = 1
@@ -2292,6 +2450,8 @@ def _resolve_and_validate_eval_layout(
         "anchor_ledger_spec": anchor_ledger_spec,
         "candidate_net_sizes": cand_net_sizes,
         "reference_net_sizes": ref_net_sizes,
+        "eff_eval_seed": eff_eval_seed,
+        "temperatures_per_checkpoint": len(eff_anchor_temps),
     }
 
 
@@ -2428,6 +2588,7 @@ def _size_eval_mode(
             measured_or_assumed_ms_per_tick=base_ms_per_tick,
             prior_unit_sizes=prior_unit_sizes,
             is_canary=False,
+            temperatures_per_checkpoint=int(layout.get("temperatures_per_checkpoint", 1)),
         )
         _print_anchor_capacity_stderr(anchor_capacity)
 
@@ -2488,6 +2649,7 @@ def _size_eval_mode(
     eff_fast = True if opts.fast_learner_ops is None else bool(opts.fast_learner_ops)
     batched_pairs_flag = eff_eval_mode == "round-robin" and not bool(opts.eval_sequential_pairs)
 
+    eff_eval_seed = int(layout.get("eff_eval_seed", opts.eval_seed))
     extra_env: dict[str, str] = {
         "V3_PPO_EVAL_MODE": eff_eval_mode,
         "V3_PPO_EVAL_NUM_ENVS": str(eff_envs),
@@ -2495,12 +2657,12 @@ def _size_eval_mode(
         "V3_PPO_EVAL_WINDOW_TICKS": str(eff_window),
         "V3_PPO_EVAL_MASS_BIN_TICKS": str(int(opts.eval_mass_bin_ticks)),
         "V3_PPO_EVAL_WORLD_AGE_BINS": str(int(opts.eval_world_age_bins)),
-        "V3_PPO_EVAL_SEED": str(int(opts.eval_seed)),
+        "V3_PPO_EVAL_SEED": str(eff_eval_seed),
         "V3_PPO_AMP": "1" if eff_amp else "0",
         "V3_PPO_CHANNELS_LAST": "1" if eff_cl else "0",
         "V3_PPO_MAX_WALL_SECONDS": str(wall_guard_sec),
     }
-    if opts.learner_slots is not None:
+    if opts.learner_slots is not None and eff_eval_mode != "anchor":
         extra_env["V3_PPO_EVAL_LEARNER_SLOTS"] = str(int(opts.learner_slots))
     elif eff_eval_mode == "anchor":
         extra_env["V3_PPO_EVAL_LEARNER_SLOTS"] = str(eff_learner_slots)
@@ -2517,6 +2679,16 @@ def _size_eval_mode(
         assert anchor_ledger_spec is not None
         scripted_ops = anchor_ledger_spec["scripted_opponents"]
         extra_env["V3_PPO_ANCHOR_SCRIPTED"] = ",".join(scripted_ops) if scripted_ops else "none"
+        if "temperatures" in anchor_ledger_spec:
+            extra_env["V3_PPO_ANCHOR_TEMPERATURES"] = ",".join(
+                format_anchor_temperature(float(t)) for t in anchor_ledger_spec["temperatures"]
+            )
+        if "reference_temperature" in anchor_ledger_spec:
+            extra_env["V3_PPO_ANCHOR_REFERENCE_TEMPERATURE"] = format_anchor_temperature(
+                float(anchor_ledger_spec["reference_temperature"])
+            )
+        if "headline_metric" in anchor_ledger_spec:
+            extra_env["V3_PPO_ANCHOR_HEADLINE_METRIC"] = str(anchor_ledger_spec["headline_metric"])
     if opts.compile_model:
         extra_env["V3_PPO_COMPILE"] = "1"
     if not eff_fast:
@@ -2555,12 +2727,19 @@ def _size_eval_mode(
         "session_cap_minutes": session_cap_min,
     }
     if anchor_ledger_spec is not None:
-        eval_plan["num_candidates"] = len(anchor_ledger_spec["candidate_bundle_indices"])
+        eval_plan["num_candidate_policies"] = len(anchor_ledger_spec["candidate_bundle_indices"])
+        eval_plan["num_candidates"] = total_pairs
         eval_plan["reused_candidates"] = total_pairs - remaining_pairs
         eval_plan["remaining_candidates"] = remaining_pairs
         eval_plan["num_reference_policies"] = len(anchor_ledger_spec["reference_bundle_indices"])
         eval_plan["scripted_opponents"] = list(anchor_ledger_spec["scripted_opponents"])
         eval_plan["learner_slots"] = eff_learner_slots
+        if "temperatures" in anchor_ledger_spec:
+            eval_plan["temperatures"] = list(anchor_ledger_spec["temperatures"])
+        if "reference_temperature" in anchor_ledger_spec:
+            eval_plan["reference_temperature"] = float(anchor_ledger_spec["reference_temperature"])
+        if "headline_metric" in anchor_ledger_spec:
+            eval_plan["headline_metric"] = str(anchor_ledger_spec["headline_metric"])
     if anchor_capacity is not None:
         eval_plan["anchor_capacity"] = anchor_capacity
     if ctx.canary_eval_smoke is not None:
@@ -3436,6 +3615,13 @@ def prepare_v3_ppo_packet(
     eval_labels: Sequence[str] | None = None,
     eval_reference_labels: Sequence[str] | None = None,
     anchor_scripted: str | None = None,
+    anchor_worlds: int | None = None,
+    anchor_learner_slots: int | None = None,
+    anchor_seed: int | None = None,
+    anchor_temperature: float | None = None,
+    anchor_temperatures: str | Sequence[float | int | str] | None = None,
+    anchor_reference_temperature: float | None = None,
+    anchor_headline_metric: str | None = None,
     eval_burnin_ticks: int | None = None,
     eval_window_ticks: int | None = None,
     eval_mass_bin_ticks: int = DEFAULT_H2H_MASS_BIN_TICKS,
@@ -3515,6 +3701,13 @@ def prepare_v3_ppo_packet(
             tuple(eval_reference_labels) if eval_reference_labels is not None else None
         ),
         anchor_scripted=anchor_scripted,
+        anchor_worlds=anchor_worlds,
+        anchor_learner_slots=anchor_learner_slots,
+        anchor_seed=anchor_seed,
+        anchor_temperature=anchor_temperature,
+        anchor_temperatures=anchor_temperatures,
+        anchor_reference_temperature=anchor_reference_temperature,
+        anchor_headline_metric=anchor_headline_metric,
         eval_burnin_ticks=eval_burnin_ticks,
         eval_window_ticks=eval_window_ticks,
         eval_mass_bin_ticks=eval_mass_bin_ticks,
@@ -3707,6 +3900,48 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--anchor-worlds",
+        type=int,
+        default=None,
+        help="Parallel world count for --eval-mode anchor (default: 24).",
+    )
+    parser.add_argument(
+        "--anchor-learner-slots",
+        type=int,
+        default=None,
+        help="Candidate seats per world (1..24) for --eval-mode anchor (default: 8).",
+    )
+    parser.add_argument(
+        "--anchor-seed",
+        type=int,
+        default=None,
+        help=f"Evaluation seed for --eval-mode anchor (default: {DEFAULT_EVAL_SEED}).",
+    )
+    parser.add_argument(
+        "--anchor-temperature",
+        type=float,
+        default=None,
+        help="Candidate action temperature for --eval-mode anchor (default: 1.0; 0 = greedy).",
+    )
+    parser.add_argument(
+        "--anchor-temperatures",
+        type=str,
+        default=None,
+        help="Comma-separated candidate temperatures to evaluate in --eval-mode anchor.",
+    )
+    parser.add_argument(
+        "--anchor-reference-temperature",
+        type=float,
+        default=None,
+        help="Reference policy action temperature for --eval-mode anchor (default: 1.0).",
+    )
+    parser.add_argument(
+        "--anchor-headline-metric",
+        choices=("window", "final"),
+        default=None,
+        help="Headline metric and sort key for --eval-mode anchor (default: window).",
+    )
+    parser.add_argument(
         "--eval-burnin-ticks", "--burnin-ticks", dest="eval_burnin_ticks", type=int, default=None
     )
     parser.add_argument(
@@ -3714,9 +3949,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--eval-mass-bin-ticks", type=int, default=DEFAULT_H2H_MASS_BIN_TICKS)
     parser.add_argument("--eval-world-age-bins", type=int, default=DEFAULT_LONG_GAME_WORLD_AGE_BINS)
-    parser.add_argument(
-        "--eval-seed", "--seed", dest="eval_seed", type=int, default=DEFAULT_EVAL_SEED
-    )
+    parser.add_argument("--eval-seed", "--seed", dest="eval_seed", type=int, default=None)
     parser.add_argument("--eval-greedy", "--greedy", dest="eval_greedy", action="store_true")
     eval_batch_group = parser.add_mutually_exclusive_group()
     eval_batch_group.add_argument(
@@ -3807,6 +4040,18 @@ def options_from_cli_args(
                 parser.error(msg)
             raise ValueError(msg)
 
+    if (
+        args.eval_seed is not None
+        and args.anchor_seed is not None
+        and int(args.eval_seed) != int(args.anchor_seed)
+    ):
+        msg = f"Conflicting --eval-seed ({args.eval_seed}) and --anchor-seed ({args.anchor_seed})"
+        if parser is not None:
+            parser.error(msg)
+        raise ValueError(msg)
+    resolved_cli_seed = (
+        int(args.eval_seed) if args.eval_seed is not None else int(DEFAULT_EVAL_SEED)
+    )
     ppo_cfg: V3PPOConfig | None = None
     explicit_total_updates = False
     explicit_eval_estimated_seconds = False
@@ -3873,11 +4118,18 @@ def options_from_cli_args(
             tuple(args.eval_reference_labels) if args.eval_reference_labels is not None else None
         ),
         anchor_scripted=args.anchor_scripted,
+        anchor_worlds=args.anchor_worlds,
+        anchor_learner_slots=args.anchor_learner_slots,
+        anchor_seed=args.anchor_seed,
+        anchor_temperature=args.anchor_temperature,
+        anchor_temperatures=args.anchor_temperatures,
+        anchor_reference_temperature=args.anchor_reference_temperature,
+        anchor_headline_metric=args.anchor_headline_metric,
         eval_burnin_ticks=args.eval_burnin_ticks,
         eval_window_ticks=args.eval_window_ticks,
         eval_mass_bin_ticks=args.eval_mass_bin_ticks,
         eval_world_age_bins=args.eval_world_age_bins,
-        eval_seed=args.eval_seed,
+        eval_seed=resolved_cli_seed,
         eval_greedy=bool(args.eval_greedy),
         eval_sequential_pairs=bool(args.eval_sequential_pairs),
         eval_max_pairs_per_batch=args.eval_max_pairs_per_batch,
