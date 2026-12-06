@@ -381,7 +381,7 @@ class ReferenceWorld:
         return act, trunc_arr
 
     def _phase_retire_truncated(self) -> None:
-        """Retire snakes flagged ``truncated_pending`` at the end of the previous tick (no corpse)."""
+        """Retire snakes flagged ``truncated_pending`` at the end of the last tick (no corpse)."""
         for i in range(self.N):
             if self.truncated_pending[i] and self.alive[i]:
                 self.total_truncation_sink += int(self.length[i])
@@ -405,7 +405,7 @@ class ReferenceWorld:
         self.prev_length[:] = self.length
 
     def _phase_move(self, act: np.ndarray) -> _RefMovePhaseOut:
-        """Steer, advance heads, emit sub-step points, shed boost mass, and compute retained bodies."""
+        """Steer, advance heads, emit sub-step points, shed boost mass, compute retained bodies."""
         max_len = self.cfg.max_length
         angle_mask = self.cfg.angle_steps - 1
         old_seg = self.seg_count.copy()
@@ -834,7 +834,7 @@ class ReferenceWorld:
     def step(
         self, actions: np.ndarray, *, truncate: bool | np.ndarray = False
     ) -> ReferenceStepInfo:
-        """Advance the single reference world by one tick (phases aligned 1-for-1 with GameV3Sim)."""
+        """Advance the single reference world by one tick (phases align 1-for-1 with GameV3Sim)."""
         act, trunc_arr = self._validate_step_inputs(actions, truncate)
         self.tick += 1
 

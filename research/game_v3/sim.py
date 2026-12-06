@@ -23,7 +23,6 @@ from research.game_v3.config import (
     INIT_FOOD_BATCH_SIZE,
     INIT_SNAKE_CANDIDATES,
     MAX_OCC_SUBTICK,
-    MAX_SNAKES,
     NUM_ACTIONS,
     NUM_TURN_LEVELS,
     OCC_OWNER_BITS,
@@ -573,7 +572,9 @@ class GameV3Sim:
         self.reset(seeds=seeds)
 
     def _allocate_state_tensors(self) -> None:
-        """Allocate every registered state tensor (and sharded 4x occupancy blocks) from STATE_FIELDS."""
+        """Allocate every registered state tensor (and sharded 4x occupancy blocks) from
+        STATE_FIELDS.
+        """
         for field in STATE_FIELDS:
             shape = state_field_shape(self, field.shape_kind)
             if field.sharded_4x:
@@ -872,7 +873,8 @@ class GameV3Sim:
         valid: torch.Tensor,
         zero_i32: torch.Tensor,
     ) -> None:
-        """Order-independently update ``flat_grid[idx] = max(flat_grid[idx], cand)`` where ``valid``."""
+        """Order-independently update ``flat_grid[idx] = max(flat_grid[idx], cand)`` if ``valid``.
+        """
         cur = flat_grid.index_select(0, idx)
         delta = torch.where(valid, torch.maximum(cur, cand) - cur, zero_i32)
         flat_grid.index_put_((idx,), delta, accumulate=True)
@@ -1181,11 +1183,13 @@ class GameV3Sim:
         del dead
 
         # 1x grids pack ``(st << OCC_OWNER_BITS) | code`` (0 <= code <= OCC_OWNER_MASK) or -1 in
-        # signed int32. For 1 <= shift_val < 2^OCC_SUBTICK_BITS, ``shift_6 = shift_val << OCC_OWNER_BITS``
+        # signed int32. For 1 <= shift_val < 2^OCC_SUBTICK_BITS,
+        # ``shift_6 = shift_val << OCC_OWNER_BITS``
         # and ``exp_max_1x = shift_6 | OCC_OWNER_MASK`` both fit in signed int32, and
         # ``(g >= 0) & ((g >> OCC_OWNER_BITS) > shift_val)`` holds iff ``g > exp_max_1x``.
         # Filling expired cells (``g <= exp_max_1x``) with ``shift_6 - 1`` before ``sub_(shift_6)``
-        # maps expired cells to -1 and active cells to ``((st - shift_val) << OCC_OWNER_BITS) | code``
+        # maps expired cells to -1 and active cells to
+        # ``((st - shift_val) << OCC_OWNER_BITS) | code``
         # with a single bool mask and zero int32 overflow.
         if shift_val >= (1 << OCC_SUBTICK_BITS):
             self.occ_hi.fill_(-1)
@@ -1723,7 +1727,7 @@ class GameV3Sim:
         return next_tick, prospective_base
 
     def _phase_retire_truncated(self, expired_sentinel_st: int) -> None:
-        """Retire snakes flagged ``truncated_pending`` at the end of the previous tick (no corpse)."""
+        """Retire snakes flagged ``truncated_pending`` at the end of the last tick (no corpse)."""
         retire = self.truncated_pending & self.alive
         retire_mass = torch.where(retire, self.length, 0).to(torch.int64).sum(dim=1)
         self.total_truncation_sink = self.total_truncation_sink + retire_mass
@@ -1752,7 +1756,7 @@ class GameV3Sim:
     def _phase_move(
         self, actions: torch.Tensor, tick_base_subtick: int, expired_sentinel_st: int
     ) -> _MovePhaseOut:
-        """Steer, advance heads, emit sub-step points, shed boost mass, and compute retained bodies."""
+        """Steer, advance heads, emit sub-step points, shed boost mass, compute retained bodies."""
         act = actions.to(torch.int32).clamp(0, NUM_ACTIONS - 1)
         steer = act.remainder(NUM_TURN_LEVELS).to(torch.int64)
         want_boost = act >= NUM_TURN_LEVELS
