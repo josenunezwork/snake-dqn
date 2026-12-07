@@ -1380,6 +1380,11 @@ def test_recipe_override_allowlist_and_config_type_range_validation(tmp_path: Pa
         "league_reassign_mode",
         "league_resample_every_updates",
         "world_reset_age_ticks",
+        "obs_ttv_channels",
+        "obs_ttv_horizon",
+        "obs_s16_corpse_lut_fix",
+        "obs_enemy_head_visibility",
+        "obs_warm_start_adapter",
     )
     assert RECIPE_OVERRIDE_KEYS == expected_allowlist
     assert format_recipe_overrides({}) == "none"

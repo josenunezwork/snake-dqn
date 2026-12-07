@@ -242,6 +242,7 @@ class Uint8RolloutBuffer:
                 action_mask=self.action_mask[t],
                 _learner_index=learner_index,
                 _sim_shape=self.sim_shape,
+                _obs_config=self.obs_layout.obs_config,
             )
             for t in range(self.T)
         )

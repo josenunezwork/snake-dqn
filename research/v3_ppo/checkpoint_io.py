@@ -20,7 +20,7 @@ from research.v3_ppo.config import (
     V3_PPO_NAMESPACE,
     ObsLayout,
     V3PPOConfig,
-    obs_layout_from_game_config,
+    obs_layout_from_ppo_config,
 )
 from research.v3_ppo.exports import (
     artifact_or_sidecar_exists,
@@ -265,9 +265,7 @@ def verify_light_checkpoint(
     if ckpt.get("obs_layout") is not None:
         parsed_layout = ObsLayout.from_dict(ckpt["obs_layout"])
         if isinstance(ckpt.get("config"), dict):
-            cfg_layout = obs_layout_from_game_config(
-                V3PPOConfig.from_dict(ckpt["config"]).game_config
-            )
+            cfg_layout = obs_layout_from_ppo_config(V3PPOConfig.from_dict(ckpt["config"]))
             if parsed_layout != cfg_layout:
                 raise ValueError(
                     f"LIGHT checkpoint obs_layout {parsed_layout.to_dict()} != "
@@ -389,9 +387,7 @@ def verify_full_checkpoint_set(
                     f"LIGHT obs_layout {parsed_light_layout.to_dict()} at {idx_p}"
                 )
         if isinstance(light_meta.get("config"), dict):
-            cfg_layout = obs_layout_from_game_config(
-                V3PPOConfig.from_dict(light_meta["config"]).game_config
-            )
+            cfg_layout = obs_layout_from_ppo_config(V3PPOConfig.from_dict(light_meta["config"]))
             if parsed_idx_layout != cfg_layout:
                 raise ValueError(
                     f"FULL index obs_layout {parsed_idx_layout.to_dict()} != "

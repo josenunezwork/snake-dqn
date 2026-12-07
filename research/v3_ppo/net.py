@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -138,15 +138,36 @@ class ResidualMLPBlock(nn.Module):
         return x + h
 
 
+class CheckpointChannelMismatchError(ValueError, RuntimeError):
+    """Raised when loading a checkpoint with incompatible input channels without an adapter."""
+
+
 class _ScaleStem64(nn.Module):
     """Downsampling residual conv stem for ``C x 64 x 64`` fine ego raster -> ``(c_out, 4, 4)``."""
 
     EXPECTED_HW: int = 64
 
-    def __init__(self, in_ch: int, c1: int, c2: int, c3: int, c_out: int) -> None:
+    def __init__(
+        self,
+        in_ch: int,
+        c1: int,
+        c2: int,
+        c3: int,
+        c_out: int,
+        *,
+        base_in_ch: int = NUM_RASTER_CHANNELS,
+    ) -> None:
         super().__init__()
+        if in_ch < base_in_ch:
+            slot_in_ch = in_ch
+            extra_ch = 0
+        else:
+            slot_in_ch = base_in_ch
+            extra_ch = in_ch - base_in_ch
+        self.base_in_ch: int = slot_in_ch
+        self.extra_in_ch: int = extra_ch
         self.net = nn.Sequential(
-            nn.Conv2d(in_ch, c1, kernel_size=3, stride=2, padding=1, bias=False),  # 64 -> 32
+            nn.Conv2d(slot_in_ch, c1, kernel_size=3, stride=2, padding=1, bias=False),  # 64 -> 32
             nn.GroupNorm(_group_count(c1), c1),
             nn.SiLU(),
             nn.Conv2d(c1, c2, kernel_size=3, stride=2, padding=1, bias=False),  # 32 -> 16
@@ -161,9 +182,23 @@ class _ScaleStem64(nn.Module):
             nn.GroupNorm(_group_count(c_out), c_out),
             nn.SiLU(),
         )
+        self.input_adapter: nn.Conv2d | None = (
+            nn.Conv2d(extra_ch, c1, kernel_size=3, stride=2, padding=1, bias=False)
+            if extra_ch > 0
+            else None
+        )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
+    def forward(self, x: torch.Tensor, x_extra: torch.Tensor | None = None) -> torch.Tensor:
+        if self.input_adapter is None:
+            return self.net(x)
+        if x_extra is None:
+            x_base = x[:, : self.base_in_ch]
+            x_ext = x[:, self.base_in_ch :]
+        else:
+            x_base = x
+            x_ext = x_extra
+        h = self.net[0](x_base) + self.input_adapter(x_ext)
+        return self.net[1:](h)
 
 
 class _ScaleStem32(nn.Module):
@@ -171,10 +206,26 @@ class _ScaleStem32(nn.Module):
 
     EXPECTED_HW: int = 32
 
-    def __init__(self, in_ch: int, c1: int, c3: int, c_out: int) -> None:
+    def __init__(
+        self,
+        in_ch: int,
+        c1: int,
+        c3: int,
+        c_out: int,
+        *,
+        base_in_ch: int = NUM_RASTER_CHANNELS,
+    ) -> None:
         super().__init__()
+        if in_ch < base_in_ch:
+            slot_in_ch = in_ch
+            extra_ch = 0
+        else:
+            slot_in_ch = base_in_ch
+            extra_ch = in_ch - base_in_ch
+        self.base_in_ch: int = slot_in_ch
+        self.extra_in_ch: int = extra_ch
         self.net = nn.Sequential(
-            nn.Conv2d(in_ch, c1, kernel_size=3, stride=2, padding=1, bias=False),  # 32 -> 16
+            nn.Conv2d(slot_in_ch, c1, kernel_size=3, stride=2, padding=1, bias=False),  # 32 -> 16
             nn.GroupNorm(_group_count(c1), c1),
             nn.SiLU(),
             ConvResBlock(c1),
@@ -186,9 +237,23 @@ class _ScaleStem32(nn.Module):
             nn.GroupNorm(_group_count(c_out), c_out),
             nn.SiLU(),
         )
+        self.input_adapter: nn.Conv2d | None = (
+            nn.Conv2d(extra_ch, c1, kernel_size=3, stride=2, padding=1, bias=False)
+            if extra_ch > 0
+            else None
+        )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
+    def forward(self, x: torch.Tensor, x_extra: torch.Tensor | None = None) -> torch.Tensor:
+        if self.input_adapter is None:
+            return self.net(x)
+        if x_extra is None:
+            x_base = x[:, : self.base_in_ch]
+            x_ext = x[:, self.base_in_ch :]
+        else:
+            x_base = x
+            x_ext = x_extra
+        h = self.net[0](x_base) + self.input_adapter(x_ext)
+        return self.net[1:](h)
 
 
 @dataclass(frozen=True)
@@ -220,6 +285,7 @@ class EgoMultiScaleNetConfig:
         cls,
         size: NetSize,
         *,
+        in_channels: int = NUM_RASTER_CHANNELS,
         use_channels_last: bool = True,
         use_bf16_autocast: bool = True,
         fast_preprocess: bool = True,
@@ -228,6 +294,7 @@ class EgoMultiScaleNetConfig:
         preset = get_net_preset(size)
         return cls(
             size=preset.name,
+            in_channels=int(in_channels),
             s1_c1=preset.s1_c1,
             s1_c2=preset.s1_c2,
             s32_c1=preset.s32_c1,
@@ -417,6 +484,136 @@ class EgoMultiScaleNet(nn.Module):
         nn.init.zeros_(final_value.weight)
         nn.init.zeros_(final_value.bias)
 
+        # Zero-initialize optional extra-channel input adapters so warm-starting from a
+        # 13-channel checkpoint preserves bit-identical policy logits and values at step 0.
+        for stem in (self.stem_s1, self.stem_s4, self.stem_s16):
+            if stem.input_adapter is not None:
+                nn.init.zeros_(stem.input_adapter.weight)
+
+    @property
+    def has_input_adapter(self) -> bool:
+        """Return ``True`` when the stems carry an extra-channel zero-init input adapter."""
+        return self.stem_s1.input_adapter is not None
+
+    @staticmethod
+    def input_adapter_parameter_keys() -> tuple[str, str, str]:
+        """Return ``state_dict`` keys of the three multi-scale extra-channel input adapters."""
+        return (
+            "stem_s1.input_adapter.weight",
+            "stem_s4.input_adapter.weight",
+            "stem_s16.input_adapter.weight",
+        )
+
+    def load_state_dict(
+        self,
+        state_dict: Mapping[str, Any],
+        strict: bool = True,
+        assign: bool = False,
+    ) -> Any:
+        """Load ``state_dict``, raising a clear error on unadapted input-channel mismatches."""
+        adapter_keys = set(self.input_adapter_parameter_keys())
+        src_has_adapter = any(k in state_dict for k in adapter_keys)
+        if strict:
+            if self.has_input_adapter and not src_has_adapter:
+                src_w = state_dict.get("stem_s1.net.0.weight")
+                src_ch = (
+                    int(src_w.shape[1]) if isinstance(src_w, torch.Tensor) else NUM_RASTER_CHANNELS
+                )
+                raise CheckpointChannelMismatchError(
+                    f"Cannot load {src_ch}-channel checkpoint into {self.cfg.in_channels}-channel "
+                    "EgoMultiScaleNet via strict load_state_dict: missing input adapter weights "
+                    f"{sorted(adapter_keys)}. Use load_checkpoint_state_dict(..., "
+                    "allow_input_adapter=True) or enable obs_warm_start_adapter=True."
+                )
+            if not self.has_input_adapter and src_has_adapter:
+                ext_w = state_dict.get("stem_s1.input_adapter.weight")
+                ext_ch = int(ext_w.shape[1]) if isinstance(ext_w, torch.Tensor) else 0
+                raise CheckpointChannelMismatchError(
+                    f"Cannot load {NUM_RASTER_CHANNELS + ext_ch}-channel adapted checkpoint into "
+                    f"{self.cfg.in_channels}-channel EgoMultiScaleNet."
+                )
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
+
+    def load_checkpoint_state_dict(
+        self,
+        state_dict: Mapping[str, Any],
+        *,
+        allow_input_adapter: bool = False,
+    ) -> dict[str, Any]:
+        """Load checkpoint weights, optionally zero-initializing extra-channel input adapters.
+
+        Old 13-channel checkpoints may be loaded into a network with ``in_channels > 13`` ONLY
+        when ``allow_input_adapter=True``; all other channel/shape mismatches raise a clear
+        :class:`CheckpointChannelMismatchError` (both ``ValueError`` and ``RuntimeError``).
+        """
+        target_sd = self.state_dict()
+        adapter_keys = set(self.input_adapter_parameter_keys())
+        src_has_adapter = any(k in state_dict for k in adapter_keys)
+
+        if self.has_input_adapter and not src_has_adapter:
+            src_w = state_dict.get("stem_s1.net.0.weight")
+            src_ch = int(src_w.shape[1]) if isinstance(src_w, torch.Tensor) else NUM_RASTER_CHANNELS
+            if not allow_input_adapter:
+                raise CheckpointChannelMismatchError(
+                    f"Cannot load {src_ch}-channel checkpoint into {self.cfg.in_channels}-channel "
+                    "EgoMultiScaleNet without explicit input-adapter warm-start "
+                    "(pass allow_input_adapter=True / obs_warm_start_adapter=True)."
+                )
+            expected_base_keys = set(target_sd.keys()) - adapter_keys
+            missing_base = sorted(expected_base_keys - set(state_dict.keys()))
+            unexpected = sorted(set(state_dict.keys()) - expected_base_keys)
+            if missing_base or unexpected:
+                raise CheckpointChannelMismatchError(
+                    f"Cannot warm-start {self.cfg.in_channels}-channel EgoMultiScaleNet from "
+                    f"checkpoint: missing={missing_base}, unexpected={unexpected}"
+                )
+            for k in sorted(expected_base_keys):
+                got_shape = tuple(state_dict[k].shape)
+                exp_shape = tuple(target_sd[k].shape)
+                if got_shape != exp_shape:
+                    raise CheckpointChannelMismatchError(
+                        f"Checkpoint parameter {k!r} shape {got_shape} != expected {exp_shape}"
+                    )
+            merged_sd: dict[str, Any] = {k: v for k, v in state_dict.items()}
+            for k in sorted(adapter_keys):
+                merged_sd[k] = torch.zeros_like(target_sd[k])
+            super().load_state_dict(merged_sd, strict=True)
+            if self.cfg.use_channels_last:
+                self.stem_s1.to(memory_format=torch.channels_last)
+                self.stem_s4.to(memory_format=torch.channels_last)
+                self.stem_s16.to(memory_format=torch.channels_last)
+            return {
+                "adapted_input_channels": True,
+                "source_in_channels": src_ch,
+                "target_in_channels": int(self.cfg.in_channels),
+            }
+
+        if not self.has_input_adapter and src_has_adapter:
+            ext_w = state_dict.get("stem_s1.input_adapter.weight")
+            ext_ch = int(ext_w.shape[1]) if isinstance(ext_w, torch.Tensor) else 0
+            raise CheckpointChannelMismatchError(
+                f"Cannot adapt {NUM_RASTER_CHANNELS + ext_ch}-channel checkpoint down to "
+                f"{self.cfg.in_channels}-channel EgoMultiScaleNet; input adapter only upgrades "
+                f"{NUM_RASTER_CHANNELS}-channel checkpoints into >{NUM_RASTER_CHANNELS}-channel nets."
+            )
+
+        for k, exp_tensor in target_sd.items():
+            if k in state_dict and tuple(state_dict[k].shape) != tuple(exp_tensor.shape):
+                raise CheckpointChannelMismatchError(
+                    f"Checkpoint parameter {k!r} shape {tuple(state_dict[k].shape)} != "
+                    f"expected {tuple(exp_tensor.shape)}"
+                )
+        self.load_state_dict(state_dict, strict=True)
+        if self.cfg.use_channels_last:
+            self.stem_s1.to(memory_format=torch.channels_last)
+            self.stem_s4.to(memory_format=torch.channels_last)
+            self.stem_s16.to(memory_format=torch.channels_last)
+        return {
+            "adapted_input_channels": False,
+            "source_in_channels": int(self.cfg.in_channels),
+            "target_in_channels": int(self.cfg.in_channels),
+        }
+
     def parameter_count(self) -> int:
         """Return total number of trainable parameters."""
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
@@ -427,14 +624,16 @@ class EgoMultiScaleNet(nn.Module):
             return torch.amp.autocast(device_type="cuda", dtype=amp_dtype)
         return nullcontext()
 
-    def _prepare_raster(self, x: torch.Tensor, *, expected_hw: int) -> torch.Tensor:
-        if (
-            x.ndim != 4
-            or x.shape[1] != self.cfg.in_channels
-            or x.shape[2:] != (expected_hw, expected_hw)
-        ):
+    def _prepare_raster_tensor(
+        self,
+        x: torch.Tensor,
+        *,
+        expected_ch: int,
+        expected_hw: int,
+    ) -> torch.Tensor:
+        if x.ndim != 4 or x.shape[1] != expected_ch or x.shape[2:] != (expected_hw, expected_hw):
             raise ValueError(
-                f"Expected raster shape (B, {self.cfg.in_channels}, {expected_hw}, {expected_hw}), "
+                f"Expected raster shape (B, {expected_ch}, {expected_hw}, {expected_hw}), "
                 f"got {tuple(x.shape)}"
             )
         use_cl = self.cfg.use_channels_last and x.device.type != "mps"
@@ -461,6 +660,43 @@ class EgoMultiScaleNet(nn.Module):
         if not torch.is_floating_point(x):
             x = x.float()
         return x
+
+    def _prepare_raster(self, x: torch.Tensor, *, expected_hw: int) -> torch.Tensor:
+        return self._prepare_raster_tensor(
+            x, expected_ch=self.cfg.in_channels, expected_hw=expected_hw
+        )
+
+    def _encode_scale_stem(
+        self,
+        stem: _ScaleStem64 | _ScaleStem32,
+        raster: torch.Tensor,
+        *,
+        expected_hw: int,
+    ) -> torch.Tensor:
+        if (
+            raster.ndim != 4
+            or raster.shape[1] != self.cfg.in_channels
+            or raster.shape[2:] != (expected_hw, expected_hw)
+        ):
+            raise ValueError(
+                f"Expected raster shape (B, {self.cfg.in_channels}, {expected_hw}, {expected_hw}), "
+                f"got {tuple(raster.shape)}"
+            )
+        if stem.input_adapter is None:
+            return stem(
+                self._prepare_raster_tensor(
+                    raster, expected_ch=self.cfg.in_channels, expected_hw=expected_hw
+                )
+            )
+        base_ch = stem.base_in_ch
+        ext_ch = stem.extra_in_ch
+        x_base = self._prepare_raster_tensor(
+            raster[:, :base_ch], expected_ch=base_ch, expected_hw=expected_hw
+        )
+        x_ext = self._prepare_raster_tensor(
+            raster[:, base_ch:], expected_ch=ext_ch, expected_hw=expected_hw
+        )
+        return stem(x_base, x_ext)
 
     def apply_recurrent_core(
         self,
@@ -535,13 +771,21 @@ class EgoMultiScaleNet(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Eager implementation of multi-scale raster + scalar trunk encoding."""
         s1_hw, s4_hw, s16_hw = self.STEM_RASTER_SIZES
-        s1 = self._prepare_raster(raster_s1, expected_hw=s1_hw)
-        s4 = self._prepare_raster(raster_s4, expected_hw=s4_hw)
-        s16 = self._prepare_raster(raster_s16, expected_hw=s16_hw)
-
-        f1 = self.stem_s1(s1).contiguous().flatten(1)
-        f4 = self.stem_s4(s4).contiguous().flatten(1)
-        f16 = self.stem_s16(s16).contiguous().flatten(1)
+        f1 = (
+            self._encode_scale_stem(self.stem_s1, raster_s1, expected_hw=s1_hw)
+            .contiguous()
+            .flatten(1)
+        )
+        f4 = (
+            self._encode_scale_stem(self.stem_s4, raster_s4, expected_hw=s4_hw)
+            .contiguous()
+            .flatten(1)
+        )
+        f16 = (
+            self._encode_scale_stem(self.stem_s16, raster_s16, expected_hw=s16_hw)
+            .contiguous()
+            .flatten(1)
+        )
         fs = self.scalar_stem(scalars.to(dtype=f1.dtype))
 
         fused = self.fusion(torch.cat((f1, f4, f16, fs), dim=-1))
@@ -757,6 +1001,7 @@ class EgoMultiScaleNet(nn.Module):
 def build_ego_multiscale_net(
     size: NetSize = "S",
     *,
+    in_channels: int = NUM_RASTER_CHANNELS,
     use_channels_last: bool = True,
     use_bf16_autocast: bool = True,
     fast_preprocess: bool = True,
@@ -764,6 +1009,7 @@ def build_ego_multiscale_net(
     """Convenience constructor for ``EgoMultiScaleNet`` (`S` or `M`)."""
     net_cfg = EgoMultiScaleNetConfig.from_size(
         size,
+        in_channels=in_channels,
         use_channels_last=use_channels_last,
         use_bf16_autocast=use_bf16_autocast,
         fast_preprocess=fast_preprocess,

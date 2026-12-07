@@ -10,7 +10,14 @@ from pathlib import Path
 from typing import Any, Literal
 
 from research.game_v3.config import NUM_ACTIONS, GameV3Config
-from research.game_v3.obs import NUM_RASTER_CHANNELS, NUM_SCALAR_FEATURES
+from research.game_v3.obs import (
+    DEFAULT_OBS_CONFIG,
+    DEFAULT_TTV_HORIZON,
+    NUM_RASTER_CHANNELS,
+    NUM_RASTER_CHANNELS_WITH_TTV,
+    NUM_SCALAR_FEATURES,
+    ObsConfig,
+)
 
 _DEFAULT_GAME_CONFIG: GameV3Config = GameV3Config()
 
@@ -205,6 +212,20 @@ class ObsLayout:
     scales: tuple[int, int, int] = _DEFAULT_GAME_CONFIG.obs_scales
     scalar_dim: int = NUM_SCALAR_FEATURES
     num_actions: int = NUM_ACTIONS
+    ttv_channels: bool = False
+    ttv_horizon: int = DEFAULT_TTV_HORIZON
+    s16_corpse_lut_fix: bool = False
+    enemy_head_visibility: bool = False
+
+    @property
+    def obs_config(self) -> ObsConfig:
+        """Return the :class:`ObsConfig` encoded by this layout."""
+        return ObsConfig(
+            ttv_channels=bool(self.ttv_channels),
+            ttv_horizon=int(self.ttv_horizon),
+            s16_corpse_lut_fix=bool(self.s16_corpse_lut_fix),
+            enemy_head_visibility=bool(self.enemy_head_visibility),
+        )
 
     @property
     def raster_sizes(self) -> tuple[int, int, int]:
@@ -248,7 +269,7 @@ class ObsLayout:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize layout to a JSON-compatible dictionary."""
-        return {
+        out: dict[str, Any] = {
             "channels": int(self.channels),
             "fine_size": int(self.fine_size),
             "mid_size": int(self.mid_size),
@@ -257,6 +278,12 @@ class ObsLayout:
             "scalar_dim": int(self.scalar_dim),
             "num_actions": int(self.num_actions),
         }
+        if not self.obs_config.is_default:
+            out["ttv_channels"] = bool(self.ttv_channels)
+            out["ttv_horizon"] = int(self.ttv_horizon)
+            out["s16_corpse_lut_fix"] = bool(self.s16_corpse_lut_fix)
+            out["enemy_head_visibility"] = bool(self.enemy_head_visibility)
+        return out
 
     @classmethod
     def from_dict(cls, data: Any) -> ObsLayout:
@@ -270,23 +297,47 @@ class ObsLayout:
         raw_scales = data.get("scales", _DEFAULT_GAME_CONFIG.obs_scales)
         if not isinstance(raw_scales, (list, tuple)) or len(raw_scales) != 3:
             raise ValueError(f"Invalid obs_layout scales: {raw_scales!r}")
+        ch = int(data["channels"])
+        ttv_ch = bool(data.get("ttv_channels", ch == NUM_RASTER_CHANNELS_WITH_TTV))
+        ttv_h = int(data.get("ttv_horizon", DEFAULT_TTV_HORIZON))
+        cor_fix = bool(data.get("s16_corpse_lut_fix", False))
+        head_vis = bool(data.get("enemy_head_visibility", False))
+        obs_cfg = ObsConfig(
+            ttv_channels=ttv_ch,
+            ttv_horizon=ttv_h,
+            s16_corpse_lut_fix=cor_fix,
+            enemy_head_visibility=head_vis,
+        )
+        if ch != obs_cfg.num_channels:
+            raise ValueError(
+                f"obs_layout channels={ch} disagrees with ttv_channels={ttv_ch} "
+                f"(expected {obs_cfg.num_channels})"
+            )
         return cls(
-            channels=int(data["channels"]),
+            channels=ch,
             fine_size=int(data["fine_size"]),
             mid_size=int(data["mid_size"]),
             wide_size=int(data["wide_size"]),
             scales=(int(raw_scales[0]), int(raw_scales[1]), int(raw_scales[2])),
             scalar_dim=int(data["scalar_dim"]),
             num_actions=int(data["num_actions"]),
+            ttv_channels=ttv_ch,
+            ttv_horizon=ttv_h,
+            s16_corpse_lut_fix=cor_fix,
+            enemy_head_visibility=head_vis,
         )
 
 
-def obs_layout_from_game_config(game_cfg: GameV3Config = _DEFAULT_GAME_CONFIG) -> ObsLayout:
+def obs_layout_from_game_config(
+    game_cfg: GameV3Config = _DEFAULT_GAME_CONFIG,
+    *,
+    obs_config: ObsConfig = DEFAULT_OBS_CONFIG,
+) -> ObsLayout:
     """Derive the observation layout produced by ``game_v3.obs`` for ``game_cfg``."""
     if len(game_cfg.obs_scales) != 3:
         raise ValueError(f"Expected 3 obs_scales in GameV3Config, got {game_cfg.obs_scales!r}")
     return ObsLayout(
-        channels=NUM_RASTER_CHANNELS,
+        channels=obs_config.num_channels,
         fine_size=int(game_cfg.obs_fine_size),
         mid_size=int(game_cfg.obs_coarse_size),
         wide_size=int(game_cfg.obs_coarse_size),
@@ -297,7 +348,16 @@ def obs_layout_from_game_config(game_cfg: GameV3Config = _DEFAULT_GAME_CONFIG) -
         ),
         scalar_dim=NUM_SCALAR_FEATURES,
         num_actions=int(game_cfg.num_actions),
+        ttv_channels=bool(obs_config.ttv_channels),
+        ttv_horizon=int(obs_config.ttv_horizon),
+        s16_corpse_lut_fix=bool(obs_config.s16_corpse_lut_fix),
+        enemy_head_visibility=bool(obs_config.enemy_head_visibility),
     )
+
+
+def obs_layout_from_ppo_config(cfg: V3PPOConfig) -> ObsLayout:
+    """Derive the observation layout produced for ``cfg`` (game geometry + obs flags)."""
+    return obs_layout_from_game_config(cfg.game_config, obs_config=cfg.obs_config)
 
 
 DEFAULT_OBS_LAYOUT: ObsLayout = obs_layout_from_game_config(_DEFAULT_GAME_CONFIG)
@@ -519,6 +579,22 @@ class ConfigTypeError(TypeError, ValueError):
     """Raised when a ``V3PPOConfig`` field receives a value of the wrong type."""
 
 
+OBS_RECIPE_OVERRIDE_KEYS: tuple[str, ...] = (
+    "obs_ttv_channels",
+    "obs_ttv_horizon",
+    "obs_s16_corpse_lut_fix",
+    "obs_enemy_head_visibility",
+    "obs_warm_start_adapter",
+)
+
+_DEFAULT_OBS_FIELD_VALUES: dict[str, Any] = {
+    "obs_ttv_channels": False,
+    "obs_ttv_horizon": DEFAULT_TTV_HORIZON,
+    "obs_s16_corpse_lut_fix": False,
+    "obs_enemy_head_visibility": False,
+    "obs_warm_start_adapter": False,
+}
+
 _CORE_RECIPE_OVERRIDE_KEYS: tuple[str, ...] = (
     "reward_alive_length_coef",
     "reward_alive_const",
@@ -564,6 +640,7 @@ RECIPE_OVERRIDE_KEYS: tuple[str, ...] = (
     "league_reassign_mode",
     "league_resample_every_updates",
     "world_reset_age_ticks",
+    *OBS_RECIPE_OVERRIDE_KEYS,
 )
 
 _V3_PPO_INT_FIELDS: tuple[str, ...] = (
@@ -590,6 +667,7 @@ _V3_PPO_INT_FIELDS: tuple[str, ...] = (
     "league_max_pool_size",
     "league_resample_every_updates",
     "world_reset_age_ticks",
+    "obs_ttv_horizon",
 )
 
 _V3_PPO_OPTIONAL_INT_FIELDS: tuple[str, ...] = (
@@ -632,6 +710,10 @@ _V3_PPO_BOOL_FIELDS: tuple[str, ...] = (
     "normalize_advantages",
     "eval_greedy",
     "deterministic",
+    "obs_ttv_channels",
+    "obs_s16_corpse_lut_fix",
+    "obs_enemy_head_visibility",
+    "obs_warm_start_adapter",
 )
 
 
@@ -733,6 +815,13 @@ class V3PPOConfig:
     seed: int = 20261111
     deterministic: bool = False
     recipe_change_history: tuple[dict[str, Any], ...] = ()
+
+    # Opt-in observation features (all False by default; defaults preserve legacy 13ch behavior)
+    obs_ttv_channels: bool = False
+    obs_ttv_horizon: int = DEFAULT_TTV_HORIZON
+    obs_s16_corpse_lut_fix: bool = False
+    obs_enemy_head_visibility: bool = False
+    obs_warm_start_adapter: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.game_config, GameV3Config):
@@ -1115,6 +1204,18 @@ class V3PPOConfig:
                     f"eval_learner_slots must be in [1, {n_snakes}] or None, "
                     f"got {self.eval_learner_slots}"
                 )
+        if int(self.obs_ttv_horizon) < 1:
+            raise ValueError(f"obs_ttv_horizon must be >= 1, got {self.obs_ttv_horizon}")
+
+    @property
+    def obs_config(self) -> ObsConfig:
+        """Observation feature configuration derived from ``obs_*`` fields."""
+        return ObsConfig(
+            ttv_channels=bool(self.obs_ttv_channels),
+            ttv_horizon=int(self.obs_ttv_horizon),
+            s16_corpse_lut_fix=bool(self.obs_s16_corpse_lut_fix),
+            enemy_head_visibility=bool(self.obs_enemy_head_visibility),
+        )
 
     @property
     def num_snakes(self) -> int:
@@ -1215,6 +1316,9 @@ class V3PPOConfig:
         for opt_key, default_val in _DEFAULT_OMITTED_V3_PPO_FIELDS:
             if getattr(self, opt_key) == default_val:
                 out.pop(opt_key, None)
+        for obs_k, def_val in _DEFAULT_OBS_FIELD_VALUES.items():
+            if getattr(self, obs_k) == def_val:
+                out.pop(obs_k, None)
         return out
 
     @classmethod
@@ -1372,8 +1476,9 @@ def extract_eval_policy_config_dict(cfg: V3PPOConfig) -> dict[str, Any]:
     Includes only the fields required by ``arena_eval`` to rebuild :class:`EgoMultiScaleNet` and
     verify compatibility (``game_config``, ``net_size``, ``amp``, ``use_channels_last``,
     ``fast_learner_ops``, ``actor_chunk_learners``) plus the core training recipe and any
-    non-default opt-in league/reset/death fields, omitting operational checkpoint/schedule keys
-    and default-valued extension keys so default eval bundles match legacy ``main`` hashes.
+    non-default opt-in league/reset/death or observation fields, omitting operational
+    checkpoint/schedule keys and default-valued extension keys so default eval bundles match
+    legacy ``main`` hashes.
     """
     out: dict[str, Any] = {
         "schema": V3_PPO_SCHEMA,
@@ -1385,6 +1490,10 @@ def extract_eval_policy_config_dict(cfg: V3PPOConfig) -> dict[str, Any]:
         val = getattr(cfg, opt_key)
         if val != default_val:
             out[opt_key] = _json_recipe_field_value(val)
+    for key in OBS_RECIPE_OVERRIDE_KEYS:
+        val = getattr(cfg, key)
+        if val != _DEFAULT_OBS_FIELD_VALUES[key]:
+            out[key] = val
     if cfg.recipe_change_history:
         out["recipe_change_history"] = [dict(entry) for entry in cfg.recipe_change_history]
     return out
@@ -1396,6 +1505,8 @@ def extract_recipe_dict(cfg: V3PPOConfig) -> dict[str, Any]:
     for key in RECIPE_OVERRIDE_KEYS:
         val = getattr(cfg, key)
         if key in _DEFAULT_OMITTED_FIELD_DEFAULTS and val == _DEFAULT_OMITTED_FIELD_DEFAULTS[key]:
+            continue
+        if key in _DEFAULT_OBS_FIELD_VALUES and val == _DEFAULT_OBS_FIELD_VALUES[key]:
             continue
         out[key] = _json_recipe_field_value(val)
     return out
@@ -1590,6 +1701,7 @@ RESUME_MUTABLE_CONFIG_KEYS: frozenset[str] = frozenset(
         "compile_model",
         "fast_learner_ops",
         "recipe_change_history",
+        "obs_warm_start_adapter",
     }
 )
 
@@ -1672,7 +1784,22 @@ def immutable_config_diff(
     allowed_recipe = set(RECIPE_OVERRIDE_KEYS) if allow_recipe_change else set()
     diffs: dict[str, tuple[Any, Any]] = {}
     for key in sorted(set(ref_dict) | set(cand_dict)):
-        if key in RESUME_MUTABLE_CONFIG_KEYS or key == "schema" or key in allowed_recipe:
+        if key in RESUME_MUTABLE_CONFIG_KEYS or key == "schema":
+            continue
+        if key == "obs_ttv_channels":
+            ref_ttv = bool(reference.obs_ttv_channels)
+            cand_ttv = bool(candidate.obs_ttv_channels)
+            if ref_ttv != cand_ttv:
+                if (
+                    allow_recipe_change
+                    and (not ref_ttv)
+                    and cand_ttv
+                    and bool(candidate.obs_warm_start_adapter)
+                ):
+                    continue
+                diffs[key] = (ref_ttv, cand_ttv)
+            continue
+        if key in allowed_recipe:
             continue
         ref_val = (
             ref_dict[key]
@@ -1706,11 +1833,15 @@ def assert_resume_config_compatible(
     )
     if diffs:
         key, (ref_val, cand_val) = next(iter(diffs.items()))
-        hint = (
-            " (pass --allow-recipe-change to change allow-listed recipe fields on a continuation)"
-            if (not allow_recipe_change and key in RECIPE_OVERRIDE_KEYS)
-            else ""
-        )
+        if key == "obs_ttv_channels" and (not ref_val) and cand_val:
+            hint = (
+                " (set obs_warm_start_adapter=True with --allow-recipe-change to warm-start "
+                "a 13-channel checkpoint into the 15-channel input adapter)"
+            )
+        elif not allow_recipe_change and key in RECIPE_OVERRIDE_KEYS:
+            hint = " (pass --allow-recipe-change to change allow-listed recipe fields on a continuation)"
+        else:
+            hint = ""
         raise ValueError(
             f"{context} on {key!r}: {reference_label}={ref_val!r} vs "
             f"{candidate_label}={cand_val!r}{hint}"
@@ -1774,9 +1905,10 @@ def estimate_rollout_buffer_bytes(
     learner_slots: int,
     rollout_len: int,
     game_cfg: GameV3Config = _DEFAULT_GAME_CONFIG,
+    obs_config: ObsConfig = DEFAULT_OBS_CONFIG,
 ) -> dict[str, int]:
     """Compute exact byte counts for ``Uint8RolloutBuffer`` and the 1-step bootstrap cache."""
-    layout = obs_layout_from_game_config(game_cfg)
+    layout = obs_layout_from_game_config(game_cfg, obs_config=obs_config)
     m = int(num_envs) * int(learner_slots)
     total_steps = m * int(rollout_len)
     raster_bytes = total_steps * layout.raster_bytes_per_step
@@ -1818,9 +1950,10 @@ def estimate_actor_chunk_temp_bytes(
     net_size: NetSize,
     amp: bool = True,
     game_cfg: GameV3Config = _DEFAULT_GAME_CONFIG,
+    obs_config: ObsConfig = DEFAULT_OBS_CONFIG,
 ) -> int:
     """Estimate transient bf16/fp32 raster conversion + stem activations for 1 forward chunk."""
-    layout = obs_layout_from_game_config(game_cfg)
+    layout = obs_layout_from_game_config(game_cfg, obs_config=obs_config)
     preset = get_net_preset(net_size)
     rows = max(1, int(actor_chunk_rows))
     elem_bytes = 2 if amp else 4
@@ -1836,7 +1969,7 @@ def estimate_eval_overhead_bytes(cfg: V3PPOConfig) -> int:
     eval_enabled = (int(cfg.eval_every_updates) > 0) or (float(cfg.eval_every_minutes) > 0.0)
     if not eval_enabled:
         return 0
-    layout = obs_layout_from_game_config(cfg.game_config)
+    layout = obs_layout_from_ppo_config(cfg)
     eval_sim = estimate_sim_memory_bytes(cfg.game_config, cfg.eval_envs)
     eval_learners = int(cfg.eval_envs) * int(cfg.resolved_eval_learner_slots)
     eval_obs_bytes = eval_learners * layout.obs_batch_bytes_per_row
@@ -1856,6 +1989,7 @@ def estimate_training_memory(
         learner_slots=cfg.resolved_learner_slots,
         rollout_len=cfg.rollout_len,
         game_cfg=cfg.game_config,
+        obs_config=cfg.obs_config,
     )
     eff_mb = cfg.resolved_minibatch_size
     preset = get_net_preset(cfg.net_size)
@@ -1876,6 +2010,7 @@ def estimate_training_memory(
         net_size=cfg.net_size,
         amp=bool(cfg.amp),
         game_cfg=cfg.game_config,
+        obs_config=cfg.obs_config,
     )
     eval_overhead_bytes = estimate_eval_overhead_bytes(cfg)
 
@@ -1901,7 +2036,7 @@ def estimate_training_memory(
         league_pool_weights_bytes = initial_weight_bytes + (
             rem_slots * preset.memory_model_param_count * 4
         )
-        layout = obs_layout_from_game_config(cfg.game_config)
+        layout = obs_layout_from_ppo_config(cfg)
         hist_total_rows = int(cfg.num_envs) * int(cfg.league_historical_slots)
         league_obs_bytes = hist_total_rows * layout.obs_batch_bytes_per_row
         max_hist_net: NetSize = (
@@ -1918,6 +2053,7 @@ def estimate_training_memory(
             net_size=max_hist_net,
             amp=bool(cfg.amp),
             game_cfg=cfg.game_config,
+            obs_config=cfg.obs_config,
         )
     league_resident_bytes = league_pool_weights_bytes + league_obs_bytes
 
@@ -1941,6 +2077,7 @@ def estimate_training_memory(
             net_size=cfg.net_size,
             amp=bool(cfg.amp),
             game_cfg=cfg.game_config,
+            obs_config=cfg.obs_config,
         )
         eval_phase_peak_bytes = (
             sim_mem["sim_persistent_bytes"]

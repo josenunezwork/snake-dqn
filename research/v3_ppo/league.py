@@ -25,7 +25,7 @@ from research.v3_ppo.config import (
     OpponentPolicy,
     V3PPOConfig,
     default_actor_chunk_learners,
-    obs_layout_from_game_config,
+    obs_layout_from_ppo_config,
 )
 from research.v3_ppo.eval import preserve_rng_state, scripted_opponent_actions
 from research.v3_ppo.net import EgoMultiScaleNet, EgoMultiScaleNetConfig
@@ -182,6 +182,7 @@ def _clone_actor_model(
     with preserve_rng_state():
         net_cfg = EgoMultiScaleNetConfig.from_size(
             cfg.net_size,
+            in_channels=src_model.cfg.in_channels,
             use_channels_last=bool(cfg.use_channels_last),
             use_bf16_autocast=(bool(cfg.amp) and device.type == "cuda"),
             fast_preprocess=bool(cfg.fast_learner_ops),
@@ -224,6 +225,7 @@ def _build_frozen_actor_from_cpu_state(
     with preserve_rng_state():
         net_cfg = EgoMultiScaleNetConfig.from_size(
             net_size,
+            in_channels=obs_layout_from_ppo_config(cfg).channels,
             use_channels_last=bool(cfg.use_channels_last),
             use_bf16_autocast=(bool(cfg.amp) and device.type == "cuda"),
             fast_preprocess=bool(cfg.fast_learner_ops),
@@ -350,7 +352,7 @@ class LeagueManager:
         self.num_snakes = int(sim.N)
         self.seat_layout = seat_layout
         self.obs_layout = (
-            obs_layout if obs_layout is not None else obs_layout_from_game_config(cfg.game_config)
+            obs_layout if obs_layout is not None else obs_layout_from_ppo_config(cfg)
         )
         self.historical_slots = int(seat_layout.historical_slots)
         self.scripted_slots = int(seat_layout.scripted_slots)
@@ -387,7 +389,9 @@ class LeagueManager:
         self._hist_anchor_len: torch.Tensor | None = None
         if self.historical_slots > 0:
             self.hist_index = LearnerIndex(sim, seat_layout.historical_mask)
-            self._hist_obs = allocate_obs_batch(sim, self.hist_index)
+            self._hist_obs = allocate_obs_batch(
+                sim, self.hist_index, obs_config=self.obs_layout.obs_config
+            )
             self._hist_anchor_len = _initial_seat_anchors(sim, self.hist_index)
             hist_mask_cpu = seat_layout.historical_mask.detach().cpu().numpy()
             self._hist_slots_by_world = np.stack(

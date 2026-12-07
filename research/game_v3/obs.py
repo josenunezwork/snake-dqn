@@ -77,6 +77,10 @@ CH_ENEMY_BOOST_T1: int = 12
 CH_ENEMY_LAST_T0: int = CH_ENEMY_BOOST_T0
 CH_ENEMY_LAST_T1: int = CH_ENEMY_BOOST_T1
 
+# Opt-in time-to-vacate channels (appended after 0..12 when ObsConfig.ttv_channels=True).
+CH_OWN_BODY_TTV: int = 13
+CH_ENEMY_BODY_TTV: int = 14
+
 SCALAR_LOG_LENGTH: int = 0
 SCALAR_BODY_RADIUS: int = 1
 SCALAR_BOOST_ALLOWED: int = 2
@@ -87,8 +91,75 @@ SCALAR_BOUNDARY_DX: int = 6
 SCALAR_BOUNDARY_DY: int = 7
 
 NUM_RASTER_CHANNELS: int = 13
+NUM_RASTER_CHANNELS_WITH_TTV: int = 15
+DEFAULT_TTV_HORIZON: int = 255
+S16_CORPSE_FOOD_HALF_SAT: float = 64.0
+S16_CORPSE_FOOD_LUT_MAX: int = 16384
 NUM_SCALAR_FEATURES: int = 8
 OBS_LEARNER_CHUNK: int = 1536
+
+
+@dataclass(frozen=True)
+class ObsConfig:
+    """Opt-in observation feature toggles (all defaults preserve legacy 13ch behavior)."""
+
+    ttv_channels: bool = False
+    ttv_horizon: int = DEFAULT_TTV_HORIZON
+    s16_corpse_lut_fix: bool = False
+    enemy_head_visibility: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.ttv_channels, bool):
+            raise TypeError(f"ttv_channels must be bool, got {type(self.ttv_channels).__name__}")
+        if isinstance(self.ttv_horizon, bool) or not isinstance(self.ttv_horizon, int):
+            raise TypeError(f"ttv_horizon must be int, got {type(self.ttv_horizon).__name__}")
+        if self.ttv_horizon < 1:
+            raise ValueError(f"ttv_horizon must be >= 1, got {self.ttv_horizon}")
+        if not isinstance(self.s16_corpse_lut_fix, bool):
+            raise TypeError(
+                f"s16_corpse_lut_fix must be bool, got {type(self.s16_corpse_lut_fix).__name__}"
+            )
+        if not isinstance(self.enemy_head_visibility, bool):
+            raise TypeError(
+                "enemy_head_visibility must be bool, "
+                f"got {type(self.enemy_head_visibility).__name__}"
+            )
+
+    @property
+    def num_channels(self) -> int:
+        """Total raster channels per scale (13 default, 15 with TTV enabled)."""
+        return NUM_RASTER_CHANNELS_WITH_TTV if self.ttv_channels else NUM_RASTER_CHANNELS
+
+    @property
+    def is_default(self) -> bool:
+        """Return True iff every option equals the legacy 13-channel default."""
+        return (
+            not self.ttv_channels
+            and self.ttv_horizon == DEFAULT_TTV_HORIZON
+            and not self.s16_corpse_lut_fix
+            and not self.enemy_head_visibility
+        )
+
+
+DEFAULT_OBS_CONFIG: ObsConfig = ObsConfig()
+
+
+def _build_corpse_lut_np(half_sat: float, lut_max: int) -> np.ndarray:
+    """Build exact uint8 corpse-mass saturating density LUT ``round(255 * m / (half_sat + m))``."""
+    lut = np.zeros(lut_max + 1, dtype=np.uint8)
+    for m in range(1, lut_max + 1):
+        lut[m] = min(255, max(1, int(round(255.0 * m / (half_sat + m)))))
+    return lut
+
+
+def _build_ttv_tick_lut_np(max_ticks: int, horizon: int) -> np.ndarray:
+    """Build uint8 LUT mapping positive remaining clearance ticks ``t >= 1`` to ``1..255``."""
+    lut = np.zeros(max_ticks + 1, dtype=np.uint8)
+    h = float(horizon)
+    for t in range(1, max_ticks + 1):
+        capped = min(t, horizon)
+        lut[t] = min(255, max(1, int(round(255.0 * capped / h))))
+    return lut
 
 
 def _build_obs_luts_np(
@@ -123,6 +194,7 @@ class ObservationBatch:
     action_mask: torch.Tensor
     _learner_index: LearnerIndex | None = field(default=None, repr=False, compare=False)
     _sim_shape: tuple[int, int] | None = field(default=None, repr=False, compare=False)
+    _obs_config: ObsConfig = field(default=DEFAULT_OBS_CONFIG, repr=False, compare=False)
 
 
 @dataclass
@@ -248,8 +320,18 @@ class _ObsStaticCache:
         amb_lut_np, cor_lut_np, dx_u8_np, dy_u8_np = _build_obs_luts_np(sin_np, cos_np)
         self.amb_lut = torch.as_tensor(amb_lut_np, device=dev)
         self.cor_lut = torch.as_tensor(cor_lut_np, device=dev)
+        self.cor_lut_s16_fix = torch.as_tensor(
+            _build_corpse_lut_np(S16_CORPSE_FOOD_HALF_SAT, S16_CORPSE_FOOD_LUT_MAX),
+            device=dev,
+        )
         self.head_dx_u8 = torch.as_tensor(dx_u8_np, device=dev)
         self.head_dy_u8 = torch.as_tensor(dy_u8_np, device=dev)
+
+        self.max_length: int = int(cfg.max_length)
+        self.ttv_lut_width: int = int(sim.max_pts * self.max_length + 8)
+        self.arange_max_len_i32 = torch.arange(self.max_length, dtype=torch.int32, device=dev)
+        self.slot_tie_i32 = (63 - torch.arange(sim.N, dtype=torch.int32, device=dev))[None, :]
+        self._ttv_tick_luts: dict[int, torch.Tensor] = {}
 
         self.env_block: int = sim.env_block_size
 
@@ -271,6 +353,19 @@ class _ObsStaticCache:
         self.tril_nn = torch.tril(
             torch.ones((sim.N, sim.N), dtype=torch.bool, device=dev), diagonal=-1
         )[None, :, :]
+        self.env_slot_base_i64 = (
+            torch.arange(sim.E * sim.N, dtype=torch.int64, device=dev).view(sim.E, sim.N, 1)
+            * self.ttv_lut_width
+        )
+
+    def get_ttv_tick_lut(self, horizon: int, device: torch.device) -> torch.Tensor:
+        """Return cached uint8 tick->normalized-TTV lookup table for ``horizon``."""
+        lut = self._ttv_tick_luts.get(horizon)
+        if lut is None:
+            lut_np = _build_ttv_tick_lut_np(2 * self.max_length + 4, horizon)
+            lut = torch.as_tensor(lut_np, device=device)
+            self._ttv_tick_luts[horizon] = lut
+        return lut
 
 
 _OBS_CACHE: weakref.WeakKeyDictionary[GameV3Sim, _ObsStaticCache] = weakref.WeakKeyDictionary()
@@ -327,10 +422,15 @@ def allocate_obs_batch(
     learner_mask: LearnerIndex | torch.Tensor | None = None,
     *,
     learner_index: LearnerIndex | None = None,
+    obs_config: ObsConfig | None = None,
 ) -> ObservationBatch:
     """Preallocate an :class:`ObservationBatch` on ``sim.device`` for zero-sync reuse."""
+    eff_obs_cfg = DEFAULT_OBS_CONFIG if obs_config is None else obs_config
+    if not isinstance(eff_obs_cfg, ObsConfig):
+        raise TypeError(f"obs_config must be ObsConfig or None, got {type(eff_obs_cfg).__name__}")
     cache = _get_obs_cache(sim)
     s1_sz, s4_sz, s16_sz = cache.sizes
+    n_ch = eff_obs_cfg.num_channels
     spec = _coerce_learner_spec(sim, learner_mask, learner_index)
     if spec is None:
         lead: tuple[int, ...] = (sim.E, sim.N)
@@ -343,19 +443,14 @@ def allocate_obs_batch(
         lead = (resolved_idx.count,)
 
     return ObservationBatch(
-        raster_s1=torch.empty(
-            (*lead, NUM_RASTER_CHANNELS, s1_sz, s1_sz), dtype=torch.uint8, device=sim.device
-        ),
-        raster_s4=torch.empty(
-            (*lead, NUM_RASTER_CHANNELS, s4_sz, s4_sz), dtype=torch.uint8, device=sim.device
-        ),
-        raster_s16=torch.empty(
-            (*lead, NUM_RASTER_CHANNELS, s16_sz, s16_sz), dtype=torch.uint8, device=sim.device
-        ),
+        raster_s1=torch.empty((*lead, n_ch, s1_sz, s1_sz), dtype=torch.uint8, device=sim.device),
+        raster_s4=torch.empty((*lead, n_ch, s4_sz, s4_sz), dtype=torch.uint8, device=sim.device),
+        raster_s16=torch.empty((*lead, n_ch, s16_sz, s16_sz), dtype=torch.uint8, device=sim.device),
         scalars=torch.empty((*lead, NUM_SCALAR_FEATURES), dtype=torch.float32, device=sim.device),
         action_mask=torch.empty((*lead, NUM_ACTIONS), dtype=torch.bool, device=sim.device),
         _learner_index=resolved_idx,
         _sim_shape=(sim.E, sim.N),
+        _obs_config=eff_obs_cfg,
     )
 
 
@@ -366,6 +461,46 @@ def _isqrt_i64_torch(val: torch.Tensor) -> torch.Tensor:
         cand = res | (1 << bit)
         res = torch.where(cand * cand <= val, cand, res)
     return res
+
+
+def _build_ttv_lut_u8_torch(
+    sim: GameV3Sim,
+    cache: _ObsStaticCache,
+    horizon: int,
+) -> torch.Tensor:
+    """Build per-``(env, snake)`` ``delta_subtick -> ttv_u8`` lookup table ``(E, N, W)``."""
+    max_len = cache.max_length
+    lut_w = cache.ttv_lut_width
+    arange_k = cache.arange_max_len_i32[None, None, :]
+    seg_cnt = sim.seg_count
+    tail_ptr = (sim.head_ptr - (seg_cnt - 1).clamp_min(0)).remainder(max_len)
+    ring_idx = (tail_ptr[:, :, None] + arange_k).remainder(max_len).to(torch.int64)
+    seg_st = sim.ring_subtick.gather(2, ring_idx)
+    valid_k = sim.alive[:, :, None] & (arange_k < seg_cnt[:, :, None])
+
+    # Deduplicate contiguous equal subticks so each (e, n, delta_idx) receives <= 1 write.
+    same_as_next = torch.zeros_like(valid_k)
+    same_as_next[:, :, :-1] = valid_k[:, :, 1:] & (seg_st[:, :, :-1] == seg_st[:, :, 1:])
+    keep_k = valid_k & (~same_as_next)
+
+    backlog = (sim.length.clamp(0, max_len) - seg_cnt).clamp_min(0)
+    tick_lut = cache.get_ttv_tick_lut(horizon, sim.device)
+    ttv_ticks = (arange_k + 1 + backlog[:, :, None]).clamp(0, tick_lut.shape[0] - 1).to(torch.int64)
+
+    z_i32 = torch.zeros((1,), dtype=torch.int32, device=sim.device)
+    src_flat = torch.where(keep_k, tick_lut[ttv_ticks].to(torch.int32), z_i32).reshape(-1)
+    delta_idx = torch.where(
+        keep_k,
+        (seg_st - sim.oldest_active_subtick[:, :, None]).clamp(0, lut_w - 2) + 1,
+        0,
+    ).to(torch.int64)
+    flat_idx = (cache.env_slot_base_i64 + delta_idx).reshape(-1)
+
+    lut_i32 = torch.zeros((sim.E * sim.N * lut_w,), dtype=torch.int32, device=sim.device)
+    lut_i32.index_put_((flat_idx,), src_flat, accumulate=True)
+    lut_u8 = lut_i32.clamp_max(255).view(sim.E, sim.N, lut_w).to(torch.uint8)
+    lut_u8[:, :, 0] = 0
+    return lut_u8
 
 
 def _splat_heads_u8_torch(
@@ -385,6 +520,8 @@ def _splat_heads_u8_torch(
     angle_steps: int,
     scale_fp: int,
     raster_size: int,
+    enemy_head_visibility: bool = False,
+    dilate_3x3: bool = False,
 ) -> torch.Tensor:
     """Project and splat 4 uint8 enemy head channels ``(M_c, 4, S, S)`` for learner chunk."""
     m_cnt = obs_alive.shape[0]
@@ -417,23 +554,64 @@ def _splat_heads_u8_torch(
         0, raster_size - 1
     ).to(torch.int64)
 
-    # Lowest enemy slot index j wins deterministically on same-pixel collisions.
-    same_pix = (
-        valid[:, :, None] & valid[:, None, :] & (pix[:, :, None] == pix[:, None, :]) & cache.tril_nn
-    )
-    keep = valid & (~same_pix.any(dim=-1))
-
     rel_ang = ((obs_theta[:, None] - enemy_theta) & angle_mask).to(torch.int64)
     dx_u8 = cache.head_dx_u8[rel_ang]
     dy_u8 = cache.head_dy_u8[rel_ang]
 
-    # Pack the 4 disjoint uint8 head channels into a single non-negative int32 (<= 0x01FFFFFF)
-    # so 1D int32 index_put_(accumulate=True) avoids uint8 3D scatter_add_ overhead on MPS.
+    if not enemy_head_visibility:
+        # Lowest enemy slot index j wins deterministically on same-pixel collisions.
+        same_pix = (
+            valid[:, :, None]
+            & valid[:, None, :]
+            & (pix[:, :, None] == pix[:, None, :])
+            & cache.tril_nn
+        )
+        keep = valid & (~same_pix.any(dim=-1))
+
+        # Pack the 4 disjoint uint8 head channels into a single non-negative int32 (<= 0x01FFFFFF)
+        # so 1D int32 index_put_(accumulate=True) avoids uint8 3D scatter_add_ overhead on MPS.
+        packed = (
+            enemy_bucket.to(torch.int32)
+            | (dx_u8.to(torch.int32) << 8)
+            | (dy_u8.to(torch.int32) << 16)
+            | (enemy_boost.to(torch.int32) << 24)
+        )
+        z_i32 = torch.zeros((1,), dtype=torch.int32, device=obs_pos.device)
+        src_flat = torch.where(keep, packed, z_i32).reshape(-1)
+        row_base = torch.arange(m_cnt, dtype=torch.int64, device=obs_pos.device)[:, None] * num_pix
+        flat_pix = (row_base + pix).reshape(-1)
+
+        buf_i32 = torch.zeros((m_cnt * num_pix,), dtype=torch.int32, device=obs_pos.device)
+        buf_i32.index_put_((flat_pix,), src_flat, accumulate=True)
+        buf_2d = buf_i32.view(m_cnt, raster_size, raster_size)
+
+        return torch.stack(
+            (
+                (buf_2d & 255).to(torch.uint8),
+                ((buf_2d >> 8) & 255).to(torch.uint8),
+                ((buf_2d >> 16) & 255).to(torch.uint8),
+                ((buf_2d >> 24) & 1).to(torch.uint8) * 255,
+            ),
+            dim=1,
+        )
+
+    # Opt-in enemy head visibility: largest enemy_bucket wins same-pixel collisions (ties broken by
+    # lowest slot index), and optional 3x3 halo dilation on s1 preserves center priority.
+    k_beats_j = (enemy_bucket[:, None, :] > enemy_bucket[:, :, None]) | (
+        (enemy_bucket[:, None, :] == enemy_bucket[:, :, None]) & cache.tril_nn
+    )
+    same_pix = (
+        valid[:, :, None] & valid[:, None, :] & (pix[:, :, None] == pix[:, None, :]) & k_beats_j
+    )
+    keep = valid & (~same_pix.any(dim=-1))
+
+    # Pack into positive 31-bit int32 (<= 0x7FFFFFFF) ordered by (enemy_bucket, 63 - slot_id).
     packed = (
-        enemy_bucket.to(torch.int32)
-        | (dx_u8.to(torch.int32) << 8)
-        | (dy_u8.to(torch.int32) << 16)
-        | (enemy_boost.to(torch.int32) << 24)
+        dx_u8.to(torch.int32)
+        | (dy_u8.to(torch.int32) << 8)
+        | (enemy_boost.to(torch.int32) << 16)
+        | (cache.slot_tie_i32 << 17)
+        | (enemy_bucket.to(torch.int32) << 23)
     )
     z_i32 = torch.zeros((1,), dtype=torch.int32, device=obs_pos.device)
     src_flat = torch.where(keep, packed, z_i32).reshape(-1)
@@ -444,12 +622,31 @@ def _splat_heads_u8_torch(
     buf_i32.index_put_((flat_pix,), src_flat, accumulate=True)
     buf_2d = buf_i32.view(m_cnt, raster_size, raster_size)
 
+    if dilate_3x3 and raster_size >= 3:
+        z_col = torch.zeros((m_cnt, raster_size, 1), dtype=torch.int32, device=obs_pos.device)
+        h_max = torch.maximum(
+            buf_2d,
+            torch.maximum(
+                torch.cat((z_col, buf_2d[:, :, :-1]), dim=2),
+                torch.cat((buf_2d[:, :, 1:], z_col), dim=2),
+            ),
+        )
+        z_row = torch.zeros((m_cnt, 1, raster_size), dtype=torch.int32, device=obs_pos.device)
+        halo_2d = torch.maximum(
+            h_max,
+            torch.maximum(
+                torch.cat((z_row, h_max[:, :-1, :]), dim=1),
+                torch.cat((h_max[:, 1:, :], z_row), dim=1),
+            ),
+        )
+        buf_2d = torch.where(buf_2d > 0, buf_2d, halo_2d)
+
     return torch.stack(
         (
+            ((buf_2d >> 23) & 255).to(torch.uint8),
             (buf_2d & 255).to(torch.uint8),
             ((buf_2d >> 8) & 255).to(torch.uint8),
-            ((buf_2d >> 16) & 255).to(torch.uint8),
-            ((buf_2d >> 24) & 1).to(torch.uint8) * 255,
+            ((buf_2d >> 16) & 1).to(torch.uint8) * 255,
         ),
         dim=1,
     )
@@ -465,8 +662,11 @@ def _fill_scale_raster_learners_torch(
     chunks: tuple[tuple[int, int, int, int], ...],
     size_bucket_t0: torch.Tensor,
     size_bucket_t1: torch.Tensor,
+    *,
+    obs_config: ObsConfig = DEFAULT_OBS_CONFIG,
+    ttv_lut_u8: torch.Tensor | None = None,
 ) -> None:
-    """Populate all 13 uint8 channels of ``dst_flat`` ``(M, 13, S, S)`` for learner rows."""
+    """Populate all uint8 channels of ``dst_flat`` ``(M, C, S, S)`` for learner rows."""
     if not chunks:
         return
 
@@ -482,6 +682,12 @@ def _fill_scale_raster_learners_torch(
 
     z_u8 = torch.zeros((1,), dtype=torch.uint8, device=sim.device)
     max_u8 = torch.full((1,), 255, dtype=torch.uint8, device=sim.device)
+    use_ttv = obs_config.ttv_channels
+    use_s16_cor_fix = obs_config.s16_corpse_lut_fix and scale_idx == 2
+    use_head_vis = obs_config.enemy_head_visibility
+    dilate_heads = use_head_vis and scale_idx == 0
+    lut_w = cache.ttv_lut_width
+    ttv_lut_1d = ttv_lut_u8.view(-1) if (use_ttv and ttv_lut_u8 is not None) else None
 
     for e0, e1, m0, m1 in chunks:
         mc = m1 - m0
@@ -527,6 +733,8 @@ def _fill_scale_raster_learners_torch(
 
         oldest_e = sim.oldest_active_subtick.index_select(0, le)
         bkt_e = size_bucket_t0.index_select(0, le)
+        ch_own_ttv: torch.Tensor | None = None
+        ch_enemy_ttv: torch.Tensor | None = None
 
         if scale_idx == 0:
             gx_c = gx.clamp(0, sim.G - 1).to(torch.int64)
@@ -539,13 +747,15 @@ def _fill_scale_raster_learners_torch(
             v_hi = occ_hi_sub.index_select(0, g_idx).view(mc, num_pix)
             ow_hi = decode_occ_owner_hi(v_hi)
             ow_hi_i64 = ow_hi.clamp(0, sim.N - 1).to(torch.int64)
-            act_hi = in_flat & occ_entry_active(v_hi, oldest_e.gather(1, ow_hi_i64))
+            oldest_hi = oldest_e.gather(1, ow_hi_i64)
+            act_hi = in_flat & occ_entry_active(v_hi, oldest_hi)
 
             occ_lo_sub = sim.occ_lo[e0:e1].view(-1)
             v_lo = occ_lo_sub.index_select(0, g_idx).view(mc, num_pix)
             ow_lo = decode_occ_owner_lo(v_lo)
             ow_lo_i64 = ow_lo.clamp(0, sim.N - 1).to(torch.int64)
-            act_lo = in_flat & occ_entry_active(v_lo, oldest_e.gather(1, ow_lo_i64))
+            oldest_lo = oldest_e.gather(1, ow_lo_i64)
+            act_lo = in_flat & occ_entry_active(v_lo, oldest_lo)
 
             self_col = ln_i32[:, None]
             is_own = (act_hi & (ow_hi == self_col)) | (act_lo & (ow_lo == self_col))
@@ -554,7 +764,33 @@ def _fill_scale_raster_learners_torch(
             eb_hi = torch.where(act_hi & (ow_hi != self_col), bkt_e.gather(1, ow_hi_i64), z_u8)
             eb_lo = torch.where(act_lo & (ow_lo != self_col), bkt_e.gather(1, ow_lo_i64), z_u8)
             ch_enemy = torch.maximum(eb_hi, eb_lo).view(mc, sz, sz)
-            del v_hi, v_lo, ow_hi, ow_lo, act_hi, act_lo, eb_hi, eb_lo
+
+            if use_ttv:
+                assert ttv_lut_1d is not None
+                d_hi = torch.where(act_hi, ((v_hi >> 6) - oldest_hi).clamp(0, lut_w - 2) + 1, 0).to(
+                    torch.int64
+                )
+                d_lo = torch.where(act_lo, ((v_lo >> 6) - oldest_lo).clamp(0, lut_w - 2) + 1, 0).to(
+                    torch.int64
+                )
+                base_e = le[:, None] * sim.N
+                ttv_hi = ttv_lut_1d.index_select(
+                    0, ((base_e + ow_hi_i64) * lut_w + d_hi).view(-1)
+                ).view(mc, num_pix)
+                ttv_lo = ttv_lut_1d.index_select(
+                    0, ((base_e + ow_lo_i64) * lut_w + d_lo).view(-1)
+                ).view(mc, num_pix)
+                ch_own_ttv = torch.maximum(
+                    torch.where(ow_hi == self_col, ttv_hi, z_u8),
+                    torch.where(ow_lo == self_col, ttv_lo, z_u8),
+                ).view(mc, sz, sz)
+                ch_enemy_ttv = torch.maximum(
+                    torch.where(ow_hi != self_col, ttv_hi, z_u8),
+                    torch.where(ow_lo != self_col, ttv_lo, z_u8),
+                ).view(mc, sz, sz)
+                del d_hi, d_lo, ttv_hi, ttv_lo
+
+            del v_hi, v_lo, ow_hi, ow_lo, oldest_hi, oldest_lo, act_hi, act_lo, eb_hi, eb_lo
 
             amb_1x_sub = sim.ambient_grid[e0:e1].view(-1)
             cor_1x_sub = sim.corpse_grid[e0:e1].view(-1)
@@ -581,16 +817,29 @@ def _fill_scale_raster_learners_torch(
             occ_4x_sub = sim.occ_4x_slice(e0, e1).view(-1, sim.N)
             st_n = occ_4x_sub.index_select(0, g_idx4).view(mc, num_pix, sim.N)
             act_n = in_flat[:, :, None] & (st_n >= oldest_e[:, None, :])
-            del st_n
 
             own_act = act_n.gather(2, ln[:, None, None].expand(mc, num_pix, 1)).squeeze(2)
             ch_own = torch.where(own_act, max_u8, z_u8).view(mc, sz, sz)
 
-            not_self = ~cache.eye_n.index_select(0, ln)[:, None, :]
+            not_self_row = ~cache.eye_n.index_select(0, ln)
+            not_self = not_self_row[:, None, :]
             ch_enemy = (
                 torch.where(act_n & not_self, bkt_e[:, None, :], z_u8).amax(dim=-1).view(mc, sz, sz)
             )
-            del act_n, own_act
+            if use_ttv:
+                assert ttv_lut_u8 is not None
+                d_n = torch.where(
+                    act_n, (st_n - oldest_e[:, None, :]).clamp(0, lut_w - 2) + 1, 0
+                ).to(torch.int64)
+                ttv_n = ttv_lut_u8.index_select(0, le).gather(2, d_n.transpose(1, 2))
+                ch_own_ttv = ttv_n.gather(1, ln[:, None, None].expand(mc, 1, num_pix)).view(
+                    mc, sz, sz
+                )
+                ch_enemy_ttv = (
+                    torch.where(not_self_row[:, :, None], ttv_n, z_u8).amax(dim=1).view(mc, sz, sz)
+                )
+                del d_n, ttv_n
+            del st_n, act_n, own_act
 
             amb_4x_sub = sim.ambient_grid_4x[e0:e1].view(-1)
             cor_4x_sub = sim.corpse_grid_4x[e0:e1].view(-1)
@@ -609,25 +858,40 @@ def _fill_scale_raster_learners_torch(
             occ_16x_sub = sim.occ_subtick_16x[e0:e1].view(-1, sim.N)
             st_n = occ_16x_sub.index_select(0, g_idx16).view(mc, num_pix, sim.N)
             act_n = in_flat[:, :, None] & (st_n >= oldest_e[:, None, :])
-            del st_n
 
             own_act = act_n.gather(2, ln[:, None, None].expand(mc, num_pix, 1)).squeeze(2)
             ch_own = torch.where(own_act, max_u8, z_u8).view(mc, sz, sz)
 
-            not_self = ~cache.eye_n.index_select(0, ln)[:, None, :]
+            not_self_row = ~cache.eye_n.index_select(0, ln)
+            not_self = not_self_row[:, None, :]
             ch_enemy = (
                 torch.where(act_n & not_self, bkt_e[:, None, :], z_u8).amax(dim=-1).view(mc, sz, sz)
             )
-            del act_n, own_act
+            if use_ttv:
+                assert ttv_lut_u8 is not None
+                d_n = torch.where(
+                    act_n, (st_n - oldest_e[:, None, :]).clamp(0, lut_w - 2) + 1, 0
+                ).to(torch.int64)
+                ttv_n = ttv_lut_u8.index_select(0, le).gather(2, d_n.transpose(1, 2))
+                ch_own_ttv = ttv_n.gather(1, ln[:, None, None].expand(mc, 1, num_pix)).view(
+                    mc, sz, sz
+                )
+                ch_enemy_ttv = (
+                    torch.where(not_self_row[:, :, None], ttv_n, z_u8).amax(dim=1).view(mc, sz, sz)
+                )
+                del d_n, ttv_n
+            del st_n, act_n, own_act
 
             amb_16x_sub = sim.ambient_grid_16x[e0:e1].view(-1)
             cor_16x_sub = sim.corpse_grid_16x[e0:e1].view(-1)
             amb_m = amb_16x_sub.index_select(0, g_idx16).view(mc, sz, sz).clamp(0, FOOD_LUT_MAX)
-            cor_m = cor_16x_sub.index_select(0, g_idx16).view(mc, sz, sz).clamp(0, FOOD_LUT_MAX)
+            cor_max = S16_CORPSE_FOOD_LUT_MAX if use_s16_cor_fix else FOOD_LUT_MAX
+            cor_m = cor_16x_sub.index_select(0, g_idx16).view(mc, sz, sz).clamp(0, cor_max)
             del g_idx16
 
         ch_amb = torch.where(in_grid, cache.amb_lut[amb_m.to(torch.int64)], z_u8)
-        ch_cor = torch.where(in_grid, cache.cor_lut[cor_m.to(torch.int64)], z_u8)
+        cor_lut_table = cache.cor_lut_s16_fix if use_s16_cor_fix else cache.cor_lut
+        ch_cor = torch.where(in_grid, cor_lut_table[cor_m.to(torch.int64)], z_u8)
         del amb_m, cor_m, in_grid, in_flat
 
         heads_t0 = _splat_heads_u8_torch(
@@ -646,6 +910,8 @@ def _fill_scale_raster_learners_torch(
             angle_steps=cfg.angle_steps,
             scale_fp=scale_fp,
             raster_size=sz,
+            enemy_head_visibility=use_head_vis,
+            dilate_3x3=dilate_heads,
         )
         # Project previous-tick (t - 1) enemy heads into the CURRENT observer ego frame.
         heads_t1 = _splat_heads_u8_torch(
@@ -664,21 +930,41 @@ def _fill_scale_raster_learners_torch(
             angle_steps=cfg.angle_steps,
             scale_fp=scale_fp,
             raster_size=sz,
+            enemy_head_visibility=use_head_vis,
+            dilate_3x3=dilate_heads,
         )
 
-        torch.cat(
-            (
-                ch_own[:, None],
-                ch_enemy[:, None],
-                ch_amb[:, None],
-                ch_cor[:, None],
-                ch_out[:, None],
-                heads_t0,
-                heads_t1,
-            ),
-            dim=1,
-            out=dst_flat[m0:m1],
-        )
+        if use_ttv:
+            assert ch_own_ttv is not None and ch_enemy_ttv is not None
+            torch.cat(
+                (
+                    ch_own[:, None],
+                    ch_enemy[:, None],
+                    ch_amb[:, None],
+                    ch_cor[:, None],
+                    ch_out[:, None],
+                    heads_t0,
+                    heads_t1,
+                    ch_own_ttv[:, None],
+                    ch_enemy_ttv[:, None],
+                ),
+                dim=1,
+                out=dst_flat[m0:m1],
+            )
+        else:
+            torch.cat(
+                (
+                    ch_own[:, None],
+                    ch_enemy[:, None],
+                    ch_amb[:, None],
+                    ch_cor[:, None],
+                    ch_out[:, None],
+                    heads_t0,
+                    heads_t1,
+                ),
+                dim=1,
+                out=dst_flat[m0:m1],
+            )
 
 
 def _signed_div_q10_torch(num: torch.Tensor, denom: torch.Tensor) -> torch.Tensor:
@@ -699,23 +985,34 @@ def build_obs(
     *,
     learner_index: LearnerIndex | None = None,
     out: ObservationBatch | None = None,
+    obs_config: ObsConfig | None = None,
 ) -> ObservationBatch:
     """Build multi-scale uint8 pyramid observations on ``sim.device``.
 
     For zero-host-sync steady-state rollouts, construct a :class:`LearnerIndex` once,
-    allocate ``out = allocate_obs_batch(sim, idx)``, and reuse that same ``idx`` instance in
-    ``build_obs(sim, idx, out=out)`` (fast ``other is self`` identity check). Passing a raw
-    boolean ``torch.Tensor`` ``learner_mask`` (or a newly constructed :class:`LearnerIndex`)
-    with ``out=`` validates mask equality via ``torch.equal(..., out._learner_index.mask)``,
-    which incurs a device-to-host synchronization on CUDA/MPS. Passing an ``out`` batch built
-    with a different mask/index raises ``ValueError``.
+    allocate ``out = allocate_obs_batch(sim, idx, obs_config=...)``, and reuse that same
+    ``idx`` instance in ``build_obs(sim, idx, out=out, obs_config=...)`` (fast ``other is self``
+    identity check). Passing a raw boolean ``torch.Tensor`` ``learner_mask`` (or a newly
+    constructed :class:`LearnerIndex`) with ``out=`` validates mask equality via
+    ``torch.equal(..., out._learner_index.mask)``, which incurs a device-to-host
+    synchronization on CUDA/MPS. Passing an ``out`` batch built with a different mask/index
+    or :class:`ObsConfig` raises ``ValueError``.
     """
+    if obs_config is not None and not isinstance(obs_config, ObsConfig):
+        raise TypeError(f"obs_config must be ObsConfig or None, got {type(obs_config).__name__}")
     cache = _get_obs_cache(sim)
     spec = _coerce_learner_spec(sim, learner_mask, learner_index)
 
     if out is None:
-        batch = allocate_obs_batch(sim, spec)
+        eff_obs_cfg = DEFAULT_OBS_CONFIG if obs_config is None else obs_config
+        batch = allocate_obs_batch(sim, spec, obs_config=eff_obs_cfg)
     else:
+        if obs_config is not None and obs_config != out._obs_config:
+            raise ValueError(
+                f"obs_config {obs_config} passed to build_obs differs from out._obs_config "
+                f"{out._obs_config}"
+            )
+        eff_obs_cfg = out._obs_config
         if out.raster_s1.device != sim.device:
             raise ValueError(
                 f"out ObservationBatch device {out.raster_s1.device} != sim device {sim.device}"
@@ -747,10 +1044,16 @@ def build_obs(
                     "learner_mask/learner_index passed to build_obs differs from the one "
                     "used to build out ObservationBatch"
                 )
+        if out.raster_s1.shape[-3] != eff_obs_cfg.num_channels:
+            raise ValueError(
+                f"out ObservationBatch channel count {out.raster_s1.shape[-3]} != "
+                f"expected {eff_obs_cfg.num_channels}"
+            )
         batch = out
 
     cfg = sim.cfg
     s1_sz, s4_sz, s16_sz = cache.sizes
+    n_ch = eff_obs_cfg.num_channels
 
     if batch._learner_index is None:
         env_idx = cache.all_env_idx
@@ -769,18 +1072,54 @@ def build_obs(
     size_bucket_t0 = torch.where(sim.alive, sim._size_bucket_table[len_all_i64], z_u8)
     size_bucket_t1 = torch.where(sim.prev_alive, sim._size_bucket_table[prev_len_all_i64], z_u8)
 
-    r1_flat = batch.raster_s1.view(m_cnt, NUM_RASTER_CHANNELS, s1_sz, s1_sz)
-    r4_flat = batch.raster_s4.view(m_cnt, NUM_RASTER_CHANNELS, s4_sz, s4_sz)
-    r16_flat = batch.raster_s16.view(m_cnt, NUM_RASTER_CHANNELS, s16_sz, s16_sz)
+    ttv_lut_u8 = (
+        _build_ttv_lut_u8_torch(sim, cache, eff_obs_cfg.ttv_horizon)
+        if (eff_obs_cfg.ttv_channels and m_cnt > 0)
+        else None
+    )
+
+    r1_flat = batch.raster_s1.view(m_cnt, n_ch, s1_sz, s1_sz)
+    r4_flat = batch.raster_s4.view(m_cnt, n_ch, s4_sz, s4_sz)
+    r16_flat = batch.raster_s16.view(m_cnt, n_ch, s16_sz, s16_sz)
 
     _fill_scale_raster_learners_torch(
-        r1_flat, sim, cache, 0, env_idx, slot_idx, chunks, size_bucket_t0, size_bucket_t1
+        r1_flat,
+        sim,
+        cache,
+        0,
+        env_idx,
+        slot_idx,
+        chunks,
+        size_bucket_t0,
+        size_bucket_t1,
+        obs_config=eff_obs_cfg,
+        ttv_lut_u8=ttv_lut_u8,
     )
     _fill_scale_raster_learners_torch(
-        r4_flat, sim, cache, 1, env_idx, slot_idx, chunks, size_bucket_t0, size_bucket_t1
+        r4_flat,
+        sim,
+        cache,
+        1,
+        env_idx,
+        slot_idx,
+        chunks,
+        size_bucket_t0,
+        size_bucket_t1,
+        obs_config=eff_obs_cfg,
+        ttv_lut_u8=ttv_lut_u8,
     )
     _fill_scale_raster_learners_torch(
-        r16_flat, sim, cache, 2, env_idx, slot_idx, chunks, size_bucket_t0, size_bucket_t1
+        r16_flat,
+        sim,
+        cache,
+        2,
+        env_idx,
+        slot_idx,
+        chunks,
+        size_bucket_t0,
+        size_bucket_t1,
+        obs_config=eff_obs_cfg,
+        ttv_lut_u8=ttv_lut_u8,
     )
 
     sc_flat = batch.scalars.view(m_cnt, NUM_SCALAR_FEATURES)
@@ -861,6 +1200,8 @@ def _splat_heads_ref_u8_np(
     angle_steps: int,
     scale_fp: int,
     raster_size: int,
+    enemy_head_visibility: bool = False,
+    dilate_3x3: bool = False,
 ) -> None:
     dst_4ch.fill(0)
     n_cnt = enemy_alive.shape[0]
@@ -870,32 +1211,72 @@ def _splat_heads_ref_u8_np(
     for out_row, i in enumerate(learner_slots):
         if not obs_alive[i]:
             continue
-        occupied_pixels: set[tuple[int, int]] = set()
         th_i = int(obs_theta[i])
         si = int(sin_table[th_i])
         ci = int(cos_table[th_i])
         ox, oy = int(obs_pos[i, 0]), int(obs_pos[i, 1])
 
-        for j in range(n_cnt):
-            if j == i or not enemy_alive[j]:
-                continue
-            rx = int(enemy_pos[j, 0]) - ox
-            ry = int(enemy_pos[j, 1]) - oy
-            ego_x_fp = (rx * si - ry * ci) >> TRIG_SHIFT
-            ego_y_fp = (rx * ci + ry * si) >> TRIG_SHIFT
-            col = (ego_x_fp + half_sz_fp) // scale_fp
-            row = (half_sz_fp - ego_y_fp) // scale_fp
-            if not (0 <= col < raster_size and 0 <= row < raster_size):
-                continue
-            key = (row, col)
-            if key in occupied_pixels:
-                continue
-            occupied_pixels.add(key)
-            rel_ang = (th_i - int(enemy_theta[j])) & angle_mask
-            dst_4ch[out_row, 0, row, col] = enemy_bucket[j]
-            dst_4ch[out_row, 1, row, col] = dx_u8_lut[rel_ang]
-            dst_4ch[out_row, 2, row, col] = dy_u8_lut[rel_ang]
-            dst_4ch[out_row, 3, row, col] = np.uint8(255 if enemy_boost[j] else 0)
+        if not enemy_head_visibility:
+            occupied_pixels: set[tuple[int, int]] = set()
+            for j in range(n_cnt):
+                if j == i or not enemy_alive[j]:
+                    continue
+                rx = int(enemy_pos[j, 0]) - ox
+                ry = int(enemy_pos[j, 1]) - oy
+                ego_x_fp = (rx * si - ry * ci) >> TRIG_SHIFT
+                ego_y_fp = (rx * ci + ry * si) >> TRIG_SHIFT
+                col = (ego_x_fp + half_sz_fp) // scale_fp
+                row = (half_sz_fp - ego_y_fp) // scale_fp
+                if not (0 <= col < raster_size and 0 <= row < raster_size):
+                    continue
+                key = (row, col)
+                if key in occupied_pixels:
+                    continue
+                occupied_pixels.add(key)
+                rel_ang = (th_i - int(enemy_theta[j])) & angle_mask
+                dst_4ch[out_row, 0, row, col] = enemy_bucket[j]
+                dst_4ch[out_row, 1, row, col] = dx_u8_lut[rel_ang]
+                dst_4ch[out_row, 2, row, col] = dy_u8_lut[rel_ang]
+                dst_4ch[out_row, 3, row, col] = np.uint8(255 if enemy_boost[j] else 0)
+        else:
+            center_key = np.zeros((raster_size, raster_size), dtype=np.int32)
+            for j in range(n_cnt):
+                if j == i or not enemy_alive[j]:
+                    continue
+                rx = int(enemy_pos[j, 0]) - ox
+                ry = int(enemy_pos[j, 1]) - oy
+                ego_x_fp = (rx * si - ry * ci) >> TRIG_SHIFT
+                ego_y_fp = (rx * ci + ry * si) >> TRIG_SHIFT
+                col = (ego_x_fp + half_sz_fp) // scale_fp
+                row = (half_sz_fp - ego_y_fp) // scale_fp
+                if not (0 <= col < raster_size and 0 <= row < raster_size):
+                    continue
+                rel_ang = (th_i - int(enemy_theta[j])) & angle_mask
+                packed = (
+                    int(dx_u8_lut[rel_ang])
+                    | (int(dy_u8_lut[rel_ang]) << 8)
+                    | ((1 if enemy_boost[j] else 0) << 16)
+                    | ((63 - j) << 17)
+                    | (int(enemy_bucket[j]) << 23)
+                )
+                if packed > center_key[row, col]:
+                    center_key[row, col] = np.int32(packed)
+
+            final_key = center_key.copy()
+            if dilate_3x3 and raster_size >= 3:
+                for r in range(raster_size):
+                    r0 = max(0, r - 1)
+                    r1 = min(raster_size, r + 2)
+                    for c in range(raster_size):
+                        if center_key[r, c] == 0:
+                            c0 = max(0, c - 1)
+                            c1 = min(raster_size, c + 2)
+                            final_key[r, c] = center_key[r0:r1, c0:c1].max()
+
+            dst_4ch[out_row, 0] = ((final_key >> 23) & 255).astype(np.uint8)
+            dst_4ch[out_row, 1] = (final_key & 255).astype(np.uint8)
+            dst_4ch[out_row, 2] = ((final_key >> 8) & 255).astype(np.uint8)
+            dst_4ch[out_row, 3] = (((final_key >> 16) & 1) * 255).astype(np.uint8)
 
 
 def _max_enemy_bucket_from_mask_grid_np(
@@ -915,12 +1296,18 @@ def _max_enemy_bucket_from_mask_grid_np(
 def build_obs_reference(
     ref: ReferenceWorld,
     learner_mask: np.ndarray | None = None,
+    *,
+    obs_config: ObsConfig | None = None,
 ) -> ReferenceObservation:
     """Build single-world NumPy reference observations directly from :class:`ReferenceWorld`."""
+    eff_obs_cfg = DEFAULT_OBS_CONFIG if obs_config is None else obs_config
+    if not isinstance(eff_obs_cfg, ObsConfig):
+        raise TypeError(f"obs_config must be ObsConfig or None, got {type(eff_obs_cfg).__name__}")
     cfg: GameV3Config = ref.cfg
     n_cnt = ref.N
     g_sz = ref.G
     max_len = cfg.max_length
+    n_ch = eff_obs_cfg.num_channels
 
     if learner_mask is None:
         learner_slots = list(range(n_cnt))
@@ -933,6 +1320,11 @@ def build_obs_reference(
     m_cnt = len(learner_slots)
     sizes = (cfg.obs_fine_size, cfg.obs_coarse_size, cfg.obs_coarse_size)
     amb_lut, cor_lut, dx_u8_lut, dy_u8_lut = _build_obs_luts_np(ref.sin_table, ref.cos_table)
+    cor_lut_s16 = (
+        _build_corpse_lut_np(S16_CORPSE_FOOD_HALF_SAT, S16_CORPSE_FOOD_LUT_MAX)
+        if eff_obs_cfg.s16_corpse_lut_fix
+        else cor_lut
+    )
 
     bkt_t0 = np.array(
         [
@@ -969,6 +1361,26 @@ def build_obs_reference(
     amb_16x = amb_i32.reshape(g_sz // 16, 16, g_sz // 16, 16).sum(axis=(1, 3))
     cor_16x = cor_i32.reshape(g_sz // 16, 16, g_sz // 16, 16).sum(axis=(1, 3))
 
+    ttv_1x: np.ndarray | None = None
+    ttv_4x: np.ndarray | None = None
+    ttv_16x: np.ndarray | None = None
+    if eff_obs_cfg.ttv_channels:
+        ttv_tick_lut = _build_ttv_tick_lut_np(2 * max_len + 4, eff_obs_cfg.ttv_horizon)
+        ttv_1x = np.zeros((n_cnt, g_sz, g_sz), dtype=np.uint8)
+        for j in range(n_cnt):
+            if not ref.alive[j]:
+                continue
+            cnt = int(ref.seg_count[j])
+            backlog = max(0, min(int(ref.length[j]), max_len) - cnt)
+            for k in range(cnt):
+                r_idx = (int(ref.head_ptr[j]) - (cnt - 1 - k)) % max_len
+                gx_c, gy_c = int(ref.ring_cell[j, r_idx, 0]), int(ref.ring_cell[j, r_idx, 1])
+                r_sq = int(ref.ring_r_sq[j, r_idx])
+                xs, ys = ref._disc_cells(gx_c, gy_c, r_sq)
+                ttv_1x[j, ys, xs] = ttv_tick_lut[k + 1 + backlog]
+        ttv_4x = ttv_1x.reshape(n_cnt, g_sz // 4, 4, g_sz // 4, 4).max(axis=(2, 4))
+        ttv_16x = ttv_1x.reshape(n_cnt, g_sz // 16, 16, g_sz // 16, 16).max(axis=(2, 4))
+
     arena_r_sq_fp = int(cfg.arena_radius_fp) * int(cfg.arena_radius_fp)
     obs_alive_t0 = ref.alive
 
@@ -980,7 +1392,13 @@ def build_obs_reference(
         ego_x_2x = (2 * idx_1d - (sz - 1)) * s_cells
         ego_y_2x = ((sz - 1) - 2 * idx_1d) * s_cells
 
-        ras = np.zeros((m_cnt, NUM_RASTER_CHANNELS, sz, sz), dtype=np.uint8)
+        ras = np.zeros((m_cnt, n_ch, sz, sz), dtype=np.uint8)
+        cor_lut_cur = cor_lut_s16 if scale_idx == 2 else cor_lut
+        cor_max_cur = (
+            S16_CORPSE_FOOD_LUT_MAX
+            if (scale_idx == 2 and eff_obs_cfg.s16_corpse_lut_fix)
+            else FOOD_LUT_MAX
+        )
         for out_row, i in enumerate(learner_slots):
             if not ref.alive[i]:
                 continue
@@ -1004,24 +1422,49 @@ def build_obs_reference(
             in_g = (gx >= 0) & (gx < g_sz) & (gy >= 0) & (gy < g_sz)
 
             self_bit = np.uint64(1) << np.uint64(i)
+            other_slots = [j for j in range(n_cnt) if j != i]
             if scale_idx == 0:
                 gx_c = np.clip(gx, 0, g_sz - 1)
                 gy_c = np.clip(gy, 0, g_sz - 1)
                 m_grid = ref.occ_mask[gy_c, gx_c]
                 af = np.clip(amb_i32[gy_c, gx_c], 0, FOOD_LUT_MAX)
-                cf = np.clip(cor_i32[gy_c, gx_c], 0, FOOD_LUT_MAX)
+                cf = np.clip(cor_i32[gy_c, gx_c], 0, cor_max_cur)
+                if eff_obs_cfg.ttv_channels:
+                    assert ttv_1x is not None
+                    own_ttv_g = ttv_1x[i, gy_c, gx_c]
+                    en_ttv_g = (
+                        ttv_1x[other_slots][:, gy_c, gx_c].max(axis=0)
+                        if other_slots
+                        else np.zeros_like(own_ttv_g)
+                    )
             elif scale_idx == 1:
                 gx4 = np.clip(gx >> 2, 0, (g_sz // 4) - 1)
                 gy4 = np.clip(gy >> 2, 0, (g_sz // 4) - 1)
                 m_grid = occ_4x[gy4, gx4]
                 af = np.clip(amb_4x[gy4, gx4], 0, FOOD_LUT_MAX)
-                cf = np.clip(cor_4x[gy4, gx4], 0, FOOD_LUT_MAX)
+                cf = np.clip(cor_4x[gy4, gx4], 0, cor_max_cur)
+                if eff_obs_cfg.ttv_channels:
+                    assert ttv_4x is not None
+                    own_ttv_g = ttv_4x[i, gy4, gx4]
+                    en_ttv_g = (
+                        ttv_4x[other_slots][:, gy4, gx4].max(axis=0)
+                        if other_slots
+                        else np.zeros_like(own_ttv_g)
+                    )
             else:
                 gx16 = np.clip(gx >> 4, 0, (g_sz // 16) - 1)
                 gy16 = np.clip(gy >> 4, 0, (g_sz // 16) - 1)
                 m_grid = occ_16x[gy16, gx16]
                 af = np.clip(amb_16x[gy16, gx16], 0, FOOD_LUT_MAX)
-                cf = np.clip(cor_16x[gy16, gx16], 0, FOOD_LUT_MAX)
+                cf = np.clip(cor_16x[gy16, gx16], 0, cor_max_cur)
+                if eff_obs_cfg.ttv_channels:
+                    assert ttv_16x is not None
+                    own_ttv_g = ttv_16x[i, gy16, gx16]
+                    en_ttv_g = (
+                        ttv_16x[other_slots][:, gy16, gx16].max(axis=0)
+                        if other_slots
+                        else np.zeros_like(own_ttv_g)
+                    )
 
             ras[out_row, CH_OWN_BODY] = np.where(
                 in_g & ((m_grid & self_bit) != 0), np.uint8(255), np.uint8(0)
@@ -1029,7 +1472,10 @@ def build_obs_reference(
             eb_raw = _max_enemy_bucket_from_mask_grid_np(m_grid, i, bkt_t0)
             ras[out_row, CH_ENEMY_BODY] = np.where(in_g, eb_raw, np.uint8(0))
             ras[out_row, CH_AMBIENT_FOOD] = np.where(in_g, amb_lut[af], np.uint8(0))
-            ras[out_row, CH_CORPSE_FOOD] = np.where(in_g, cor_lut[cf], np.uint8(0))
+            ras[out_row, CH_CORPSE_FOOD] = np.where(in_g, cor_lut_cur[cf], np.uint8(0))
+            if eff_obs_cfg.ttv_channels:
+                ras[out_row, CH_OWN_BODY_TTV] = np.where(in_g, own_ttv_g, np.uint8(0))
+                ras[out_row, CH_ENEMY_BODY_TTV] = np.where(in_g, en_ttv_g, np.uint8(0))
 
         _splat_heads_ref_u8_np(
             ras[:, CH_ENEMY_HEADS_T0 : CH_ENEMY_BOOST_T0 + 1, :, :],
@@ -1049,6 +1495,8 @@ def build_obs_reference(
             angle_steps=cfg.angle_steps,
             scale_fp=scale_fp,
             raster_size=sz,
+            enemy_head_visibility=eff_obs_cfg.enemy_head_visibility,
+            dilate_3x3=eff_obs_cfg.enemy_head_visibility and scale_idx == 0,
         )
         # Project previous-tick (t - 1) enemy heads into the CURRENT observer ego frame.
         _splat_heads_ref_u8_np(
@@ -1069,6 +1517,8 @@ def build_obs_reference(
             angle_steps=cfg.angle_steps,
             scale_fp=scale_fp,
             raster_size=sz,
+            enemy_head_visibility=eff_obs_cfg.enemy_head_visibility,
+            dilate_3x3=eff_obs_cfg.enemy_head_visibility and scale_idx == 0,
         )
         rasters.append(ras)
 
