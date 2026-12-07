@@ -75,7 +75,7 @@ Define mechanical, outcome-blind retry triggers and per-attempt envelopes (pre-r
 ## Where things are
 
 - **Status, goal, what is running:** [docs/STATUS.md](docs/STATUS.md) (one page). **What was learned:** [docs/FINDINGS.md](docs/FINDINGS.md).
-- **Live research code:** top section of [research/INDEX.md](research/INDEX.md) — `research/arena_ppo` (PPO trainer, old grid game), `research/game_v3` (new continuous-heading game), `research/v3_ppo` (its trainer, on a branch until merged). The other ~165 folders under `research/` are finished experiments.
+- **Live research code:** top section of [research/INDEX.md](research/INDEX.md) — `research/arena_ppo` (PPO trainer, old grid game), `research/game_v3` (new continuous-heading game), `research/v3_ppo` (its trainer, merged). The other ~165 folders under `research/` are finished experiments.
 - **Product code (served Watch/Play, Apex/raster stack, web app):** project overview, architecture and state contracts, essential commands and key files are in [docs/PRODUCT_CODE_GUIDE.md](docs/PRODUCT_CODE_GUIDE.md). **Read it before editing `src/`, `web/` or `configs/`.**
 - **Colab operations:** `tools/ops/dispatch.sh` (the only dispatch path), [tools/ops/README.md](tools/ops/README.md), `research/colab_cli/`.
 - **History:** [docs/STATUS_ARCHIVE.md](docs/STATUS_ARCHIVE.md), [docs/research/history/INDEX.md](docs/research/history/INDEX.md), [docs/history/AGENTS_superseded_2026-11-09.md](docs/history/AGENTS_superseded_2026-11-09.md).

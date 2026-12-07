@@ -1,4 +1,4 @@
-# Current state — updated 2026-11-11 PT
+# Current state — updated 2026-12-05 PT
 
 Start: [project index](INDEX.md) · [registered items](REGISTERED_ITEMS.md) · [implementer checklist](IMPLEMENTER_CHECKLIST.md) · [campaign log](research/final_run_20261019/CAMPAIGN_LOG.md) · [research roadmap (advice)](research/ROADMAP.md) · [documentation map](README.md) · [study packages](../research/INDEX.md) · [research record](research/INDEX.md) · [lineage history](research/history/INDEX.md) · [glossary](research/GLOSSARY.md).
 What we learned (plain-language findings map): [FINDINGS.md](FINDINGS.md).
@@ -11,16 +11,20 @@ Train the strongest possible slither.io-style agent. Mac serving bars gate **rel
 
 ## What is being built (main track, opened 2026-11-10)
 
-Large-scale from-scratch PPO self-play on GPU simulators, using the Colab slots. Results so far are in [FINDINGS.md](FINDINGS.md); nothing from this track is released or evaluated against the served agents yet.
+Large-scale from-scratch PPO self-play on GPU simulators, using the Colab slots. Results so far are in [FINDINGS.md](FINDINGS.md); nothing from this track is released or evaluated against the served agents yet. The main track is now game v3 (`research/v3_ppo`); the old grid game is a test bed only.
 
-| Code | What it is | State on 2026-11-11 |
+| Code | What it is | State on 2026-12-05 |
 |---|---|---|
 | [`research/arena_ppo`](../research/arena_ppo/README.md) | PPO self-play trainer for the **old grid game** (v2), on the exact GPU simulator. Network designs `ego_only`, `shared_trunk`, `per_seat`; sizes S and M. | Merged. Used as the test bed. First 6 h runs done; second set running. `shared_trunk` is not funded further (equal per step, half the speed). |
 | [`research/game_v3`](../research/game_v3/README.md) | **New game**: continuous heading, circular arena (radius 600), 24 snakes, 10 actions, GPU simulator and observation builder. | Merged. Refactored 2026-11-11 (`47e69258`: state-field registry with strict loading, `step` split into named phases mirrored by the CPU reference). CUDA matches CPU bitwise on an A100 before and after. Not yet rendered in Watch/Play. |
-| [`research/v3_ppo`](../research/v3_ppo/README.md) | PPO self-play trainer for game v3. | Merged 2026-11-11; refactored the same day (`f23ca2b5`: `ppo.py` split into job, trainer, checkpoint, resume and export modules; one table for network sizes). Compiled speeds: A100 256 worlds S 22k / M 12.5k learner-steps/s, L4 128 worlds S 7.6k. First 4 h runs done (see FINDINGS). Known open bugs: final and periodic full checkpoints do not fit the Colab transfer budget (runs end INCOMPLETE; weights are saved in light checkpoints). |
-| `research/arena_ppo/evaluate` (branch `carbon-arena-eval-1111`) | Evaluation of old-game policies against scripted opponents, an untrained network, other checkpoints, and B8 if its features can be reproduced exactly. | In progress. Until it lands, every training number is self-play length only. |
+| [`research/v3_ppo`](../research/v3_ppo/README.md) | PPO self-play trainer for game v3. | Merged 2026-11-11; refactored the same day (`f23ca2b5`: `ppo.py` split into job, trainer, checkpoint, resume and export modules; one table for network sizes). Compiled speeds: A100 256 worlds S 22k / M 12.5k learner-steps/s, L4 128 worlds S 7.6k. First 4 h runs done (see FINDINGS). Known open bugs: final and periodic full checkpoints do not fit the Colab transfer budget (runs end INCOMPLETE; weights are saved in light checkpoints). **Evaluation now also has a fixed-opponent ("anchor") test** (`python -m research.v3_ppo.prepare --mode eval --eval-mode anchor`, merged 2026-11-13 in `16e4ff8a`): each policy plays 8 of 24 seats against a fixed pool of frozen reference policies and scripted bots, so its score does not depend on which other policies are tested. |
+| `research/arena_ppo/evaluate` (branch `carbon-arena-eval-1111`) | Evaluation of old-game policies against scripted opponents, an untrained network, other checkpoints, and B8 if its features can be reproduced exactly. | Parked. The branch was never merged (2 commits ahead of `main`, pushed). The old grid game is a test bed only, so this is not being pursued. |
 
-**Running on Colab:** game v3 training runs (small and medium networks, A100 and L4); the old-grid-game runs ended on 2026-11-11 and that game is now the test bed only. Job folders: `../snake-dqn-artifacts/big-lever/exp/argon-20261026/` (index of the whole artifacts tree: `../snake-dqn-artifacts/INDEX.md`).
+**Results so far (v3, details and numbers in [FINDINGS.md](FINDINGS.md)):** the small-network policy stopped improving at about 400M steps. Lowering the entropy bonus (0.01 to 0.001) and the learning rate (3e-4 to 1e-4) broke that plateau (2026-11-13). On the fixed-opponent test at full length, the two continued policies scored a share of mass of 57.0% and 56.8%, against 53.5% for the policy they started from.
+
+**Running on Colab (2026-12-05 PT):** training paused on 2026-11-13 when Colab units ran out and resumed on 2026-12-05 after the owner added units. Runs started 2026-12-05, all game v3 on A100: (1) continue the best policy with the new recipe; (2) lower the learning rate only, to separate the two changes; (3) a second step down (entropy bonus 0.0003, learning rate 3e-5); (4) a medium network with the new recipe. Fixed-opponent evaluations run on L4. **Results are not in yet.** Colab currently grants this account 2 A100s at a time (it was 3 on 2026-11-10) and bills an A100 at about 9.6 units per hour (6.73 on 2026-11-13). Launch scripts are outside the repo: `../snake-dqn-artifacts/ops/scripts/runs-1205/`. Older job folders: `../snake-dqn-artifacts/big-lever/exp/argon-20261026/` (index of the whole artifacts tree: `../snake-dqn-artifacts/INDEX.md`). The old-grid-game runs ended on 2026-11-11.
+
+**Housekeeping 2026-12-05:** seven merged sibling worktrees and eight merged local branches were removed (record: `../snake-dqn-artifacts/ops/cleanup-20261205.txt`).
 
 **On hold:** `gpu_sitl` Step B1b pilot (search-in-the-loop on the B8 lineage), pinned at `b772f89f`.
 

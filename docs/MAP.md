@@ -1,6 +1,6 @@
 # docs/ tree map
 
-One line for every top-level file and folder in `docs/` (tables last fully refreshed 2026-11-01; start-here list 2026-11-11). Reading order for a new reader is on [README.md](README.md).
+One line for every top-level file and folder in `docs/` (tables last fully refreshed 2026-11-01; start-here list 2026-12-05). Reading order for a new reader is on [README.md](README.md).
 
 ## Start here (new reader)
 
@@ -16,7 +16,7 @@ One line for every top-level file and folder in `docs/` (tables last fully refre
 | Path | What it is |
 | --- | --- |
 | [INDEX.md](INDEX.md) | Top-level project map: what the repo is, served Watch/Play today, active T34 studies, experiment locations, and run commands. |
-| [STATUS.md](STATUS.md) | One-page current state (2026-11-11; older detail, release evidence and rollback targets in [STATUS_ARCHIVE.md](STATUS_ARCHIVE.md)) and standing owner rules. |
+| [STATUS.md](STATUS.md) | One-page current state (2026-12-05; older detail, release evidence and rollback targets in [STATUS_ARCHIVE.md](STATUS_ARCHIVE.md)) and standing owner rules. |
 | [research/ROADMAP.md](research/ROADMAP.md) | Round-27 synthesized current-round and later-round research roadmap (advice only, not ratified decisions). |
 | [research/final_run_20261019/](research/final_run_20261019/) | T34 "ExIt-B8" campaign: handoff, campaign log, final/merged plans, design v2, success contract, P7 statistics, speed advice. |
 | `research/governance_*.md` & [research/governance_a100_sandbox_20261026/](research/governance_a100_sandbox_20261026/) | Governance tiers (2026-09-26), dated amendments, and A100 sandbox governance; [README.md](README.md) lists which are current. |

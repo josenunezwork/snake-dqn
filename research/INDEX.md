@@ -18,11 +18,11 @@ package, `STATUS.md`, or `CAMPAIGN_LOG.md`. `HISTORICAL` = completed earlier wor
 (see each package's `README.md` for details). `UNUSED` = prepared/built but never dispatched. `UNKNOWN` = no
 verdict recorded in repository files.
 
-**Counts (163 packages):** HISTORICAL 94, RESULT-RECORDED 46, UNUSED 8, RATIFIED-FROZEN 4, ACTIVE-INFRA 4, UNKNOWN 3, EXPLORATION 2, RUNNING 1, SERVED-ACTIVE 1.
+**Counts (163 packages, as of the 2026-11-01 refresh; 168 folders exist on 2026-12-05 because `arena_ppo`, `game_v3`, `v3_ppo` and `gpu_sitl` were added, which the tables do not count, and `play_mixed_probe` and `world_checkpoint` have no row):** HISTORICAL 94, RESULT-RECORDED 46, UNUSED 8, RATIFIED-FROZEN 4, ACTIVE-INFRA 4, UNKNOWN 3, EXPLORATION 2, RUNNING 1, SERVED-ACTIVE 1.
 
-## Start here: live code (2026-11-11)
+## Start here: live code (2026-12-05)
 
-`research/` holds about 170 folders in one flat list. Only the ones in this section are being changed or run today; everything below this section is a finished experiment kept for its record. Current status of the work: [`docs/STATUS.md`](../docs/STATUS.md); what was learned: [`docs/FINDINGS.md`](../docs/FINDINGS.md).
+`research/` holds 168 folders in one flat list. Only the ones in this section are being changed or run today; everything below this section is a finished experiment kept for its record. Current status of the work: [`docs/STATUS.md`](../docs/STATUS.md); what was learned: [`docs/FINDINGS.md`](../docs/FINDINGS.md).
 
 **Main track — from-scratch PPO self-play on GPU**
 
@@ -30,7 +30,7 @@ verdict recorded in repository files.
 |---|---|---|---|
 | [`arena_ppo`](arena_ppo/) | PPO self-play trainer for the old grid game (v2) on the exact GPU simulator. Test bed for network designs and sizing. | [`README.md`](arena_ppo/README.md), then `ppo.py` (trainer), `net.py` (designs `ego_only`, `shared_trunk`, `per_seat`), `obs.py`, `sim.py` | `python -m research.arena_ppo.prepare --mode canary\|ruler\|train` |
 | [`game_v3`](game_v3/) | The new game: continuous heading, circular arena, 24 snakes, 10 actions. GPU simulator, observation builder, scripted opponents. | [`README.md`](game_v3/README.md), then `sim.py`, `obs.py`, `scripted.py`, `reference.py` (CPU reference) | `python -m research.game_v3.prepare --mode canary\|check` |
-| [`v3_ppo`](v3_ppo/) | PPO self-play trainer for game v3. | [`README.md`](v3_ppo/README.md), then `ppo.py`, `net.py`, `buffer.py`, `eval.py` | `python -m research.v3_ppo.prepare --mode canary\|ruler\|train` |
+| [`v3_ppo`](v3_ppo/) | PPO self-play trainer for game v3. | [`README.md`](v3_ppo/README.md), then `ppo.py`, `net.py`, `buffer.py`, `eval.py` | `python -m research.v3_ppo.prepare --mode canary\|ruler\|train\|eval` (`eval` has `--eval-mode`, including `anchor`, the fixed-opponent test) |
 
 **Shared machinery these depend on**
 
