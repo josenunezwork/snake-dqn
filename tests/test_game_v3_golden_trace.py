@@ -244,7 +244,7 @@ def main() -> None:
         write_golden_data_module()
         print(f"Wrote {GOLDEN_DATA_PATH}")
     else:
-        test_simulator_and_observations_match_pre_refactor_golden_trace()
+        test_simulator_and_observations_match_golden_trace()
         print("Golden trace matches stored baseline.")
 
 

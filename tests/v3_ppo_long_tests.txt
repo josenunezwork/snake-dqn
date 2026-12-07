@@ -1,0 +1,46 @@
+# v3_ppo tests left out of `make test-v3-fast` (marker `v3_ppo_long`, see
+# tests/helpers/v3_ppo_fast.py). One pytest node id per line, without parameters.
+# Listed: every test above 5 CPU seconds when measured on 2026-12-07 (one thread,
+# Apple Silicon); the number after each id is that measurement. The guard fails
+# the fast run when an unlisted test uses more than 30 CPU seconds.
+# The one `slow` test in tests/test_v3_ppo_learning.py is skipped by the marker expression.
+tests/test_v3_ppo_anchor_eval.py::test_anchor_bundle_dedup_hash_check_and_verified_continuation                            # 11
+tests/test_v3_ppo_anchor_eval.py::test_anchor_eval_cpu_determinism_and_candidate_independence                              # 76
+tests/test_v3_ppo_anchor_eval.py::test_prepare_anchor_capacity_print_60min_refusal_and_canary_binding                      # 30
+tests/test_v3_ppo_anchor_eval.py::test_scripted_opponents_batched_slice_parity_and_beat_food_seeking                       # 5
+tests/test_v3_ppo_arena_eval.py::test_batched_round_robin_identical_to_standalone_h2h_and_sequential                       # 40
+tests/test_v3_ppo_arena_eval.py::test_cpu_determinism_heterogeneous_nets_and_provenance                                    # 8
+tests/test_v3_ppo_arena_eval.py::test_long_game_life_age_world_age_bins_and_round_robin                                    # 7
+tests/test_v3_ppo_arena_eval.py::test_mps_batched_round_robin_smoke                                                        # 7
+tests/test_v3_ppo_arena_eval.py::test_pair_continuation_partial_batching_and_complete_reuse_key                            # 7
+tests/test_v3_ppo_arena_eval.py::test_policy_only_deterministic_bytes_and_round_robin_original_hash_reuse                  # 28
+tests/test_v3_ppo_arena_eval.py::test_policy_only_round_trip_action_and_result_identity_real_shaped_cpu                    # 8
+tests/test_v3_ppo_arena_eval.py::test_prepare_eval_packet_and_import_walker                                                # 38
+tests/test_v3_ppo_arena_eval.py::test_prepare_upload_print_and_canary_100s_refusal_with_fitting_policy_count               # 216
+tests/test_v3_ppo_arena_eval.py::test_standings_headline_mass_share_ranking_and_spread_reporting                           # 6
+tests/test_v3_ppo_arena_eval.py::test_vram_sizing_batch_splitting_and_canary_timing_gate                                   # 7
+tests/test_v3_ppo_checkpoint_eval.py::test_bit_identical_cpu_resume_on_multishard_full_with_clean_step_streak              # 16
+tests/test_v3_ppo_checkpoint_eval.py::test_continuation_recipe_change_refusal_allowed_history_and_optimizer_state          # 9
+tests/test_v3_ppo_checkpoint_eval.py::test_corrupted_or_missing_shard_falls_back_to_older_full_or_light                    # 7
+tests/test_v3_ppo_checkpoint_eval.py::test_e2865f93_checkpoints_resume_bit_identically_on_cpu                              # 12
+tests/test_v3_ppo_checkpoint_eval.py::test_evaluation_metrics_invariant_across_reward_recipes_except_episode_return        # 16
+tests/test_v3_ppo_checkpoint_eval.py::test_final_light_completes_in_output_before_final_full_shards_start                  # 10
+tests/test_v3_ppo_checkpoint_eval.py::test_full_exports_modes_none_final_periodic_exported_filenames_and_work_restart      # 38
+tests/test_v3_ppo_checkpoint_eval.py::test_in_session_restart_recovers_from_checkpoint_and_stages_continuation             # 20
+tests/test_v3_ppo_checkpoint_eval.py::test_in_session_restart_tags_generation_and_refuses_stale_light_on_full_save         # 7
+tests/test_v3_ppo_checkpoint_eval.py::test_light_exports_maintain_real_interval_after_periodic_full_cap_reached            # 19
+tests/test_v3_ppo_checkpoint_eval.py::test_periodic_evaluation_runs_single_sim_pass_and_leaves_training_bit_identical      # 10
+tests/test_v3_ppo_checkpoint_eval.py::test_recipe_change_continuation_and_second_continuation_execute_through_real_job_sh  # 6
+tests/test_v3_ppo_checkpoint_eval.py::test_unthrottled_light_exports_bounded_full_and_immutable_sha256                     # 7
+tests/test_v3_ppo_checkpoint_eval.py::test_update_based_periodic_checkpoints_obey_session_export_byte_cap                  # 6
+tests/test_v3_ppo_packet.py::test_canary_and_ruler_packets_byte_for_byte_identical_vs_c85c6837                             # 15
+tests/test_v3_ppo_packet.py::test_canary_completed_exports_never_mutate_for_supervisor_and_have_st_nlink_1                 # 13
+tests/test_v3_ppo_packet.py::test_canary_eval_resident_train_sim_combined_peak_and_prepare_eval_estimate_propagation       # 20
+tests/test_v3_ppo_packet.py::test_canary_suite_default_eval_uses_full_production_eval_config                               # 12
+tests/test_v3_ppo_packet.py::test_light_only_prior_output_continuation_prepare_canary_and_train_without_error_warnings     # 17
+tests/test_v3_ppo_packet.py::test_no_recipe_json_packets_byte_for_byte_identical_vs_d11d603d                               # 6
+tests/test_v3_ppo_packet.py::test_prepare_canary_ruler_train_and_continuation_validate_with_colab_cli                      # 66
+tests/test_v3_ppo_packet.py::test_prepare_refuses_bad_configs_and_oom_vram_budgets                                         # 15
+tests/test_v3_ppo_packet.py::test_train_canary_ruler_and_light_continuation_packets_byte_identical_vs_185d6b8d             # 9
+tests/test_v3_ppo_packet.py::test_train_wall_headroom_arithmetic_gpu_defaults_summary_and_40pct_refusal                    # 22
+tests/test_v3_ppo_unit.py::test_action_masking_never_samples_masked_boost                                                  # 22

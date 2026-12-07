@@ -998,7 +998,7 @@ def test_parity_randomized_configs_and_action_sequences() -> None:
 
 
 def test_parity_over_256_simultaneous_respawns_vs_reference() -> None:
-    """Bitwise parity vs ReferenceWorld when >256 snakes become ready to respawn on the same tick."""
+    """Bitwise parity vs ReferenceWorld when >256 snakes become ready to respawn on one tick."""
     cfg = GameV3Config(
         arena_radius=72.0,
         num_snakes=24,

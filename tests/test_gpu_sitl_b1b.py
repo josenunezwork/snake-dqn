@@ -3829,7 +3829,8 @@ def test_review_smoke_findings_sm1_sm2_sm3_sm4_sm5_sm6_sm7_sm10_sm11_sm12(
             {"verified_units": []},
         )
 
-    # SM4: prepare_b1b_packet(mode="pilot") must verify smoke_result.json .complete + parity_check.ok
+    # SM4: prepare_b1b_packet(mode="pilot") must verify smoke_result.json .complete and
+    # parity_check.ok
     # and reject dry_run smoke when allow_non_evidence_smoke=False.
     with pytest.raises(ValueError, match="non-evidence|dry_run|evidence"):
         prepare_b1b_packet(
@@ -3843,7 +3844,8 @@ def test_review_smoke_findings_sm1_sm2_sm3_sm4_sm5_sm6_sm7_sm10_sm11_sm12(
             allow_non_evidence_smoke=False,
         )
 
-    # SM6: both smoke_result_json and base_seconds paths set GPU_SITL_MAX_WALL_SECONDS < timeout * 60
+    # SM6: both smoke_result_json and base_seconds paths set
+    # GPU_SITL_MAX_WALL_SECONDS < timeout * 60
     info_bs = prepare_b1b_packet(
         tmp_path / "pkt_bs",
         commit="origin/main",
@@ -3962,8 +3964,10 @@ def _mps_readonly_spike_compat() -> Any:
     try:
         yield
     finally:
-        torch.zeros, torch.full, torch.empty = orig_zeros, orig_full, orig_empty  # type: ignore[assignment]
-        torch.tensor, torch.as_tensor, torch.arange = orig_tensor, orig_as_tensor, orig_arange  # type: ignore[assignment]
+        torch.zeros, torch.full = orig_zeros, orig_full  # type: ignore[assignment]
+        torch.empty = orig_empty  # type: ignore[assignment]
+        torch.tensor, torch.as_tensor = orig_tensor, orig_as_tensor  # type: ignore[assignment]
+        torch.arange = orig_arange  # type: ignore[assignment]
         torch.Tensor.to, torch.Tensor.double = orig_to, orig_double  # type: ignore[assignment]
         torch.Tensor.scatter_reduce_ = orig_scatter_reduce_  # type: ignore[assignment]
         torch._assert_async = orig_assert_async  # type: ignore[assignment]
@@ -4196,7 +4200,8 @@ def test_ct_device_sim_step_and_reset_bit_identical_cpu_and_mps(
     if not Path(b8_path).exists() or not Path(opp_path).exists():
         pytest.skip("b8-s3 or opponent checkpoint not present")
 
-    # Verify CTDeviceSim.__init__ and CTDeviceSim.from_reference default move_backend="indexed" on CUDA
+    # Verify CTDeviceSim.__init__ and CTDeviceSim.from_reference default
+    # move_backend="indexed" on CUDA
     from research.sandbox_a_resident.training_sim import TrainingDeviceSim
     from src.simd_env.batch_sim import BatchSimConfig
 
@@ -4613,7 +4618,9 @@ def test_verify_cuda_native_extensions_parallel_cold_compile(
     import threading
     import time
 
-    from research.gpu_sim_spike import event_cuda, flood_cuda, move_cuda, vector_geometry
+    from research.gpu_sim_spike import event_cuda  # noqa: F401  (import must succeed)
+    from research.gpu_sim_spike import move_cuda  # noqa: F401  (import must succeed)
+    from research.gpu_sim_spike import flood_cuda, vector_geometry
     from research.gpu_sitl import open_stop_gpu as osg
 
     active = 0
@@ -5899,7 +5906,7 @@ def test_opus_n4_fast_v8_decide_rejects_noncanonical_slot_layout_rows() -> None:
 
 
 def test_opus_n5_multi_suffix_marks_hero_terminal_before_prepare() -> None:
-    """N5: _evaluate_scoring_suffixes_on_snapshots marks hero terminal before prepare() on k_suf > 1."""
+    """N5: _evaluate_scoring_suffixes_on_snapshots marks hero terminal before prepare(); k_suf>1."""
     from research.gpu_sitl.probe_bank import (
         _evaluate_scoring_suffixes_on_snapshots,
         build_watch6_ct_device_bundle,

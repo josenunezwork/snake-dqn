@@ -7,6 +7,28 @@ on:
     branches: [main]
 
 jobs:
+  repo-rules:
+    # The rules AGENTS.md used to state in prose (tools/repo_lint/rules.py). Standard
+    # library only, so this job does not depend on the heavier jobs below.
+    name: repository rules
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check repository rules against the base commit
+        env:
+          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+        run: python -m tools.repo_lint --base "$BASE_REF"
+      - name: Prove each rule fails when broken
+        run: |
+          python -m pip install "pytest>=9.0,<10"
+          python -m pytest -q tests/test_repo_lint.py
+
   quality:
     name: lint + tests
     needs: frontend
@@ -35,7 +57,7 @@ jobs:
         run: |
           black --check --line-length 100 src web/backend
           isort --profile black --check-only src web/backend
-          flake8 src web/backend web/serve.py conftest.py scripts tools/ops tests
+          flake8 src web/backend web/serve.py conftest.py scripts tools/ops tools/repo_lint tools/check_new_tests_fail_on_base.py tests
       - name: Verify pinned numerical plans
         run: |
           python -c "import platform, torch; print(platform.platform(), platform.machine(), torch.__version__); print(torch.__config__.show())"

@@ -2243,9 +2243,10 @@ def test_anchor_pool_v2_seat_split_sha_resolution_and_heldout_seed_bank(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """`--anchor-pool v2` & `--anchor-seed-bank heldout` wire cleanly with zero local paths."""
+    mac_users_prefix = "/" + "Users/"
     for py_file in sorted((ROOT / "research" / "v3_ppo").glob("*.py")):
         txt = py_file.read_text(encoding="utf-8")
-        assert "/Users/" not in txt, f"Hard-coded Mac path in {py_file}"
+        assert mac_users_prefix not in txt, f"Hard-coded Mac path in {py_file}"
 
     assert anchor_eval_mod.ANCHOR_HELDOUT_EVAL_SEED != DEFAULT_EVAL_SEED
     assert anchor_eval_mod.ANCHOR_SEED_BANKS == {

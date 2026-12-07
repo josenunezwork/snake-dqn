@@ -79,47 +79,9 @@ Every tick executes in the following deterministic order:
 
 ## Configuration & Fixed-Point Constants
 
-### Fixed-Point & Module Constants
+Every field of `GameV3Config` with its default and allowed range is in `research/game_v3/config.py` (the dataclass and its `__post_init__` checks), next to the fixed-point constants (`FP_*`, `TRIG_*`, `BOOST_ACCUM_*`, occupancy bit layout). `AUTO_REBASE_SUBTICK_THRESHOLD` is in `sim.py`; the observation sizes (`NUM_RASTER_CHANNELS = 13`, `NUM_SCALAR_FEATURES = 8`) are in `obs.py`.
 
-| Constant | Value | Meaning |
-| :--- | :---: | :--- |
-| `FP_SHIFT` / `FP_ONE` / `FP_HALF` | `10` / `1024` / `512` | Position & radius fixed-point scale (`1/1024` cell units) |
-| `TRIG_SHIFT` / `TRIG_ONE` / `TRIG_HALF` | `14` / `16384` / `8192` | Shared `int32` `sin`/`cos` lookup scale |
-| `BOOST_ACCUM_SHIFT` / `BOOST_ACCUM_ONE` | `10` / `1024` | Fractional boost-drop mass accumulator scale |
-| `MAX_OCC_SUBTICK` / `AUTO_REBASE_SUBTICK_THRESHOLD` | `33,554,431` / `16,777,216` | `int32` packed subtick ceiling & automatic rebase threshold |
-| `CORPSE_GRID_MAX` | `32,767` | Signed `int16` per-cell saturation cap on `1x` `corpse_grid` |
-| `NUM_TURN_LEVELS` / `NUM_ACTIONS` | `5` / `10` | `5` steering levels x `{normal, boost}` |
-| `FALLBACK_RING_SIZE` | `64` | Deterministic two-ring fallback spawn table entries |
-| `NUM_RASTER_CHANNELS` / `NUM_SCALAR_FEATURES` | `13` / `8` | Observation channel and scalar feature counts |
-
-### `GameV3Config` Fields & Defaults
-
-| Field | Default | Description |
-| :--- | :---: | :--- |
-| `arena_radius` | `600.0` | Circular arena radius `R` in world units (`(0, 2000]`) |
-| `num_snakes` | `24` | Snakes per world `N` (`6..64`) |
-| `cell_size` | `1.0` | Lattice cell width `c` |
-| `start_length` | `10` | Initial and respawn length `L` |
-| `max_length` | `2048` | Distance-spaced ring-buffer size and length cap |
-| `respawn_delay` | `30` | Ticks a dead/truncated snake waits before respawn |
-| `respawn_candidates` | `8` | Counter-RNG candidate spots `K` drawn per respawn |
-| `respawn_fallback_candidates` | `8` | Deterministic fallback spots `F` appended after `K` |
-| `respawn_clearance_cells` | `4` | Minimum empty-cell clearance radius for spawning |
-| `spawn_wall_margin` | `20.0` | Extra boundary clearance (units) at spawn (`> ~8.35` turn radius) |
-| `max_life_ticks` | `0` | Per-life retirement limit (`0` = disabled by default) |
-| `angle_steps` | `4096` | Power-of-two discrete heading steps per full revolution |
-| `speed` / `boost_speed` | `1.0` / `2.0` | Normal (`1024` fp) and boost (`2048` fp) step distance per tick |
-| `turn_rate` / `turn_exponent` | `0.12` / `0.24` | Base max heading delta (rad/tick) & length slowdown exponent |
-| `min_boost_length` | `15` | Boost allowed strictly above `L > 15` |
-| `boost_shed_ticks` / `boost_shed_mass` | `4` / `1` | Boost ticks per mass-shed event & length shed |
-| `boost_drop_fraction` | `0.5` | Fraction of shed boost mass dropped as trail food (`[0, 1]`) |
-| `base_body_radius` / `max_body_radius` | `1.0` / `4.0` | Base and upper cap on `w(L)` |
-| `body_radius_scale` / `body_radius_length_scale` | `0.5` / `50.0` | Log-growth multiplier and divisor in `w(L)` |
-| `food_pickup_mult` | `1.5` | Food pickup radius multiplier on `radius_fp[L]` |
-| `ambient_food_density` / `ambient_pellet_value` | `0.002` / `1` | Target ambient density & mass per pellet (`1..255`) |
-| `ambient_spawn_budget_per_tick` / `food_wall_margin` | `32` / `2.0` | Candidate ambient spawns/tick & wall margin |
-| `corpse_mass_fraction` / `corpse_max_pellets` | `0.5` / `32` | Fraction of dead length dropped & max corpse orbs |
-| `obs_fine_size` / `obs_coarse_size` / `obs_scales` | `64` / `32` / `(1, 4, 16)` | Multi-scale ego raster sizes and unit scales |
+The defaults and constants are pinned by `tests/test_game_v3_defaults_pinned.py`. Changing one changes how trained policies behave and breaks comparison with stored runs: do it only on purpose, and update that snapshot in the same commit.
 
 ## Memory per World (`max_length = 2048`)
 

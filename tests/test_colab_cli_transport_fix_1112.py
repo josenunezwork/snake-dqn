@@ -1,4 +1,4 @@
-"""Fault-injection and safety-property regressions for 2026-11-12 transport fixes (G1-G4 + 60s poll)."""
+"""Fault-injection and safety regressions for 2026-11-12 transport fixes (G1-G4 + 60s poll)."""
 
 from __future__ import annotations
 
@@ -42,7 +42,8 @@ G4_WEBSOCKET_CLOSED_STDERR = (
     "│   191 │   │   Sends UTF-8 encoded text.                                  │\n"
     '│   192 │   │   """                                                        │\n'
     "│   193 │   │   if not self.sock or self.sock.send(text_data, ABNF.OPCODE_TEXT) == 0: │\n"
-    '│ ❱ 194 │   │   │   raise WebSocketConnectionClosedException("Connection is already closed.") │\n'
+    "│ ❱ 194 │   │   │   raise WebSocketConnectionClosedException("
+    '"Connection is already closed.") │\n'
     "│   195 │                                                                  │\n"
     "│   196 │   def send_bytes(self, data: Union[bytes, bytearray]) -> None:   │\n"
     '│   197 │   │   """                                                        │\n'

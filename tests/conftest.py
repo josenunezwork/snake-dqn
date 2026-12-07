@@ -135,3 +135,73 @@ def _bind_saved_snakes_dir(request: pytest.FixtureRequest, monkeypatch: pytest.M
         resolved = resolve_saved_snakes_dir()
         if resolved != worktree_saved and resolved.is_dir():
             monkeypatch.setenv(ENV_CKPT_DIR, str(resolved))
+
+
+# --- Fast subset of tests/test_v3_ppo_*.py and its CPU-time guard -----------------
+# See tests/helpers/v3_ppo_fast.py. Nothing here changes which tests the default
+# gate (`-m "not slow"`) runs.
+
+_V3_PPO_CPU_SECONDS: dict[str, float] = {}
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    from tests.helpers import v3_ppo_fast
+
+    long_tests = v3_ppo_fast.load_long_list()
+    # Unregistered when these tests run over an older tree (tools/check_new_tests_fail_on_base).
+    if not any(line.startswith("v3_ppo_long") for line in config.getini("markers")):
+        return
+    for item in items:
+        if v3_ppo_fast.base_nodeid(item.nodeid) in long_tests:
+            item.add_marker(pytest.mark.v3_ppo_long)
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item: pytest.Item) -> Iterator[None]:
+    from tests.helpers import v3_ppo_fast
+
+    if not v3_ppo_fast.is_v3_ppo_test(item.nodeid):
+        yield
+        return
+    start = v3_ppo_fast.cpu_seconds()
+    yield
+    # Carried on the report, so it also reaches the controller under pytest-xdist.
+    item.user_properties.append(("v3_ppo_cpu_seconds", v3_ppo_fast.cpu_seconds() - start))
+
+
+def pytest_runtest_logreport(report: pytest.TestReport) -> None:
+    if report.when == "call":
+        for name, value in report.user_properties:
+            if name == "v3_ppo_cpu_seconds":
+                _V3_PPO_CPU_SECONDS[report.nodeid] = float(value)
+
+
+def _v3_ppo_over_limit() -> list[tuple[str, float]]:
+    from tests.helpers import v3_ppo_fast
+
+    return v3_ppo_fast.over_limit(
+        _V3_PPO_CPU_SECONDS, v3_ppo_fast.load_long_list(), v3_ppo_fast.cpu_limit()
+    )
+
+
+def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
+    from tests.helpers import v3_ppo_fast
+
+    offenders = _v3_ppo_over_limit()
+    if not offenders:
+        return
+    terminalreporter.section("v3_ppo tests over the fast CPU limit")
+    for nodeid, seconds in offenders:
+        terminalreporter.write_line(f"{seconds:7.1f} CPU s  {nodeid}")
+    terminalreporter.write_line(
+        f"Add them to tests/v3_ppo_long_tests.txt or make them cheaper "
+        f"(limit {v3_ppo_fast.cpu_limit():.0f} CPU s; "
+        f"{v3_ppo_fast.GUARD_ENV}=1 makes this a failure)."
+    )
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    from tests.helpers import v3_ppo_fast
+
+    if os.environ.get(v3_ppo_fast.GUARD_ENV) == "1" and exitstatus == 0 and _v3_ppo_over_limit():
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED

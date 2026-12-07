@@ -39,8 +39,8 @@ no need to add them yourself.
 This has to be the ini key — `--strict-markers` in `addopts` alone is silently
 inert on pytest 9, and warns instead of failing.
 
-Registered markers: `slow`, `integration`, `unit`, `requires_gpu`. Only `slow`
-currently has tests attached to it — the other three are reserved, and selecting on
+Registered markers: `slow`, `integration`, `unit`, `requires_gpu`, `v3_ppo_long`. Only
+`slow` and `v3_ppo_long` have tests attached — the other three are reserved, and selecting on
 them today deselects everything.
 
 `slow` is the one that matters, because CI and the documented gate both filter on it:
@@ -55,6 +55,11 @@ them today deselects everything.
 
 Mark a test `slow` when it trains, or otherwise costs seconds rather than
 milliseconds, so the default gate stays fast.
+
+`v3_ppo_long` is set by `tests/conftest.py` on the tests listed in
+`tests/v3_ppo_long_tests.txt`; it does not change the gate. `make test-v3-fast` runs
+the other `tests/test_v3_ppo_*.py` tests on one thread and fails if an unlisted one
+uses more than 30 CPU seconds (`tests/helpers/v3_ppo_fast.py`).
 
 ## Coverage
 

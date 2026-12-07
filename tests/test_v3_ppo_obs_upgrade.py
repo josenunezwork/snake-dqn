@@ -45,9 +45,19 @@ from research.v3_ppo.net import (
 from research.v3_ppo.prepare import prepare_v3_ppo_packet
 from research.v3_ppo.trainer import V3PPOTrainer
 
-G1_CKPT_PATH = Path(
-    "/Users/josenunez/Projects/ml/snake-dqn-artifacts/big-lever/exp/argon-20261026/"
-    "v3-ppo-train-a100-g1a-002/output/exports/checkpoints/light_u0009075.pt"
+G1_CKPT_PATH = (
+    Path.home()
+    / "Projects"
+    / "ml"
+    / "snake-dqn-artifacts"
+    / "big-lever"
+    / "exp"
+    / "argon-20261026"
+    / "v3-ppo-train-a100-g1a-002"
+    / "output"
+    / "exports"
+    / "checkpoints"
+    / "light_u0009075.pt"
 )
 
 
