@@ -45,6 +45,7 @@ from research.v3_ppo.config import (
     build_recipe_change_record,
     merge_and_append_recipe_history,
     obs_layout_from_ppo_config,
+    verify_cuda_device_support,
 )
 from research.v3_ppo.eval import (
     compute_step_reward,
@@ -212,6 +213,7 @@ class V3PPOTrainer:
             )
         self.device = normalize_device(device)
         ensure_cuda_initialized(self.device)
+        verify_cuda_device_support(self.device)
         configure_determinism(cfg.deterministic)
         seed_everything(cfg.seed)
 

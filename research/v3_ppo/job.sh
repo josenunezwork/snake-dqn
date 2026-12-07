@@ -24,6 +24,13 @@ if [ -z "$LEDGER_FILE" ]; then
   exit 2
 fi
 
+if [ "${V3_PPO_TARGET_GPU:-}" = "G4" ]; then
+  if ! SNAKE_COLAB_CANARY=0 python -c "import sys, torch; sys.exit(0 if any(a in {'sm_120', 'compute_120'} for a in torch.cuda.get_arch_list()) else 1)"; then
+    SNAKE_COLAB_CANARY=0 python -m pip install -q --upgrade --force-reinstall \
+      --index-url https://download.pytorch.org/whl/cu128 torch==2.9.1 numpy==1.26.4
+  fi
+fi
+
 if [ "$MODE" = "canary" ]; then
   CANARY_ARGS=(--canary-suite --input-dir "$COLAB_INPUT_DIR" --ledger "$LEDGER_FILE")
   if [ -n "${V3_PPO_CANARY_TRAIN_ENVS:-}" ]; then
@@ -32,8 +39,10 @@ if [ "$MODE" = "canary" ]; then
   if [ -n "${V3_PPO_CANARY_EVAL_TICKS:-}" ]; then
     export V3_PPO_CANARY_EVAL_TICKS
   fi
-  if [ "${V3_PPO_COMPILE:-0}" = "1" ]; then
+  if [ "${V3_PPO_COMPILE:-}" = "1" ]; then
     CANARY_ARGS+=(--compile)
+  elif [ "${V3_PPO_COMPILE:-}" = "0" ]; then
+    CANARY_ARGS+=(--no-compile)
   fi
   if [ "${V3_PPO_FAST_LEARNER_OPS:-1}" = "0" ]; then
     CANARY_ARGS+=(--no-fast-learner-ops)
@@ -74,8 +83,10 @@ elif [ "$MODE" = "ruler" ]; then
   if [ -n "${V3_PPO_BURNIN_TICKS:-}" ]; then
     RULER_ARGS+=(--burnin-ticks "$V3_PPO_BURNIN_TICKS")
   fi
-  if [ "${V3_PPO_COMPILE:-0}" = "1" ]; then
+  if [ "${V3_PPO_COMPILE:-}" = "1" ]; then
     RULER_ARGS+=(--compile)
+  elif [ "${V3_PPO_COMPILE:-}" = "0" ]; then
+    RULER_ARGS+=(--no-compile)
   fi
   if [ "${V3_PPO_FAST_LEARNER_OPS:-1}" = "0" ]; then
     RULER_ARGS+=(--no-fast-learner-ops)
@@ -112,8 +123,10 @@ elif [ "$MODE" = "train" ]; then
   if [ "${V3_PPO_ALLOW_RECIPE_CHANGE:-0}" = "1" ]; then
     TRAIN_ARGS+=(--allow-recipe-change)
   fi
-  if [ "${V3_PPO_COMPILE:-0}" = "1" ]; then
+  if [ "${V3_PPO_COMPILE:-}" = "1" ]; then
     TRAIN_ARGS+=(--compile)
+  elif [ "${V3_PPO_COMPILE:-}" = "0" ]; then
+    TRAIN_ARGS+=(--no-compile)
   fi
   if [ "${V3_PPO_FAST_LEARNER_OPS:-1}" = "0" ]; then
     TRAIN_ARGS+=(--no-fast-learner-ops)
@@ -200,8 +213,10 @@ elif [ "$MODE" = "eval" ]; then
   if [ -n "${V3_PPO_EVAL_MAX_PAIRS_PER_BATCH:-}" ]; then
     EVAL_ARGS+=(--max-pairs-per-batch "$V3_PPO_EVAL_MAX_PAIRS_PER_BATCH")
   fi
-  if [ "${V3_PPO_COMPILE:-0}" = "1" ]; then
+  if [ "${V3_PPO_COMPILE:-}" = "1" ]; then
     EVAL_ARGS+=(--compile)
+  elif [ "${V3_PPO_COMPILE:-}" = "0" ]; then
+    EVAL_ARGS+=(--no-compile)
   fi
   if [ "${V3_PPO_FAST_LEARNER_OPS:-1}" = "0" ]; then
     EVAL_ARGS+=(--no-fast-learner-ops)
