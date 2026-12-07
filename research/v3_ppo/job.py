@@ -1414,6 +1414,52 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     cl_group.add_argument("--no-channels-last", dest="use_channels_last", action="store_false")
 
+    ttv_group = parser.add_mutually_exclusive_group()
+    ttv_group.add_argument(
+        "--obs-ttv-channels", dest="obs_ttv_channels", action="store_true", default=None
+    )
+    ttv_group.add_argument("--no-obs-ttv-channels", dest="obs_ttv_channels", action="store_false")
+    parser.add_argument("--obs-ttv-horizon", type=int, default=None)
+
+    cor_group = parser.add_mutually_exclusive_group()
+    cor_group.add_argument(
+        "--obs-s16-corpse-lut-fix",
+        dest="obs_s16_corpse_lut_fix",
+        action="store_true",
+        default=None,
+    )
+    cor_group.add_argument(
+        "--no-obs-s16-corpse-lut-fix",
+        dest="obs_s16_corpse_lut_fix",
+        action="store_false",
+    )
+
+    hvis_group = parser.add_mutually_exclusive_group()
+    hvis_group.add_argument(
+        "--obs-enemy-head-visibility",
+        dest="obs_enemy_head_visibility",
+        action="store_true",
+        default=None,
+    )
+    hvis_group.add_argument(
+        "--no-obs-enemy-head-visibility",
+        dest="obs_enemy_head_visibility",
+        action="store_false",
+    )
+
+    ws_group = parser.add_mutually_exclusive_group()
+    ws_group.add_argument(
+        "--obs-warm-start-adapter",
+        dest="obs_warm_start_adapter",
+        action="store_true",
+        default=None,
+    )
+    ws_group.add_argument(
+        "--no-obs-warm-start-adapter",
+        dest="obs_warm_start_adapter",
+        action="store_false",
+    )
+
     parser.add_argument("--max-wall-seconds", type=float, default=None)
     parser.add_argument("--max-session-export-bytes", type=int, default=None)
     return parser
@@ -1534,6 +1580,11 @@ def resolve_effective_train_config(
         ("fast_learner_ops", "fast_learner_ops", bool),
         ("amp", "amp", bool),
         ("use_channels_last", "use_channels_last", bool),
+        ("obs_ttv_channels", "obs_ttv_channels", bool),
+        ("obs_ttv_horizon", "obs_ttv_horizon", int),
+        ("obs_s16_corpse_lut_fix", "obs_s16_corpse_lut_fix", bool),
+        ("obs_enemy_head_visibility", "obs_enemy_head_visibility", bool),
+        ("obs_warm_start_adapter", "obs_warm_start_adapter", bool),
     )
     for arg_attr, cfg_key, caster in cli_scalar_overrides:
         val = getattr(args, arg_attr, None)

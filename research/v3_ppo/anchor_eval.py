@@ -426,27 +426,35 @@ def evaluate_single_anchor_candidate(
             .numpy()
         )
 
-        # Single fused observation batch over all neural seats (candidate + references).
-        neural_mask = seat_role <= num_refs
-        neural_idx = LearnerIndex(sim, neural_mask)
-        neural_obs: ObservationBatch = allocate_obs_batch(sim, neural_idx)
-        assert_obs_batch_matches_layout(
-            neural_obs,
-            candidate.obs_layout,
-            batch_rows=int(neural_idx.count),
-            context="anchor_eval.neural_obs",
-        )
-
+        # Group neural seats by ObsLayout (single fused batch when candidate & refs match).
         seat_role_flat = seat_role.reshape(-1)
-        neural_roles = seat_role_flat[neural_mask.reshape(-1)]
-        sub_idx_by_neural: list[torch.Tensor] = [
-            torch.nonzero(neural_roles == r_idx, as_tuple=False).squeeze(1)
-            for r_idx in range(num_refs + 1)
-        ]
         flat_idx_by_neural: list[torch.Tensor] = [
             torch.nonzero(seat_role_flat == r_idx, as_tuple=False).squeeze(1)
             for r_idx in range(num_refs + 1)
         ]
+        unique_layouts = list(dict.fromkeys(pol.obs_layout for pol in all_neural))
+        neural_obs_groups: list[
+            tuple[LearnerIndex, ObservationBatch, list[tuple[int, torch.Tensor]]]
+        ] = []
+        for grp_layout in unique_layouts:
+            grp_roles = [r_i for r_i, pol in enumerate(all_neural) if pol.obs_layout == grp_layout]
+            grp_mask = torch.zeros((e_cnt, n_cnt), dtype=torch.bool, device=dev)
+            for r_i in grp_roles:
+                grp_mask = grp_mask | (seat_role == r_i)
+            grp_idx = LearnerIndex(sim, grp_mask)
+            grp_obs = allocate_obs_batch(sim, grp_idx, obs_config=grp_layout.obs_config)
+            assert_obs_batch_matches_layout(
+                grp_obs,
+                grp_layout,
+                batch_rows=int(grp_idx.count),
+                context="anchor_eval.neural_obs",
+            )
+            grp_flat_roles = seat_role_flat[grp_mask.reshape(-1)]
+            grp_sub = [
+                (r_i, torch.nonzero(grp_flat_roles == r_i, as_tuple=False).squeeze(1))
+                for r_i in grp_roles
+            ]
+            neural_obs_groups.append((grp_idx, grp_obs, grp_sub))
 
         scripted_role_masks: dict[OpponentPolicy, torch.Tensor] = {}
         for s_idx, opp_kind in enumerate(scripted_tuple):
@@ -502,22 +510,24 @@ def evaluate_single_anchor_candidate(
             acted_es = sim.alive & (~sim.truncated_pending)
             world_actions_flat.fill_(2)
 
-            build_obs(sim, learner_index=neural_idx, out=neural_obs)
-            for r_idx, pol in enumerate(all_neural):
-                sub_idx = sub_idx_by_neural[r_idx]
-                if int(sub_idx.numel()) == 0:
+            for grp_idx, grp_obs, grp_sub in neural_obs_groups:
+                if int(grp_idx.count) == 0:
                     continue
-                acts_r = act_policy_chunked(
-                    pol,
-                    neural_obs.raster_s1.index_select(0, sub_idx),
-                    neural_obs.raster_s4.index_select(0, sub_idx),
-                    neural_obs.raster_s16.index_select(0, sub_idx),
-                    neural_obs.scalars.index_select(0, sub_idx),
-                    neural_obs.action_mask.index_select(0, sub_idx),
-                    greedy=greedy,
-                    generator=gens[r_idx],
-                )
-                world_actions_flat.index_copy_(0, flat_idx_by_neural[r_idx], acts_r)
+                build_obs(sim, learner_index=grp_idx, out=grp_obs)
+                for r_idx, sub_idx in grp_sub:
+                    if int(sub_idx.numel()) == 0:
+                        continue
+                    acts_r = act_policy_chunked(
+                        all_neural[r_idx],
+                        grp_obs.raster_s1.index_select(0, sub_idx),
+                        grp_obs.raster_s4.index_select(0, sub_idx),
+                        grp_obs.raster_s16.index_select(0, sub_idx),
+                        grp_obs.scalars.index_select(0, sub_idx),
+                        grp_obs.action_mask.index_select(0, sub_idx),
+                        greedy=greedy,
+                        generator=gens[r_idx],
+                    )
+                    world_actions_flat.index_copy_(0, flat_idx_by_neural[r_idx], acts_r)
 
             world_actions = world_actions_flat.view(e_cnt, n_cnt)
             for opp_kind, role_mask in scripted_role_masks.items():
@@ -1187,7 +1197,7 @@ def evaluate_anchor(
             "total_ticks_per_candidate": burnin + window,
             "arena_radius": float(game_cfg.arena_radius),
             "start_length": int(game_cfg.start_length),
-            "obs_layout": obs_layout_from_game_config(game_cfg).to_dict(),
+            "obs_layout": dedup_candidates[0].obs_layout.to_dict(),
         },
         "reference_pool": {
             "references": [

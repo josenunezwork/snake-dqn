@@ -43,7 +43,7 @@ from research.v3_ppo.config import (
     assert_resume_config_compatible,
     build_recipe_change_record,
     merge_and_append_recipe_history,
-    obs_layout_from_game_config,
+    obs_layout_from_ppo_config,
 )
 from research.v3_ppo.eval import (
     compute_step_reward,
@@ -120,6 +120,64 @@ def _move_optimizer_state_to_device(optimizer: torch.optim.Optimizer, device: to
                 state[k] = v.to(device=device)
 
 
+def _adapt_optimizer_state_dict_for_input_adapter(
+    raw_model: EgoMultiScaleNet,
+    saved_opt_sd: dict[str, Any],
+) -> dict[str, Any]:
+    """Remap a 13-channel ``optimizer_state_dict`` onto a warm-started ``>13``-channel model."""
+    adapter_keys = set(EgoMultiScaleNet.input_adapter_parameter_keys())
+    new_named = [(name, p) for name, p in raw_model.named_parameters() if p.requires_grad]
+    new_names = [name for name, _ in new_named]
+    old_names = [name for name in new_names if name not in adapter_keys]
+    new_pos_by_name = {name: idx for idx, name in enumerate(new_names)}
+
+    saved_groups = saved_opt_sd.get("param_groups")
+    saved_state = saved_opt_sd.get("state")
+    if (
+        not isinstance(saved_groups, list)
+        or len(saved_groups) != 1
+        or not isinstance(saved_state, dict)
+    ):
+        raise ValueError("Expected single-group AdamW optimizer_state_dict when adapting input")
+    old_param_ids = list(saved_groups[0].get("params", ()))
+    if len(old_param_ids) != len(old_names):
+        raise ValueError(
+            f"Cannot adapt optimizer_state_dict: saved param count {len(old_param_ids)} != "
+            f"expected base param count {len(old_names)}"
+        )
+
+    ref_step: Any = None
+    remapped_state: dict[int, dict[str, Any]] = {}
+    for old_pos, old_pid in enumerate(old_param_ids):
+        name = old_names[old_pos]
+        new_pos = new_pos_by_name[name]
+        st_entry = saved_state.get(old_pid)
+        if st_entry is None and str(old_pid) in saved_state:
+            st_entry = saved_state[str(old_pid)]
+        if isinstance(st_entry, dict) and st_entry:
+            copied: dict[str, Any] = {}
+            for k, v in st_entry.items():
+                copied[k] = v.detach().clone() if isinstance(v, torch.Tensor) else v
+            remapped_state[new_pos] = copied
+            if ref_step is None and "step" in copied:
+                ref_step = copied["step"]
+
+    if ref_step is not None:
+        zero_step = torch.zeros_like(ref_step) if isinstance(ref_step, torch.Tensor) else 0
+        for name, param in new_named:
+            if name in adapter_keys:
+                p_cpu = param.detach().cpu()
+                remapped_state[new_pos_by_name[name]] = {
+                    "step": zero_step.clone() if isinstance(zero_step, torch.Tensor) else 0,
+                    "exp_avg": torch.zeros_like(p_cpu),
+                    "exp_avg_sq": torch.zeros_like(p_cpu),
+                }
+
+    new_group = dict(saved_groups[0])
+    new_group["params"] = list(range(len(new_names)))
+    return {"state": remapped_state, "param_groups": [new_group]}
+
+
 class V3PPOTrainer:
     """Self-play and M-of-N PPO trainer over ``GameV3Sim`` with 1 ``build_obs`` per tick."""
 
@@ -132,7 +190,7 @@ class V3PPOTrainer:
         mature_sim_state: dict[str, Any] | None = None,
     ) -> None:
         self.cfg = cfg
-        self.obs_layout = obs_layout_from_game_config(cfg.game_config)
+        self.obs_layout = obs_layout_from_ppo_config(cfg)
         if self.obs_layout.raster_sizes != EgoMultiScaleNet.STEM_RASTER_SIZES:
             raise ValueError(
                 f"Observation raster sizes {self.obs_layout.raster_sizes} from GameV3Config "
@@ -176,6 +234,7 @@ class V3PPOTrainer:
 
         net_cfg = EgoMultiScaleNetConfig.from_size(
             cfg.net_size,
+            in_channels=self.obs_layout.channels,
             use_channels_last=cfg.use_channels_last,
             use_bf16_autocast=cfg.amp,
             fast_preprocess=bool(cfg.fast_learner_ops),
@@ -218,7 +277,9 @@ class V3PPOTrainer:
             device=self.device,
             obs_layout=self.obs_layout,
         )
-        self._bootstrap_obs = allocate_obs_batch(self.sim, self.learner_index)
+        self._bootstrap_obs = allocate_obs_batch(
+            self.sim, self.learner_index, obs_config=self.obs_layout.obs_config
+        )
         assert_obs_batch_matches_layout(
             self._bootstrap_obs,
             self.obs_layout,
@@ -954,10 +1015,28 @@ class V3PPOTrainer:
         if ckpt.get("obs_layout") is not None:
             saved_layout = ObsLayout.from_dict(ckpt["obs_layout"])
             if saved_layout != self.obs_layout:
-                raise ValueError(
-                    f"Checkpoint obs_layout {saved_layout.to_dict()} does not match "
-                    f"trainer obs_layout {self.obs_layout.to_dict()}"
+                geom_match = (
+                    saved_layout.raster_sizes == self.obs_layout.raster_sizes
+                    and saved_layout.scales == self.obs_layout.scales
+                    and saved_layout.scalar_dim == self.obs_layout.scalar_dim
+                    and saved_layout.num_actions == self.obs_layout.num_actions
                 )
+                ch_upgrade_ok = saved_layout.channels == self.obs_layout.channels or (
+                    not saved_layout.ttv_channels
+                    and self.obs_layout.ttv_channels
+                    and bool(self.cfg.obs_warm_start_adapter)
+                )
+                if not (
+                    geom_match
+                    and ch_upgrade_ok
+                    and (
+                        allow_recipe_change or saved_layout.obs_config == self.obs_layout.obs_config
+                    )
+                ):
+                    raise ValueError(
+                        f"Checkpoint obs_layout {saved_layout.to_dict()} does not match "
+                        f"trainer obs_layout {self.obs_layout.to_dict()}"
+                    )
 
         saved_mask = ckpt.get("learner_mask")
         if isinstance(saved_mask, torch.Tensor):
@@ -968,8 +1047,17 @@ class V3PPOTrainer:
                     "Checkpoint learner_mask does not match current trainer learner_mask"
                 )
 
-        self.raw_model.load_state_dict(ckpt["model_state_dict"])
-        self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        adapt_info = self.raw_model.load_checkpoint_state_dict(
+            ckpt["model_state_dict"],
+            allow_input_adapter=bool(self.cfg.obs_warm_start_adapter),
+        )
+        if adapt_info["adapted_input_channels"]:
+            adapted_opt = _adapt_optimizer_state_dict_for_input_adapter(
+                self.raw_model, ckpt["optimizer_state_dict"]
+            )
+            self.optimizer.load_state_dict(adapted_opt)
+        else:
+            self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         _move_optimizer_state_to_device(self.optimizer, self.device)
         for group in self.optimizer.param_groups:
             group["lr"] = float(self.cfg.lr)

@@ -64,6 +64,7 @@ from research.v3_ppo.config import (
     extract_recipe_dict,
     get_net_preset,
     obs_layout_from_game_config,
+    obs_layout_from_ppo_config,
     recipe_overrides_from_default,
 )
 from research.v3_ppo.eval import derive_world_seeds, preserve_rng_state, scripted_opponent_actions
@@ -364,13 +365,13 @@ def write_weights_only_eval_bundle(src_light_ckpt: Path, dst_path: Path) -> str:
     if not isinstance(raw_cfg, Mapping):
         raise ValueError(f"Checkpoint {src_light_ckpt} 'config' must be a mapping")
     ckpt_cfg = V3PPOConfig.from_dict(raw_cfg)
-    expected_layout = obs_layout_from_game_config(ckpt_cfg.game_config)
+    expected_layout = obs_layout_from_ppo_config(ckpt_cfg)
     if payload.get("obs_layout") is not None:
         parsed_layout = ObsLayout.from_dict(payload["obs_layout"])
         if parsed_layout != expected_layout:
             raise ValueError(
                 f"Checkpoint {src_light_ckpt} obs_layout {parsed_layout.to_dict()} disagrees with "
-                f"game_config layout {expected_layout.to_dict()}"
+                f"config layout {expected_layout.to_dict()}"
             )
     obs_layout_dict = expected_layout.to_dict()
 
@@ -391,6 +392,7 @@ def write_weights_only_eval_bundle(src_light_ckpt: Path, dst_path: Path) -> str:
     ref_net = EgoMultiScaleNet(
         EgoMultiScaleNetConfig.from_size(
             ckpt_cfg.net_size,
+            in_channels=expected_layout.channels,
             use_channels_last=bool(ckpt_cfg.use_channels_last),
             use_bf16_autocast=False,
             fast_preprocess=bool(ckpt_cfg.fast_learner_ops),
@@ -738,13 +740,13 @@ def extract_eval_policy_bundle_record(
     if not isinstance(raw_cfg, Mapping):
         raise ValueError(f"Checkpoint {src_ckpt} 'config' must be a mapping")
     ckpt_cfg = V3PPOConfig.from_dict(raw_cfg)
-    expected_layout = obs_layout_from_game_config(ckpt_cfg.game_config)
+    expected_layout = obs_layout_from_ppo_config(ckpt_cfg)
     if payload.get("obs_layout") is not None:
         parsed_layout = ObsLayout.from_dict(payload["obs_layout"])
         if parsed_layout != expected_layout:
             raise ValueError(
                 f"Checkpoint {src_ckpt} obs_layout {parsed_layout.to_dict()} disagrees with "
-                f"game_config layout {expected_layout.to_dict()}"
+                f"config layout {expected_layout.to_dict()}"
             )
     obs_layout_dict = expected_layout.to_dict()
 
@@ -762,6 +764,7 @@ def extract_eval_policy_bundle_record(
     ref_net = EgoMultiScaleNet(
         EgoMultiScaleNetConfig.from_size(
             ckpt_cfg.net_size,
+            in_channels=expected_layout.channels,
             use_channels_last=bool(ckpt_cfg.use_channels_last),
             use_bf16_autocast=False,
             fast_preprocess=bool(ckpt_cfg.fast_learner_ops),
@@ -1231,13 +1234,13 @@ def _instantiate_loaded_eval_policy_from_record(
                 f"Checkpoint {loaded_path} action_space {pol_rec['action_space']!r} disagrees with "
                 f"expected {expected_action_space!r}"
             )
-    expected_layout = obs_layout_from_game_config(ckpt_cfg.game_config)
+    expected_layout = obs_layout_from_ppo_config(ckpt_cfg)
     if pol_rec.get("obs_layout") is not None:
         obs_layout = ObsLayout.from_dict(pol_rec["obs_layout"])
         if obs_layout != expected_layout:
             raise ValueError(
                 f"Checkpoint {loaded_path} obs_layout {obs_layout.to_dict()} disagrees with "
-                f"game_config layout {expected_layout.to_dict()}"
+                f"config layout {expected_layout.to_dict()}"
             )
     else:
         obs_layout = expected_layout
@@ -1252,6 +1255,7 @@ def _instantiate_loaded_eval_policy_from_record(
 
     net_cfg = EgoMultiScaleNetConfig.from_size(
         ckpt_cfg.net_size,
+        in_channels=obs_layout.channels,
         use_channels_last=eff_cl,
         use_bf16_autocast=eff_amp,
         fast_preprocess=eff_fast,
@@ -1439,16 +1443,28 @@ def load_eval_policy(
 
 
 def validate_compatible_policies(policies: Sequence[LoadedEvalPolicy]) -> GameV3Config:
-    """Verify all loaded policies share identical GameV3Config and ObsLayout."""
+    """Verify all loaded policies share identical GameV3Config and compatible obs geometry."""
     if not policies:
         raise ValueError("At least one policy is required")
     ref_game = policies[0].ckpt_config.game_config
     ref_layout = policies[0].obs_layout
     ref_dict = ref_game.to_dict()
+    ref_geom = (
+        ref_layout.raster_sizes,
+        ref_layout.scales,
+        ref_layout.scalar_dim,
+        ref_layout.num_actions,
+    )
     for pol in policies[1:]:
-        if pol.obs_layout != ref_layout:
+        pol_geom = (
+            pol.obs_layout.raster_sizes,
+            pol.obs_layout.scales,
+            pol.obs_layout.scalar_dim,
+            pol.obs_layout.num_actions,
+        )
+        if pol_geom != ref_geom:
             raise ValueError(
-                f"Policy {pol.label!r} obs_layout {pol.obs_layout.to_dict()} != "
+                f"Policy {pol.label!r} obs_layout geometry {pol.obs_layout.to_dict()} != "
                 f"{policies[0].label!r} obs_layout {ref_layout.to_dict()}"
             )
         cur_dict = pol.ckpt_config.game_config.to_dict()
@@ -2202,19 +2218,45 @@ def evaluate_head_to_head(
             for p_idx in range(p_cnt)
         ]
 
-        full_obs: ObservationBatch = allocate_obs_batch(sim)
-        assert_obs_batch_matches_layout(
-            ObservationBatch(
-                raster_s1=full_obs.raster_s1.flatten(0, 1),
-                raster_s4=full_obs.raster_s4.flatten(0, 1),
-                raster_s16=full_obs.raster_s16.flatten(0, 1),
-                scalars=full_obs.scalars.flatten(0, 1),
-                action_mask=full_obs.action_mask.flatten(0, 1),
-            ),
-            policies[0].obs_layout,
-            batch_rows=e_cnt * n_cnt,
-            context="arena_eval.head_to_head",
-        )
+        unique_h2h_layouts = list(dict.fromkeys(pol.obs_layout for pol in policies))
+        single_h2h_obs: ObservationBatch | None = None
+        h2h_layout_groups: list[
+            tuple[LearnerIndex, ObservationBatch, list[tuple[int, torch.Tensor]]]
+        ] = []
+        if len(unique_h2h_layouts) == 1:
+            single_h2h_obs = allocate_obs_batch(sim, obs_config=unique_h2h_layouts[0].obs_config)
+            assert_obs_batch_matches_layout(
+                ObservationBatch(
+                    raster_s1=single_h2h_obs.raster_s1.flatten(0, 1),
+                    raster_s4=single_h2h_obs.raster_s4.flatten(0, 1),
+                    raster_s16=single_h2h_obs.raster_s16.flatten(0, 1),
+                    scalars=single_h2h_obs.scalars.flatten(0, 1),
+                    action_mask=single_h2h_obs.action_mask.flatten(0, 1),
+                ),
+                unique_h2h_layouts[0],
+                batch_rows=e_cnt * n_cnt,
+                context="arena_eval.head_to_head",
+            )
+        else:
+            for grp_layout in unique_h2h_layouts:
+                grp_pols = [p_i for p_i in range(p_cnt) if policies[p_i].obs_layout == grp_layout]
+                grp_mask = torch.zeros((e_cnt, n_cnt), dtype=torch.bool, device=dev)
+                for p_i in grp_pols:
+                    grp_mask = grp_mask | (seat_policy == p_i)
+                grp_lidx = LearnerIndex(sim, grp_mask)
+                grp_obs = allocate_obs_batch(sim, grp_lidx, obs_config=grp_layout.obs_config)
+                assert_obs_batch_matches_layout(
+                    grp_obs,
+                    grp_layout,
+                    batch_rows=grp_lidx.count,
+                    context="arena_eval.head_to_head_group",
+                )
+                grp_seat_roles = seat_policy_flat[grp_mask.reshape(-1)]
+                grp_sub = [
+                    (p_i, torch.nonzero(grp_seat_roles == p_i, as_tuple=False).squeeze(1))
+                    for p_i in grp_pols
+                ]
+                h2h_layout_groups.append((grp_lidx, grp_obs, grp_sub))
 
         # Device accumulators (zero host syncs during simulation loop)
         ts_mass_ep = torch.zeros((num_ts_bins, p_cnt), dtype=torch.int64, device=dev)
@@ -2253,26 +2295,42 @@ def evaluate_head_to_head(
                 )
                 last_progress_mono = now_mono
 
-            build_obs(sim, out=full_obs)
-            r1 = full_obs.raster_s1.flatten(0, 1)
-            r4 = full_obs.raster_s4.flatten(0, 1)
-            r16 = full_obs.raster_s16.flatten(0, 1)
-            sc = full_obs.scalars.flatten(0, 1)
-            am = full_obs.action_mask.flatten(0, 1)
+            if single_h2h_obs is not None:
+                build_obs(sim, out=single_h2h_obs)
+                r1 = single_h2h_obs.raster_s1.flatten(0, 1)
+                r4 = single_h2h_obs.raster_s4.flatten(0, 1)
+                r16 = single_h2h_obs.raster_s16.flatten(0, 1)
+                sc = single_h2h_obs.scalars.flatten(0, 1)
+                am = single_h2h_obs.action_mask.flatten(0, 1)
 
-            for p_idx in range(p_cnt):
-                f_idx = flat_indices_by_p[p_idx]
-                acts_p = act_policy_chunked(
-                    policies[p_idx],
-                    r1.index_select(0, f_idx),
-                    r4.index_select(0, f_idx),
-                    r16.index_select(0, f_idx),
-                    sc.index_select(0, f_idx),
-                    am.index_select(0, f_idx),
-                    greedy=greedy,
-                    generator=gens[p_idx],
-                )
-                world_actions_flat.index_copy_(0, f_idx, acts_p)
+                for p_idx in range(p_cnt):
+                    f_idx = flat_indices_by_p[p_idx]
+                    acts_p = act_policy_chunked(
+                        policies[p_idx],
+                        r1.index_select(0, f_idx),
+                        r4.index_select(0, f_idx),
+                        r16.index_select(0, f_idx),
+                        sc.index_select(0, f_idx),
+                        am.index_select(0, f_idx),
+                        greedy=greedy,
+                        generator=gens[p_idx],
+                    )
+                    world_actions_flat.index_copy_(0, f_idx, acts_p)
+            else:
+                for grp_lidx, grp_obs, grp_sub in h2h_layout_groups:
+                    build_obs(sim, learner_index=grp_lidx, out=grp_obs)
+                    for p_idx, sub_idx in grp_sub:
+                        acts_p = act_policy_chunked(
+                            policies[p_idx],
+                            grp_obs.raster_s1.index_select(0, sub_idx),
+                            grp_obs.raster_s4.index_select(0, sub_idx),
+                            grp_obs.raster_s16.index_select(0, sub_idx),
+                            grp_obs.scalars.index_select(0, sub_idx),
+                            grp_obs.action_mask.index_select(0, sub_idx),
+                            greedy=greedy,
+                            generator=gens[p_idx],
+                        )
+                        world_actions_flat.index_copy_(0, flat_indices_by_p[p_idx], acts_p)
 
             world_actions = world_actions_flat.view(e_cnt, n_cnt)
             acted_es = sim.alive & (~sim.truncated_pending)
@@ -2736,19 +2794,25 @@ def _evaluate_pairs_batched(
                 cursor = nxt
             active_pol_plans.append((pol_idx, cat_idx, slices))
 
-        full_obs: ObservationBatch = allocate_obs_batch(sim)
-        assert_obs_batch_matches_layout(
-            ObservationBatch(
-                raster_s1=full_obs.raster_s1.flatten(0, 1),
-                raster_s4=full_obs.raster_s4.flatten(0, 1),
-                raster_s16=full_obs.raster_s16.flatten(0, 1),
-                scalars=full_obs.scalars.flatten(0, 1),
-                action_mask=full_obs.action_mask.flatten(0, 1),
-            ),
-            policies[0].obs_layout,
-            batch_rows=e_total * n_cnt,
-            context="arena_eval.round_robin_batched",
+        unique_rr_layouts = list(
+            dict.fromkeys(policies[pol_idx].obs_layout for pol_idx, _, _ in active_pol_plans)
         )
+        rr_obs_by_layout: dict[ObsLayout, ObservationBatch] = {}
+        for rr_lay in unique_rr_layouts:
+            rr_obs = allocate_obs_batch(sim, obs_config=rr_lay.obs_config)
+            assert_obs_batch_matches_layout(
+                ObservationBatch(
+                    raster_s1=rr_obs.raster_s1.flatten(0, 1),
+                    raster_s4=rr_obs.raster_s4.flatten(0, 1),
+                    raster_s16=rr_obs.raster_s16.flatten(0, 1),
+                    scalars=rr_obs.scalars.flatten(0, 1),
+                    action_mask=rr_obs.action_mask.flatten(0, 1),
+                ),
+                rr_lay,
+                batch_rows=e_total * n_cnt,
+                context="arena_eval.round_robin_batched",
+            )
+            rr_obs_by_layout[rr_lay] = rr_obs
 
         # Device accumulators across all B * W worlds (zero host syncs inside loop)
         ts_mass_bp = torch.zeros((b_cnt, num_ts_bins, 2), dtype=torch.int64, device=dev)
@@ -2791,15 +2855,17 @@ def _evaluate_pairs_batched(
                 )
                 last_progress_mono = now_mono
 
-            build_obs(sim, out=full_obs)
-            r1 = full_obs.raster_s1.flatten(0, 1)
-            r4 = full_obs.raster_s4.flatten(0, 1)
-            r16 = full_obs.raster_s16.flatten(0, 1)
-            sc = full_obs.scalars.flatten(0, 1)
-            am = full_obs.action_mask.flatten(0, 1)
+            for rr_obs in rr_obs_by_layout.values():
+                build_obs(sim, out=rr_obs)
 
             for pol_idx, pol_flat_idx, pol_slices in active_pol_plans:
                 pol = policies[pol_idx]
+                pol_obs = rr_obs_by_layout[pol.obs_layout]
+                r1 = pol_obs.raster_s1.flatten(0, 1)
+                r4 = pol_obs.raster_s4.flatten(0, 1)
+                r16 = pol_obs.raster_s16.flatten(0, 1)
+                sc = pol_obs.scalars.flatten(0, 1)
+                am = pol_obs.action_mask.flatten(0, 1)
                 m_logits, probs = _batched_policy_logits_and_probs(
                     pol,
                     r1.index_select(0, pol_flat_idx),
@@ -3635,7 +3701,7 @@ def evaluate_long_game(
 
         learner_mask = build_rotated_learner_mask(e_cnt, n_snakes, k_slots, device=dev)
         learner_idx = LearnerIndex(sim, learner_mask)
-        obs_buf = allocate_obs_batch(sim, learner_idx)
+        obs_buf = allocate_obs_batch(sim, learner_idx, obs_config=policy.obs_layout.obs_config)
         assert_obs_batch_matches_layout(
             obs_buf,
             policy.obs_layout,

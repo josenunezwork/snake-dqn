@@ -90,6 +90,7 @@ from research.v3_ppo.config import (
     VALID_OPPONENT_POLICIES,
     FullExportMode,
     NetSize,
+    ObsLayout,
     OpponentPolicy,
     V3PPOConfig,
     assert_resume_config_compatible,
@@ -106,6 +107,7 @@ from research.v3_ppo.config import (
     get_net_preset,
     merge_and_append_recipe_history,
     obs_layout_from_game_config,
+    obs_layout_from_ppo_config,
     parse_opponent_policies,
     parse_recipe_overrides,
     resolve_full_export_settings,
@@ -215,6 +217,11 @@ class PreparePacketOptions:
     measured_checkpoint_bytes: int | None = None
     attempt: str = "attempt-01"
     allow_unmerged_commit: bool = False
+    obs_ttv_channels: bool | None = None
+    obs_ttv_horizon: int | None = None
+    obs_s16_corpse_lut_fix: bool | None = None
+    obs_enemy_head_visibility: bool | None = None
+    obs_warm_start_adapter: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -1321,6 +1328,11 @@ def _size_train_mode(
             fast_learner_ops=opts.fast_learner_ops,
             amp=opts.amp,
             use_channels_last=opts.use_channels_last,
+            obs_ttv_channels=opts.obs_ttv_channels,
+            obs_ttv_horizon=opts.obs_ttv_horizon,
+            obs_s16_corpse_lut_fix=opts.obs_s16_corpse_lut_fix,
+            obs_enemy_head_visibility=opts.obs_enemy_head_visibility,
+            obs_warm_start_adapter=opts.obs_warm_start_adapter,
             max_wall_seconds=None,
             max_session_export_bytes=None,
         ),
@@ -1462,15 +1474,26 @@ def _load_and_validate_checkpoint_records(
     for c_path in ckpt_paths:
         payload, c_sha, c_size = _load_checkpoint_payload(c_path)
         c_cfg = V3PPOConfig.from_dict(payload["config"])
-        c_layout = obs_layout_from_game_config(c_cfg.game_config).to_dict()
-        if payload.get("obs_layout") is not None and payload["obs_layout"] != c_layout:
-            raise ValueError(f"Checkpoint {c_path} obs_layout does not match its game_config")
+        c_layout_obj = obs_layout_from_ppo_config(c_cfg)
+        c_layout = c_layout_obj.to_dict()
+        if payload.get("obs_layout") is not None:
+            parsed_obs_layout = ObsLayout.from_dict(payload["obs_layout"])
+            if parsed_obs_layout != c_layout_obj:
+                raise ValueError(f"Checkpoint {c_path} obs_layout does not match its config")
         g_dict = c_cfg.game_config.to_dict()
+        geom_key = {
+            "fine_size": c_layout_obj.fine_size,
+            "mid_size": c_layout_obj.mid_size,
+            "wide_size": c_layout_obj.wide_size,
+            "scales": list(c_layout_obj.scales),
+            "scalar_dim": c_layout_obj.scalar_dim,
+            "num_actions": c_layout_obj.num_actions,
+        }
         if cur_game_dict is None:
             cur_game_dict = g_dict
-            cur_layout_dict = c_layout
+            cur_layout_dict = geom_key
             first_p = c_path
-        elif g_dict != cur_game_dict or c_layout != cur_layout_dict:
+        elif g_dict != cur_game_dict or geom_key != cur_layout_dict:
             raise ValueError(f"Incompatible game_config/obs_layout in {c_path} vs {first_p}")
         orig_path = str(payload.get("source_checkpoint_path") or c_path)
         orig_sha = str(payload.get("source_checkpoint_sha256") or c_sha)
@@ -1483,6 +1506,7 @@ def _load_and_validate_checkpoint_records(
                 "raw_size_bytes": orig_size,
                 "net_size": c_cfg.net_size,
                 "game_config": g_dict,
+                "obs_layout": c_layout,
             }
         )
     return records, cur_game_dict, cur_layout_dict
@@ -3462,6 +3486,11 @@ def prepare_v3_ppo_packet(
     measured_checkpoint_bytes: int | None = None,
     attempt: str = "attempt-01",
     allow_unmerged_commit: bool = False,
+    obs_ttv_channels: bool | None = None,
+    obs_ttv_horizon: int | None = None,
+    obs_s16_corpse_lut_fix: bool | None = None,
+    obs_enemy_head_visibility: bool | None = None,
+    obs_warm_start_adapter: bool | None = None,
 ) -> dict[str, Any]:
     """Prepare a Colab CLI packet for Game V3.1 PPO (`canary`, `ruler`, or `train`).
 
@@ -3541,6 +3570,11 @@ def prepare_v3_ppo_packet(
         measured_checkpoint_bytes=measured_checkpoint_bytes,
         attempt=attempt,
         allow_unmerged_commit=allow_unmerged_commit,
+        obs_ttv_channels=obs_ttv_channels,
+        obs_ttv_horizon=obs_ttv_horizon,
+        obs_s16_corpse_lut_fix=obs_s16_corpse_lut_fix,
+        obs_enemy_head_visibility=obs_enemy_head_visibility,
+        obs_warm_start_adapter=obs_warm_start_adapter,
     )
     return prepare_packet_from_options(opts)
 
@@ -3789,6 +3823,52 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--measured-checkpoint-bytes", type=int, default=None)
     parser.add_argument("--attempt", type=str, default="attempt-01")
     parser.add_argument("--allow-unmerged-commit", action="store_true")
+
+    ttv_group = parser.add_mutually_exclusive_group()
+    ttv_group.add_argument(
+        "--obs-ttv-channels", dest="obs_ttv_channels", action="store_true", default=None
+    )
+    ttv_group.add_argument("--no-obs-ttv-channels", dest="obs_ttv_channels", action="store_false")
+    parser.add_argument("--obs-ttv-horizon", type=int, default=None)
+
+    cor_group = parser.add_mutually_exclusive_group()
+    cor_group.add_argument(
+        "--obs-s16-corpse-lut-fix",
+        dest="obs_s16_corpse_lut_fix",
+        action="store_true",
+        default=None,
+    )
+    cor_group.add_argument(
+        "--no-obs-s16-corpse-lut-fix",
+        dest="obs_s16_corpse_lut_fix",
+        action="store_false",
+    )
+
+    hvis_group = parser.add_mutually_exclusive_group()
+    hvis_group.add_argument(
+        "--obs-enemy-head-visibility",
+        dest="obs_enemy_head_visibility",
+        action="store_true",
+        default=None,
+    )
+    hvis_group.add_argument(
+        "--no-obs-enemy-head-visibility",
+        dest="obs_enemy_head_visibility",
+        action="store_false",
+    )
+
+    ws_group = parser.add_mutually_exclusive_group()
+    ws_group.add_argument(
+        "--obs-warm-start-adapter",
+        dest="obs_warm_start_adapter",
+        action="store_true",
+        default=None,
+    )
+    ws_group.add_argument(
+        "--no-obs-warm-start-adapter",
+        dest="obs_warm_start_adapter",
+        action="store_false",
+    )
     return parser
 
 
@@ -3898,6 +3978,11 @@ def options_from_cli_args(
         measured_checkpoint_bytes=args.measured_checkpoint_bytes,
         attempt=args.attempt,
         allow_unmerged_commit=bool(args.allow_unmerged_commit),
+        obs_ttv_channels=args.obs_ttv_channels,
+        obs_ttv_horizon=args.obs_ttv_horizon,
+        obs_s16_corpse_lut_fix=args.obs_s16_corpse_lut_fix,
+        obs_enemy_head_visibility=args.obs_enemy_head_visibility,
+        obs_warm_start_adapter=args.obs_warm_start_adapter,
     )
 
 

@@ -331,7 +331,11 @@ def _run_single_pass_eval(
     learner_mask = torch.zeros((sim.E, n_snakes), dtype=torch.bool, device=device)
     learner_mask[:, :k_learners] = True
     learner_idx = LearnerIndex(sim, learner_mask)
-    obs_buf = allocate_obs_batch(sim, learner_idx) if model is not None else None
+    obs_buf = (
+        allocate_obs_batch(sim, learner_idx, obs_config=cfg.obs_config)
+        if model is not None
+        else None
+    )
 
     gen_dev = device if device.type in {"cpu", "cuda"} else torch.device("cpu")
     sample_gen = torch.Generator(device=gen_dev)
