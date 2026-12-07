@@ -693,6 +693,11 @@ def load_staged_ledger_anchor_inputs(
     anchor_spec = ledger.get("anchor_eval")
     if not isinstance(anchor_spec, Mapping):
         raise ValueError(f"Verified ledger {ledger_path} missing 'anchor_eval' metadata block")
+    if anchor_spec.get("anchor_pool") is not None and explicit_reference_labels is not None:
+        raise ValueError(
+            "Cannot combine anchor_pool with explicit_reference_labels; "
+            "named anchor pools reorder references by SHA-256 and use pool labels."
+        )
 
     loaded_all, _ = load_staged_ledger_policies(
         input_dir,

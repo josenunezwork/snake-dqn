@@ -16,6 +16,7 @@ import argparse
 import copy
 import json
 import re
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -28,9 +29,14 @@ from research.v3_ppo.anchor_eval import (
     format_anchor_markdown,
     format_anchor_temperature,
     normalize_anchor_headline_metric,
+    normalize_anchor_seed_bank,
     validate_anchor_temperature,
 )
-from research.v3_ppo.arena_eval import DEFAULT_BOOTSTRAP_SAMPLES, resolve_code_commit
+from research.v3_ppo.arena_eval import (
+    DEFAULT_BOOTSTRAP_SAMPLES,
+    DEFAULT_EVAL_SEED,
+    resolve_code_commit,
+)
 from research.v3_ppo.config import V3_PPO_NAMESPACE
 from research.v3_ppo.exports import (
     artifact_or_sidecar_exists,
@@ -126,9 +132,16 @@ def _extract_session_signature(payload: Mapping[str, Any], *, src_label: str) ->
         else []
     )
     raw_seat_counts = cfg.get("opponent_seat_counts", ref_pool.get("opponent_seat_counts"))
+    seed_val = int(payload["seed"])
+    raw_seed_bank = payload.get("seed_bank", cfg.get("seed_bank"))
+    norm_seed_bank = (
+        normalize_anchor_seed_bank(str(raw_seed_bank)) if raw_seed_bank is not None else None
+    )
     sig: dict[str, Any] = {
-        "seed": int(payload["seed"]),
-        "seed_bank": payload.get("seed_bank", cfg.get("seed_bank")),
+        "seed": seed_val,
+        "seed_bank": norm_seed_bank,
+        "canonical_seed_bank": _canonical_seed_bank(seed_val, norm_seed_bank),
+        "code_commit": str(payload.get("code_commit", "unknown")),
         "anchor_pool": payload.get("anchor_pool", cfg.get("anchor_pool")),
         "num_envs": int(cfg["num_envs"]),
         "num_snakes": int(cfg["num_snakes"]),
@@ -147,6 +160,16 @@ def _extract_session_signature(payload: Mapping[str, Any], *, src_label: str) ->
     if cfg.get("obs_layout") is not None:
         sig["obs_layout"] = dict(cfg["obs_layout"])
     return sig
+
+
+def _canonical_seed_bank(seed: int, raw_seed_bank: Any) -> str | None:
+    """Normalize ``seed_bank``, equating ``--anchor-seed-bank dev`` with ``--seed 20261112``."""
+    norm_bank = (
+        normalize_anchor_seed_bank(str(raw_seed_bank)) if raw_seed_bank is not None else None
+    )
+    if norm_bank in (None, "dev") and int(seed) == int(DEFAULT_EVAL_SEED):
+        return "dev"
+    return norm_bank
 
 
 def _strip_temp_suffix(label: str) -> str:
@@ -197,7 +220,6 @@ def combine_anchor_results(
     ref_file, ref_payload, ref_sig = loaded_sessions[0]
     compare_keys = (
         "seed",
-        "seed_bank",
         "anchor_pool",
         "num_envs",
         "num_snakes",
@@ -216,6 +238,10 @@ def combine_anchor_results(
         for k in compare_keys:
             if cur_sig[k] != ref_sig[k]:
                 mismatches.append(f"{k}: {cur_sig[k]!r} != {ref_sig[k]!r}")
+        if cur_sig["canonical_seed_bank"] != ref_sig["canonical_seed_bank"]:
+            mismatches.append(
+                f"seed_bank: {cur_sig['seed_bank']!r} != {ref_sig['seed_bank']!r}"
+            )
         if (
             "obs_layout" in ref_sig
             and "obs_layout" in cur_sig
@@ -227,6 +253,23 @@ def combine_anchor_results(
                 f"Incompatible anchor evaluation settings between {ref_file} and {cur_file}: "
                 + "; ".join(mismatches)
             )
+
+    commits_seen: list[str] = []
+    for _, _, sess_sig in loaded_sessions:
+        c_str = str(sess_sig["code_commit"])
+        if c_str not in commits_seen:
+            commits_seen.append(c_str)
+    warnings_list: list[str] = []
+    if len(commits_seen) > 1:
+        commit_details = ", ".join(
+            f"{f_path.name}={s_sig['code_commit']}" for f_path, _, s_sig in loaded_sessions
+        )
+        warn_msg = (
+            "WARNING [V3_PPO_ANCHOR_COMBINE_COMMIT_MISMATCH]: "
+            f"sessions have differing code_commit values ({commit_details})"
+        )
+        warnings_list.append(warn_msg)
+        print(warn_msg, file=sys.stderr, flush=True)
 
     if headline_metric is not None:
         eff_headline = normalize_anchor_headline_metric(headline_metric)
@@ -487,15 +530,23 @@ def combine_anchor_results(
     }
     if ref_sig.get("anchor_pool") is not None:
         combined_payload["anchor_pool"] = ref_sig["anchor_pool"]
-    if ref_sig.get("seed_bank") is not None:
-        combined_payload["seed_bank"] = ref_sig["seed_bank"]
+    explicit_banks = [
+        str(s_sig["seed_bank"])
+        for _, _, s_sig in loaded_sessions
+        if s_sig.get("seed_bank") is not None
+    ]
+    if explicit_banks:
+        combined_payload["seed_bank"] = explicit_banks[0]
+        combined_payload["eval_config"]["seed_bank"] = explicit_banks[0]
+    if warnings_list:
+        combined_payload["warnings"] = list(warnings_list)
 
     out_path.mkdir(parents=True, exist_ok=True)
     json_sha = write_create_only_json(out_json_path, combined_payload)
     md_text = format_anchor_markdown(combined_payload)
     md_sha = write_create_only_artifact(out_md_path, md_text.encode("utf-8"))
 
-    return {
+    summary_out: dict[str, Any] = {
         "out_dir": str(out_path),
         "eval_result_json": str(out_json_path),
         "eval_result_sha256": json_sha,
@@ -508,6 +559,9 @@ def combine_anchor_results(
         "seed": seed,
         "num_envs": num_envs,
     }
+    if warnings_list:
+        summary_out["warnings"] = list(warnings_list)
+    return summary_out
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

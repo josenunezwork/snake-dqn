@@ -2338,20 +2338,28 @@ def format_anchor_markdown(result: Mapping[str, Any]) -> str:
         f"{cfg.get('num_candidates_requested')}` "
         f"(reused `{cfg.get('num_candidates_reused', 0)}`, "
         f"wall `{float(result.get('wall_seconds', 0.0)):.2f} s`)",
-        "",
-        "## Candidate Scores vs Fixed Reference Pool (95% World-Bootstrap CIs)",
-        "",
-        (
-            f"| Candidate | Orig SHA256 | Net | {primary_col_hdr} | {secondary_col_hdr} | "
-            "Time-Avg Len [95% CI] | Alive at End | Length of Seats Alive at End [95% CI] | "
-            "Total Deaths/1k [95% CI] | Deaths by Opp/1k [95% CI] | Kills/1k [95% CI] | "
-            "K/D [95% CI] (K/D) |"
-        ),
-        (
-            "| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | "
-            "---: | ---: | ---: | ---: |"
-        ),
     ]
+    raw_warnings = result.get("warnings")
+    if isinstance(raw_warnings, Sequence) and not isinstance(raw_warnings, (str, bytes)):
+        for warn_item in raw_warnings:
+            lines.extend(["", f"> **Warning:** {warn_item}"])
+    lines.extend(
+        [
+            "",
+            "## Candidate Scores vs Fixed Reference Pool (95% World-Bootstrap CIs)",
+            "",
+            (
+                f"| Candidate | Orig SHA256 | Net | {primary_col_hdr} | {secondary_col_hdr} | "
+                "Time-Avg Len [95% CI] | Alive at End | Length of Seats Alive at End [95% CI] | "
+                "Total Deaths/1k [95% CI] | Deaths by Opp/1k [95% CI] | Kills/1k [95% CI] | "
+                "K/D [95% CI] (K/D) |"
+            ),
+            (
+                "| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | "
+                "---: | ---: | ---: | ---: |"
+            ),
+        ]
+    )
 
     for c in ordered_cands:
         m = c["metrics"]

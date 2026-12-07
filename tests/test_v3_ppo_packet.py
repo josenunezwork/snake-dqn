@@ -3315,7 +3315,7 @@ def test_g4_canary_train_eval_packets_hardware_admission_and_no_compile(tmp_path
             allow_unmerged_commit=True,
         )
 
-    # 3. G4 anchor eval packet uses conservative 0.55 provisional scale (between L4 1.00 & A100 0.48)
+    # 3. G4 anchor eval packet uses conservative 0.55 provisional scale (between L4 & A100)
     prior_root = tmp_path / "prior_compiled_ckpt"
     prior_ckpt_dir = prior_root / "exports" / "checkpoints"
     compiled_cfg = V3PPOConfig(
@@ -3371,7 +3371,7 @@ def test_g4_canary_train_eval_packets_hardware_admission_and_no_compile(tmp_path
     ms_l4 = eval_l4["eval_plan"]["measured_or_assumed_ms_per_tick"]
     assert ms_a100 < ms_g4 < ms_l4
 
-    # 4. `--no-compile` on CLI disables compile even when continuing from a `compile_model=True` ckpt
+    # 4. `--no-compile` on CLI disables compile even when continuing from `compile_model=True`
     rc_no_comp = prepare_main(
         [
             "--mode",
@@ -3401,18 +3401,19 @@ def test_g4_canary_train_eval_packets_hardware_admission_and_no_compile(tmp_path
     cfg_no_comp = json.loads(mf_no_comp["env"]["V3_PPO_CONFIG_JSON"])
     assert cfg_no_comp["compile_model"] is False
 
-    # 5. Verify `job.sh` installs cu128 torch==2.9.1 on G4 only when sm_120 is missing, and passes --no-compile
+    # 5. Verify `job.sh` installs cu128 torch==2.9.1 on G4 only when sm_120 is missing
     def _run_job_sh_stub(mf_env: dict[str, str], *, has_sm120: bool, tag: str) -> list[list[str]]:
         run_d = tmp_path / f"job_sh_{tag}"
         bin_d = run_d / "bin"
         bin_d.mkdir(parents=True)
         calls_log = run_d / "calls.jsonl"
         stub = bin_d / "python"
+        rc_expr = 0 if has_sm120 else 1
         stub.write_text(
             "#!/usr/bin/env bash\n"
             f"{sys.executable} -c 'import json, sys; "
             f'open({json.dumps(str(calls_log))}, "a").write(json.dumps(sys.argv[1:]) + "\\n"); '
-            f'sys.exit({0 if has_sm120 else 1} if (len(sys.argv) > 1 and sys.argv[1] == "-c") else 0)\' '
+            f'sys.exit({rc_expr} if (len(sys.argv) > 1 and sys.argv[1] == "-c") else 0)\' '
             '"$@"\n',
             encoding="utf-8",
         )
@@ -3439,7 +3440,7 @@ def test_g4_canary_train_eval_packets_hardware_admission_and_no_compile(tmp_path
             if ln.strip()
         ]
 
-    # G4 missing sm_120 -> checks arch, installs cu128 torch==2.9.1, then execs ppo with --no-compile
+    # G4 missing sm_120 -> checks arch, installs cu128 torch==2.9.1, execs ppo --no-compile
     calls_install = _run_job_sh_stub(mf_no_comp["env"], has_sm120=False, tag="g4_install")
     assert len(calls_install) == 3
     assert calls_install[0][0] == "-c"
@@ -3465,28 +3466,18 @@ def test_g4_canary_train_eval_packets_hardware_admission_and_no_compile(tmp_path
 def test_l4_a100_h100_canary_train_eval_packets_byte_identical_vs_139433e4(
     tmp_path: Path,
 ) -> None:
-    """Prove L4, A100, and H100 canary, train, and eval packets are byte-identical vs main 139433e4."""
+    """Prove L4, A100, and H100 canary, train, and eval packets match main 139433e4."""
+    from tests.test_v3_ppo_arena_eval import _write_synthetic_light_checkpoint_fast
+
     baseline_root = _materialize_baseline_root(tmp_path, "139433e4")
 
     ckpt_dir = tmp_path / "eval_ckpts"
-    ckpt_dir.mkdir()
-    base_eval_cfg = V3PPOConfig(
-        game_config=GameV3Config(arena_radius=300.0, num_snakes=24),
-        num_envs=1,
-        learner_slots=8,
-        net_size="S",
-        amp=False,
-        use_channels_last=False,
-        rollout_len=2,
-        ppo_epochs=1,
-        minibatch_size=8,
+    cand_pt = _write_synthetic_light_checkpoint_fast(
+        ckpt_dir / "cand.pt", net_size="S", seed=101
     )
-    cand_pt = ckpt_dir / "cand.pt"
-    ref_pt = ckpt_dir / "ref.pt"
-    V3PPOTrainer(base_eval_cfg, device="cpu").save_light_checkpoint(cand_pt)
-    V3PPOTrainer(
-        V3PPOConfig.from_dict({**base_eval_cfg.to_dict(), "seed": 202}), device="cpu"
-    ).save_light_checkpoint(ref_pt)
+    ref_pt = _write_synthetic_light_checkpoint_fast(
+        ckpt_dir / "ref.pt", net_size="S", seed=202
+    )
 
     byte_script = tmp_path / "byte_check_139433e4.py"
     byte_script.write_text(
@@ -3522,9 +3513,23 @@ for gpu in ("L4", "A100", "H100"):
         f"eval_{g}": dict(
             mode="eval", gpu=gpu, eval_mode="anchor",
             eval_candidates=[cand_pt], eval_references=[ref_pt],
-            allow_missing_canary_receipt=True,
+            assume_ms_per_tick=50.0, allow_missing_canary_receipt=True,
         ),
     }
+    if gpu == "L4":
+        cases[f"canary_rr_{g}"] = dict(
+            mode="canary", gpu=gpu, eval_mode="round-robin",
+            eval_policies=[cand_pt, ref_pt],
+        )
+        cases[f"canary_anchor_{g}"] = dict(
+            mode="canary", gpu=gpu, eval_mode="anchor",
+            eval_candidates=[cand_pt], eval_references=[ref_pt],
+        )
+        cases[f"eval_rr_{g}"] = dict(
+            mode="eval", gpu=gpu, eval_mode="round-robin",
+            eval_policies=[cand_pt, ref_pt],
+            assume_ms_per_tick=50.0, allow_missing_canary_receipt=True,
+        )
     for name, kw in cases.items():
         if shared_pkt_root.exists():
             shutil.rmtree(shared_pkt_root)
@@ -3586,7 +3591,10 @@ out_json.write_text(json.dumps(snapshots, sort_keys=True), encoding="utf-8")
     for case_name, before_case in snap_before.items():
         after_case = snap_after[case_name]
         assert after_case["files_b64"] == before_case["files_b64"], case_name
-        if not case_name.startswith("eval_"):
+        is_anchor_case = case_name.startswith("canary_anchor_") or (
+            case_name.startswith("eval_") and not case_name.startswith("eval_rr_")
+        )
+        if not is_anchor_case:
             assert after_case["summary_json"] == before_case["summary_json"], case_name
         else:
             sum_after = json.loads(after_case["summary_json"])

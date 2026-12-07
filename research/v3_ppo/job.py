@@ -1461,7 +1461,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         nargs="+",
         type=Path,
         default=None,
-        help="Checkpoint file(s), directory, or .txt/.json list for opponent league historical pool.",
+        help=(
+            "Checkpoint file(s), directory, or .txt/.json list for opponent league "
+            "historical pool."
+        ),
     )
 
     parser.add_argument("--num-envs", type=int, default=None)

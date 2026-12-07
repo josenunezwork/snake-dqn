@@ -23,6 +23,7 @@ from research.v3_ppo.anchor_eval import (
     DEFAULT_ANCHOR_LEARNER_SLOTS,
     DEFAULT_ANCHOR_NUM_ENVS,
     DEFAULT_ANCHOR_REFERENCE_TEMPERATURE,
+    DEFAULT_ANCHOR_SCRIPTED_OPPONENTS,
     DEFAULT_ANCHOR_WINDOW_TICKS,
     build_anchor_candidate_reuse_key,
     candidate_unit_id,
@@ -287,6 +288,11 @@ def _resolve_anchor_policy_specs(
         if opts.eval_references
         else []
     )
+    if norm_pool is not None and opts.eval_reference_labels is not None:
+        raise ValueError(
+            "Cannot combine --anchor-pool with --reference-labels; "
+            "named anchor pools reorder references by SHA-256 and use pool labels."
+        )
     if norm_pool is not None and not ref_paths:
         raise ValueError(
             f"--anchor-pool {norm_pool} requires --references supplying checkpoint paths "
@@ -1024,6 +1030,40 @@ def _resolve_eval_ms_per_tick(
                     f"Bound canary eval_canary_smoke batched_pairs={smoke.get('batched_pairs')} "
                     f"does not match batched_pairs={want_batched}; re-run eval canary or pass "
                     "--assume-ms-per-tick."
+                )
+        elif eff_eval_mode == "anchor":
+            anchor_ledger_spec = layout["anchor_ledger_spec"]
+            assert anchor_ledger_spec is not None
+            want_pool = normalize_anchor_pool(anchor_ledger_spec.get("anchor_pool"))
+            want_scripted = [str(s) for s in anchor_ledger_spec["scripted_opponents"]]
+            smoke_pool = (
+                normalize_anchor_pool(smoke.get("anchor_pool"))
+                if "anchor_pool" in smoke
+                else None
+            )
+            if smoke_pool != want_pool:
+                raise ValueError(
+                    f"Bound canary eval_canary_smoke anchor_pool={smoke_pool!r} does not match "
+                    f"packet anchor_pool={want_pool!r}; re-run eval canary for this pool or pass "
+                    "--assume-ms-per-tick."
+                )
+            raw_smoke_scripted = smoke.get("scripted_opponents")
+            if isinstance(raw_smoke_scripted, Sequence) and not isinstance(
+                raw_smoke_scripted, (str, bytes)
+            ):
+                smoke_scripted = [str(s) for s in raw_smoke_scripted]
+            elif "scripted_opponents" not in smoke and smoke_pool is None:
+                smoke_scripted = [str(s) for s in DEFAULT_ANCHOR_SCRIPTED_OPPONENTS]
+            else:
+                raise ValueError(
+                    "Bound canary eval_canary_smoke is missing a valid scripted_opponents list; "
+                    "re-run eval canary or pass --assume-ms-per-tick."
+                )
+            if smoke_scripted != want_scripted:
+                raise ValueError(
+                    f"Bound canary eval_canary_smoke scripted_opponents={smoke_scripted!r} does "
+                    f"not match packet scripted_opponents={want_scripted!r}; re-run eval canary "
+                    "for this opponent list or pass --assume-ms-per-tick."
                 )
         smoke_worlds = int(smoke.get("timed_worlds", 0))
         batch_worlds = int(layout["batch_worlds"])

@@ -6,6 +6,8 @@
 # The one `slow` test in tests/test_v3_ppo_learning.py is skipped by the marker expression.
 tests/test_v3_ppo_anchor_eval.py::test_anchor_bundle_dedup_hash_check_and_verified_continuation                            # 11
 tests/test_v3_ppo_anchor_eval.py::test_anchor_eval_cpu_determinism_and_candidate_independence                              # 76
+tests/test_v3_ppo_anchor_eval.py::test_anchor_pool_v2_seat_split_sha_resolution_and_heldout_seed_bank                      # 31
+tests/test_v3_ppo_anchor_eval.py::test_anchor_v2_temperatures_telemetry_pairwise_and_multi_temp_independence               # 66
 tests/test_v3_ppo_anchor_eval.py::test_prepare_anchor_capacity_print_60min_refusal_and_canary_binding                      # 30
 tests/test_v3_ppo_anchor_eval.py::test_scripted_opponents_batched_slice_parity_and_beat_food_seeking                       # 5
 tests/test_v3_ppo_arena_eval.py::test_batched_round_robin_identical_to_standalone_h2h_and_sequential                       # 40

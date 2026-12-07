@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from research.arena_ppo.prepare import re_safe_attempt
+from research.colab_cli import transfer_policy as colab_transfer_policy
 from research.v3_ppo.anchor_eval import (
     get_anchor_pool_spec,
     normalize_anchor_headline_metric,
@@ -180,6 +181,7 @@ __all__ = [
     "_compute_eval_bundle_fitting_policies",
     "_stage_write_manifest",
     # New shared names.
+    "colab_transfer_policy",
     "EVAL_SESSION_OVERHEAD_SECONDS",
     "_largest_net_size",
 ]
@@ -381,6 +383,11 @@ def _check_pinned_eval_sources(
             seed_bank=opts.anchor_seed_bank,
         )
         if opts.anchor_pool is not None:
+            if opts.eval_reference_labels is not None:
+                raise ValueError(
+                    "Cannot combine --anchor-pool with --reference-labels; "
+                    "named anchor pools reorder references by SHA-256 and use pool labels."
+                )
             pool_spec = get_anchor_pool_spec(opts.anchor_pool)
             if opts.anchor_scripted is not None:
                 req_scr = parse_anchor_scripted_opponents(opts.anchor_scripted)

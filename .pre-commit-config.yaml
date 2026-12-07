@@ -26,7 +26,7 @@ repos:
         entry: ./venv/bin/python -m flake8
         language: system
         types: [python]
-        files: ^(src/|web/backend/|web/serve\.py$|conftest\.py$|scripts/|tools/ops/|tools/repo_lint/|tests/)
+        files: ^(src/|web/backend/|web/serve\.py$|conftest\.py$|scripts/|tools/check_new_tests_fail_on_base\.py$|tools/ops/|tools/repo_lint/|tests/)
       - id: repo-lint
         name: repository rules (tools/repo_lint)
         entry: ./venv/bin/python -m tools.repo_lint

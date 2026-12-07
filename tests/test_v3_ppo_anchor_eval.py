@@ -62,6 +62,7 @@ from research.v3_ppo.job import resolve_effective_train_config
 from research.v3_ppo.net import EgoMultiScaleNet, EgoMultiScaleNetConfig
 from research.v3_ppo.prepare import (
     ROOT,
+    _estimate_anchor_ms_per_tick,
     _train_eval_cost_scale_vs_default,
     prepare_v3_ppo_packet,
 )
@@ -2470,3 +2471,289 @@ def test_anchor_pool_v2_seat_split_sha_resolution_and_heldout_seed_bank(
     (bad_v1_dir / "eval_result.json").write_text(json.dumps(fake_v1) + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="anchor_pool"):
         combine_anchor_results(tmp_path / "comb_bad_pool", [out_run, bad_v1_dir])
+
+
+def test_anchor_ms_per_tick_weights_tactical_bots_1p3x_cut_off() -> None:
+    """Each new tactical bot costs ~1.3x `cut_off`'s per-tick scripted overhead in sizing."""
+    common_kw: dict[str, Any] = {
+        "num_envs": 24,
+        "num_snakes": 24,
+        "learner_slots": 8,
+        "cand_net_size": "S",
+        "ref_net_sizes": (),
+    }
+    ms_none = _estimate_anchor_ms_per_tick("L4", scripted_opponents=(), **common_kw)
+    ms_cut_off = _estimate_anchor_ms_per_tick("L4", scripted_opponents=("cut_off",), **common_kw)
+    cut_off_delta = ms_cut_off - ms_none
+    assert cut_off_delta > 0.0
+
+    with_refs_kw = {**common_kw, "ref_net_sizes": ("S", "S")}
+    ms_cut_off_refs = _estimate_anchor_ms_per_tick(
+        "L4", scripted_opponents=("cut_off",), **with_refs_kw
+    )
+    for bot in ("coiler", "corpse_vulture", "wall_pincher", "ambusher"):
+        ms_bot = _estimate_anchor_ms_per_tick("L4", scripted_opponents=(bot,), **common_kw)
+        assert (ms_bot - ms_none) == pytest.approx(1.3 * cut_off_delta, rel=1e-3), bot
+        ms_bot_refs = _estimate_anchor_ms_per_tick(
+            "L4", scripted_opponents=(bot,), **with_refs_kw
+        )
+        assert (ms_bot_refs - ms_cut_off_refs) == pytest.approx(
+            0.3 * cut_off_delta, rel=1e-3
+        ), bot
+
+    ms_v1_pair = _estimate_anchor_ms_per_tick(
+        "L4", scripted_opponents=("cut_off", "head_evader"), **common_kw
+    )
+    ms_tactical_pair = _estimate_anchor_ms_per_tick(
+        "L4", scripted_opponents=("coiler", "corpse_vulture"), **common_kw
+    )
+    assert (ms_tactical_pair - ms_none) == pytest.approx(1.3 * (ms_v1_pair - ms_none), rel=1e-3)
+
+
+def test_anchor_canary_smoke_records_pool_and_scripted_and_refuses_mismatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Eval canary smoke records `anchor_pool` & `scripted_opponents`; prepare refuses mismatch."""
+    c_g1 = _write_synthetic_light_checkpoint_fast(
+        tmp_path / "sm_g1" / "light_u0000100.pt", net_size="S", seed=3101
+    )
+    r_rw = _write_synthetic_light_checkpoint_fast(
+        tmp_path / "sm_rw" / "light_u0000200.pt", net_size="S", seed=3102
+    )
+    r_md = _write_synthetic_light_checkpoint_fast(
+        tmp_path / "sm_md" / "light_u0000300.pt", net_size="M", seed=3103
+    )
+    syn_specs = (
+        anchor_eval_mod.AnchorPoolReferenceSpec("sm_g1", "S", sha256_file(c_g1), 4),
+        anchor_eval_mod.AnchorPoolReferenceSpec("sm_rw", "S", sha256_file(r_rw), 3),
+        anchor_eval_mod.AnchorPoolReferenceSpec("sm_md", "M", sha256_file(r_md), 3),
+    )
+    monkeypatch.setattr(anchor_eval_mod, "ANCHOR_POOL_V2_REFERENCE_SPECS", syn_specs)
+
+    can_pkt = prepare_v3_ppo_packet(
+        tmp_path / "pkt_can_v2",
+        commit="HEAD",
+        mode="canary",
+        gpu="L4",
+        eval_mode="anchor",
+        anchor_pool="v2",
+        eval_candidates=(c_g1,),
+        eval_references=(c_g1, r_rw, r_md),
+        anchor_worlds=1,
+        eval_burnin_ticks=2,
+        eval_window_ticks=6,
+        output_dir=tmp_path / "out_can_v2",
+        allow_unmerged_commit=True,
+    )
+    can_mf = json.loads(Path(can_pkt["manifest_path"]).read_text(encoding="utf-8"))
+    rcpt_v2 = _build_synthetic_canary_receipt(can_mf, "L4")
+    v2_exports = rcpt_v2.parent / "exports"
+    checks_doc = json.loads((v2_exports / "canary_checks.json").read_text())
+    smoke_doc = checks_doc["eval_canary_smoke"]
+    assert smoke_doc["anchor_pool"] == "v2"
+    assert smoke_doc["scripted_opponents"] == [
+        "cut_off",
+        "corpse_vulture",
+        "wall_pincher",
+        "ambusher",
+    ]
+
+    # Refuses sizing a non-v2 (pool=None) anchor eval from a v2 canary receipt.
+    with pytest.raises(ValueError, match="anchor_pool='v2' does not match packet anchor_pool=None"):
+        prepare_v3_ppo_packet(
+            tmp_path / "pkt_mismatch_pool",
+            commit="HEAD",
+            mode="eval",
+            gpu="L4",
+            eval_mode="anchor",
+            eval_candidates=(c_g1,),
+            eval_references=(r_rw,),
+            anchor_worlds=1,
+            eval_burnin_ticks=2,
+            eval_window_ticks=6,
+            canary_receipt=rcpt_v2,
+            output_dir=tmp_path / "out_mismatch_pool",
+            allow_unmerged_commit=True,
+        )
+
+    # Build a pool=None receipt with scripted_opponents=["cut_off", "coiler"] and verify a packet
+    # requesting default scripted_opponents=["cut_off", "head_evader"] is refused.
+    custom_exports_tpl = tmp_path / "custom_exports_tpl"
+    shutil.copytree(v2_exports, custom_exports_tpl)
+    custom_checks = copy.deepcopy(checks_doc)
+    custom_checks["eval_canary_smoke"]["anchor_pool"] = None
+    custom_checks["eval_canary_smoke"]["scripted_opponents"] = ["cut_off", "coiler"]
+    (custom_exports_tpl / "canary_checks.json").write_text(
+        json.dumps(custom_checks, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    can_custom = prepare_v3_ppo_packet(
+        tmp_path / "pkt_can_custom",
+        commit="HEAD",
+        mode="canary",
+        gpu="L4",
+        eval_mode="anchor",
+        anchor_scripted="cut_off,coiler",
+        eval_candidates=(c_g1,),
+        eval_references=(r_rw,),
+        anchor_worlds=1,
+        eval_burnin_ticks=2,
+        eval_window_ticks=6,
+        output_dir=tmp_path / "out_can_custom",
+        allow_unmerged_commit=True,
+    )
+    rcpt_custom = _build_synthetic_canary_receipt(
+        json.loads(Path(can_custom["manifest_path"]).read_text(encoding="utf-8")),
+        "L4",
+        shared_exports_src=custom_exports_tpl,
+    )
+
+    with pytest.raises(ValueError, match="scripted_opponents=\\['cut_off', 'coiler'\\]"):
+        prepare_v3_ppo_packet(
+            tmp_path / "pkt_mismatch_scr",
+            commit="HEAD",
+            mode="eval",
+            gpu="L4",
+            eval_mode="anchor",
+            eval_candidates=(c_g1,),
+            eval_references=(r_rw,),
+            anchor_worlds=1,
+            eval_burnin_ticks=2,
+            eval_window_ticks=6,
+            canary_receipt=rcpt_custom,
+            output_dir=tmp_path / "out_mismatch_scr",
+            allow_unmerged_commit=True,
+        )
+
+
+def test_anchor_pool_refuses_reference_labels(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`--anchor-pool` refuses `--reference-labels` in both `prepare` and `arena_eval`."""
+    c1 = _write_synthetic_light_checkpoint_fast(
+        tmp_path / "rl_c1" / "light_u0000100.pt", net_size="S", seed=3201
+    )
+    r1 = _write_synthetic_light_checkpoint_fast(
+        tmp_path / "rl_r1" / "light_u0000200.pt", net_size="S", seed=3202
+    )
+    with pytest.raises(ValueError, match="Cannot combine --anchor-pool with --reference-labels"):
+        prepare_v3_ppo_packet(
+            tmp_path / "pkt_pool_ref_lbl",
+            commit="HEAD",
+            mode="eval",
+            gpu="L4",
+            eval_mode="anchor",
+            anchor_pool="v2",
+            eval_candidates=(c1,),
+            eval_references=(r1,),
+            eval_reference_labels=("wrong_label",),
+            assume_ms_per_tick=30.0,
+            allow_missing_canary_receipt=True,
+            output_dir=tmp_path / "out_pool_ref_lbl",
+            allow_unmerged_commit=True,
+        )
+
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc_info:
+        arena_eval_main(
+            [
+                "--mode",
+                "anchor",
+                "--anchor-pool",
+                "v2",
+                "--candidates",
+                str(c1),
+                "--references",
+                str(r1),
+                "--reference-labels",
+                "wrong_label",
+                "--device",
+                "cpu",
+                "--output-dir",
+                str(tmp_path / "out_cli_pool_ref_lbl"),
+            ]
+        )
+    assert exc_info.value.code == 2
+    assert "Cannot combine --anchor-pool with --reference-labels" in capsys.readouterr().err
+
+
+def test_anchor_combine_warns_on_code_commit_mismatch_and_equates_dev_seed_bank_with_20261112(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`anchor_combine` warns (not refuses) on `code_commit` diff & equates `dev`==`20261112`."""
+    c1, _ = _make_tiny_light_checkpoint(
+        tmp_path, name="cb_c1", net_size="S", seed=3301, arena_radius=65.0, num_snakes=6
+    )
+    c2, _ = _make_tiny_light_checkpoint(
+        tmp_path, name="cb_c2", net_size="S", seed=3302, arena_radius=65.0, num_snakes=6
+    )
+    r1, _ = _make_tiny_light_checkpoint(
+        tmp_path, name="cb_r1", net_size="S", seed=3303, arena_radius=65.0, num_snakes=6
+    )
+    pol_c1 = load_eval_policy(c1, label="cb_c1", device="cpu")
+    pol_c2 = load_eval_policy(c2, label="cb_c2", device="cpu")
+    pol_r1 = load_eval_policy(r1, label="cb_r1", device="cpu")
+
+    res_seed = evaluate_anchor(
+        [pol_c1],
+        [pol_r1],
+        scripted_opponents=("cut_off",),
+        num_envs=2,
+        learner_slots=2,
+        burnin_ticks=4,
+        window_ticks=12,
+        seed=DEFAULT_EVAL_SEED,
+        bootstrap_samples=20,
+    )
+    res_dev = evaluate_anchor(
+        [pol_c2],
+        [pol_r1],
+        scripted_opponents=("cut_off",),
+        num_envs=2,
+        learner_slots=2,
+        burnin_ticks=4,
+        window_ticks=12,
+        seed=DEFAULT_EVAL_SEED,
+        seed_bank="dev",
+        bootstrap_samples=20,
+    )
+    res_seed["code_commit"] = "11111111deadbeef"
+    res_dev["code_commit"] = "22222222cafebabe"
+
+    dir_a = tmp_path / "sess_raw_seed"
+    dir_b = tmp_path / "sess_dev_bank"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    (dir_a / "eval_result.json").write_text(json.dumps(res_seed) + "\n", encoding="utf-8")
+    (dir_b / "eval_result.json").write_text(json.dumps(res_dev) + "\n", encoding="utf-8")
+
+    capsys.readouterr()
+    comb_info = combine_anchor_results(tmp_path / "comb_dev_ok", [dir_a, dir_b])
+    err_out = capsys.readouterr().err
+    assert "WARNING [V3_PPO_ANCHOR_COMBINE_COMMIT_MISMATCH]" in err_out
+    assert "11111111deadbeef" in err_out and "22222222cafebabe" in err_out
+    assert comb_info.get("warnings")
+    comb_payload = json.loads((tmp_path / "comb_dev_ok" / "eval_result.json").read_text())
+    assert comb_payload["seed"] == DEFAULT_EVAL_SEED
+    assert comb_payload["seed_bank"] == "dev"
+    assert comb_payload["warnings"]
+    comb_md = (tmp_path / "comb_dev_ok" / "summary.md").read_text(encoding="utf-8")
+    assert "V3_PPO_ANCHOR_COMBINE_COMMIT_MISMATCH" in comb_md
+
+    # Held-out bank is NOT equated with an unlabelled raw seed.
+    dir_h1 = tmp_path / "sess_heldout_bank"
+    dir_h2 = tmp_path / "sess_heldout_raw"
+    dir_h1.mkdir()
+    dir_h2.mkdir()
+    doc_h1 = copy.deepcopy(res_dev)
+    doc_h1["seed"] = anchor_eval_mod.ANCHOR_HELDOUT_EVAL_SEED
+    doc_h1["seed_bank"] = "heldout"
+    doc_h1["eval_config"]["seed_bank"] = "heldout"
+    doc_h2 = copy.deepcopy(res_seed)
+    doc_h2["seed"] = anchor_eval_mod.ANCHOR_HELDOUT_EVAL_SEED
+    (dir_h1 / "eval_result.json").write_text(json.dumps(doc_h1) + "\n", encoding="utf-8")
+    (dir_h2 / "eval_result.json").write_text(json.dumps(doc_h2) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="seed_bank"):
+        combine_anchor_results(tmp_path / "comb_heldout_mismatch", [dir_h1, dir_h2])

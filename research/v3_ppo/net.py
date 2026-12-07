@@ -594,7 +594,8 @@ class EgoMultiScaleNet(nn.Module):
             raise CheckpointChannelMismatchError(
                 f"Cannot adapt {NUM_RASTER_CHANNELS + ext_ch}-channel checkpoint down to "
                 f"{self.cfg.in_channels}-channel EgoMultiScaleNet; input adapter only upgrades "
-                f"{NUM_RASTER_CHANNELS}-channel checkpoints into >{NUM_RASTER_CHANNELS}-channel nets."
+                f"{NUM_RASTER_CHANNELS}-channel checkpoints into "
+                f">{NUM_RASTER_CHANNELS}-channel nets."
             )
 
         for k, exp_tensor in target_sd.items():

@@ -1648,6 +1648,8 @@ def _canary_stage_eval_smoke(
         pairs_in_timed_batch = 1
         timed_worlds = int(eff_envs)
         timed_candidate_net: str | None = None
+        smoke_anchor_pool: str | None = None
+        smoke_scripted_opponents: list[str] | None = None
 
         if eval_mode == "round-robin":
             all_pairs = [
@@ -1810,6 +1812,8 @@ def _canary_stage_eval_smoke(
                 DEFAULT_ANCHOR_REFERENCE_TEMPERATURE,
                 candidate_unit_id,
                 evaluate_anchor,
+                get_anchor_pool_spec,
+                normalize_anchor_pool,
                 parse_anchor_scripted_opponents,
                 parse_anchor_temperatures,
                 validate_anchor_temperature,
@@ -1864,7 +1868,16 @@ def _canary_stage_eval_smoke(
             eff_smoke_telemetry = str(
                 env_map.get("V3_PPO_ANCHOR_TELEMETRY", "")
             ).strip() == "1" or bool(anchor_spec_doc.get("telemetry", False))
-            eff_smoke_pool = env_map.get("V3_PPO_ANCHOR_POOL") or anchor_spec_doc.get("anchor_pool")
+            eff_smoke_pool = normalize_anchor_pool(
+                env_map.get("V3_PPO_ANCHOR_POOL") or anchor_spec_doc.get("anchor_pool")
+            )
+            smoke_anchor_pool = eff_smoke_pool
+            if eff_smoke_pool is not None:
+                smoke_scripted_opponents = [
+                    str(s) for s in get_anchor_pool_spec(eff_smoke_pool)["scripted_opponents"]
+                ]
+            else:
+                smoke_scripted_opponents = [str(s) for s in anchor_scripted]
             raw_smoke_seats = anchor_spec_doc.get("opponent_seat_counts")
             eff_smoke_seat_counts = (
                 [int(x) for x in raw_smoke_seats]
@@ -2068,6 +2081,11 @@ def _canary_stage_eval_smoke(
     }
     if timed_candidate_net is not None:
         smoke_out["timed_candidate_net_size"] = timed_candidate_net
+    if eval_mode == "anchor":
+        smoke_out["anchor_pool"] = smoke_anchor_pool
+        smoke_out["scripted_opponents"] = (
+            smoke_scripted_opponents if smoke_scripted_opponents is not None else []
+        )
     return smoke_out
 
 

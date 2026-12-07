@@ -724,6 +724,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"Conflicting --anchor-seed-bank={args.anchor_seed_bank!r} and ledger "
                     f"seed_bank={ledger_seed_bank!r}"
                 )
+            eff_pool = normalize_anchor_pool(args.anchor_pool or ledger_pool)
+            if eff_pool is not None and args.reference_labels is not None:
+                parser.error(
+                    "Cannot combine --anchor-pool with --reference-labels; "
+                    "named anchor pools reorder references by SHA-256 and use pool labels."
+                )
             (
                 anchor_cands,
                 anchor_refs,
@@ -741,7 +747,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 fast_learner_ops=args.fast_learner_ops,
                 compile_model=eff_compile,
             )
-            eff_pool = normalize_anchor_pool(args.anchor_pool or ledger_pool)
             eff_seat_counts: Sequence[int] | None = ledger_seat_counts
             if eff_pool is not None:
                 pool_spec = get_anchor_pool_spec(eff_pool)
@@ -758,6 +763,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 anchor_scripted = parse_anchor_scripted_opponents(args.anchor_scripted)
         else:
             eff_pool = normalize_anchor_pool(args.anchor_pool)
+            if eff_pool is not None and args.reference_labels is not None:
+                parser.error(
+                    "Cannot combine --anchor-pool with --reference-labels; "
+                    "named anchor pools reorder references by SHA-256 and use pool labels."
+                )
             eff_seat_counts = None
             cand_sources = args.candidates if args.candidates is not None else args.policies
             if not cand_sources:

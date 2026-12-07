@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from research.game_v3.config import FP_ONE, FP_SHIFT, GameV3Config
+from research.game_v3.config import FP_SHIFT, GameV3Config
 from research.game_v3.obs import (
     CH_CORPSE_FOOD,
     CH_ENEMY_BODY,
@@ -18,7 +18,6 @@ from research.game_v3.obs import (
     CH_OWN_BODY_TTV,
     DEFAULT_OBS_CONFIG,
     DEFAULT_TTV_HORIZON,
-    NUM_RASTER_CHANNELS,
     NUM_RASTER_CHANNELS_WITH_TTV,
     LearnerIndex,
     ObsConfig,
@@ -65,12 +64,12 @@ def test_ttv_exact_straight_snake_pixel_clearance_countdown() -> None:
     assert obs0.raster_s16.shape == (1, 6, NUM_RASTER_CHANNELS_WITH_TTV, 32, 32)
 
     # Check exact world-coordinate TTV values on slot 0's s1 ego raster:
-    # For theta=0 (+x), ego +y (up, decreasing row) is +x (ahead), ego +x (right, increasing col) is -y.
+    # For theta=0 (+x), ego +y (up, decreasing row) is +x (ahead), ego +x (right) is -y.
     own_body_s1 = obs0.raster_s1[0, 0, CH_OWN_BODY].numpy()
     own_ttv_s1 = obs0.raster_s1[0, 0, CH_OWN_BODY_TTV].numpy()
     assert np.array_equal(own_body_s1 > 0, own_ttv_s1 > 0)
 
-    # Head disc has max TTV == length == 12; trailing tip of tail disc has TTV == 1; all 1..12 appear!
+    # Head disc has max TTV == length == 12; tail tip has TTV == 1; all 1..12 appear!
     unique_pos_ttv = sorted(int(v) for v in np.unique(own_ttv_s1) if v > 0)
     assert unique_pos_ttv == list(
         range(1, 13)
@@ -267,7 +266,7 @@ def test_s16_corpse_lut_fix_and_enemy_head_visibility_opt_in() -> None:
         ref.ring_r_sq[slot, 0] = int(sim.ring_r_sq[0, slot, 0].item())
     ref._rebuild_occ_mask_and_grid()
 
-    # Place corpse piles of mass 10, 50, 250, 2048, 4096 in 5 distinct 16x16 blocks in front of slot 2.
+    # Place corpse piles of mass 10..4096 in 5 distinct 16x16 blocks in front of slot 2.
     c0 = sim.half_grid
     masses = [10, 50, 250, 2048, 4096]
     for idx_m, m_val in enumerate(masses):
@@ -342,8 +341,10 @@ def test_s16_corpse_lut_fix_and_enemy_head_visibility_opt_in() -> None:
         assert torch.all(scale_ras[0, 2, CH_ENEMY_DY_T0][nz] == 1)
 
 
-def test_obs_upgrade_mps_parity_and_no_host_sync(monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    """Verify zero host syncs on prebound LearnerIndex and MPS==CPU bitwise parity when available."""
+def test_obs_upgrade_mps_parity_and_no_host_sync(
+    monkeypatch,  # type: ignore[no-untyped-def]
+) -> None:
+    """Verify zero host syncs on prebound LearnerIndex and MPS==CPU bitwise parity."""
     cfg = GameV3Config(arena_radius=90.0, num_snakes=12, ambient_food_density=0.02)
     full_cfg = ObsConfig(
         ttv_channels=True,

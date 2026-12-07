@@ -726,7 +726,7 @@ def check_cuda_arch_and_hardware(
     colab_root: str | Path | None = None,
     torch_version: str | None = None,
 ) -> dict[str, Any]:
-    """Fail fast if ``capability`` is absent from ``arch_list`` or violates G4 hardware admission."""
+    """Fail fast if ``capability`` is absent from ``arch_list`` or violates G4 admission."""
     cap_major, cap_minor = int(capability[0]), int(capability[1])
     cap_dot = f"{cap_major}.{cap_minor}"
     cap_sm = f"sm_{cap_major}{cap_minor}"
@@ -803,7 +803,7 @@ def verify_cuda_device_support(
     target_gpu: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any] | None:
-    """Verify active CUDA device capability against ``torch.cuda.get_arch_list()`` and target GPU."""
+    """Verify CUDA device capability against ``torch.cuda.get_arch_list()`` and target GPU."""
     dev_type = getattr(device, "type", None)
     if dev_type is None:
         dev_str = str(device).strip().lower()
@@ -2105,7 +2105,10 @@ def assert_resume_config_compatible(
                 "a 13-channel checkpoint into the 15-channel input adapter)"
             )
         elif not allow_recipe_change and key in RECIPE_OVERRIDE_KEYS:
-            hint = " (pass --allow-recipe-change to change allow-listed recipe fields on a continuation)"
+            hint = (
+                " (pass --allow-recipe-change to change allow-listed recipe fields on a "
+                "continuation)"
+            )
         else:
             hint = ""
         raise ValueError(

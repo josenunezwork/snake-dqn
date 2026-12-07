@@ -31,6 +31,12 @@ from research.v3_ppo.scripted_opponents import TACTICAL_SCRIPTED_OPPONENTS
 # Fixed per-session staging/setup/teardown allowance (seconds) used by eval sizing.
 EVAL_SESSION_OVERHEAD_SECONDS: float = 210.0
 
+# Each of the 4 multi-pass tactical bots costs ~1.3x `cut_off`'s per-tick scripted overhead.
+HEAVY_TACTICAL_SCRIPTED_OPPONENTS: frozenset[str] = frozenset(
+    {"coiler", "corpse_vulture", "wall_pincher", "ambusher"}
+)
+HEAVY_TACTICAL_BOT_COST_WEIGHT: float = 1.3
+
 
 def _largest_net_size(net_sizes: Sequence[NetSize]) -> NetSize:
     """Return the preset with the most parameters in ``net_sizes`` (``"S"`` when empty)."""
@@ -71,13 +77,23 @@ def _estimate_anchor_ms_per_tick(
             for r_net in ref_net_sizes:
                 ref_ms += float(e_cnt) * seats_per_opp * row_ms_map[str(r_net)]
 
-    num_hard_scripted = sum(1 for op in scripted_opponents if op in TACTICAL_SCRIPTED_OPPONENTS)
+    hard_weights = [
+        HEAVY_TACTICAL_BOT_COST_WEIGHT if op in HEAVY_TACTICAL_SCRIPTED_OPPONENTS else 1.0
+        for op in scripted_opponents
+        if op in TACTICAL_SCRIPTED_OPPONENTS
+    ]
+    num_hard_scripted = len(hard_weights)
     num_easy_scripted = len(scripted_opponents) - num_hard_scripted
-    world_sim_ms = float(e_cnt) * (1.15 if num_hard_scripted > 0 else 0.80)
+    mean_hard_weight = (
+        sum(hard_weights) / float(num_hard_scripted) if num_hard_scripted > 0 else 0.0
+    )
+    world_sim_ms = float(e_cnt) * (0.80 + 0.35 * mean_hard_weight)
     base_hard = min(2, num_hard_scripted)
     extra_hard = max(0, num_hard_scripted - 2)
     launch_ms = (
-        38.0 + 11.5 * float(base_hard) + 3.5 * float(extra_hard) + 3.0 * float(num_easy_scripted)
+        38.0
+        + mean_hard_weight * (11.5 * float(base_hard) + 3.5 * float(extra_hard))
+        + 3.0 * float(num_easy_scripted)
     )
     return round(gpu_scale * (launch_ms + world_sim_ms + cand_ms + ref_ms), 4)
 

@@ -11,7 +11,9 @@ How: a temporary git worktree is created at the base commit, the files under
 ``tests/`` that differ at HEAD are copied over it, and pytest runs only the new
 or changed test functions there. Exit 0 when none of them passes on base, 1 when
 at least one does, 2 when nothing could be run. A test whose body was only tidied
-is listed too; say so in the review instead of silencing the script.
+is listed too; say so in the review instead of silencing the script. Tests of
+code under ``tests/`` (such as test helpers or fixtures under ``tests/``) cannot
+be checked this way because all changed ``tests/`` files are copied onto base.
 """
 
 from __future__ import annotations
@@ -24,12 +26,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Collection
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
 TESTS_DIR = "tests"
 TEST_FILE_RE = re.compile(r"(^|/)(test_[^/]*|[^/]*_test)\.py$")
-SUMMARY_RE = re.compile(r"^(PASSED|FAILED|ERROR|XPASS|XFAIL) (.+?)(?: - .*)?$")
+SUMMARY_RE = re.compile(r"^(PASSED|FAILED|ERROR|XPASS|XFAIL) (.+?)(?: - (.*))?$")
+IMPORT_ERROR_RE = re.compile(r"^(?:ImportError|ModuleNotFoundError)\b")
 NOT_PASSING = ("FAILED", "ERROR", "XFAIL")
 
 Runner = Callable[[Path, Sequence[str]], str]
@@ -80,24 +84,48 @@ def parse_outcomes(pytest_output: str) -> dict[str, str]:
     return outcomes
 
 
-def classify(selected: Sequence[str], outcomes: dict[str, str]) -> tuple[list[str], list[str]]:
-    """Split results into ``(pass_on_base, not_reported)``.
+def parse_import_errors(pytest_output: str) -> set[str]:
+    """Return node/file targets whose ``-rA`` short summary reports an import error."""
+    targets: set[str] = set()
+    for line in pytest_output.splitlines():
+        match = SUMMARY_RE.match(line.strip())
+        if match and match.group(1) in ("FAILED", "ERROR"):
+            reason = (match.group(3) or "").strip()
+            if IMPORT_ERROR_RE.match(reason):
+                targets.add(match.group(2))
+    return targets
+
+
+def classify(
+    selected: Sequence[str],
+    outcomes: dict[str, str],
+    import_errors: Collection[str] = (),
+) -> tuple[list[str], list[str], list[str]]:
+    """Split results into ``(pass_on_base, could_not_import, not_reported)``.
 
     ``pass_on_base`` holds every reported case of a selected test that passed.
+    ``could_not_import`` holds selected tests whose file could not be imported/collected
+    on base or whose execution failed with ``ImportError``/``ModuleNotFoundError``.
     ``not_reported`` holds selected tests with no outcome at all (skipped or
     deselected on base), which therefore prove nothing either way.
     """
     pass_on_base: list[str] = []
+    could_not_import: list[str] = []
     not_reported: list[str] = []
     for node in selected:
         cases = {k: v for k, v in outcomes.items() if k == node or k.startswith(node + "[")}
         if not cases:
             # A file that cannot be imported on base is reported once, as an error.
             if outcomes.get(node.split("::")[0]) in NOT_PASSING:
+                could_not_import.append(node)
                 continue
             not_reported.append(node)
-        pass_on_base.extend(sorted(k for k, v in cases.items() if v not in NOT_PASSING))
-    return pass_on_base, not_reported
+            continue
+        passing = sorted(k for k, v in cases.items() if v not in NOT_PASSING)
+        pass_on_base.extend(passing)
+        if not passing and all(k in import_errors for k in cases):
+            could_not_import.append(node)
+    return pass_on_base, could_not_import, not_reported
 
 
 def changed_test_paths(root: Path, base: str) -> tuple[list[str], list[str]]:
@@ -151,13 +179,13 @@ def run_pytest(tree: Path, node_ids: Sequence[str]) -> str:
 
 def check(
     root: Path, base: str, runner: Runner = run_pytest
-) -> tuple[list[str], list[str], list[str]]:
-    """Return ``(selected, pass_on_base, not_reported)`` for the tests changed since ``base``."""
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    """Return ``(selected, pass_on_base, could_not_import, not_reported)`` since ``base``."""
     base_commit = _git(root, "rev-parse", "--verify", f"{base}^{{commit}}").strip()
     present, deleted = changed_test_paths(root, base_commit)
     selected = select_tests(root, base_commit, present)
     if not selected:
-        return [], [], []
+        return [], [], [], []
     scratch = Path(tempfile.mkdtemp(prefix="tests-on-base-"))
     tree = scratch / "tree"
     try:
@@ -167,15 +195,17 @@ def check(
             shutil.copy2(root / path, tree / path)
         for path in deleted:
             (tree / path).unlink(missing_ok=True)
-        outcomes = parse_outcomes(runner(tree, selected))
+        raw_output = runner(tree, selected)
+        outcomes = parse_outcomes(raw_output)
+        import_errors = parse_import_errors(raw_output)
     finally:
         subprocess.run(
             ["git", "-C", str(root), "worktree", "remove", "--force", str(tree)],
             capture_output=True,
         )
         shutil.rmtree(scratch, ignore_errors=True)
-    pass_on_base, not_reported = classify(selected, outcomes)
-    return selected, pass_on_base, not_reported
+    pass_on_base, could_not_import, not_reported = classify(selected, outcomes, import_errors)
+    return selected, pass_on_base, could_not_import, not_reported
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -183,18 +213,28 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--base", required=True, help="commit or branch the change started from")
     parser.add_argument("--root", default=".", help="repository root (default: current directory)")
     args = parser.parse_args(argv)
-    selected, pass_on_base, not_reported = check(Path(args.root).resolve(), args.base)
+    selected, pass_on_base, could_not_import, not_reported = check(
+        Path(args.root).resolve(), args.base
+    )
     if not selected:
         print(f"check_new_tests_fail_on_base: no new or changed tests since {args.base}")
         return 0
     for node in pass_on_base:
         print(f"PASSES ON BASE: {node}")
+    for node in could_not_import:
+        print(f"COULD NOT IMPORT ON BASE: {node}")
     for node in not_reported:
         print(f"NO RESULT ON BASE (skipped or not collected): {node}")
-    failing = len(selected) - len({node.split("[")[0] for node in pass_on_base}) - len(not_reported)
+    failing = (
+        len(selected)
+        - len({node.split("[")[0] for node in pass_on_base})
+        - len(could_not_import)
+        - len(not_reported)
+    )
     print(
         f"check_new_tests_fail_on_base: base {args.base}: {len(selected)} new or changed "
         f"test(s), {failing} fail on base, {len(pass_on_base)} case(s) pass on base, "
+        f"{len(could_not_import)} could not import on base, "
         f"{len(not_reported)} without a result"
     )
     if pass_on_base:
