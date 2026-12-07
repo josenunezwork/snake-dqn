@@ -1092,10 +1092,25 @@ def test_length_scaled_and_potential_death_reward_hand_made_cases() -> None:
         atol=1e-6,
     )
 
+    for bad_alive_coef in (0.0, -0.0001):
+        with pytest.raises(
+            ValueError, match="reward_death_mode='potential' requires reward_alive_length_coef > 0"
+        ):
+            V3PPOConfig(
+                gamma=0.99,
+                reward_alive_const=0.0,
+                reward_alive_length_coef=bad_alive_coef,
+                reward_length_delta_coef=0.0,
+                reward_kill_coef=0.2,
+                reward_death_penalty=0.5,
+                reward_death_mode="potential",
+                reward_death_length_coef=0.01,
+            )
+
     cfg_pot = V3PPOConfig(
         gamma=0.99,
         reward_alive_const=0.0,
-        reward_alive_length_coef=0.0,
+        reward_alive_length_coef=0.0001,
         reward_length_delta_coef=0.0,
         reward_kill_coef=0.2,
         reward_death_penalty=0.5,
@@ -1103,7 +1118,7 @@ def test_length_scaled_and_potential_death_reward_hand_made_cases() -> None:
         reward_death_length_coef=0.01,
     )
     rew_pot = compute_step_reward(info, acted, cfg_pot)
-    exp_pot_surv = 0.2 * 1.0 + 0.01 * (0.99 * 25.0 - 20.0)
+    exp_pot_surv = 0.0001 * 25.0 + 0.2 * 1.0 + 0.01 * (0.99 * 25.0 - 20.0)
     assert torch.allclose(
         rew_pot,
         torch.tensor(

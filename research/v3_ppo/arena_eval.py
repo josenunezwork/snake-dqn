@@ -233,12 +233,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--anchor-pool",
-        choices=("v1", "v2"),
+        choices=("v1", "v2", "v2_nog1"),
         default=None,
         help=(
             "Named fixed anchor pool ('v2': frozen g1 [4], rwakc2 [3], medium mnrc1t01 [3] + "
-            "scripted cut_off [1], corpse_vulture [2], wall_pincher [2], ambusher [1], matched "
-            "by SHA-256 against --references)."
+            "scripted cut_off [1], corpse_vulture [2], wall_pincher [2], ambusher [1]; "
+            "'v2_nog1': replaces g1 [4] with mnrc1t01 [+2 -> 5], coiler [1], head_evader [1]; "
+            "matched by SHA-256 against --references)."
         ),
     )
     parser.add_argument(

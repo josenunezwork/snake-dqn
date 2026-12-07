@@ -78,7 +78,7 @@ DEFAULT_ANCHOR_HEADLINE_METRIC: str = "window"
 DEFAULT_ANCHOR_TELEMETRY: bool = False
 VALID_ANCHOR_HEADLINE_METRICS: tuple[str, ...] = ("window", "final")
 
-VALID_ANCHOR_POOLS: tuple[str, ...] = ("v1", "v2")
+VALID_ANCHOR_POOLS: tuple[str, ...] = ("v1", "v2", "v2_nog1")
 ANCHOR_HELDOUT_EVAL_SEED: int = 20270101
 """Held-out anchor evaluation seed: use only for final confirmation, never for tuning."""
 
@@ -143,6 +143,31 @@ ANCHOR_POOL_V2_SCRIPTED_OPPONENTS: tuple[OpponentPolicy, ...] = (
 )
 ANCHOR_POOL_V2_SCRIPTED_SEATS: tuple[int, ...] = (1, 2, 2, 1)
 ANCHOR_POOL_V2_OPPONENT_SEAT_COUNTS: tuple[int, ...] = (4, 3, 3, 1, 2, 2, 1)
+
+ANCHOR_POOL_V2_NOG1_REFERENCE_SPECS: tuple[AnchorPoolReferenceSpec, ...] = (
+    AnchorPoolReferenceSpec(
+        role_key="rwakc2-a-001:u12232",
+        net_size="S",
+        checkpoint_sha256="585b718f470a18c0ce7ee5de1d40807f4e79ab2ca9eae1c47efa8c221656157a",
+        seats=3,
+    ),
+    AnchorPoolReferenceSpec(
+        role_key="mnrc1t01-043:u5360",
+        net_size="M",
+        checkpoint_sha256="b597ea512830628cc153adb5461d9cb5081c9acb66bc02c0fc393135ffaf575b",
+        seats=5,
+    ),
+)
+ANCHOR_POOL_V2_NOG1_SCRIPTED_OPPONENTS: tuple[OpponentPolicy, ...] = (
+    "cut_off",
+    "corpse_vulture",
+    "wall_pincher",
+    "ambusher",
+    "coiler",
+    "head_evader",
+)
+ANCHOR_POOL_V2_NOG1_SCRIPTED_SEATS: tuple[int, ...] = (1, 2, 2, 1, 1, 1)
+ANCHOR_POOL_V2_NOG1_OPPONENT_SEAT_COUNTS: tuple[int, ...] = (3, 5, 1, 2, 2, 1, 1, 1)
 
 _T = TypeVar("_T")
 
@@ -275,7 +300,7 @@ def normalize_anchor_headline_metric(metric: str | None) -> str:
 
 
 def normalize_anchor_pool(pool: str | None) -> str | None:
-    """Validate optional named anchor reference pool (``'v1'`` or ``'v2'``)."""
+    """Validate optional named anchor reference pool (``'v1'``, ``'v2'``, or ``'v2_nog1'``)."""
     if pool is None:
         return None
     cleaned = str(pool).strip().lower()
@@ -302,6 +327,13 @@ def get_anchor_pool_spec(pool: str) -> dict[str, Any]:
             "reference_specs": ANCHOR_POOL_V2_REFERENCE_SPECS,
             "scripted_opponents": ANCHOR_POOL_V2_SCRIPTED_OPPONENTS,
             "opponent_seat_counts": ANCHOR_POOL_V2_OPPONENT_SEAT_COUNTS,
+        }
+    if norm == "v2_nog1":
+        return {
+            "name": "v2_nog1",
+            "reference_specs": ANCHOR_POOL_V2_NOG1_REFERENCE_SPECS,
+            "scripted_opponents": ANCHOR_POOL_V2_NOG1_SCRIPTED_OPPONENTS,
+            "opponent_seat_counts": ANCHOR_POOL_V2_NOG1_OPPONENT_SEAT_COUNTS,
         }
     raise ValueError(f"anchor_pool must be one of {VALID_ANCHOR_POOLS}, got {pool!r}")
 

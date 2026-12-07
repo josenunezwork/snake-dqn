@@ -1302,6 +1302,12 @@ class V3PPOConfig:
                 f"reward_death_mode must be one of {VALID_REWARD_DEATH_MODES}, "
                 f"got {self.reward_death_mode!r}"
             )
+        if self.reward_death_mode == "potential" and float(self.reward_alive_length_coef) <= 0.0:
+            raise ValueError(
+                "reward_death_mode='potential' requires reward_alive_length_coef > 0 "
+                "(with reward_alive_length_coef <= 0 it imposes a -c*(1-gamma)*L per-tick "
+                "cruising tax on large snakes); use reward_death_mode='length' instead"
+            )
         if float(self.reward_death_length_coef) < 0.0:
             raise ValueError(
                 f"reward_death_length_coef must be >= 0, got {self.reward_death_length_coef}"

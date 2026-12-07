@@ -2757,3 +2757,139 @@ def test_anchor_combine_warns_on_code_commit_mismatch_and_equates_dev_seed_bank_
     (dir_h2 / "eval_result.json").write_text(json.dumps(doc_h2) + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="seed_bank"):
         combine_anchor_results(tmp_path / "comb_heldout_mismatch", [dir_h1, dir_h2])
+
+
+def test_anchor_pool_v2_nog1_preset_prepare_and_arena_eval_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`v2_nog1` replaces g1 [4] with mnrc1t01 [+2->5], coiler [1], head_evader [1] (16 opp)."""
+    spec = anchor_eval_mod.get_anchor_pool_spec("v2_nog1")
+    v2_spec = anchor_eval_mod.get_anchor_pool_spec("v2")
+    assert "v2_nog1" in anchor_eval_mod.VALID_ANCHOR_POOLS
+    assert spec["name"] == "v2_nog1"
+
+    g1_sha = v2_spec["reference_specs"][0].checkpoint_sha256
+    ref_specs = spec["reference_specs"]
+    assert len(ref_specs) == 2
+    assert all(r.checkpoint_sha256 != g1_sha for r in ref_specs)
+    assert [(r.role_key, r.net_size, r.seats) for r in ref_specs] == [
+        ("rwakc2-a-001:u12232", "S", 3),
+        ("mnrc1t01-043:u5360", "M", 5),
+    ]
+    assert spec["scripted_opponents"] == (
+        "cut_off",
+        "corpse_vulture",
+        "wall_pincher",
+        "ambusher",
+        "coiler",
+        "head_evader",
+    )
+    assert spec["opponent_seat_counts"] == (3, 5, 1, 2, 2, 1, 1, 1)
+    assert sum(spec["opponent_seat_counts"]) == 16
+
+    seats = build_anchor_seat_assignment(
+        3,
+        24,
+        8,
+        len(spec["opponent_seat_counts"]),
+        seed=20261112,
+        opponent_seat_counts=spec["opponent_seat_counts"],
+    )
+    for r_id, exp_c in enumerate([8, 3, 5, 1, 2, 2, 1, 1, 1]):
+        assert torch.all((seats == r_id).sum(dim=1) == exp_c)
+
+    # Hermetic end-to-end prepare + arena_eval CLI test with synthetic checkpoints:
+    from research.v3_ppo.trainer import V3PPOTrainer
+
+    def _fast_ckpt(name: str, net_sz: str, seed_i: int) -> Path:
+        cfg_c = V3PPOConfig(
+            game_config=GameV3Config(arena_radius=75.0, num_snakes=24),
+            num_envs=1,
+            net_size=net_sz,  # type: ignore[arg-type]
+            rollout_len=2,
+            minibatch_size=8,
+            amp=False,
+            use_channels_last=False,
+            eval_every_minutes=0.0,
+            seed=seed_i,
+        )
+        p_c = tmp_path / name / "checkpoints" / "light_u0000001.pt"
+        V3PPOTrainer(cfg_c, device="cpu").save_light_checkpoint(p_c)
+        return p_c
+
+    c_desc = _fast_ckpt("syn_g1_desc", "S", 4101)
+    r_rwakc2 = _fast_ckpt("syn_rwakc2", "S", 4102)
+    r_mnrc1 = _fast_ckpt("syn_mnrc1", "M", 4103)
+    r_g1_extra = _fast_ckpt("syn_g1_unused", "S", 4104)
+    syn_nog1_specs = (
+        anchor_eval_mod.AnchorPoolReferenceSpec("syn_rwakc2", "S", sha256_file(r_rwakc2), 3),
+        anchor_eval_mod.AnchorPoolReferenceSpec("syn_mnrc1", "M", sha256_file(r_mnrc1), 5),
+    )
+    monkeypatch.setattr(anchor_eval_mod, "ANCHOR_POOL_V2_NOG1_REFERENCE_SPECS", syn_nog1_specs)
+
+    pkt_dir = tmp_path / "pkt_v2_nog1"
+    out_dir = tmp_path / "out_v2_nog1"
+    prepare_v3_ppo_packet(
+        pkt_dir,
+        commit="HEAD",
+        mode="eval",
+        gpu="L4",
+        eval_mode="anchor",
+        anchor_pool="v2_nog1",
+        eval_candidates=(c_desc,),
+        eval_references=(r_g1_extra, r_mnrc1, r_rwakc2),
+        num_envs=2,
+        eval_burnin_ticks=4,
+        eval_window_ticks=8,
+        assume_ms_per_tick=30.0,
+        allow_missing_canary_receipt=True,
+        allow_unmerged_commit=True,
+        output_dir=out_dir,
+    )
+    ledger = json.loads((pkt_dir / "inputs" / "verified-ledger.json").read_text(encoding="utf-8"))
+    assert ledger["anchor_eval"]["anchor_pool"] == "v2_nog1"
+    assert ledger["anchor_eval"]["opponent_seat_counts"] == [3, 5, 1, 2, 2, 1, 1, 1]
+    assert ledger["anchor_eval"]["reference_sha256s"] == [
+        sha256_file(r_rwakc2),
+        sha256_file(r_mnrc1),
+    ]
+    assert sha256_file(r_g1_extra) not in set(ledger["anchor_eval"]["reference_sha256s"])
+
+    rc = arena_eval_main(
+        [
+            "--input-dir",
+            str(pkt_dir / "inputs"),
+            "--ledger",
+            str(pkt_dir / "inputs" / "verified-ledger.json"),
+            "--mode",
+            "anchor",
+            "--anchor-pool",
+            "v2_nog1",
+            "--num-envs",
+            "2",
+            "--burnin-ticks",
+            "4",
+            "--window-ticks",
+            "8",
+            "--bootstrap-samples",
+            "20",
+            "--device",
+            "cpu",
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    res_doc = json.loads((out_dir / "eval_result.json").read_text(encoding="utf-8"))
+    assert res_doc["anchor_pool"] == "v2_nog1"
+    assert [o["seats_per_world"] for o in res_doc["reference_pool"]["opponents"]] == [
+        3.0,
+        5.0,
+        1.0,
+        2.0,
+        2.0,
+        1.0,
+        1.0,
+        1.0,
+    ]
