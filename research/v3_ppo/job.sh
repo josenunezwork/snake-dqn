@@ -164,8 +164,26 @@ elif [ "$MODE" = "eval" ]; then
   if [ -n "${V3_PPO_EVAL_OPPONENT_POLICY:-}" ]; then
     EVAL_ARGS+=(--opponent-policy "$V3_PPO_EVAL_OPPONENT_POLICY")
   fi
+  if [ -n "${V3_PPO_ANCHOR_POOL:-}" ]; then
+    EVAL_ARGS+=(--anchor-pool "$V3_PPO_ANCHOR_POOL")
+  fi
+  if [ -n "${V3_PPO_ANCHOR_SEED_BANK:-}" ]; then
+    EVAL_ARGS+=(--anchor-seed-bank "$V3_PPO_ANCHOR_SEED_BANK")
+  fi
   if [ -n "${V3_PPO_ANCHOR_SCRIPTED:-}" ]; then
     EVAL_ARGS+=(--anchor-scripted "$V3_PPO_ANCHOR_SCRIPTED")
+  fi
+  if [ -n "${V3_PPO_ANCHOR_TEMPERATURES:-}" ]; then
+    EVAL_ARGS+=(--anchor-temperatures "$V3_PPO_ANCHOR_TEMPERATURES")
+  fi
+  if [ -n "${V3_PPO_ANCHOR_REFERENCE_TEMPERATURE:-}" ]; then
+    EVAL_ARGS+=(--anchor-reference-temperature "$V3_PPO_ANCHOR_REFERENCE_TEMPERATURE")
+  fi
+  if [ -n "${V3_PPO_ANCHOR_HEADLINE_METRIC:-}" ]; then
+    EVAL_ARGS+=(--anchor-headline-metric "$V3_PPO_ANCHOR_HEADLINE_METRIC")
+  fi
+  if [ "${V3_PPO_ANCHOR_TELEMETRY:-0}" = "1" ]; then
+    EVAL_ARGS+=(--anchor-telemetry)
   fi
   if [ -n "${V3_PPO_EVAL_WORLD_AGE_BINS:-}" ]; then
     EVAL_ARGS+=(--num-world-age-bins "$V3_PPO_EVAL_WORLD_AGE_BINS")

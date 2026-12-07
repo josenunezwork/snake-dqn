@@ -1470,6 +1470,7 @@ def estimate_eval_memory(
     learner_slots: int | None = None,
     num_reference_policies: int | None = None,
     num_scripted_opponents: int | None = None,
+    opponent_seat_counts: Sequence[int] | None = None,
     amp: bool = True,
     gpu: str | None = None,
 ) -> dict[str, Any]:
@@ -1492,7 +1493,11 @@ def estimate_eval_memory(
         n_refs = max(0, int(num_reference_policies or 0))
         n_scr = max(0, int(num_scripted_opponents or 0))
         tot_opps = n_refs + n_scr
-        if tot_opps > 0 and (
+        if opponent_seat_counts is not None and tot_opps > 0:
+            ref_seat_counts = [int(c) for c in opponent_seat_counts[:n_refs]]
+            obs_rows_per_world = min(n_snakes, m_cand + sum(ref_seat_counts))
+            max_pol_rows = total_worlds * max([m_cand, *ref_seat_counts])
+        elif tot_opps > 0 and (
             num_reference_policies is not None or num_scripted_opponents is not None
         ):
             opp_seats = max(0, n_snakes - m_cand)
@@ -1748,6 +1753,7 @@ def act_policy_chunked(
     obs_mask: torch.Tensor,
     *,
     greedy: bool = False,
+    temperature: float = 1.0,
     generator: torch.Generator | None = None,
 ) -> torch.Tensor:
     """Select actions using the exact chunked ``EgoMultiScaleNet.act`` path from training."""
@@ -1763,6 +1769,7 @@ def act_policy_chunked(
             obs_scalars,
             action_mask=obs_mask,
             greedy=greedy,
+            temperature=temperature,
             generator=generator,
             compute_values=False,
         ).actions
@@ -1777,6 +1784,7 @@ def act_policy_chunked(
             obs_scalars[start:end],
             action_mask=obs_mask[start:end],
             greedy=greedy,
+            temperature=temperature,
             generator=generator,
             compute_values=False,
         ).actions
@@ -4661,6 +4669,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional unique display labels matching --references in anchor mode.",
     )
     parser.add_argument(
+        "--anchor-pool",
+        choices=("v1", "v2"),
+        default=None,
+        help=(
+            "Named fixed anchor pool ('v2': frozen g1 [4], rwakc2 [3], medium mnrc1t01 [3] + "
+            "scripted cut_off [1], corpse_vulture [2], wall_pincher [2], ambusher [1], matched "
+            "by SHA-256 against --references)."
+        ),
+    )
+    parser.add_argument(
+        "--anchor-seed-bank",
+        choices=("dev", "heldout"),
+        default=None,
+        help=(
+            "Named anchor seed bank ('dev' = 20261112; 'heldout' = 20270101 — "
+            "use only for final confirmation, never for tuning)."
+        ),
+    )
+    parser.add_argument(
         "--anchor-scripted",
         "--scripted-opponents",
         dest="anchor_scripted",
@@ -4669,6 +4696,60 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Comma-separated scripted opponent policies for anchor mode "
             "(default: cut_off,head_evader; pass 'none' for neural-only reference pool)."
+        ),
+    )
+    parser.add_argument(
+        "--anchor-worlds",
+        type=int,
+        default=None,
+        help=f"Number of parallel worlds for --mode anchor (default: {DEFAULT_H2H_NUM_ENVS}).",
+    )
+    parser.add_argument(
+        "--anchor-learner-slots",
+        type=int,
+        default=None,
+        help="Number of candidate seats per world (1..24) for --mode anchor (default: 8).",
+    )
+    parser.add_argument(
+        "--anchor-seed",
+        type=int,
+        default=None,
+        help=f"Deterministic evaluation seed for --mode anchor (default: {DEFAULT_EVAL_SEED}).",
+    )
+    anchor_temp_group = parser.add_mutually_exclusive_group()
+    anchor_temp_group.add_argument(
+        "--anchor-temperature",
+        type=float,
+        default=None,
+        help="Candidate action temperature for --mode anchor (default: 1.0; 0 = greedy argmax).",
+    )
+    anchor_temp_group.add_argument(
+        "--anchor-temperatures",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated candidate temperatures to evaluate in --mode anchor "
+            "(e.g. 1.0,0.25,0)."
+        ),
+    )
+    parser.add_argument(
+        "--anchor-reference-temperature",
+        type=float,
+        default=None,
+        help="Reference policy action temperature for --mode anchor (default: 1.0).",
+    )
+    parser.add_argument(
+        "--anchor-headline-metric",
+        choices=("window", "final"),
+        default=None,
+        help="Headline mass-share metric and sort key in --mode anchor (default: window).",
+    )
+    parser.add_argument(
+        "--anchor-telemetry",
+        action="store_true",
+        help=(
+            "Enable per-candidate death-cause and behaviour telemetry in --mode anchor "
+            "(default: off)."
         ),
     )
     parser.add_argument(
@@ -4767,7 +4848,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--seed",
         type=int,
-        default=DEFAULT_EVAL_SEED,
+        default=None,
         help=f"Deterministic evaluation seed (default: {DEFAULT_EVAL_SEED}).",
     )
     parser.add_argument(
@@ -4906,23 +4987,144 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "--round-robin DIR_OR_LIST, or --long-game --policy A.pt"
             )
 
+    if (
+        args.anchor_seed is not None
+        and args.seed is not None
+        and int(args.anchor_seed) != int(args.seed)
+    ):
+        parser.error("Conflicting --seed and --anchor-seed values supplied")
+    eff_seed = (
+        int(args.anchor_seed)
+        if args.anchor_seed is not None
+        else (int(args.seed) if args.seed is not None else int(DEFAULT_EVAL_SEED))
+    )
+
+    if mode != "anchor":
+        if (
+            args.anchor_pool is not None
+            or args.anchor_seed_bank is not None
+            or args.anchor_worlds is not None
+            or args.anchor_learner_slots is not None
+            or args.anchor_seed is not None
+            or args.anchor_temperature is not None
+            or args.anchor_temperatures is not None
+            or args.anchor_reference_temperature is not None
+            or args.anchor_headline_metric is not None
+            or bool(args.anchor_telemetry)
+        ):
+            parser.error("--anchor-* flags are only supported in --mode anchor")
+
     dev = normalize_device(args.device)
     ensure_cuda_initialized(dev)
 
     if mode == "anchor":
         from research.v3_ppo.anchor_eval import (
             DEFAULT_ANCHOR_BURNIN_TICKS,
+            DEFAULT_ANCHOR_HEADLINE_METRIC,
             DEFAULT_ANCHOR_LEARNER_SLOTS,
             DEFAULT_ANCHOR_NUM_ENVS,
             DEFAULT_ANCHOR_WINDOW_TICKS,
             evaluate_anchor,
+            get_anchor_pool_spec,
+            normalize_anchor_pool,
+            normalize_anchor_seed_bank,
             parse_anchor_scripted_opponents,
+            parse_anchor_temperatures,
+            resolve_anchor_pool_items,
+            resolve_anchor_seed,
+            validate_anchor_temperature,
         )
+
+        if (
+            args.anchor_worlds is not None
+            and args.num_envs is not None
+            and int(args.anchor_worlds) != int(args.num_envs)
+        ):
+            parser.error("Conflicting --num-envs and --anchor-worlds values supplied")
+        if (
+            args.anchor_learner_slots is not None
+            and args.learner_slots is not None
+            and int(args.anchor_learner_slots) != int(args.learner_slots)
+        ):
+            parser.error("Conflicting --learner-slots and --anchor-learner-slots values supplied")
+        if args.anchor_temperature is not None and args.anchor_temperatures is not None:
+            parser.error("Specify either --anchor-temperature or --anchor-temperatures, not both")
+        if args.greedy and (
+            args.anchor_temperature is not None
+            or args.anchor_temperatures is not None
+            or args.anchor_reference_temperature is not None
+        ):
+            parser.error(
+                "Cannot combine --greedy with --anchor-temperature(s) or "
+                "--anchor-reference-temperature; use --anchor-temperature 0 instead"
+            )
+        try:
+            parse_anchor_temperatures(
+                temperature=args.anchor_temperature,
+                temperatures=args.anchor_temperatures,
+            )
+            if args.anchor_reference_temperature is not None:
+                validate_anchor_temperature(
+                    args.anchor_reference_temperature,
+                    field_name="anchor_reference_temperature",
+                )
+        except ValueError as exc:
+            parser.error(str(exc))
 
         verified_candidates: dict[str, Path] = {}
         ledger_ls: int | None = None
+        ledger_temps: Sequence[float | int | str] | None = None
+        ledger_ref_temp: float | None = None
+        ledger_headline: str | None = None
+        ledger_telemetry: bool = False
+        ledger_pool: str | None = None
+        ledger_seed_bank: str | None = None
+        ledger_seat_counts: Sequence[int] | None = None
         if args.ledger is not None and args.candidates is None and args.references is None:
             assert args.input_dir is not None
+            ledger_doc = json.loads(Path(args.ledger).read_text(encoding="utf-8"))
+            anchor_spec_doc = (
+                ledger_doc.get("anchor_eval")
+                if isinstance(ledger_doc, Mapping)
+                and isinstance(ledger_doc.get("anchor_eval"), Mapping)
+                else {}
+            )
+            if isinstance(anchor_spec_doc.get("temperatures"), Sequence) and not isinstance(
+                anchor_spec_doc.get("temperatures"), (str, bytes)
+            ):
+                ledger_temps = [float(x) for x in anchor_spec_doc["temperatures"]]
+            if anchor_spec_doc.get("reference_temperature") is not None:
+                ledger_ref_temp = float(anchor_spec_doc["reference_temperature"])
+            if anchor_spec_doc.get("headline_metric") is not None:
+                ledger_headline = str(anchor_spec_doc["headline_metric"])
+            ledger_telemetry = bool(anchor_spec_doc.get("telemetry", False))
+            if anchor_spec_doc.get("anchor_pool") is not None:
+                ledger_pool = str(anchor_spec_doc["anchor_pool"])
+            if anchor_spec_doc.get("seed_bank") is not None:
+                ledger_seed_bank = str(anchor_spec_doc["seed_bank"])
+            if isinstance(anchor_spec_doc.get("opponent_seat_counts"), Sequence) and not isinstance(
+                anchor_spec_doc.get("opponent_seat_counts"), (str, bytes)
+            ):
+                ledger_seat_counts = [int(x) for x in anchor_spec_doc["opponent_seat_counts"]]
+            if (
+                args.anchor_pool is not None
+                and ledger_pool is not None
+                and normalize_anchor_pool(args.anchor_pool) != normalize_anchor_pool(ledger_pool)
+            ):
+                parser.error(
+                    f"Conflicting --anchor-pool={args.anchor_pool!r} and ledger "
+                    f"anchor_pool={ledger_pool!r}"
+                )
+            if (
+                args.anchor_seed_bank is not None
+                and ledger_seed_bank is not None
+                and normalize_anchor_seed_bank(args.anchor_seed_bank)
+                != normalize_anchor_seed_bank(ledger_seed_bank)
+            ):
+                parser.error(
+                    f"Conflicting --anchor-seed-bank={args.anchor_seed_bank!r} and ledger "
+                    f"seed_bank={ledger_seed_bank!r}"
+                )
             (
                 anchor_cands,
                 anchor_refs,
@@ -4940,9 +5142,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                 fast_learner_ops=args.fast_learner_ops,
                 compile_model=bool(args.compile),
             )
-            if args.anchor_scripted is not None:
+            eff_pool = normalize_anchor_pool(args.anchor_pool or ledger_pool)
+            eff_seat_counts: Sequence[int] | None = ledger_seat_counts
+            if eff_pool is not None:
+                pool_spec = get_anchor_pool_spec(eff_pool)
+                if args.anchor_scripted is not None:
+                    req_scr = parse_anchor_scripted_opponents(args.anchor_scripted)
+                    if req_scr != pool_spec["scripted_opponents"]:
+                        parser.error(
+                            f"Conflicting --anchor-scripted={args.anchor_scripted!r} for "
+                            f"--anchor-pool {eff_pool}"
+                        )
+                anchor_scripted = pool_spec["scripted_opponents"]
+                eff_seat_counts = pool_spec["opponent_seat_counts"]
+            elif args.anchor_scripted is not None:
                 anchor_scripted = parse_anchor_scripted_opponents(args.anchor_scripted)
         else:
+            eff_pool = normalize_anchor_pool(args.anchor_pool)
+            eff_seat_counts = None
             cand_sources = args.candidates if args.candidates is not None else args.policies
             if not cand_sources:
                 parser.error("--mode anchor requires --candidates DIR_OR_LIST")
@@ -4956,9 +5173,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.references
                 else []
             )
+            if eff_pool is not None and not ref_paths:
+                parser.error(
+                    f"--anchor-pool {eff_pool} requires --references supplying checkpoint paths "
+                    "matching the pool's committed SHA-256s"
+                )
             if args.labels is not None:
                 resolve_unique_labels(cand_paths, args.labels)
-            if args.reference_labels is not None and ref_paths:
+            if eff_pool is None and args.reference_labels is not None and ref_paths:
                 resolve_unique_labels(ref_paths, args.reference_labels)
 
             loaded_by_resolved: dict[Path, LoadedEvalPolicy] = {}
@@ -4981,28 +5203,91 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             anchor_cands = [replace(pol, label=lbl) for pol, lbl in zip(raw_cands, cand_lbls)]
 
-            if ref_paths:
-                raw_refs = [loaded_by_resolved[Path(p).resolve()] for p in ref_paths]
+            raw_refs_all = [loaded_by_resolved[Path(p).resolve()] for p in ref_paths]
+            if eff_pool is not None:
+                pool_spec = get_anchor_pool_spec(eff_pool)
+                if args.anchor_scripted is not None:
+                    req_scr = parse_anchor_scripted_opponents(args.anchor_scripted)
+                    if req_scr != pool_spec["scripted_opponents"]:
+                        parser.error(
+                            f"Conflicting --anchor-scripted={args.anchor_scripted!r} for "
+                            f"--anchor-pool {eff_pool}"
+                        )
+                try:
+                    raw_refs = resolve_anchor_pool_items(
+                        eff_pool,
+                        [*raw_refs_all, *raw_cands],
+                        get_sha256=lambda pol: pol.source_checkpoint_sha256,
+                        source_label="--references",
+                    )
+                except ValueError as exc:
+                    parser.error(str(exc))
                 ref_lbls = resolve_unique_labels(
                     [Path(pol.source_checkpoint_path) for pol in raw_refs],
                     args.reference_labels,
                 )
                 anchor_refs = [replace(pol, label=lbl) for pol, lbl in zip(raw_refs, ref_lbls)]
+                anchor_scripted = pool_spec["scripted_opponents"]
+                eff_seat_counts = pool_spec["opponent_seat_counts"]
             else:
-                anchor_refs = []
-            anchor_scripted = parse_anchor_scripted_opponents(args.anchor_scripted)
+                if raw_refs_all:
+                    ref_lbls = resolve_unique_labels(
+                        [Path(pol.source_checkpoint_path) for pol in raw_refs_all],
+                        args.reference_labels,
+                    )
+                    anchor_refs = [
+                        replace(pol, label=lbl) for pol, lbl in zip(raw_refs_all, ref_lbls)
+                    ]
+                else:
+                    anchor_refs = []
+                anchor_scripted = parse_anchor_scripted_opponents(args.anchor_scripted)
 
+        try:
+            eff_anchor_seed, eff_seed_bank = resolve_anchor_seed(
+                seed=args.seed,
+                anchor_seed=args.anchor_seed,
+                seed_bank=(args.anchor_seed_bank or ledger_seed_bank),
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+
+        req_ls = (
+            args.anchor_learner_slots
+            if args.anchor_learner_slots is not None
+            else args.learner_slots
+        )
         eff_anchor_ls = (
-            int(args.learner_slots)
-            if args.learner_slots is not None
+            int(req_ls)
+            if req_ls is not None
             else (int(ledger_ls) if ledger_ls is not None else int(DEFAULT_ANCHOR_LEARNER_SLOTS))
         )
+        req_envs = args.anchor_worlds if args.anchor_worlds is not None else args.num_envs
+        eff_anchor_envs = DEFAULT_ANCHOR_NUM_ENVS if req_envs is None else int(req_envs)
+        eff_temperatures = (
+            args.anchor_temperatures
+            if args.anchor_temperatures is not None
+            else (None if args.anchor_temperature is not None else ledger_temps)
+        )
+        eff_ref_temp = (
+            args.anchor_reference_temperature
+            if args.anchor_reference_temperature is not None
+            else ledger_ref_temp
+        )
+        eff_headline = (
+            args.anchor_headline_metric
+            if args.anchor_headline_metric is not None
+            else (ledger_headline or DEFAULT_ANCHOR_HEADLINE_METRIC)
+        )
+        eff_telemetry = bool(args.anchor_telemetry) or bool(ledger_telemetry)
         with SignalStopFlag() as stop_flag:
             result = evaluate_anchor(
                 anchor_cands,
                 anchor_refs,
-                scripted_opponents=anchor_scripted,
-                num_envs=DEFAULT_ANCHOR_NUM_ENVS if args.num_envs is None else int(args.num_envs),
+                scripted_opponents=(None if eff_pool else anchor_scripted),
+                opponent_seat_counts=eff_seat_counts,
+                anchor_pool=eff_pool,
+                seed_bank=eff_seed_bank,
+                num_envs=eff_anchor_envs,
                 learner_slots=eff_anchor_ls,
                 burnin_ticks=(
                     DEFAULT_ANCHOR_BURNIN_TICKS
@@ -5015,7 +5300,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     else int(args.window_ticks)
                 ),
                 greedy=bool(args.greedy),
-                seed=int(args.seed),
+                temperature=args.anchor_temperature,
+                temperatures=eff_temperatures,
+                reference_temperature=eff_ref_temp,
+                headline_metric=eff_headline,
+                telemetry=eff_telemetry,
+                seed=eff_anchor_seed,
                 bootstrap_samples=int(args.bootstrap_samples),
                 arena_radius=args.arena_radius,
                 output_dir=args.output_dir,
@@ -5144,7 +5434,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     ),
                     mass_bin_ticks=int(args.mass_bin_ticks),
                     greedy=bool(args.greedy),
-                    seed=int(args.seed),
+                    seed=eff_seed,
                     bootstrap_samples=int(args.bootstrap_samples),
                     should_stop=_coop_stop,
                 )
@@ -5164,7 +5454,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     ),
                     mass_bin_ticks=int(args.mass_bin_ticks),
                     greedy=bool(args.greedy),
-                    seed=int(args.seed),
+                    seed=eff_seed,
                     bootstrap_samples=int(args.bootstrap_samples),
                     bt_prior_wins=float(args.bt_prior),
                     batched=bool(args.batched_pairs),
@@ -5198,7 +5488,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     life_age_edges=l_edges,
                     victim_length_edges=v_edges,
                     greedy=bool(args.greedy),
-                    seed=int(args.seed),
+                    seed=eff_seed,
                     should_stop=_coop_stop,
                 )
 

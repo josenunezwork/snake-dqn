@@ -108,6 +108,10 @@ OpponentPolicy = Literal[
     "cardinal6_safe",
     "head_evader",
     "cut_off",
+    "coiler",
+    "corpse_vulture",
+    "wall_pincher",
+    "ambusher",
 ]
 VALID_OPPONENT_POLICIES: tuple[OpponentPolicy, ...] = (
     "food_seeking",
@@ -115,6 +119,10 @@ VALID_OPPONENT_POLICIES: tuple[OpponentPolicy, ...] = (
     "cardinal6_safe",
     "head_evader",
     "cut_off",
+    "coiler",
+    "corpse_vulture",
+    "wall_pincher",
+    "ambusher",
 )
 DEFAULT_TRAIN_EVAL_OPPONENTS: tuple[OpponentPolicy, ...] = ("food_seeking", "random_safe")
 

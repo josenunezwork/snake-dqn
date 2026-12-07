@@ -17,15 +17,10 @@ import torch
 from research.arena_ppo.runtime import normalize_device, synchronize_device
 from research.game_v3.obs import LearnerIndex, allocate_obs_batch, build_obs
 from research.game_v3.rng import rng_u63_np
-from research.game_v3.scripted import (
-    cardinal6_safe_actions,
-    food_seeking_actions,
-    random_safe_actions,
-)
 from research.game_v3.sim import GameV3Sim, StepInfo
 from research.v3_ppo.config import DEFAULT_TRAIN_EVAL_OPPONENTS, OpponentPolicy, V3PPOConfig
 from research.v3_ppo.net import EgoMultiScaleNet
-from research.v3_ppo.scripted_opponents import cut_off_actions, head_evader_actions
+from research.v3_ppo.scripted_opponents import SCRIPTED_OPPONENT_REGISTRY
 
 DEFAULT_EVAL_OPPONENTS: tuple[OpponentPolicy, ...] = DEFAULT_TRAIN_EVAL_OPPONENTS
 _EVAL_EVENT_FLUSH_TICKS: int = 256
@@ -58,17 +53,10 @@ def derive_world_seeds(base_seed: int, num_envs: int, *, stream_id: int = 0) -> 
 
 def scripted_opponent_actions(sim: GameV3Sim, policy_kind: OpponentPolicy) -> torch.Tensor:
     """Compute ``(E, N)`` int64 actions on ``sim.device`` for ``policy_kind``."""
-    if policy_kind == "food_seeking":
-        return food_seeking_actions(sim)
-    if policy_kind == "random_safe":
-        return random_safe_actions(sim)
-    if policy_kind == "cardinal6_safe":
-        return cardinal6_safe_actions(sim)
-    if policy_kind == "head_evader":
-        return head_evader_actions(sim)
-    if policy_kind == "cut_off":
-        return cut_off_actions(sim)
-    raise ValueError(f"Unsupported opponent_policy {policy_kind!r}")
+    fn = SCRIPTED_OPPONENT_REGISTRY.get(policy_kind)
+    if fn is None:
+        raise ValueError(f"Unsupported opponent_policy {policy_kind!r}")
+    return fn(sim)
 
 
 def compute_step_reward(
