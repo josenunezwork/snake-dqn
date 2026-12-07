@@ -2343,7 +2343,15 @@ def test_recipe_change_continuation_and_second_continuation_execute_through_real
     from research.v3_ppo.prepare import main as prepare_cli_main
 
     job_sh_path = ROOT / "research" / "v3_ppo" / "job.sh"
-    py_bin_dir = str(Path(sys.executable).resolve().parent)
+    # job.sh calls bare `python` (its bytes are pinned by the packet byte-identity tests,
+    # so it is not edited). Put a `python` that is this test's interpreter first on PATH;
+    # the directory of the resolved interpreter is not enough, because for a venv that
+    # is the base installation, without torch.
+    py_bin_dir = tmp_path / "job_sh_python" / "bin"
+    py_bin_dir.mkdir(parents=True)
+    python_shim = py_bin_dir / "python"
+    python_shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+    python_shim.chmod(0o755)
 
     def _exec_real_job_sh(pkt_dir: Path, run_dir: Path) -> subprocess.CompletedProcess[str]:
         mf = json.loads((pkt_dir / "dispatch-manifest.json").read_text(encoding="utf-8"))
@@ -2366,6 +2374,7 @@ def test_recipe_change_continuation_and_second_continuation_execute_through_real
             **{k: str(v) for k, v in mf["env"].items()},
             "SNAKE_DQN_DEVICE": "cpu",
         }
+        assert shutil.which("python", path=env["PATH"]) == str(python_shim)
         return subprocess.run(
             ["bash", str(job_sh_path)],
             cwd=str(ROOT),

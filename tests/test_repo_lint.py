@@ -229,6 +229,42 @@ def test_command_line_exit_codes(scratch: Path, capsys: pytest.CaptureFixture[st
     assert main(["--root", str(scratch), "--base", "no-such-ref"]) == 1
 
 
+def test_default_base_works_without_a_local_main(
+    scratch: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # No `main` and no remote (the scratch branch is `work`): compare with HEAD, say so.
+    assert main(["--root", str(scratch)]) == 0
+    assert "comparing with HEAD" in capsys.readouterr().err
+    _write(scratch, "docs/research/intent.md", "changed\n")
+    assert main(["--root", str(scratch)]) == 1  # uncommitted edits are still checked
+    _git(scratch, "checkout", "--", "docs/research/intent.md")
+
+    # A detached clone whose only `main` is the remote one: compare with origin/main,
+    # which also covers commits made in the clone.
+    _git(scratch, "branch", "main")
+    clone = tmp_path / "clone"
+    _git(tmp_path, "clone", "-q", str(scratch), str(clone))
+    for key, value in (("user.email", "lint@example.invalid"), ("user.name", "lint")):
+        _git(clone, "config", key, value)
+    _git(clone, "checkout", "-q", "--detach", "origin/main")
+    for branch in _git(clone, "branch", "--format=%(refname:short)").splitlines():
+        if not branch.startswith("("):
+            _git(clone, "branch", "-q", "-D", branch)
+    assert _git(clone, "branch", "--list", "main") == ""
+    capsys.readouterr()
+    assert main(["--root", str(clone)]) == 0
+    assert "comparing with origin/main" in capsys.readouterr().err
+    _write(clone, "docs/research/intent.md", "changed\n")
+    _commit(clone, "edit a bound file")
+    assert main(["--root", str(clone)]) == 1
+    assert "hash-bound: docs/research/intent.md" in capsys.readouterr().out
+
+    # With a local `main` there is no notice, and a named base that is missing still fails.
+    assert main(["--root", str(scratch)]) == 0
+    assert capsys.readouterr().err == ""
+    assert main(["--root", str(scratch), "--base", "no-such-ref"]) == 1
+
+
 def test_this_repository_satisfies_the_static_rules() -> None:
     static = [name for name in rules.RULES if name not in rules.DIFF_RULES]
     findings = rules.run(REPO_ROOT, base=None, rules=static)

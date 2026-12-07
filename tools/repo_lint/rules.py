@@ -135,6 +135,32 @@ def merge_base(root: Path, base: str) -> Optional[str]:
     return out or None
 
 
+DEFAULT_BASES = ("main", "origin/main")
+
+
+def resolve_default_base(root: Path) -> tuple[Optional[str], Optional[str]]:
+    """Pick the comparison commit when the caller named none: ``(commit, notice)``.
+
+    A fresh or detached clone often has no local ``main``. Try ``main``, then
+    ``origin/main``, then ``HEAD`` itself (only uncommitted edits are compared).
+    ``notice`` is None when ``main`` was used, and says what was used otherwise.
+    A repository without any commit gives ``(None, notice)``.
+    """
+    for name in DEFAULT_BASES:
+        commit = merge_base(root, name)
+        if commit:
+            notice = None if name == DEFAULT_BASES[0] else f"no local 'main'; comparing with {name}"
+            return commit, notice
+    head = git(root, "rev-parse", "--verify", "--quiet", "HEAD", check=False).decode().strip()
+    tried = ", ".join(DEFAULT_BASES)
+    if head:
+        return head, (
+            f"none of {tried} found; comparing with HEAD, so only uncommitted edits are "
+            "checked by the diff rules (pass --base <commit> to check commits too)"
+        )
+    return None, f"none of {tried} found and no commit yet; the diff rules are skipped"
+
+
 def changed_existing_files(root: Path, base: str) -> list[str]:
     """Paths that existed at ``base`` and are modified, deleted or renamed since."""
     raw = git(root, "diff", "--name-status", "-z", "--diff-filter=MDRT", base).decode()

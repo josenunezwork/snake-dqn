@@ -558,6 +558,17 @@ _V3_PPO_FLOAT_FIELDS: tuple[str, ...] = (
     "eval_estimated_seconds",
 )
 
+# Float fields that must be finite and strictly greater than zero. ``__post_init__``
+# checks every name here, and the tests are parametrized from this tuple, so a new
+# positive field needs only one more entry. ``max_grad_norm`` is here because a
+# zero norm removes every gradient and a negative one flips its sign.
+V3_PPO_POSITIVE_FLOAT_FIELDS: tuple[str, ...] = (
+    "lr",
+    "adam_eps",
+    "clip_ratio",
+    "max_grad_norm",
+)
+
 _V3_PPO_BOOL_FIELDS: tuple[str, ...] = (
     "amp",
     "use_channels_last",
@@ -776,14 +787,12 @@ class V3PPOConfig:
             raise ValueError(f"gamma must be in [0, 1], got {self.gamma}")
         if not (0.0 <= float(self.gae_lambda) <= 1.0):
             raise ValueError(f"gae_lambda must be in [0, 1], got {self.gae_lambda}")
-        if not math.isfinite(self.lr) or float(self.lr) <= 0.0:
-            raise ValueError(f"lr must be finite and > 0, got {self.lr}")
-        if not math.isfinite(self.adam_eps) or float(self.adam_eps) <= 0.0:
-            raise ValueError(f"adam_eps must be finite and > 0, got {self.adam_eps}")
+        for positive_name in V3_PPO_POSITIVE_FLOAT_FIELDS:
+            positive_val = getattr(self, positive_name)
+            if not math.isfinite(positive_val) or float(positive_val) <= 0.0:
+                raise ValueError(f"{positive_name} must be finite and > 0, got {positive_val}")
         if not math.isfinite(self.weight_decay) or float(self.weight_decay) < 0.0:
             raise ValueError(f"weight_decay must be finite and >= 0, got {self.weight_decay}")
-        if not math.isfinite(self.clip_ratio) or float(self.clip_ratio) <= 0.0:
-            raise ValueError(f"clip_ratio must be finite and > 0, got {self.clip_ratio}")
         if int(self.ppo_epochs) < 1:
             raise ValueError(f"ppo_epochs must be >= 1, got {self.ppo_epochs}")
         if self.minibatch_size is not None and int(self.minibatch_size) < 1:

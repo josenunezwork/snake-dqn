@@ -3,10 +3,10 @@
 Rules for every agent (Claude, Codex, `agy`) working in this repository. This file holds only what a check cannot decide. Mechanical rules are code: run the repository lint before every commit and fix what it reports.
 
 ```bash
-PYTHONPATH=. ./venv/bin/python -m tools.repo_lint   # compares your work against main
+PYTHONPATH=. ./venv/bin/python -m tools.repo_lint   # against main; origin/main or HEAD in a fresh clone
 ```
 
-It refuses: an edit to any file whose sha256 is recorded in the repo (add a sibling erratum or status file instead); an edit to a frozen path without a `Frozen-Path-OK: <glob> <reason>` commit trailer; held-out seed namespaces outside the known guards; new `/Users/` paths in tests; missing type hints in `research/game_v3/` and `research/v3_ppo/`; scripts that call `colab` themselves; private notes in this public repo; broken paths in this file. The rules and their lists are in `tools/repo_lint/rules.py`; CI runs them (`.github/workflows/ci.yml`, job `repo-rules`).
+Its two diff rules need a way out you should know: a file whose sha256 is recorded in the repo is never edited (add a sibling erratum or status file), and a frozen path needs a `Frozen-Path-OK: <glob> <reason>` commit trailer. The other rules explain themselves when they fire (`tools/repo_lint/rules.py`); CI runs them all.
 
 ## Where things are
 
@@ -43,12 +43,12 @@ It refuses: an edit to any file whose sha256 is recorded in the repo (add a sibl
 
 ## On this Mac
 
-- Use `./venv/bin/python` (in a worktree: the main checkout's `venv`). Prefix Python and pytest with `nice -n 15` and thread caps of 1 (the variables are listed in `tools/sandbox/admission.py::environment`). At most 2 processes; targeted tests, not the full suite; leave no background process behind.
+- Use `./venv/bin/python` (in a worktree: the main checkout's `venv`). Prefix Python and pytest with `nice -n 15` and thread caps of 1 (the variables are listed in `tools/sandbox/admission.py::environment`). At most 2 processes; targeted tests, not the full suite (trainer: `make test-v3-fast`); leave no background process behind.
 - The served Watch app runs in tmux session `snake-web` on port 8000. Never start a second server on that port, and never create, attach to or kill tmux sessions.
 
 ## Changing code
 
 - Smallest diff that does the job. A refactor or cleanup must not change behaviour: lookup paths, fallbacks, tie-break order and log schemas stay the same.
-- A new option leaves the default path byte-identical, and a test proves it. A bug fix or guard comes with a test that fails without it.
+- A new option leaves the default path byte-identical, and a test proves it. A bug fix or guard comes with tests that fail without it: `PYTHONPATH=. ./venv/bin/python tools/check_new_tests_fail_on_base.py --base main` lists the ones that do not.
 - Never loosen an assertion, tolerance or failure count to make a test or preflight pass, and never change a registered value to make a run fit.
 - Style is whatever `make lint` and the pre-commit hooks accept; Google-style docstrings.
