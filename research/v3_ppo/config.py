@@ -2462,6 +2462,16 @@ def validate_memory_budget(
     return est
 
 
+def estimate_light_checkpoint_bytes(cfg: V3PPOConfig) -> int:
+    """Return budgeted LIGHT checkpoint bytes, including compact bf16 self-snapshots if enabled."""
+    preset = get_net_preset(cfg.net_size)
+    est_bytes = int(preset.est_light_checkpoint_bytes)
+    if int(cfg.league_historical_slots) > 0 and int(cfg.league_self_snapshot_every_updates) > 0:
+        snap_bf16_bytes = int(math.ceil(preset.memory_model_param_count * 2 * 1.05))
+        est_bytes += int(cfg.league_max_pool_size) * snap_bf16_bytes
+    return est_bytes
+
+
 def estimate_checkpoint_export_caps(
     cfg: V3PPOConfig,
     *,
@@ -2515,8 +2525,9 @@ def estimate_checkpoint_export_caps(
     max_single_world_bytes = max(budgeted_world_bytes, int(math.ceil(raw_world_bytes * 1.05)))
     shard_cap_bytes = int(cfg.checkpoint_shard_bytes)
 
-    # LIGHT checkpoint = fp32 weights + Adam m/v (12 bytes/param) + RNG/counters/pickle framing.
-    est_light_bytes = get_net_preset(cfg.net_size).est_light_checkpoint_bytes
+    # LIGHT checkpoint = fp32 weights + Adam m/v (12 bytes/param) + RNG/counters/pickle framing
+    # (+ compact bf16 actor-only league self-snapshots when self-snapshots are enabled).
+    est_light_bytes = estimate_light_checkpoint_bytes(cfg)
 
     est_full_sim_bytes = int(cfg.num_envs) * budgeted_world_bytes
     est_shards_per_full = max(1, int(math.ceil(float(est_full_sim_bytes) / float(shard_cap_bytes))))

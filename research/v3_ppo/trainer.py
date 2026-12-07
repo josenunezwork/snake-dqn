@@ -1115,6 +1115,9 @@ class V3PPOTrainer:
             out["recipe_change_history"] = [dict(r) for r in self.cfg.recipe_change_history]
         if self.league is not None:
             out["league_state"] = self.league.state_dict()
+            light_self_snaps = self.league.export_self_snapshots(compact_bf16=True)
+            if light_self_snaps:
+                out["league_self_snapshots"] = light_self_snaps
         if int(self.cfg.world_reset_age_ticks) > 0:
             out["world_reset_state"] = {
                 "world_resets_executed": int(self.world_resets_executed),
@@ -1475,7 +1478,9 @@ class V3PPOTrainer:
             if self.league is not None:
                 self.league.bind_sim(self.sim)
                 self_snaps = (
-                    (shard_objs[0].get("league_self_snapshots") or ()) if shard_objs else ()
+                    (shard_objs[0].get("league_self_snapshots") if shard_objs else None)
+                    or light_ckpt.get("league_self_snapshots")
+                    or ()
                 )
                 if isinstance(light_ckpt.get("league_state"), dict):
                     self.league.load_state_dict(
@@ -1535,9 +1540,11 @@ class V3PPOTrainer:
                 self._apply_staggered_world_phases(salt=1000 + int(self.updates_completed))
             if self.league is not None:
                 if isinstance(ckpt.get("league_state"), dict):
+                    raw_light_snaps = ckpt.get("league_self_snapshots")
+                    light_snaps = raw_light_snaps if isinstance(raw_light_snaps, list) else None
                     self.league.load_state_dict(
                         ckpt["league_state"],
-                        self_snapshots=None,
+                        self_snapshots=light_snaps,
                         exact_seats=False,
                         restore_rng=restore_rng,
                     )

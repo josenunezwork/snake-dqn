@@ -1371,3 +1371,134 @@ def test_league_shared_tactical_frame_device_respawn_per_world_batching_and_comp
     assert rebuild_calls == 0
     assert base_frame_calls == 1
     assert tr_resp.league.seat_reassignments == prev_reassignments + 3
+
+
+def test_self_snapshots_survive_light_checkpoint_continuation_in_compact_bf16(
+    tmp_path: Path,
+) -> None:
+    """LIGHT checkpoints persist compact bf16 actor-only self-snapshots and restore them."""
+    from dataclasses import replace
+
+    g_cfg = _tiny_game_cfg(num_snakes=8)
+    staged_ckpt = _save_dummy_light_ckpt(tmp_path / "staged_0.pt", seed=2101, game_cfg=g_cfg)
+
+    # 1. Mixed staged + self-snapshot pool: train 2 updates so self:u1 and self:u2 are added
+    cfg = V3PPOConfig(
+        game_config=g_cfg,
+        num_envs=3,
+        learner_slots=4,
+        league_historical_slots=2,
+        league_scripted_slots=2,
+        league_scripted_opponents=("cut_off", "head_evader"),
+        league_sampling="pfsp",
+        league_reassign_mode="periodic",
+        league_resample_every_updates=1,
+        league_self_snapshot_every_updates=1,
+        league_max_pool_size=5,
+        rollout_len=2,
+        minibatch_size=12,
+        ppo_epochs=1,
+        amp=False,
+        use_channels_last=False,
+        eval_every_minutes=0.0,
+        seed=20261209,
+    )
+    tr1 = V3PPOTrainer(cfg, device="cpu", historical_pool=[staged_ckpt])
+    tr1.train_step()
+    tr1.train_step()
+    assert tr1.league is not None
+    assert [m.label for m in tr1.league.pool] == [
+        tr1.league.pool[0].label,
+        "self:u1",
+        "self:u2",
+    ]
+    orig_pool_labels = [m.label for m in tr1.league.pool]
+    orig_pool_ids = [m.member_id for m in tr1.league.pool]
+    orig_win_emas = [m.win_rate_ema for m in tr1.league.pool]
+    orig_seat_ticks = [m.seat_ticks for m in tr1.league.pool]
+    orig_snap_sds = {
+        m.label: {
+            k: v.detach().clone()
+            for k, v in m.model.state_dict().items()
+            if not k.startswith("value_head.")
+        }
+        for m in tr1.league.pool
+        if m.origin == "self_snapshot"
+    }
+
+    light_p = tmp_path / "snap_light_u2.pt"
+    tr1.save_light_checkpoint(light_p)
+    raw_ckpt = torch.load(light_p, map_location="cpu", weights_only=False)
+    assert "league_self_snapshots" in raw_ckpt
+    saved_snaps = raw_ckpt["league_self_snapshots"]
+    assert len(saved_snaps) == 2
+    for snap_entry in saved_snaps:
+        assert snap_entry["actor_dtype"] == "bfloat16"
+        asd = snap_entry["actor_state_dict"]
+        assert asd
+        assert not any(k.startswith("value_head.") for k in asd)
+        for t_val in asd.values():
+            if t_val.is_floating_point():
+                assert t_val.dtype == torch.bfloat16
+
+    # Resume into a LIGHT continuation (even with changed num_envs=2!) and verify round-trip
+    cfg_cont = replace(cfg, num_envs=2)
+    tr2 = V3PPOTrainer(cfg_cont, device="cpu", historical_pool=[staged_ckpt])
+    tr2.load_checkpoint(light_p)
+    assert tr2.league is not None
+    assert [m.label for m in tr2.league.pool] == orig_pool_labels
+    assert [m.member_id for m in tr2.league.pool] == orig_pool_ids
+    assert [m.win_rate_ema for m in tr2.league.pool] == pytest.approx(orig_win_emas)
+    assert [m.seat_ticks for m in tr2.league.pool] == orig_seat_ticks
+    for m in tr2.league.pool:
+        if m.origin == "self_snapshot":
+            restored_sd = m.model.state_dict()
+            for k, orig_v in orig_snap_sds[m.label].items():
+                exp_v = orig_v.to(torch.bfloat16).to(restored_sd[k].dtype)
+                assert torch.equal(restored_sd[k], exp_v), (m.label, k)
+
+    # Step 1 more update: self:u3 appends cleanly with distinct member_id
+    tr2.train_step()
+    assert [m.label for m in tr2.league.pool] == [*orig_pool_labels, "self:u3"]
+    assert len({m.member_id for m in tr2.league.pool}) == 4
+
+    # 2. Self-snapshot-only league (zero staged historical_pool) round-trips via run_training_job
+    out_s1 = tmp_path / "self_only_s1"
+    cfg_self_only = replace(cfg, total_updates=2)
+    res_s1 = run_training_job(
+        cfg=cfg_self_only,
+        output_dir=out_s1,
+        work_dir=tmp_path / "work_s1",
+        device="cpu",
+    )
+    assert res_s1["status"] == "PASS"
+    assert [m["label"] for m in res_s1["league_stats"]["members"]] == ["self:u1", "self:u2"]
+
+    pkt_s2 = tmp_path / "pkt_self_only_s2"
+    out_s2 = tmp_path / "self_only_s2"
+    prepare_v3_ppo_packet(
+        pkt_s2,
+        commit="HEAD",
+        mode="train",
+        gpu="L4",
+        hours=0.5,
+        prior_output_dir=out_s1,
+        prior_kind="checkpoint",
+        allow_missing_canary_receipt=True,
+        allow_unmerged_commit=True,
+        output_dir=out_s2,
+    )
+    res_s2 = run_training_job(
+        cfg=replace(cfg_self_only, total_updates=3),
+        output_dir=out_s2,
+        work_dir=tmp_path / "work_s2",
+        device="cpu",
+        input_dir=pkt_s2 / "inputs",
+        ledger_path=pkt_s2 / "inputs" / "verified-ledger.json",
+    )
+    assert res_s2["status"] == "PASS"
+    assert [m["label"] for m in res_s2["league_stats"]["members"]] == [
+        "self:u1",
+        "self:u2",
+        "self:u3",
+    ]

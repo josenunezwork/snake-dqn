@@ -208,13 +208,33 @@ def _clone_actor_model(
     return cloned, hasher.hexdigest()
 
 
-def _extract_actor_cpu_state_dict(model: EgoMultiScaleNet) -> dict[str, torch.Tensor]:
-    """Extract CPU actor-only tensors (excluding ``value_head.*``) for FULL checkpointing."""
-    return {
-        k: v.detach().cpu().clone()
-        for k, v in model.state_dict().items()
-        if not k.startswith("value_head.")
-    }
+def _extract_actor_cpu_state_dict(
+    model: EgoMultiScaleNet,
+    *,
+    compact_bf16: bool = False,
+) -> dict[str, torch.Tensor]:
+    """Extract CPU actor-only tensors (excluding ``value_head.*``), optionally in ``bfloat16``."""
+    out: dict[str, torch.Tensor] = {}
+    for k, v in model.state_dict().items():
+        if k.startswith("value_head."):
+            continue
+        if compact_bf16 and v.is_floating_point():
+            out[k] = v.detach().to(device="cpu", dtype=torch.bfloat16).contiguous().clone()
+        else:
+            out[k] = v.detach().cpu().clone()
+    return out
+
+
+def _infer_actor_in_channels(actor_sd: Mapping[str, torch.Tensor], fallback: int) -> int:
+    """Infer raster input channel count from ``stem_s1`` weights in ``actor_sd``."""
+    base_w = actor_sd.get("stem_s1.net.0.weight")
+    if not isinstance(base_w, torch.Tensor) or base_w.ndim != 4:
+        return int(fallback)
+    ch = int(base_w.shape[1])
+    adap_w = actor_sd.get("stem_s1.input_adapter.weight")
+    if isinstance(adap_w, torch.Tensor) and adap_w.ndim == 4:
+        ch += int(adap_w.shape[1])
+    return ch
 
 
 def _build_frozen_actor_from_cpu_state(
@@ -224,11 +244,12 @@ def _build_frozen_actor_from_cpu_state(
     cfg: V3PPOConfig,
     device: torch.device,
 ) -> EgoMultiScaleNet:
-    """Reconstruct a frozen ``EgoMultiScaleNet`` from an actor-only state dict."""
+    """Reconstruct a frozen ``EgoMultiScaleNet`` from an ``fp32`` or ``bf16`` actor state dict."""
+    in_ch = _infer_actor_in_channels(actor_sd, obs_layout_from_ppo_config(cfg).channels)
     with preserve_rng_state():
         net_cfg = EgoMultiScaleNetConfig.from_size(
             net_size,
-            in_channels=obs_layout_from_ppo_config(cfg).channels,
+            in_channels=in_ch,
             use_channels_last=bool(cfg.use_channels_last),
             use_bf16_autocast=(bool(cfg.amp) and device.type == "cuda"),
             fast_preprocess=bool(cfg.fast_learner_ops),
@@ -1436,8 +1457,8 @@ class LeagueManager:
             f"members={json.dumps(compact_members, separators=(',', ':'))}"
         )
 
-    def export_self_snapshots(self) -> list[dict[str, Any]]:
-        """Export frozen actor weights for ``self_snapshot`` pool members (for FULL checkpoints)."""
+    def export_self_snapshots(self, *, compact_bf16: bool = False) -> list[dict[str, Any]]:
+        """Export frozen actor weights for ``self_snapshot`` pool members (bf16 for LIGHT)."""
         out: list[dict[str, Any]] = []
         for m in self.pool:
             if m.origin == "self_snapshot":
@@ -1449,7 +1470,10 @@ class LeagueManager:
                         "actor_chunk_learners": int(m.actor_chunk_learners),
                         "source_sha256": str(m.source_sha256),
                         "updates_completed": int(m.updates_completed),
-                        "actor_state_dict": _extract_actor_cpu_state_dict(m.model),
+                        "actor_dtype": "bfloat16" if compact_bf16 else "float32",
+                        "actor_state_dict": _extract_actor_cpu_state_dict(
+                            m.model, compact_bf16=compact_bf16
+                        ),
                     }
                 )
         return out
@@ -1525,11 +1549,13 @@ class LeagueManager:
                     if isinstance(s, Mapping) and s.get("source_sha256") and "actor_state_dict" in s
                 }
                 rebuilt_pool: list[HistoricalPoolMember] = []
+                restored_snaps_only: list[HistoricalPoolMember] = []
+                rebuilt_staged_shas: set[str] = set()
                 can_rebuild_all = True
                 for entry in saved_list:
                     if not isinstance(entry, Mapping):
                         can_rebuild_all = False
-                        break
+                        continue
                     origin = str(entry.get("origin", "staged"))
                     sha = str(entry.get("source_sha256", ""))
                     lbl = str(entry.get("label", ""))
@@ -1538,7 +1564,7 @@ class LeagueManager:
                         snap = snap_by_id.get(m_id) or snap_by_sha.get(sha)
                         if snap is None:
                             can_rebuild_all = False
-                            break
+                            continue
                         net_sz: NetSize = (
                             "M" if str(snap.get("net_size", self.cfg.net_size)) == "M" else "S"
                         )
@@ -1563,11 +1589,14 @@ class LeagueManager:
                             updates_completed=int(entry.get("updates_completed", 0)),
                             model=model_s,
                         )
+                        _apply_member_stat_entry(member_obj, entry)
+                        restored_snaps_only.append(member_obj)
                     else:
                         base_m = staged_by_sha.get(sha) or staged_by_lbl.get(lbl)
                         if base_m is None:
                             can_rebuild_all = False
-                            break
+                            continue
+                        rebuilt_staged_shas.add(base_m.source_sha256)
                         member_obj = HistoricalPoolMember(
                             member_id=m_id,
                             label=lbl or base_m.label,
@@ -1578,10 +1607,47 @@ class LeagueManager:
                             updates_completed=base_m.updates_completed,
                             model=base_m.model,
                         )
-                    _apply_member_stat_entry(member_obj, entry)
+                        _apply_member_stat_entry(member_obj, entry)
                     rebuilt_pool.append(member_obj)
-                if can_rebuild_all and len(rebuilt_pool) <= self.max_pool_size:
+                all_init_shas = {m.source_sha256 for m in self._initial_staged_members}
+                has_new_staged = bool(all_init_shas - rebuilt_staged_shas)
+                if (
+                    can_rebuild_all
+                    and (exact_seats or not has_new_staged)
+                    and len(rebuilt_pool) <= self.max_pool_size
+                ):
                     self.pool = rebuilt_pool
+                elif not exact_seats and restored_snaps_only:
+                    by_sha = {
+                        str(entry.get("source_sha256")): entry
+                        for entry in saved_list
+                        if isinstance(entry, Mapping) and entry.get("source_sha256")
+                    }
+                    by_label = {
+                        str(entry.get("label")): entry
+                        for entry in saved_list
+                        if isinstance(entry, Mapping) and entry.get("label")
+                    }
+                    merged_pool: list[HistoricalPoolMember] = []
+                    for base_m in self._initial_staged_members:
+                        staged_copy = HistoricalPoolMember(
+                            member_id=base_m.member_id,
+                            label=base_m.label,
+                            origin="staged",
+                            net_size=base_m.net_size,
+                            actor_chunk_learners=base_m.actor_chunk_learners,
+                            source_sha256=base_m.source_sha256,
+                            updates_completed=base_m.updates_completed,
+                            model=base_m.model,
+                        )
+                        match_s = by_sha.get(base_m.source_sha256) or by_label.get(base_m.label)
+                        if match_s is not None:
+                            _apply_member_stat_entry(staged_copy, match_s)
+                        merged_pool.append(staged_copy)
+                    rem_cap = max(0, self.max_pool_size - len(merged_pool))
+                    if rem_cap > 0:
+                        merged_pool.extend(restored_snaps_only[-rem_cap:])
+                    self.pool = merged_pool
             elif isinstance(saved_list, list):
                 by_sha = {
                     str(entry.get("source_sha256")): entry
