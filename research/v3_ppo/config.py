@@ -1028,8 +1028,8 @@ class V3PPOConfig:
     reward_death_min_length: float | None = None
 
     # Opt-in opponent league & staggered world resets (defaults = off / pure self-play;
-    # `league_reassign_mode="respawn"` is recommended for experiments so opponent seats keep
-    # one policy per snake life / world reset rather than switching mid-life).
+    # `league_reassign_mode="periodic"` is the recommended zero-sync path for training recipes,
+    # e.g. with `league_resample_every_updates=8`, assigning one historical member per world).
     league_learner_slots: int | None = None
     league_historical_slots: int = 0
     league_scripted_slots: int = 0

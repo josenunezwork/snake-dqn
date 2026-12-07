@@ -1233,3 +1233,141 @@ def test_prepare_stages_historical_pool_and_refuses_vram_or_upload_overflow(
             allow_unmerged_commit=True,
             output_dir=tmp_path / "out_over_upload",
         )
+
+
+def test_league_shared_tactical_frame_device_respawn_per_world_batching_and_compiled_pool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 1 tactical frame/tick, 0 respawn rebuilds, per-world periodic, and compiled pool."""
+    import research.v3_ppo.scripted_opponents as scripted_mod
+    from research.v3_ppo.eval import scripted_opponent_actions
+
+    g_cfg = _tiny_game_cfg(num_snakes=12)
+    ckpts = [
+        _save_dummy_light_ckpt(tmp_path / f"fast_h_{i}.pt", seed=1400 + i, game_cfg=g_cfg)
+        for i in range(4)
+    ]
+    tactical_bots = ("coiler", "corpse_vulture", "wall_pincher", "head_evader")
+
+    # 1. Periodic mode: 1 historical member per world, 1 tactical frame/tick, compiled actors!
+    cfg_periodic = V3PPOConfig(
+        game_config=g_cfg,
+        num_envs=4,
+        learner_slots=4,
+        league_historical_slots=4,
+        league_scripted_slots=4,
+        league_scripted_opponents=tactical_bots,
+        league_sampling="pfsp",
+        league_reassign_mode="periodic",
+        league_resample_every_updates=8,
+        league_self_snapshot_every_updates=1,
+        league_max_pool_size=6,
+        compile_model=True,
+        rollout_len=2,
+        minibatch_size=16,
+        ppo_epochs=1,
+        amp=False,
+        use_channels_last=False,
+        eval_every_minutes=0.0,
+        seed=20261207,
+    )
+    tr_per = V3PPOTrainer(cfg_periodic, device="cpu", historical_pool=ckpts)
+    assert tr_per.league is not None
+    for m in tr_per.league.pool:
+        assert m.model.is_compiled is True
+
+    # Each world gets 1 historical policy across its 4 historical seats in periodic mode
+    for env_i in range(4):
+        row_vals = tr_per.league._world_hist_pool_idx[env_i].tolist()
+        assert len(set(row_vals)) == 1
+
+    # Count _build_tactical_base_frame calls during fill_opponent_actions: must be 1, not 4!
+    orig_build_base = scripted_mod._build_tactical_base_frame
+    base_frame_calls = 0
+
+    def _counted_build_base(sim_arg: GameV3Sim) -> object:
+        nonlocal base_frame_calls
+        base_frame_calls += 1
+        return orig_build_base(sim_arg)
+
+    monkeypatch.setattr(scripted_mod, "_build_tactical_base_frame", _counted_build_base)
+    world_acts = torch.full((4, 12), 2, dtype=torch.long)
+    tr_per.league.fill_opponent_actions(tr_per.sim, world_acts)
+    assert base_frame_calls == 1
+
+    # Verify scripted seat actions match individual per-bot reference actions bit-for-bit
+    script_Assign = tr_per.league._world_script_bot_idx
+    script_slots = tr_per.league._script_slots_by_world
+    for b_idx, b_name in enumerate(tactical_bots):
+        ref_acts = scripted_opponent_actions(tr_per.sim, b_name)
+        env_p, sub_p = np.nonzero(script_Assign == b_idx)
+        for e_v, s_v in zip(env_p.tolist(), sub_p.tolist()):
+            slot_v = int(script_slots[e_v, s_v])
+            assert int(world_acts[e_v, slot_v].item()) == int(ref_acts[e_v, slot_v].item())
+
+    # Step 1 update (triggers self-snapshot at u=1 -> new snapshot is also compiled!)
+    tr_per.train_step()
+    assert tr_per.league.pool[-1].origin == "self_snapshot"
+    assert tr_per.league.pool[-1].model.is_compiled is True
+
+    # 2. Respawn mode: zero _rebuild_device_caches() calls during per-tick respawns + rollouts!
+    cfg_resp = V3PPOConfig(
+        game_config=g_cfg,
+        num_envs=3,
+        learner_slots=4,
+        league_historical_slots=4,
+        league_scripted_slots=4,
+        league_scripted_opponents=tactical_bots,
+        league_sampling="pfsp",
+        league_reassign_mode="respawn",
+        rollout_len=3,
+        minibatch_size=12,
+        ppo_epochs=1,
+        amp=False,
+        use_channels_last=False,
+        eval_every_minutes=0.0,
+        seed=20261208,
+    )
+    tr_resp = V3PPOTrainer(cfg_resp, device="cpu", historical_pool=ckpts[:3])
+    assert tr_resp.league is not None
+    rebuild_calls = 0
+    orig_rebuild = tr_resp.league._rebuild_device_caches
+
+    def _counted_rebuild() -> None:
+        nonlocal rebuild_calls
+        rebuild_calls += 1
+        orig_rebuild()
+
+    monkeypatch.setattr(tr_resp.league, "_rebuild_device_caches", _counted_rebuild)
+    prev_reassignments = tr_resp.league.seat_reassignments
+
+    # Force respawns on both historical and scripted seats, then run fill_opponent_actions
+    life_start = torch.zeros((3, 12), dtype=torch.bool)
+    life_start[0, int(tr_resp.league._hist_slots_by_world[0, 0])] = True
+    life_start[2, int(tr_resp.league._hist_slots_by_world[2, 1])] = True
+    life_start[1, int(tr_resp.league._script_slots_by_world[1, 2])] = True
+    post_len = torch.full((3, 12), 10, dtype=torch.int32)
+    tr_resp.league.record_step_stats(
+        info=StepInfo(
+            alive=torch.ones((3, 12), dtype=torch.bool),
+            life_start=life_start,
+            died=torch.zeros((3, 12), dtype=torch.bool),
+            truncated=torch.zeros((3, 12), dtype=torch.bool),
+            in_respawn_delay=torch.zeros((3, 12), dtype=torch.bool),
+            length=post_len,
+            prev_length=post_len,
+            mass_eaten=torch.zeros((3, 12), dtype=torch.int32),
+            killer_id=torch.full((3, 12), -1, dtype=torch.int32),
+            kill_credit=torch.zeros((3, 12), dtype=torch.int32),
+            life_age=torch.ones((3, 12), dtype=torch.int32),
+        ),
+        acted_es=~life_start,
+        learner_index=tr_resp.learner_index,
+    )
+    base_frame_calls = 0
+    resp_acts = torch.full((3, 12), 2, dtype=torch.long)
+    tr_resp.league.fill_opponent_actions(tr_resp.sim, resp_acts)
+    assert rebuild_calls == 0
+    assert base_frame_calls == 1
+    assert tr_resp.league.seat_reassignments == prev_reassignments + 3

@@ -14,7 +14,7 @@ import numpy as np
 import torch
 
 from research.game_v3.obs import LearnerIndex, ObservationBatch, allocate_obs_batch, build_obs
-from research.game_v3.rng import rng_u63_np
+from research.game_v3.rng import rng_u63_np, rng_u63_torch
 from research.game_v3.sim import GameV3Sim, StepInfo
 from research.v3_ppo.config import (
     LeaguePoolEviction,
@@ -27,8 +27,9 @@ from research.v3_ppo.config import (
     default_actor_chunk_learners,
     obs_layout_from_ppo_config,
 )
-from research.v3_ppo.eval import preserve_rng_state, scripted_opponent_actions
+from research.v3_ppo.eval import preserve_rng_state
 from research.v3_ppo.net import EgoMultiScaleNet, EgoMultiScaleNetConfig
+from research.v3_ppo.scripted_opponents import scripted_multi_opponent_actions
 
 LEAGUE_SEAT_STREAM_ID: int = 7101
 LEAGUE_RESERVOIR_STREAM_ID: int = 7102
@@ -202,6 +203,8 @@ def _clone_actor_model(
                 )
     cloned.load_state_dict(cloned_sd, strict=True)
     _freeze_model(cloned)
+    if bool(cfg.compile_model) and hasattr(torch, "compile"):
+        cloned.compile_execution_paths(dynamic=True)
     return cloned, hasher.hexdigest()
 
 
@@ -238,6 +241,8 @@ def _build_frozen_actor_from_cpu_state(
                 full_sd[key].copy_(tensor_val.to(device=device, dtype=full_sd[key].dtype))
     model.load_state_dict(full_sd, strict=True)
     _freeze_model(model)
+    if bool(cfg.compile_model) and hasattr(torch, "compile"):
+        model.compile_execution_paths(dynamic=True)
     return model
 
 
@@ -317,6 +322,8 @@ def load_historical_pool_members(
                 f"does not match trainer obs_layout {obs_layout.to_dict()}"
             )
         _freeze_model(pol.model)
+        if bool(cfg.compile_model) and hasattr(torch, "compile"):
+            pol.model.compile_execution_paths(dynamic=True)
         members.append(
             HistoricalPoolMember(
                 member_id=idx,
@@ -376,7 +383,6 @@ class LeagueManager:
         self.stream_seen_count: int = len(self.pool)
         self._seeded_fallback_placeholder: bool = False
         self.resample_counter: int = 0
-        self.seat_reassignments: int = 0
 
         self.opp_gen = torch.Generator(device=self.device)
         self.opp_gen.manual_seed(int(self.seed) + LEAGUE_ACT_GEN_SALT)
@@ -384,24 +390,52 @@ class LeagueManager:
         self._learner_index = LearnerIndex(sim, seat_layout.learner_mask)
         self._learner_anchor_len: torch.Tensor = _initial_seat_anchors(sim, self._learner_index)
 
+        self._seed_dev = torch.tensor(self.seed, dtype=torch.int64, device=self.device)
         self.hist_index: LearnerIndex | None = None
         self._hist_obs: ObservationBatch | None = None
         self._hist_anchor_len: torch.Tensor | None = None
+        self._hist_actions_buf: torch.Tensor | None = None
         if self.historical_slots > 0:
             self.hist_index = LearnerIndex(sim, seat_layout.historical_mask)
             self._hist_obs = allocate_obs_batch(
                 sim, self.hist_index, obs_config=self.obs_layout.obs_config
             )
             self._hist_anchor_len = _initial_seat_anchors(sim, self.hist_index)
+            self._hist_actions_buf = torch.empty(
+                (self.hist_index.count,), dtype=torch.long, device=self.device
+            )
             hist_mask_cpu = seat_layout.historical_mask.detach().cpu().numpy()
             self._hist_slots_by_world = np.stack(
                 [np.nonzero(hist_mask_cpu[e])[0].astype(np.int64) for e in range(self.num_envs)],
                 axis=0,
             )
             self._hist_env_grid = np.arange(self.num_envs, dtype=np.int64)[:, None]
+            hist_sub_grid = np.arange(self.historical_slots, dtype=np.int64)[None, :]
+            self._hist_env_grid_dev = torch.as_tensor(
+                np.broadcast_to(self._hist_env_grid, (self.num_envs, self.historical_slots)).copy(),
+                dtype=torch.long,
+                device=self.device,
+            )
+            self._hist_slots_by_world_dev = torch.as_tensor(
+                self._hist_slots_by_world, dtype=torch.long, device=self.device
+            )
+            self._hist_seat_keys_dev = torch.as_tensor(
+                self._hist_env_grid * 1009 + hist_sub_grid,
+                dtype=torch.int64,
+                device=self.device,
+            )
         else:
             self._hist_slots_by_world = np.zeros((self.num_envs, 0), dtype=np.int64)
             self._hist_env_grid = np.zeros((self.num_envs, 0), dtype=np.int64)
+            self._hist_env_grid_dev = torch.empty(
+                (self.num_envs, 0), dtype=torch.long, device=self.device
+            )
+            self._hist_slots_by_world_dev = torch.empty(
+                (self.num_envs, 0), dtype=torch.long, device=self.device
+            )
+            self._hist_seat_keys_dev = torch.empty(
+                (self.num_envs, 0), dtype=torch.int64, device=self.device
+            )
 
         if self.scripted_slots > 0:
             script_mask_cpu = seat_layout.scripted_mask.detach().cpu().numpy()
@@ -410,17 +444,73 @@ class LeagueManager:
                 axis=0,
             )
             self._script_env_grid = np.arange(self.num_envs, dtype=np.int64)[:, None]
+            script_sub_grid = np.arange(self.scripted_slots, dtype=np.int64)[None, :]
+            self._script_env_grid_dev = torch.as_tensor(
+                np.broadcast_to(self._script_env_grid, (self.num_envs, self.scripted_slots)).copy(),
+                dtype=torch.long,
+                device=self.device,
+            )
+            self._script_slots_by_world_dev = torch.as_tensor(
+                self._script_slots_by_world, dtype=torch.long, device=self.device
+            )
+            self._script_seat_keys_dev = torch.as_tensor(
+                self._script_env_grid * 1009 + script_sub_grid,
+                dtype=torch.int64,
+                device=self.device,
+            )
         else:
             self._script_slots_by_world = np.zeros((self.num_envs, 0), dtype=np.int64)
             self._script_env_grid = np.zeros((self.num_envs, 0), dtype=np.int64)
+            self._script_env_grid_dev = torch.empty(
+                (self.num_envs, 0), dtype=torch.long, device=self.device
+            )
+            self._script_slots_by_world_dev = torch.empty(
+                (self.num_envs, 0), dtype=torch.long, device=self.device
+            )
+            self._script_seat_keys_dev = torch.empty(
+                (self.num_envs, 0), dtype=torch.int64, device=self.device
+            )
 
-        self._world_hist_pool_idx = np.zeros((self.num_envs, self.historical_slots), dtype=np.int64)
-        self._world_script_bot_idx = np.zeros((self.num_envs, self.scripted_slots), dtype=np.int64)
-        self._hist_reassign_count = np.zeros((self.num_envs, self.historical_slots), dtype=np.int64)
-        self._script_reassign_count = np.zeros((self.num_envs, self.scripted_slots), dtype=np.int64)
+        self._world_hist_pool_idx_cpu = np.zeros(
+            (self.num_envs, self.historical_slots), dtype=np.int64
+        )
+        self._world_script_bot_idx_cpu = np.zeros(
+            (self.num_envs, self.scripted_slots), dtype=np.int64
+        )
+        self._hist_reassign_count_cpu = np.zeros(
+            (self.num_envs, self.historical_slots), dtype=np.int64
+        )
+        self._script_reassign_count_cpu = np.zeros(
+            (self.num_envs, self.scripted_slots), dtype=np.int64
+        )
+        self._seat_reassignments_cpu: int = 0
+        self._device_seats_dirty: bool = False
+        self._hist_pool_idx_dev = torch.zeros(
+            (self.num_envs, self.historical_slots), dtype=torch.long, device=self.device
+        )
+        self._script_bot_idx_dev = torch.zeros(
+            (self.num_envs, self.scripted_slots), dtype=torch.long, device=self.device
+        )
+        self._hist_reassign_count_dev = torch.zeros(
+            (self.num_envs, self.historical_slots), dtype=torch.long, device=self.device
+        )
+        self._script_reassign_count_dev = torch.zeros(
+            (self.num_envs, self.scripted_slots), dtype=torch.long, device=self.device
+        )
+        self._seat_reassignments_delta_dev = torch.zeros(
+            (), dtype=torch.long, device=self.device
+        )
+        self._script_bot_en_dev = torch.full(
+            (self.num_envs, self.num_snakes), -1, dtype=torch.long, device=self.device
+        )
+        self._respawn_hist_changed_dev: torch.Tensor | None = None
+        self._pool_cdf_cache_key: tuple[Any, ...] | None = None
+        self._pool_cdf_dev: torch.Tensor | None = None
         self._flat_pool_idx_dev: torch.Tensor | None = None
-        self._active_hist_groups: list[tuple[int, torch.Tensor]] = []
-        self._active_script_groups: list[tuple[OpponentPolicy, torch.Tensor, torch.Tensor]] = []
+        self._active_hist_groups: list[
+            tuple[int, torch.Tensor, tuple[int, int] | None]
+        ] = []
+        self._script_role_masks_dev: dict[OpponentPolicy, torch.Tensor] = {}
 
         # Per-rollout GPU accumulators (flushed once at rollout end; zero per-tick stat host syncs)
         self._rollout_acc_ticks: torch.Tensor | None = None
@@ -433,6 +523,96 @@ class LeagueManager:
 
         if self.pool or self.scripted_slots > 0:
             self.resample_worlds(sim=sim)
+
+    def _sync_device_seats_to_cpu(self) -> None:
+        """Flush device-resident respawn seat updates back to CPU mirrors on demand."""
+        if not self._device_seats_dirty:
+            return
+        if self.historical_slots > 0:
+            self._world_hist_pool_idx_cpu = (
+                self._hist_pool_idx_dev.detach().cpu().numpy().astype(np.int64, copy=True)
+            )
+            self._hist_reassign_count_cpu = (
+                self._hist_reassign_count_dev.detach().cpu().numpy().astype(np.int64, copy=True)
+            )
+        if self.scripted_slots > 0:
+            self._world_script_bot_idx_cpu = (
+                self._script_bot_idx_dev.detach().cpu().numpy().astype(np.int64, copy=True)
+            )
+            self._script_reassign_count_cpu = (
+                self._script_reassign_count_dev.detach().cpu().numpy().astype(np.int64, copy=True)
+            )
+        self._seat_reassignments_cpu += int(
+            self._seat_reassignments_delta_dev.detach().cpu().item()
+        )
+        self._seat_reassignments_delta_dev.zero_()
+        self._device_seats_dirty = False
+
+    @property
+    def _world_hist_pool_idx(self) -> np.ndarray:
+        self._sync_device_seats_to_cpu()
+        return self._world_hist_pool_idx_cpu
+
+    @_world_hist_pool_idx.setter
+    def _world_hist_pool_idx(self, value: np.ndarray) -> None:
+        self._sync_device_seats_to_cpu()
+        self._world_hist_pool_idx_cpu = np.asarray(value, dtype=np.int64)
+
+    @property
+    def _world_script_bot_idx(self) -> np.ndarray:
+        self._sync_device_seats_to_cpu()
+        return self._world_script_bot_idx_cpu
+
+    @_world_script_bot_idx.setter
+    def _world_script_bot_idx(self, value: np.ndarray) -> None:
+        self._sync_device_seats_to_cpu()
+        self._world_script_bot_idx_cpu = np.asarray(value, dtype=np.int64)
+
+    @property
+    def _hist_reassign_count(self) -> np.ndarray:
+        self._sync_device_seats_to_cpu()
+        return self._hist_reassign_count_cpu
+
+    @_hist_reassign_count.setter
+    def _hist_reassign_count(self, value: np.ndarray) -> None:
+        self._sync_device_seats_to_cpu()
+        self._hist_reassign_count_cpu = np.asarray(value, dtype=np.int64)
+
+    @property
+    def _script_reassign_count(self) -> np.ndarray:
+        self._sync_device_seats_to_cpu()
+        return self._script_reassign_count_cpu
+
+    @_script_reassign_count.setter
+    def _script_reassign_count(self, value: np.ndarray) -> None:
+        self._sync_device_seats_to_cpu()
+        self._script_reassign_count_cpu = np.asarray(value, dtype=np.int64)
+
+    @property
+    def seat_reassignments(self) -> int:
+        self._sync_device_seats_to_cpu()
+        return self._seat_reassignments_cpu
+
+    @seat_reassignments.setter
+    def seat_reassignments(self, value: int) -> None:
+        self._sync_device_seats_to_cpu()
+        self._seat_reassignments_cpu = int(value)
+
+    def _get_pool_cdf_dev(self) -> torch.Tensor:
+        """Return cached device CDF tensor for historical pool PFSP/uniform sampling."""
+        key = (
+            self.sampling_mode,
+            self.pfsp_power,
+            tuple(m.win_rate_ema for m in self.pool),
+        )
+        if self._pool_cdf_dev is None or self._pool_cdf_cache_key != key:
+            probs = self.sampling_probabilities()
+            cdf = np.cumsum(probs)
+            cdf[-1] = 1.0
+            cdf_dtype = torch.float32 if self.device.type == "mps" else torch.float64
+            self._pool_cdf_dev = torch.as_tensor(cdf, dtype=cdf_dtype, device=self.device)
+            self._pool_cdf_cache_key = key
+        return self._pool_cdf_dev
 
     def bind_sim(self, sim: GameV3Sim) -> None:
         """Update bound ``GameV3Sim`` reference (e.g. after LIGHT checkpoint reinitialization)."""
@@ -556,6 +736,7 @@ class LeagueManager:
         eff_sim = self._sim_ref if sim is None else sim
         self._sim_ref = eff_sim
 
+        self._sync_device_seats_to_cpu()
         self.resample_counter += 1
         salt_base = int(self.resample_counter) * 1_000_003
 
@@ -563,52 +744,70 @@ class LeagueManager:
             probs = self.sampling_probabilities()
             cdf = np.cumsum(probs)
             cdf[-1] = 1.0
-            h_slots = np.arange(self.historical_slots, dtype=np.int64)
             scale = float(1 << 63)
-            for env_i in envs.tolist():
-                draws = rng_u63_np(
+            if self.reassign_mode == "periodic":
+                # Assign one historical pool member per world so co-world historical seats
+                # form contiguous batches and PFSP co-world learner rates stay unconfounded.
+                draws_w = rng_u63_np(
                     self.seed,
                     LEAGUE_SAMPLE_STREAM_ID,
-                    salt_base + int(env_i),
+                    salt_base + envs,
+                    0,
+                )
+                u_w = draws_w.astype(np.float64) / scale
+                chosen_w = np.clip(
+                    np.searchsorted(cdf, u_w, side="right"), 0, len(self.pool) - 1
+                )
+                self._world_hist_pool_idx_cpu[envs, :] = chosen_w[:, None]
+            else:
+                h_slots = np.arange(self.historical_slots, dtype=np.int64)[None, :]
+                draws_eh = rng_u63_np(
+                    self.seed,
+                    LEAGUE_SAMPLE_STREAM_ID,
+                    (salt_base + envs)[:, None],
                     h_slots,
                 )
-                u = draws.astype(np.float64) / scale
-                chosen = np.searchsorted(cdf, u, side="right")
-                chosen = np.clip(chosen, 0, len(self.pool) - 1)
-                self._world_hist_pool_idx[int(env_i), :] = chosen
-            self._hist_reassign_count[envs, :] += 1
-            self.seat_reassignments += int(envs.size * self.historical_slots)
+                u_eh = draws_eh.astype(np.float64) / scale
+                chosen_eh = np.clip(
+                    np.searchsorted(cdf, u_eh, side="right"), 0, len(self.pool) - 1
+                )
+                self._world_hist_pool_idx_cpu[envs, :] = chosen_eh
+            self._hist_reassign_count_cpu[envs, :] += 1
+            self._seat_reassignments_cpu += int(envs.size * self.historical_slots)
             # Any policy taking control of an existing snake starts its control window at the
             # snake's CURRENT length so it never inherits credit/blame for prior body growth.
             self._snap_anchors_for_worlds(envs, sim=eff_sim, include_learners=False)
 
         if self.scripted_slots > 0 and self.scripted_opponents:
             n_bots = len(self.scripted_opponents)
-            s_slots = np.arange(self.scripted_slots, dtype=np.int64)
+            s_slots = np.arange(self.scripted_slots, dtype=np.int64)[None, :]
             base_reps = self.scripted_slots // n_bots
             rem = self.scripted_slots % n_bots
-            for env_i in envs.tolist():
-                items: list[int] = list(range(n_bots)) * base_reps
-                if rem > 0:
-                    rem_draws = rng_u63_np(
-                        self.seed,
-                        LEAGUE_SAMPLE_STREAM_ID + 10,
-                        salt_base + int(env_i),
-                        np.arange(rem, dtype=np.int64),
-                    )
-                    for d_val in rem_draws.tolist():
-                        items.append(int(d_val) % n_bots)
-                perm_draws = rng_u63_np(
+            base_row = np.tile(np.arange(n_bots, dtype=np.int64), base_reps)
+            if rem > 0:
+                rem_draws = rng_u63_np(
                     self.seed,
-                    LEAGUE_SAMPLE_STREAM_ID + 20,
-                    salt_base + int(env_i),
-                    s_slots,
+                    LEAGUE_SAMPLE_STREAM_ID + 10,
+                    (salt_base + envs)[:, None],
+                    np.arange(rem, dtype=np.int64)[None, :],
                 )
-                order = np.argsort(perm_draws, kind="mergesort")
-                arr = np.asarray(items, dtype=np.int64)[order]
-                self._world_script_bot_idx[int(env_i), :] = arr
-            self._script_reassign_count[envs, :] += 1
-            self.seat_reassignments += int(envs.size * self.scripted_slots)
+                rem_items = (rem_draws % n_bots).astype(np.int64)
+                items_mat = np.concatenate(
+                    (np.broadcast_to(base_row[None, :], (envs.size, base_row.size)), rem_items),
+                    axis=1,
+                )
+            else:
+                items_mat = np.broadcast_to(base_row[None, :], (envs.size, self.scripted_slots))
+            perm_draws = rng_u63_np(
+                self.seed,
+                LEAGUE_SAMPLE_STREAM_ID + 20,
+                (salt_base + envs)[:, None],
+                s_slots,
+            )
+            order = np.argsort(perm_draws, axis=1, kind="mergesort")
+            self._world_script_bot_idx_cpu[envs, :] = np.take_along_axis(items_mat, order, axis=1)
+            self._script_reassign_count_cpu[envs, :] += 1
+            self._seat_reassignments_cpu += int(envs.size * self.scripted_slots)
 
         self._rebuild_device_caches()
 
@@ -649,54 +848,163 @@ class LeagueManager:
         return True
 
     def _maybe_reassign_respawned_seats(self, life_start_es: torch.Tensor) -> None:
-        """Reassign historical/scripted seats whose snake just spawned a fresh life."""
-        if (self.historical_slots <= 0 or not self.pool) and (
-            self.scripted_slots <= 0 or not self.scripted_opponents
-        ):
+        """Reassign historical/scripted seats on device without per-tick host syncs or rebuilds."""
+        has_hist = self.historical_slots > 0 and bool(self.pool)
+        has_script = self.scripted_slots > 0 and bool(self.scripted_opponents)
+        if not has_hist and not has_script:
             return
-        life_start_cpu = life_start_es.detach().cpu().numpy()
-        changed = False
-        if self.historical_slots > 0 and self.pool:
-            hist_resp = life_start_cpu[self._hist_env_grid, self._hist_slots_by_world]
-            if self._reassign_hist_seats_mask(hist_resp):
-                changed = True
-        if self.scripted_slots > 0 and self.scripted_opponents:
-            script_resp = life_start_cpu[self._script_env_grid, self._script_slots_by_world]
-            if self._reassign_script_seats_mask(script_resp):
-                changed = True
-        if changed:
-            self._rebuild_device_caches()
+
+        if has_hist:
+            hist_resp = life_start_es[self._hist_env_grid_dev, self._hist_slots_by_world_dev]
+            resp_i64 = hist_resp.to(torch.int64)
+            new_h_counts = self._hist_reassign_count_dev + resp_i64
+            if len(self.pool) == 1:
+                chosen_h = torch.zeros_like(self._hist_pool_idx_dev)
+            else:
+                h_draws = rng_u63_torch(
+                    self._seed_dev,
+                    new_h_counts,
+                    LEAGUE_SAMPLE_STREAM_ID + 100,
+                    self._hist_seat_keys_dev,
+                )
+                cdf_dev = self._get_pool_cdf_dev()
+                u_h = h_draws.to(cdf_dev.dtype) * (1.0 / float(1 << 63))
+                chosen_h = (
+                    torch.searchsorted(cdf_dev, u_h.reshape(-1), right=True)
+                    .clamp(0, len(self.pool) - 1)
+                    .view(self.num_envs, self.historical_slots)
+                )
+                resp_any = hist_resp.any()
+                if self._respawn_hist_changed_dev is None:
+                    self._respawn_hist_changed_dev = resp_any
+                else:
+                    self._respawn_hist_changed_dev = self._respawn_hist_changed_dev | resp_any
+            self._hist_reassign_count_dev = new_h_counts
+            self._hist_pool_idx_dev = torch.where(hist_resp, chosen_h, self._hist_pool_idx_dev)
+            self._flat_pool_idx_dev = self._hist_pool_idx_dev.reshape(-1)
+            self._seat_reassignments_delta_dev = (
+                self._seat_reassignments_delta_dev + resp_i64.sum()
+            )
+            self._device_seats_dirty = True
+
+        if has_script:
+            script_resp = life_start_es[
+                self._script_env_grid_dev, self._script_slots_by_world_dev
+            ]
+            s_resp_i64 = script_resp.to(torch.int64)
+            new_s_counts = self._script_reassign_count_dev + s_resp_i64
+            s_draws = rng_u63_torch(
+                self._seed_dev,
+                new_s_counts,
+                LEAGUE_SAMPLE_STREAM_ID + 110,
+                self._script_seat_keys_dev,
+            )
+            chosen_s = torch.remainder(s_draws, len(self.scripted_opponents))
+            self._script_reassign_count_dev = new_s_counts
+            self._script_bot_idx_dev = torch.where(
+                script_resp, chosen_s, self._script_bot_idx_dev
+            )
+            self._script_bot_en_dev[
+                self._script_env_grid_dev, self._script_slots_by_world_dev
+            ] = self._script_bot_idx_dev
+            self._seat_reassignments_delta_dev = (
+                self._seat_reassignments_delta_dev + s_resp_i64.sum()
+            )
+            self._device_seats_dirty = True
+
+    def _refresh_respawn_hist_groups_if_needed(self) -> None:
+        """Refresh ``_active_hist_groups`` on device if a respawn occurred since last forward."""
+        if (
+            self._respawn_hist_changed_dev is None
+            or self._flat_pool_idx_dev is None
+            or len(self.pool) <= 1
+        ):
+            self._respawn_hist_changed_dev = None
+            return
+        p_cnt = len(self.pool)
+        counts_dev = torch.bincount(self._flat_pool_idx_dev, minlength=p_cnt)
+        header_cpu = (
+            torch.cat((self._respawn_hist_changed_dev.view(1).to(torch.int64), counts_dev))
+            .detach()
+            .cpu()
+            .tolist()
+        )
+        self._respawn_hist_changed_dev = None
+        if int(header_cpu[0]) == 0:
+            return
+        counts_list = [int(c) for c in header_cpu[1:]]
+        active_members = [p_i for p_i, c in enumerate(counts_list) if c > 0]
+        self._active_hist_groups.clear()
+        if len(active_members) == 1:
+            only_p = active_members[0]
+            total_m = counts_list[only_p]
+            self._active_hist_groups.append(
+                (
+                    only_p,
+                    torch.arange(total_m, dtype=torch.long, device=self.device),
+                    (0, total_m),
+                )
+            )
+            return
+        order_dev = torch.argsort(self._flat_pool_idx_dev, stable=True)
+        offset = 0
+        for p_idx, cnt in enumerate(counts_list):
+            if cnt > 0:
+                self._active_hist_groups.append(
+                    (p_idx, order_dev[offset : offset + cnt], None)
+                )
+                offset += cnt
 
     def _rebuild_device_caches(self) -> None:
-        """Precompute device index groups for zero-sync batched historical & scripted inference."""
+        """Precompute device index groups and shared-frame role masks for zero-sync inference."""
+        self._sync_device_seats_to_cpu()
+        self._pool_cdf_cache_key = None
+        self._respawn_hist_changed_dev = None
         self._active_hist_groups.clear()
-        if self.historical_slots > 0 and self.pool:
-            flat_idx = self._world_hist_pool_idx.reshape(-1)
-            self._flat_pool_idx_dev = torch.as_tensor(
-                flat_idx, dtype=torch.long, device=self.device
+        if self.historical_slots > 0:
+            self._hist_pool_idx_dev = torch.as_tensor(
+                self._world_hist_pool_idx_cpu, dtype=torch.long, device=self.device
             )
+            self._hist_reassign_count_dev = torch.as_tensor(
+                self._hist_reassign_count_cpu, dtype=torch.long, device=self.device
+            )
+        if self.historical_slots > 0 and self.pool:
+            flat_idx = self._world_hist_pool_idx_cpu.reshape(-1)
+            self._flat_pool_idx_dev = self._hist_pool_idx_dev.reshape(-1)
             for p_idx in range(len(self.pool)):
                 rows = np.nonzero(flat_idx == p_idx)[0]
                 if rows.size > 0:
+                    r0 = int(rows[0])
+                    r1 = int(rows[-1]) + 1
+                    contig: tuple[int, int] | None = (
+                        (r0, r1) if (r1 - r0 == int(rows.size)) else None
+                    )
                     self._active_hist_groups.append(
-                        (p_idx, torch.as_tensor(rows, dtype=torch.long, device=self.device))
+                        (
+                            p_idx,
+                            torch.as_tensor(rows, dtype=torch.long, device=self.device),
+                            contig,
+                        )
                     )
         else:
             self._flat_pool_idx_dev = None
 
-        self._active_script_groups.clear()
-        if self.scripted_slots > 0 and self.scripted_opponents:
-            for b_idx, bot_name in enumerate(self.scripted_opponents):
-                env_pos, sub_pos = np.nonzero(self._world_script_bot_idx == b_idx)
-                if env_pos.size > 0:
-                    slot_pos = self._script_slots_by_world[env_pos, sub_pos]
-                    self._active_script_groups.append(
-                        (
-                            bot_name,
-                            torch.as_tensor(env_pos, dtype=torch.long, device=self.device),
-                            torch.as_tensor(slot_pos, dtype=torch.long, device=self.device),
-                        )
-                    )
+        self._script_role_masks_dev.clear()
+        self._script_bot_en_dev.fill_(-1)
+        if self.scripted_slots > 0:
+            self._script_bot_idx_dev = torch.as_tensor(
+                self._world_script_bot_idx_cpu, dtype=torch.long, device=self.device
+            )
+            self._script_reassign_count_dev = torch.as_tensor(
+                self._script_reassign_count_cpu, dtype=torch.long, device=self.device
+            )
+            if self.scripted_opponents:
+                self._script_bot_en_dev[
+                    self._script_env_grid_dev, self._script_slots_by_world_dev
+                ] = self._script_bot_idx_dev
+                for b_idx, bot_name in enumerate(self.scripted_opponents):
+                    if bool(np.any(self._world_script_bot_idx_cpu == b_idx)):
+                        self._script_role_masks_dev[bot_name] = self._script_bot_en_dev == b_idx
 
     def add_self_snapshot(
         self,
@@ -814,6 +1122,44 @@ class LeagueManager:
         self._rollout_acc_kills = torch.zeros((p_cnt,), dtype=torch.float32, device=self.device)
         self._rollout_acc_deaths = torch.zeros((p_cnt,), dtype=torch.float32, device=self.device)
 
+    def _act_historical_member(
+        self,
+        member: HistoricalPoolMember,
+        sub_s1: torch.Tensor,
+        sub_s4: torch.Tensor,
+        sub_s16: torch.Tensor,
+        sub_sc: torch.Tensor,
+        sub_mk: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run batched stochastic policy inference for ``member`` on ``sub_*`` observations."""
+        n_rows = int(sub_s1.shape[0])
+        chunk = max(1, min(n_rows, int(member.actor_chunk_learners)))
+        if chunk == n_rows:
+            return member.model.act(
+                sub_s1,
+                sub_s4,
+                sub_s16,
+                sub_sc,
+                action_mask=sub_mk,
+                greedy=False,
+                generator=self.opp_gen,
+                compute_values=False,
+            ).actions
+        sub_acts = torch.empty((n_rows,), dtype=torch.long, device=self.device)
+        for start in range(0, n_rows, chunk):
+            end = min(n_rows, start + chunk)
+            sub_acts[start:end] = member.model.act(
+                sub_s1[start:end],
+                sub_s4[start:end],
+                sub_s16[start:end],
+                sub_sc[start:end],
+                action_mask=sub_mk[start:end],
+                greedy=False,
+                generator=self.opp_gen,
+                compute_values=False,
+            ).actions
+        return sub_acts
+
     @torch.no_grad()
     def fill_opponent_actions(
         self,
@@ -828,54 +1174,66 @@ class LeagueManager:
                 raise RuntimeError(
                     "LeagueManager has historical_slots > 0 but historical pool is empty"
                 )
-            assert self.hist_index is not None and self._hist_obs is not None
+            assert (
+                self.hist_index is not None
+                and self._hist_obs is not None
+                and self._hist_actions_buf is not None
+            )
+            self._refresh_respawn_hist_groups_if_needed()
             obs_h = build_obs(sim, learner_index=self.hist_index, out=self._hist_obs)
             obs_builds = 1
             m_hist = self.hist_index.count
-            hist_actions = torch.zeros((m_hist,), dtype=torch.long, device=self.device)
-            for p_idx, row_idx in self._active_hist_groups:
-                member = self.pool[p_idx]
-                sub_s1 = obs_h.raster_s1.index_select(0, row_idx)
-                sub_s4 = obs_h.raster_s4.index_select(0, row_idx)
-                sub_s16 = obs_h.raster_s16.index_select(0, row_idx)
-                sub_sc = obs_h.scalars.index_select(0, row_idx)
-                sub_mk = obs_h.action_mask.index_select(0, row_idx)
-                n_rows = int(row_idx.shape[0])
-                chunk = max(1, min(n_rows, int(member.actor_chunk_learners)))
-                if chunk == n_rows:
-                    act_out = member.model.act(
-                        sub_s1,
-                        sub_s4,
-                        sub_s16,
-                        sub_sc,
-                        action_mask=sub_mk,
-                        greedy=False,
-                        generator=self.opp_gen,
-                        compute_values=False,
-                    )
-                    hist_actions.index_copy_(0, row_idx, act_out.actions)
-                else:
-                    sub_acts = torch.empty((n_rows,), dtype=torch.long, device=self.device)
-                    for start in range(0, n_rows, chunk):
-                        end = min(n_rows, start + chunk)
-                        act_out = member.model.act(
-                            sub_s1[start:end],
-                            sub_s4[start:end],
-                            sub_s16[start:end],
-                            sub_sc[start:end],
-                            action_mask=sub_mk[start:end],
-                            greedy=False,
-                            generator=self.opp_gen,
-                            compute_values=False,
+            if (
+                len(self._active_hist_groups) == 1
+                and self._active_hist_groups[0][2] == (0, m_hist)
+            ):
+                only_member = self.pool[self._active_hist_groups[0][0]]
+                hist_actions = self._act_historical_member(
+                    only_member,
+                    obs_h.raster_s1,
+                    obs_h.raster_s4,
+                    obs_h.raster_s16,
+                    obs_h.scalars,
+                    obs_h.action_mask,
+                )
+            else:
+                hist_actions = self._hist_actions_buf
+                for p_idx, row_idx, contig in self._active_hist_groups:
+                    member = self.pool[p_idx]
+                    if contig is not None:
+                        r0, r1 = contig
+                        acts = self._act_historical_member(
+                            member,
+                            obs_h.raster_s1[r0:r1],
+                            obs_h.raster_s4[r0:r1],
+                            obs_h.raster_s16[r0:r1],
+                            obs_h.scalars[r0:r1],
+                            obs_h.action_mask[r0:r1],
                         )
-                        sub_acts[start:end] = act_out.actions
-                    hist_actions.index_copy_(0, row_idx, sub_acts)
+                        hist_actions[r0:r1] = acts
+                    else:
+                        acts = self._act_historical_member(
+                            member,
+                            obs_h.raster_s1.index_select(0, row_idx),
+                            obs_h.raster_s4.index_select(0, row_idx),
+                            obs_h.raster_s16.index_select(0, row_idx),
+                            obs_h.scalars.index_select(0, row_idx),
+                            obs_h.action_mask.index_select(0, row_idx),
+                        )
+                        hist_actions.index_copy_(0, row_idx, acts)
             world_actions[self.hist_index.env_idx, self.hist_index.slot_idx] = hist_actions
 
-        if self.scripted_slots > 0:
-            for bot_name, b_env_idx, b_slot_idx in self._active_script_groups:
-                bot_acts = scripted_opponent_actions(sim, bot_name)
-                world_actions[b_env_idx, b_slot_idx] = bot_acts[b_env_idx, b_slot_idx]
+        if self.scripted_slots > 0 and self.scripted_opponents:
+            if self._device_seats_dirty:
+                role_masks = {
+                    bot_name: (self._script_bot_en_dev == b_idx)
+                    for b_idx, bot_name in enumerate(self.scripted_opponents)
+                }
+            else:
+                role_masks = self._script_role_masks_dev
+            merged = scripted_multi_opponent_actions(sim, role_masks, world_actions)
+            if merged is not world_actions:
+                world_actions.copy_(merged)
 
         return obs_builds
 
@@ -976,6 +1334,7 @@ class LeagueManager:
 
     def finalize_rollout_stats(self) -> None:
         """Transfer compact ``(P, 7)`` rollout stats once to CPU and update PFSP EMAs."""
+        self._sync_device_seats_to_cpu()
         if self._rollout_acc_ticks is None or not self.pool:
             return
         assert self._rollout_acc_member_net_mass is not None
@@ -1024,6 +1383,7 @@ class LeagueManager:
             member.member_kills += int(round(float(kills_f)))
             member.member_deaths += int(round(float(deaths_f)))
             member.rollouts_observed += 1
+        self._pool_cdf_cache_key = None
 
     def stats_summary(self) -> dict[str, Any]:
         """Build structured summary of pool members, PFSP probabilities, and scripted roster."""

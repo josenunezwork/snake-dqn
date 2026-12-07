@@ -446,7 +446,12 @@ class EgoMultiScaleNet(nn.Module):
         """Return ``True`` when ``compile_execution_paths`` has compiled the shared trunk."""
         return self._compiled_encode_trunk is not None
 
-    def compile_execution_paths(self, *, backend: str | None = None) -> EgoMultiScaleNet:
+    def compile_execution_paths(
+        self,
+        *,
+        backend: str | None = None,
+        dynamic: bool | None = None,
+    ) -> EgoMultiScaleNet:
         """Compile the shared trunk invoked by ``forward``, ``act``, and ``evaluate_actions``.
 
         Wrapping ``EgoMultiScaleNet`` directly with ``torch.compile(net)`` only compiles
@@ -461,9 +466,12 @@ class EgoMultiScaleNet(nn.Module):
         eff_backend = backend or (
             "inductor" if (dev.type == "cuda" or sys.platform != "darwin") else "aot_eager"
         )
+        compile_kwargs: dict[str, Any] = {"backend": eff_backend}
+        if dynamic is not None:
+            compile_kwargs["dynamic"] = bool(dynamic)
         self._compiled_encode_trunk = torch.compile(  # type: ignore[assignment]
             self._encode_trunk_eager,
-            backend=eff_backend,
+            **compile_kwargs,
         )
         self.compile_backend = eff_backend
         return self
