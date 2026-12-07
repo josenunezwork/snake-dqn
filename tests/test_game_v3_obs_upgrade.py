@@ -379,3 +379,79 @@ def test_obs_upgrade_mps_parity_and_no_host_sync(
     monkeypatch.setattr(torch.Tensor, "__bool__", _forbid_sync)
     build_obs(sim_cpu, idx_cpu, out=out_cpu, obs_config=full_cfg)
     assert out_cpu.raster_s1.shape == (18, NUM_RASTER_CHANNELS_WITH_TTV, 64, 64)
+
+
+def test_ttv_lut_scratch_buffer_cached_and_reused_with_exact_hand_made_parity(
+    monkeypatch,  # type: ignore[no-untyped-def]
+) -> None:
+    """TTV int32 LUT buffer is lazy (None on default 13ch) and reused in-place with exact parity."""
+    from research.game_v3.obs import _get_obs_cache
+
+    cfg = GameV3Config(arena_radius=120.0, num_snakes=6, ambient_food_density=0.0)
+    sim = GameV3Sim(cfg, num_envs=1, device="cpu", seeds=[707])
+    _clear_world(sim)
+    _place_snake(sim, 0, 0, [(-20.5, 0.5)], theta_idx=0, length=14)
+    _place_snake(sim, 0, 1, [(-14.5, -8.5)], theta_idx=0, length=10)
+    _stamp_placed_snakes(sim, subtick_val=1)
+
+    straight = torch.full((1, cfg.num_snakes), 2, dtype=torch.int64)
+    for _ in range(10):
+        sim.step(straight)
+
+    # 1. Default 13-channel build_obs does NOT allocate the TTV scratch buffers.
+    obs_def_a = build_obs(sim, obs_config=DEFAULT_OBS_CONFIG)
+    cache = _get_obs_cache(sim)
+    assert getattr(cache, "_ttv_lut_i32", None) is None
+    assert getattr(cache, "_ttv_lut_u8", None) is None
+    obs_def_b = build_obs(sim, obs_config=DEFAULT_OBS_CONFIG)
+    assert torch.equal(obs_def_a.raster_s1, obs_def_b.raster_s1)
+    assert torch.equal(obs_def_a.raster_s4, obs_def_b.raster_s4)
+    assert torch.equal(obs_def_a.raster_s16, obs_def_b.raster_s16)
+    assert torch.equal(obs_def_a.scalars, obs_def_b.scalars)
+    assert torch.equal(obs_def_a.action_mask, obs_def_b.action_mask)
+
+    # 2. First TTV build_obs allocates the cached LUT buffer; subsequent calls reuse it in-place
+    # without allocating a new (E * N * lut_w) int32 tensor and match fresh uncached sims exactly.
+    ttv_cfg = ObsConfig(ttv_channels=True, ttv_horizon=255)
+    idx = LearnerIndex(sim, torch.ones((1, cfg.num_snakes), dtype=torch.bool))
+    out_reuse = allocate_obs_batch(sim, idx, obs_config=ttv_cfg)
+    build_obs(sim, idx, out=out_reuse, obs_config=ttv_cfg)
+
+    lut_elems = sim.E * sim.N * cache.ttv_lut_width
+    assert cache._ttv_lut_i32 is not None and cache._ttv_lut_i32.numel() == lut_elems
+    assert cache._ttv_lut_u8 is not None
+    ptr_i32 = cache._ttv_lut_i32.data_ptr()
+    ptr_u8 = cache._ttv_lut_u8.data_ptr()
+
+    orig_zeros = torch.zeros
+
+    def _guard_large_ttv_zeros(*args: object, **kwargs: object) -> torch.Tensor:
+        size_arg = args[0] if args else kwargs.get("size")
+        if isinstance(size_arg, tuple) and len(size_arg) == 1 and int(size_arg[0]) >= lut_elems:
+            raise AssertionError(f"Allocated uncached large TTV zeros tensor of size {size_arg}")
+        if isinstance(size_arg, int) and size_arg >= lut_elems:
+            raise AssertionError(f"Allocated uncached large TTV zeros tensor of size {size_arg}")
+        return orig_zeros(*args, **kwargs)  # type: ignore[arg-type]
+
+    for tick_i in range(6):
+        if tick_i == 2:
+            hx = (int(sim.head_pos[0, 0, 0].item()) >> FP_SHIFT) + sim.half_grid
+            hy = (int(sim.head_pos[0, 0, 1].item()) >> FP_SHIFT) + sim.half_grid
+            _place_food_cell(sim, 0, hx + 1, hy, mass=4, corpse=True)
+        sim.step(straight)
+
+        fresh_sim = GameV3Sim(cfg, num_envs=1, device="cpu", seeds=[707])
+        fresh_sim.load_state_dict(sim.state_dict())
+        fresh_obs = build_obs(fresh_sim, obs_config=ttv_cfg)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(torch, "zeros", _guard_large_ttv_zeros)
+            build_obs(sim, idx, out=out_reuse, obs_config=ttv_cfg)
+
+        assert cache._ttv_lut_i32.data_ptr() == ptr_i32
+        assert cache._ttv_lut_u8.data_ptr() == ptr_u8
+        assert torch.equal(out_reuse.raster_s1, fresh_obs.raster_s1.flatten(0, 1))
+        assert torch.equal(out_reuse.raster_s4, fresh_obs.raster_s4.flatten(0, 1))
+        assert torch.equal(out_reuse.raster_s16, fresh_obs.raster_s16.flatten(0, 1))
+        assert torch.equal(out_reuse.scalars, fresh_obs.scalars.flatten(0, 1))
+        assert torch.equal(out_reuse.action_mask, fresh_obs.action_mask.flatten(0, 1))

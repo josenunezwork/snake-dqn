@@ -332,6 +332,9 @@ class _ObsStaticCache:
         self.arange_max_len_i32 = torch.arange(self.max_length, dtype=torch.int32, device=dev)
         self.slot_tie_i32 = (63 - torch.arange(sim.N, dtype=torch.int32, device=dev))[None, :]
         self._ttv_tick_luts: dict[int, torch.Tensor] = {}
+        self._ttv_lut_i32: torch.Tensor | None = None
+        self._ttv_lut_u8: torch.Tensor | None = None
+        self._ttv_zero_i32: torch.Tensor | None = None
 
         self.env_block: int = sim.env_block_size
 
@@ -366,6 +369,33 @@ class _ObsStaticCache:
             lut = torch.as_tensor(lut_np, device=device)
             self._ttv_tick_luts[horizon] = lut
         return lut
+
+    def get_ttv_lut_scratch(
+        self,
+        num_envs: int,
+        num_snakes: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return zeroed ``int32`` TTV scatter buffer, ``uint8`` LUT buffer, and scalar 0."""
+        total_elems = int(num_envs) * int(num_snakes) * self.ttv_lut_width
+        u8_shape = (int(num_envs), int(num_snakes), self.ttv_lut_width)
+        if (
+            self._ttv_lut_i32 is None
+            or self._ttv_lut_i32.numel() != total_elems
+            or self._ttv_lut_i32.device != device
+        ):
+            self._ttv_lut_i32 = torch.zeros((total_elems,), dtype=torch.int32, device=device)
+        else:
+            self._ttv_lut_i32.zero_()
+        if (
+            self._ttv_lut_u8 is None
+            or tuple(self._ttv_lut_u8.shape) != u8_shape
+            or self._ttv_lut_u8.device != device
+        ):
+            self._ttv_lut_u8 = torch.empty(u8_shape, dtype=torch.uint8, device=device)
+        if self._ttv_zero_i32 is None or self._ttv_zero_i32.device != device:
+            self._ttv_zero_i32 = torch.zeros((1,), dtype=torch.int32, device=device)
+        return self._ttv_lut_i32, self._ttv_lut_u8, self._ttv_zero_i32
 
 
 _OBS_CACHE: weakref.WeakKeyDictionary[GameV3Sim, _ObsStaticCache] = weakref.WeakKeyDictionary()
@@ -487,7 +517,7 @@ def _build_ttv_lut_u8_torch(
     tick_lut = cache.get_ttv_tick_lut(horizon, sim.device)
     ttv_ticks = (arange_k + 1 + backlog[:, :, None]).clamp(0, tick_lut.shape[0] - 1).to(torch.int64)
 
-    z_i32 = torch.zeros((1,), dtype=torch.int32, device=sim.device)
+    lut_i32, lut_u8, z_i32 = cache.get_ttv_lut_scratch(sim.E, sim.N, sim.device)
     src_flat = torch.where(keep_k, tick_lut[ttv_ticks].to(torch.int32), z_i32).reshape(-1)
     delta_idx = torch.where(
         keep_k,
@@ -496,9 +526,9 @@ def _build_ttv_lut_u8_torch(
     ).to(torch.int64)
     flat_idx = (cache.env_slot_base_i64 + delta_idx).reshape(-1)
 
-    lut_i32 = torch.zeros((sim.E * sim.N * lut_w,), dtype=torch.int32, device=sim.device)
     lut_i32.index_put_((flat_idx,), src_flat, accumulate=True)
-    lut_u8 = lut_i32.clamp_max(255).view(sim.E, sim.N, lut_w).to(torch.uint8)
+    lut_i32.clamp_max_(255)
+    lut_u8.copy_(lut_i32.view(sim.E, sim.N, lut_w))
     lut_u8[:, :, 0] = 0
     return lut_u8
 
