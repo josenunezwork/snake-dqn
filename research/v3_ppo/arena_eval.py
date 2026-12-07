@@ -64,7 +64,9 @@ from research.v3_ppo.config import (
     extract_recipe_dict,
     get_net_preset,
     obs_layout_from_game_config,
+    parse_env_bool,
     recipe_overrides_from_default,
+    verify_cuda_device_support,
 )
 from research.v3_ppo.eval import derive_world_seeds, preserve_rng_state, scripted_opponent_actions
 from research.v3_ppo.exports import (
@@ -1339,6 +1341,7 @@ def load_eval_policy_bundle(
     """Verify bundle + per-policy hashes on load and instantiate all ``LoadedEvalPolicy`` models."""
     dev = normalize_device(device)
     ensure_cuda_initialized(dev)
+    verify_cuda_device_support(dev)
     resolved = Path(bundle_path).resolve()
     header, state_dicts, bundle_sha, bundle_size = _unpack_and_verify_eval_policy_bundle(
         resolved,
@@ -1388,6 +1391,7 @@ def load_eval_policy(
     """Load a LIGHT checkpoint, policy-only file, or multi-policy bundle entry."""
     dev = normalize_device(device)
     ensure_cuda_initialized(dev)
+    verify_cuda_device_support(dev)
     path = Path(checkpoint_path).resolve()
     if _is_eval_policy_bundle_file(path):
         pols = load_eval_policy_bundle(
@@ -4824,10 +4828,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     fast_group.add_argument("--no-fast-learner-ops", dest="fast_learner_ops", action="store_false")
 
-    parser.add_argument(
+    compile_group = parser.add_mutually_exclusive_group()
+    compile_group.add_argument(
         "--compile",
+        dest="compile",
         action="store_true",
+        default=None,
         help="Enable torch.compile on loaded policy networks.",
+    )
+    compile_group.add_argument(
+        "--no-compile",
+        dest="compile",
+        action="store_false",
+        help="Disable torch.compile on loaded policy networks.",
     )
     parser.add_argument(
         "--input-dir",
@@ -4908,6 +4921,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     dev = normalize_device(args.device)
     ensure_cuda_initialized(dev)
+    verify_cuda_device_support(dev)
+    eff_compile = (
+        bool(args.compile)
+        if args.compile is not None
+        else bool(parse_env_bool("V3_PPO_COMPILE", os.environ.get("V3_PPO_COMPILE")) or False)
+    )
 
     if mode == "anchor":
         from research.v3_ppo.anchor_eval import (
@@ -4938,7 +4957,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 amp=args.amp,
                 use_channels_last=args.use_channels_last,
                 fast_learner_ops=args.fast_learner_ops,
-                compile_model=bool(args.compile),
+                compile_model=eff_compile,
             )
             if args.anchor_scripted is not None:
                 anchor_scripted = parse_anchor_scripted_opponents(args.anchor_scripted)
@@ -4972,7 +4991,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         amp=args.amp,
                         use_channels_last=args.use_channels_last,
                         fast_learner_ops=args.fast_learner_ops,
-                        compile_model=bool(args.compile),
+                        compile_model=eff_compile,
                     )
             raw_cands = [loaded_by_resolved[Path(p).resolve()] for p in cand_paths]
             cand_lbls = resolve_unique_labels(
@@ -5079,7 +5098,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 amp=args.amp,
                 use_channels_last=args.use_channels_last,
                 fast_learner_ops=args.fast_learner_ops,
-                compile_model=bool(args.compile),
+                compile_model=eff_compile,
             )
         elif len(ckpt_paths) == 1 and _is_eval_policy_bundle_file(ckpt_paths[0]):
             raw_policies = load_eval_policy_bundle(
@@ -5088,7 +5107,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 amp=args.amp,
                 use_channels_last=args.use_channels_last,
                 fast_learner_ops=args.fast_learner_ops,
-                compile_model=bool(args.compile),
+                compile_model=eff_compile,
             )
             eff_labels = resolve_unique_labels(
                 [Path(pol.source_checkpoint_path) for pol in raw_policies],
@@ -5106,7 +5125,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     amp=args.amp,
                     use_channels_last=args.use_channels_last,
                     fast_learner_ops=args.fast_learner_ops,
-                    compile_model=bool(args.compile),
+                    compile_model=eff_compile,
                 )
                 for p in ckpt_paths
             ]

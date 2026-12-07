@@ -22,12 +22,9 @@ from research.arena_ppo.prepare import (
     CANARY_BASE_MINUTES,
     CANARY_TIMEOUT_MINUTES,
     CANARY_WALL_GUARD_SECONDS,
-    GPU_FORECAST_RATES_UPH,
     RULER_BASE_MINUTES,
     RULER_TIMEOUT_MINUTES,
     RULER_WALL_GUARD_SECONDS,
-    SUPPORTED_GPUS,
-    _build_canary_receipt_binding,
     _write_json_create_only,
     re_safe_attempt,
 )
@@ -80,10 +77,13 @@ from research.v3_ppo.config import (
     CANARY_MAX_ESTIMATED_UPLOAD_SECONDS,
     EVAL_UPLOAD_CHUNK_RATE_BYTES_PER_SEC,
     EVAL_UPLOAD_CONTROL_HANG_PROB,
+    GPU_ANCHOR_MS_SCALE,
+    GPU_FORECAST_RATES_UPH,
     GPU_VRAM_BUDGET_BYTES,
     MAX_SUPERVISOR_EXPORT_BYTES,
     OBS_BATCH_BYTES_PER_ROW,
     RECIPE_OVERRIDE_KEYS,
+    SUPPORTED_GPUS,
     V3_PPO_NAMESPACE,
     VALID_FULL_EXPORT_MODES,
     VALID_NET_SIZES,
@@ -111,6 +111,7 @@ from research.v3_ppo.config import (
     resolve_full_export_settings,
     validate_checkpoint_export_caps,
     validate_memory_budget,
+    validate_recorded_hardware_for_gpu,
     validate_train_wall_headroom,
 )
 from research.v3_ppo.exports import write_create_only_artifact
@@ -171,7 +172,7 @@ class PreparePacketOptions:
     use_channels_last: bool | None = None
     fast_learner_ops: bool | None = None
     include_fp32: bool = False
-    compile_model: bool = False
+    compile_model: bool | None = None
     full_exports: FullExportMode | None = None
     max_periodic_full_exports: int | None = None
     light_resume_margin_minutes: float | None = None
@@ -654,6 +655,34 @@ def _resolve_prior_spec(opts: PreparePacketOptions) -> _PriorSpec:
     )
 
 
+def _build_canary_receipt_binding(
+    canary_receipt: Path | str,
+    gpu_norm: str,
+) -> dict[str, Any]:
+    """Bind and hardware-verify a family canary ``receipt.json`` (plus sibling ``hardware.json``)."""
+    rcpt_path = Path(canary_receipt).resolve()
+    if not rcpt_path.is_file():
+        raise FileNotFoundError(f"Canary receipt not found: {rcpt_path}")
+    rcpt_data = json.loads(rcpt_path.read_text(encoding="utf-8"))
+    if not isinstance(rcpt_data, Mapping):
+        raise ValueError(f"Canary receipt root must be a JSON object: {rcpt_path}")
+    rcpt_hw = str((rcpt_data.get("canary_evidence") or {}).get("hardware") or "").strip()
+    if not rcpt_hw or rcpt_hw.upper() != gpu_norm:
+        raise ValueError(f"--gpu {gpu_norm!r} does not match canary receipt hardware {rcpt_hw!r}")
+    hw_path = rcpt_path.parent / "hardware.json"
+    if hw_path.is_file():
+        hw_doc = json.loads(hw_path.read_text(encoding="utf-8"))
+        if not isinstance(hw_doc, Mapping):
+            raise ValueError(f"Canary hardware.json must be a JSON object: {hw_path}")
+        validate_recorded_hardware_for_gpu(hw_doc, gpu_norm)
+    return {
+        "receipt": {
+            "path": str(rcpt_path),
+            "sha256": sha256_file(rcpt_path),
+        }
+    }
+
+
 def _extract_canary_eval_metrics(canary_receipt: Path | str) -> dict[str, Any] | None:
     """Read measured default-eval wall seconds and combined peak bytes from a canary receipt."""
     rcpt_path = Path(canary_receipt).expanduser().resolve()
@@ -947,8 +976,10 @@ def _size_canary_mode(
         "SNAKE_COLAB_CANARY": "1",
         "SNAKE_COLAB_CANARY_PACKAGE": FAMILY_PACKAGE,
     }
-    if opts.compile_model:
+    if opts.compile_model is True:
         extra_env["V3_PPO_COMPILE"] = "1"
+    elif opts.compile_model is False:
+        extra_env["V3_PPO_COMPILE"] = "0"
     if opts.fast_learner_ops is False:
         extra_env["V3_PPO_FAST_LEARNER_OPS"] = "0"
 
@@ -1149,8 +1180,10 @@ def _size_ruler_mode(
     extra_env["V3_PPO_CHANNELS_LAST"] = "1" if eff_r_cl else "0"
     if opts.include_fp32:
         extra_env["V3_PPO_INCLUDE_FP32"] = "1"
-    if opts.compile_model:
+    if opts.compile_model is True:
         extra_env["V3_PPO_COMPILE"] = "1"
+    elif opts.compile_model is False:
+        extra_env["V3_PPO_COMPILE"] = "0"
     if not eff_r_fast:
         extra_env["V3_PPO_FAST_LEARNER_OPS"] = "0"
 
@@ -1317,7 +1350,7 @@ def _size_train_mode(
             eval_opponents=opts.eval_opponents,
             eval_estimated_seconds=eff_eval_est,
             seed=None,
-            compile=(True if opts.compile_model else None),
+            compile=opts.compile_model,
             fast_learner_ops=opts.fast_learner_ops,
             amp=opts.amp,
             use_channels_last=opts.use_channels_last,
@@ -1673,8 +1706,7 @@ def _estimate_anchor_ms_per_tick(
     scripted_opponents: Sequence[OpponentPolicy],
 ) -> float:
     """Calibrated GPU per-tick estimate for anchor evaluation (anchored to L4/A100 canary logs)."""
-    gpu_scale_map = {"L4": 1.00, "A100": 0.48, "H100": 0.30}
-    gpu_scale = float(gpu_scale_map.get(str(gpu_norm).strip().upper(), 1.00))
+    gpu_scale = float(GPU_ANCHOR_MS_SCALE.get(str(gpu_norm).strip().upper(), 1.00))
     row_ms_map: dict[str, float] = {"S": 0.040, "M": 0.088, "L": 0.165}
 
     e_cnt = max(1, int(num_envs))
@@ -2517,8 +2549,10 @@ def _size_eval_mode(
         assert anchor_ledger_spec is not None
         scripted_ops = anchor_ledger_spec["scripted_opponents"]
         extra_env["V3_PPO_ANCHOR_SCRIPTED"] = ",".join(scripted_ops) if scripted_ops else "none"
-    if opts.compile_model:
+    if opts.compile_model is True:
         extra_env["V3_PPO_COMPILE"] = "1"
+    elif opts.compile_model is False:
+        extra_env["V3_PPO_COMPILE"] = "0"
     if not eff_fast:
         extra_env["V3_PPO_FAST_LEARNER_OPS"] = "0"
 
@@ -2752,6 +2786,8 @@ def _stage_export_caps(
     extra_env["V3_PPO_CHANNELS_LAST"] = "1" if bool(cfg_obj.use_channels_last) else "0"
     if bool(cfg_obj.compile_model):
         extra_env["V3_PPO_COMPILE"] = "1"
+    elif opts.compile_model is False:
+        extra_env["V3_PPO_COMPILE"] = "0"
     if not bool(cfg_obj.fast_learner_ops):
         extra_env["V3_PPO_FAST_LEARNER_OPS"] = "0"
     if bool(opts.allow_recipe_change):
@@ -3275,6 +3311,7 @@ def _stage_write_manifest(
             "SNAKE_DQN_DEVICE": "cuda",
             "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
             "MAX_JOBS": "4",
+            **({"V3_PPO_TARGET_GPU": "G4"} if ctx.gpu_norm == "G4" else {}),
             **capped.extra_env,
         },
         "required_exports": sized.required_exports,
@@ -3418,7 +3455,7 @@ def prepare_v3_ppo_packet(
     use_channels_last: bool | None = None,
     fast_learner_ops: bool | None = None,
     include_fp32: bool = False,
-    compile_model: bool = False,
+    compile_model: bool | None = None,
     full_exports: FullExportMode | None = None,
     max_periodic_full_exports: int | None = None,
     light_resume_margin_minutes: float | None = None,
@@ -3466,9 +3503,9 @@ def prepare_v3_ppo_packet(
     """Prepare a Colab CLI packet for Game V3.1 PPO (`canary`, `ruler`, or `train`).
 
     Refuses configurations whose estimated VRAM exceeds the target GPU memory budget (`22 GB` L4,
-    `40 GB` A100, `80 GB` H100) OR whose single-world/per-file/total-session checkpoint exports
-    exceed calibrated shard (`256 MiB` default), supervisor (`2 GiB`/file), or session export caps
-    (`12 GiB` L4, `24 GiB` A100, `40 GiB` H100).
+    `40 GB` A100, `80 GB` H100, `96 GB` G4) OR whose single-world/per-file/total-session checkpoint
+    exports exceed calibrated shard (`256 MiB` default), supervisor (`2 GiB`/file), or session
+    export caps (`12 GiB` L4, `24 GiB` A100, `40 GiB` H100/G4).
     """
     opts = PreparePacketOptions(
         packet_dir=Path(packet_dir),
@@ -3599,7 +3636,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     fast_group.add_argument("--no-fast-learner-ops", dest="fast_learner_ops", action="store_false")
 
     parser.add_argument("--include-fp32", action="store_true")
-    parser.add_argument("--compile", action="store_true")
+    compile_group = parser.add_mutually_exclusive_group()
+    compile_group.add_argument("--compile", dest="compile", action="store_true", default=None)
+    compile_group.add_argument("--no-compile", dest="compile", action="store_false")
     parser.add_argument(
         "--full-exports",
         choices=VALID_FULL_EXPORT_MODES,
@@ -3853,7 +3892,7 @@ def options_from_cli_args(
         use_channels_last=args.use_channels_last,
         fast_learner_ops=args.fast_learner_ops,
         include_fp32=bool(args.include_fp32),
-        compile_model=bool(args.compile),
+        compile_model=args.compile,
         full_exports=args.full_exports,
         max_periodic_full_exports=args.max_periodic_full_exports,
         light_resume_margin_minutes=args.light_resume_margin_minutes,

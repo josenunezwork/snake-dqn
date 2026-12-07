@@ -1571,3 +1571,151 @@ def test_config_overlay_validates_recipe_change_history_and_minibatch_divisibili
         check_minibatch_divisibility(
             V3PPOConfig(num_envs=4, learner_slots=4, rollout_len=4, minibatch_size=47)
         )
+
+
+def test_g4_gpu_mappings_cuda_arch_check_and_hardware_admission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify G4 mappings, fail-fast CUDA arch list checks, and bidirectional G4 admission."""
+    import torch
+
+    from research.v3_ppo.config import (
+        G4_TORCH_VERSION,
+        G4_TORCH_WHEEL_INDEX_URL,
+        GPU_ANCHOR_MS_SCALE,
+        GPU_DEFAULT_TRAIN_ENVS,
+        GPU_EXPECTED_COMPUTE_CAP,
+        GPU_EXPECTED_NAME_TOKENS,
+        GPU_FORECAST_RATES_UPH,
+        GPU_MAX_TOTAL_EXPORT_BYTES,
+        GPU_VRAM_BUDGET_BYTES,
+        SUPPORTED_GPUS,
+        check_cuda_arch_and_hardware,
+        default_train_envs_for_gpu,
+        is_cuda_capability_in_arch_list,
+        validate_recorded_hardware_for_gpu,
+        verify_cuda_device_support,
+    )
+
+    assert SUPPORTED_GPUS == ("L4", "A100", "H100", "G4")
+    assert GPU_FORECAST_RATES_UPH["G4"] == pytest.approx(10.05)
+    assert GPU_VRAM_BUDGET_BYTES["G4"] == 96 * 1_000_000_000
+    assert GPU_DEFAULT_TRAIN_ENVS["G4"] == 256
+    assert default_train_envs_for_gpu("g4") == 256
+    assert GPU_MAX_TOTAL_EXPORT_BYTES["G4"] == 40 * 1024 * 1024 * 1024
+    assert GPU_ANCHOR_MS_SCALE == {"L4": 1.00, "A100": 0.48, "H100": 0.30, "G4": 0.55}
+    assert GPU_EXPECTED_COMPUTE_CAP["G4"] == (12, 0)
+    assert GPU_EXPECTED_NAME_TOKENS["G4"] == ("RTX PRO 6000",)
+    assert G4_TORCH_WHEEL_INDEX_URL == "https://download.pytorch.org/whl/cu128"
+    assert G4_TORCH_VERSION == "2.9.1"
+
+    cu126_archs = ["sm_50", "sm_60", "sm_70", "sm_75", "sm_80", "sm_86", "sm_90"]
+    cu128_archs = ["sm_70", "sm_75", "sm_80", "sm_86", "sm_90", "sm_100", "sm_120"]
+
+    assert is_cuda_capability_in_arch_list((8, 9), cu126_archs) is True  # L4 Ada via sm_86
+    assert is_cuda_capability_in_arch_list((8, 0), cu126_archs) is True  # A100
+    assert is_cuda_capability_in_arch_list((9, 0), cu126_archs) is True  # H100
+    assert is_cuda_capability_in_arch_list((12, 0), cu126_archs) is False  # G4 missing on cu126
+    assert is_cuda_capability_in_arch_list((12, 0), cu128_archs) is True  # G4 present on cu128
+    assert is_cuda_capability_in_arch_list((12, 0), ["sm_120a"]) is True
+    assert is_cuda_capability_in_arch_list((12, 0), ["compute_120"]) is True
+    assert is_cuda_capability_in_arch_list((8, 0), ["sm_86", "sm_90"]) is False
+    assert is_cuda_capability_in_arch_list((12, 0), []) is False
+
+    # Fail fast with clear message when G4 (12, 0) runs on a cu126 wheel lacking sm_120
+    with pytest.raises(RuntimeError, match=r"12\.0 \(sm_120\).*get_arch_list\(\).*cu128"):
+        check_cuda_arch_and_hardware(
+            (12, 0),
+            cu126_archs,
+            device_name="NVIDIA RTX PRO 6000 Blackwell Server Edition",
+            target_gpu="G4",
+            torch_version="2.9.1+cu126",
+        )
+
+    # Passes when sm_120 is present and hardware matches G4
+    ok_g4 = check_cuda_arch_and_hardware(
+        (12, 0),
+        cu128_archs,
+        device_name="NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        target_gpu="G4",
+        torch_version="2.9.1+cu128",
+    )
+    assert ok_g4["capability"] == (12, 0)
+    assert ok_g4["arch"] == "sm_120"
+    assert ok_g4["target_gpu"] == "G4"
+
+    # G4 target rejects non-12.0 capability or non-RTX-PRO-6000 device name
+    with pytest.raises(RuntimeError, match=r"Target GPU 'G4' requires compute capability 12\.0"):
+        check_cuda_arch_and_hardware(
+            (10, 0),
+            cu128_archs,
+            device_name="NVIDIA B200",
+            target_gpu="G4",
+        )
+    with pytest.raises(RuntimeError, match=r"Target GPU 'G4' requires device name matching"):
+        check_cuda_arch_and_hardware(
+            (12, 0),
+            cu128_archs,
+            device_name="NVIDIA Unknown Device",
+            target_gpu="G4",
+        )
+
+    # Non-G4 Colab packets reject G4 live hardware
+    colab_root = tmp_path / "colab_non_g4"
+    colab_root.mkdir()
+    with pytest.raises(RuntimeError, match="only admitted for --gpu G4 packets"):
+        check_cuda_arch_and_hardware(
+            (12, 0),
+            cu128_archs,
+            device_name="NVIDIA RTX PRO 6000 Blackwell Server Edition",
+            target_gpu=None,
+            colab_root=colab_root,
+        )
+
+    # Recorded hardware.json admission: G4 hardware admitted ONLY for G4
+    g4_hw_doc = {
+        "hardware": {
+            "compute_cap": "12.0",
+            "kind": "G4",
+            "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        },
+        "ready": True,
+    }
+    assert validate_recorded_hardware_for_gpu(g4_hw_doc, "G4")["kind"] == "G4"
+    for other_gpu in ("L4", "A100", "H100"):
+        with pytest.raises(ValueError, match="only admitted for --gpu G4 packets"):
+            validate_recorded_hardware_for_gpu(g4_hw_doc, other_gpu)
+        tampered = {
+            "hardware": {
+                "compute_cap": "12.0",
+                "kind": other_gpu,
+                "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+            },
+            "ready": True,
+        }
+        with pytest.raises(ValueError, match="only admitted for --gpu G4 packets"):
+            validate_recorded_hardware_for_gpu(tampered, other_gpu)
+
+    # verify_cuda_device_support delegates to torch.cuda queries on CUDA and is a no-op on CPU
+    assert verify_cuda_device_support("cpu") is None
+    fake_cuda = torch.device("cuda", 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 0))
+    monkeypatch.setattr(torch.cuda, "get_arch_list", lambda: list(cu126_archs))
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_name",
+        lambda _dev=None: "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    )
+    with pytest.raises(RuntimeError, match=r"12\.0 \(sm_120\).*get_arch_list\(\)"):
+        verify_cuda_device_support(
+            "cuda:0",
+            environ={"V3_PPO_TARGET_GPU": "G4"},
+        )
+    monkeypatch.setattr(torch.cuda, "get_arch_list", lambda: list(cu128_archs))
+    verified = verify_cuda_device_support(
+        fake_cuda,
+        environ={"V3_PPO_TARGET_GPU": "G4"},
+    )
+    assert verified is not None
+    assert verified["arch"] == "sm_120"

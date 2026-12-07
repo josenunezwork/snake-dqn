@@ -46,6 +46,7 @@ from research.v3_ppo.config import (
     get_net_preset,
     obs_layout_from_game_config,
     parse_env_bool,
+    verify_cuda_device_support,
 )
 from research.v3_ppo.eval import derive_world_seeds, evaluate_policy
 from research.v3_ppo.exports import (
@@ -890,6 +891,7 @@ def run_ruler(
 
     resolved_dev = normalize_device(device)
     ensure_cuda_initialized(resolved_dev)
+    verify_cuda_device_support(resolved_dev)
     device_name = (
         torch.cuda.get_device_name(resolved_dev)
         if resolved_dev.type == "cuda"
@@ -1370,7 +1372,9 @@ def _canary_stage_default_eval_benchmark(
         eff_resident_rollout_len = int(default_eval_cfg.rollout_len)
     elif resolved_dev.type == "cuda":
         vram_total = int(torch.cuda.get_device_properties(resolved_dev).total_memory)
-        if vram_total >= 60_000_000_000:
+        if vram_total >= 88_000_000_000:
+            eff_resident_train_envs = int(GPU_DEFAULT_TRAIN_ENVS["G4"])
+        elif vram_total >= 60_000_000_000:
             eff_resident_train_envs = int(GPU_DEFAULT_TRAIN_ENVS["H100"])
         elif vram_total >= 32_000_000_000:
             eff_resident_train_envs = int(GPU_DEFAULT_TRAIN_ENVS["A100"])
@@ -2006,6 +2010,8 @@ def run_canary_suite(
     out = Path(output_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
     resolved_dev = normalize_device(device)
+    ensure_cuda_initialized(resolved_dev)
+    verify_cuda_device_support(resolved_dev)
     wall_t0 = time.monotonic()
 
     phase_stamp("v3_ppo_canary", "START", device=str(resolved_dev))

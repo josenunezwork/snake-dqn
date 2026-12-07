@@ -23,7 +23,12 @@ from research.game_v3.scripted import (
     random_safe_actions,
 )
 from research.game_v3.sim import GameV3Sim, StepInfo
-from research.v3_ppo.config import DEFAULT_TRAIN_EVAL_OPPONENTS, OpponentPolicy, V3PPOConfig
+from research.v3_ppo.config import (
+    DEFAULT_TRAIN_EVAL_OPPONENTS,
+    OpponentPolicy,
+    V3PPOConfig,
+    verify_cuda_device_support,
+)
 from research.v3_ppo.net import EgoMultiScaleNet
 from research.v3_ppo.scripted_opponents import cut_off_actions, head_evader_actions
 
@@ -636,6 +641,7 @@ def evaluate_policy(
     trajectories bit-identical.
     """
     resolved_dev = normalize_device(device)
+    verify_cuda_device_support(resolved_dev)
     eff_opponents = tuple(cfg.eval_opponents if opponents is None else opponents)
     eff_envs = int(cfg.eval_envs if eval_envs is None else eval_envs)
     eff_burnin = int(cfg.eval_burnin_ticks if eval_burnin_ticks is None else eval_burnin_ticks)
@@ -729,6 +735,7 @@ def evaluate_scripted_baseline(
 ) -> dict[str, Any]:
     """Evaluate a scripted baseline (`random_safe`, `food_seeking`, etc.) on identical worlds."""
     resolved_dev = normalize_device(device)
+    verify_cuda_device_support(resolved_dev)
     eff_envs = int(cfg.eval_envs if eval_envs is None else eval_envs)
     eff_burnin = int(cfg.eval_burnin_ticks if eval_burnin_ticks is None else eval_burnin_ticks)
     eff_ticks = int(cfg.eval_ticks if eval_ticks is None else eval_ticks)

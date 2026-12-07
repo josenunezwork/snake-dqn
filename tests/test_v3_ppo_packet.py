@@ -3189,3 +3189,395 @@ out_json.write_text(json.dumps(snapshots, sort_keys=True), encoding="utf-8")
     cont_payload = _torch.load(staged_cont_ckpt, map_location="cpu", weights_only=False)
     assert "optimizer_state_dict" in cont_payload
     assert len(cont_payload["optimizer_state_dict"]["state"]) > 0
+
+
+def test_g4_canary_train_eval_packets_hardware_admission_and_no_compile(tmp_path: Path) -> None:
+    """Validate G4 canary/ruler/train/eval packets, hardware admission, and --no-compile resume."""
+    # 1. G4 canary packet
+    canary_g4 = prepare_v3_ppo_packet(
+        tmp_path / "pkt_canary_g4",
+        commit="HEAD",
+        mode="canary",
+        gpu="G4",
+        compile_model=True,
+        output_dir=tmp_path / "out_canary_g4",
+        allow_unmerged_commit=True,
+    )
+    mf_c_g4 = json.loads(Path(canary_g4["manifest_path"]).read_text(encoding="utf-8"))
+    assert mf_c_g4["requirements"]["gpu"] == "G4"
+    assert mf_c_g4["requirements"]["allowed_gpus"] == ["G4"]
+    assert mf_c_g4["budget"]["rate_units_per_hour"] == pytest.approx(10.05)
+    assert mf_c_g4["env"]["V3_PPO_TARGET_GPU"] == "G4"
+    assert mf_c_g4["env"]["V3_PPO_CANARY_TRAIN_ENVS"] == "256"
+    assert mf_c_g4["env"]["V3_PPO_COMPILE"] == "1"
+    colab_schema.validate_manifest(mf_c_g4)
+    ops_dispatch.require_resume_policy(mf_c_g4)
+    colab_supervisor.validate(mf_c_g4)
+    colab_canary.check(mf_c_g4, ROOT)
+
+    # Build a G4 canary receipt with real Colab G4 hardware.json fields
+    rcpt_g4 = _build_synthetic_canary_receipt(mf_c_g4, "G4")
+    g4_hw_path = rcpt_g4.parent / "hardware.json"
+    g4_hw_path.write_text(
+        json.dumps(
+            {
+                "hardware": {
+                    "compute_cap": "12.0",
+                    "kind": "G4",
+                    "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+                },
+                "ready": True,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # G4 receipt is rejected for L4, A100, and H100 packets
+    for wrong_gpu in ("L4", "A100", "H100"):
+        with pytest.raises(ValueError, match="does not match canary receipt hardware"):
+            prepare_v3_ppo_packet(
+                tmp_path / f"pkt_wrong_{wrong_gpu.lower()}",
+                commit="HEAD",
+                mode="train",
+                gpu=wrong_gpu,
+                hours=2.0,
+                canary_receipt=rcpt_g4,
+                output_dir=tmp_path / f"out_wrong_{wrong_gpu.lower()}",
+                allow_unmerged_commit=True,
+            )
+
+    # 2. G4 train packet (E=512 fits 96 GB G4 budget; E=1024 > 96 GB refused) bound to G4 receipt
+    train_g4 = prepare_v3_ppo_packet(
+        tmp_path / "pkt_train_g4_512",
+        commit="HEAD",
+        mode="train",
+        gpu="G4",
+        num_envs=512,
+        net_size="M",
+        hours=4.0,
+        compile_model=True,
+        canary_receipt=rcpt_g4,
+        output_dir=tmp_path / "out_train_g4_512",
+        allow_unmerged_commit=True,
+    )
+    assert train_g4["memory_estimate"]["gpu_budget_bytes"] == 96_000_000_000
+    assert train_g4["memory_estimate"]["fits_gpu_budget"] is True
+    mf_t_g4 = json.loads(Path(train_g4["manifest_path"]).read_text(encoding="utf-8"))
+    assert mf_t_g4["env"]["V3_PPO_TARGET_GPU"] == "G4"
+    assert mf_t_g4["budget"]["rate_units_per_hour"] == pytest.approx(10.05)
+    colab_schema.validate_manifest(mf_t_g4)
+    ops_dispatch.require_resume_policy(mf_t_g4)
+    colab_supervisor.validate(mf_t_g4)
+    colab_canary.check(mf_t_g4, ROOT)
+
+    with pytest.raises(ValueError, match="exceeds G4 memory budget"):
+        prepare_v3_ppo_packet(
+            tmp_path / "pkt_train_g4_oom",
+            commit="HEAD",
+            mode="train",
+            gpu="G4",
+            num_envs=1024,
+            net_size="M",
+            hours=4.0,
+            allow_missing_canary_receipt=True,
+            output_dir=tmp_path / "out_train_g4_oom",
+            allow_unmerged_commit=True,
+        )
+
+    # Tampering G4 hardware.json compute_cap to 10.0 is refused for G4 packets
+    g4_hw_path.write_text(
+        json.dumps(
+            {
+                "hardware": {
+                    "compute_cap": "10.0",
+                    "kind": "G4",
+                    "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+                },
+                "ready": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"requires compute capability 12\.0"):
+        prepare_v3_ppo_packet(
+            tmp_path / "pkt_train_g4_bad_cap",
+            commit="HEAD",
+            mode="train",
+            gpu="G4",
+            hours=2.0,
+            canary_receipt=rcpt_g4,
+            output_dir=tmp_path / "out_train_g4_bad_cap",
+            allow_unmerged_commit=True,
+        )
+
+    # 3. G4 anchor eval packet uses conservative 0.55 provisional scale (between L4 1.00 & A100 0.48)
+    prior_root = tmp_path / "prior_compiled_ckpt"
+    prior_ckpt_dir = prior_root / "exports" / "checkpoints"
+    compiled_cfg = V3PPOConfig(
+        game_config=GameV3Config(arena_radius=300.0, num_snakes=24),
+        num_envs=2,
+        learner_slots=8,
+        net_size="S",
+        amp=False,
+        use_channels_last=False,
+        compile_model=True,
+        rollout_len=2,
+        ppo_epochs=1,
+        minibatch_size=8,
+    )
+    cand_ckpt = prior_ckpt_dir / "light_u0000005.pt"
+    V3PPOTrainer(compiled_cfg, device="cpu").save_light_checkpoint(cand_ckpt)
+
+    eval_g4 = prepare_v3_ppo_packet(
+        tmp_path / "pkt_eval_g4",
+        commit="HEAD",
+        mode="eval",
+        gpu="G4",
+        eval_mode="anchor",
+        eval_candidates=[cand_ckpt],
+        allow_missing_canary_receipt=True,
+        output_dir=tmp_path / "out_eval_g4",
+        allow_unmerged_commit=True,
+    )
+    eval_a100 = prepare_v3_ppo_packet(
+        tmp_path / "pkt_eval_a100_cmp",
+        commit="HEAD",
+        mode="eval",
+        gpu="A100",
+        eval_mode="anchor",
+        eval_candidates=[cand_ckpt],
+        allow_missing_canary_receipt=True,
+        output_dir=tmp_path / "out_eval_a100_cmp",
+        allow_unmerged_commit=True,
+    )
+    eval_l4 = prepare_v3_ppo_packet(
+        tmp_path / "pkt_eval_l4_cmp",
+        commit="HEAD",
+        mode="eval",
+        gpu="L4",
+        eval_mode="anchor",
+        eval_candidates=[cand_ckpt],
+        allow_missing_canary_receipt=True,
+        output_dir=tmp_path / "out_eval_l4_cmp",
+        allow_unmerged_commit=True,
+    )
+    ms_a100 = eval_a100["eval_plan"]["measured_or_assumed_ms_per_tick"]
+    ms_g4 = eval_g4["eval_plan"]["measured_or_assumed_ms_per_tick"]
+    ms_l4 = eval_l4["eval_plan"]["measured_or_assumed_ms_per_tick"]
+    assert ms_a100 < ms_g4 < ms_l4
+
+    # 4. `--no-compile` on CLI disables compile even when continuing from a `compile_model=True` ckpt
+    rc_no_comp = prepare_main(
+        [
+            "--mode",
+            "train",
+            "--gpu",
+            "G4",
+            "--hours",
+            "1.0",
+            "--prior-output-dir",
+            str(prior_root),
+            "--prior-kind",
+            "checkpoint",
+            "--no-compile",
+            "--allow-missing-canary-receipt",
+            "--allow-unmerged-commit",
+            "--packet",
+            str(tmp_path / "pkt_g4_no_compile"),
+            "--output-dir",
+            str(tmp_path / "out_g4_no_compile"),
+        ]
+    )
+    assert rc_no_comp == 0
+    mf_no_comp = json.loads(
+        (tmp_path / "pkt_g4_no_compile" / "dispatch-manifest.json").read_text(encoding="utf-8")
+    )
+    assert mf_no_comp["env"]["V3_PPO_COMPILE"] == "0"
+    cfg_no_comp = json.loads(mf_no_comp["env"]["V3_PPO_CONFIG_JSON"])
+    assert cfg_no_comp["compile_model"] is False
+
+    # 5. Verify `job.sh` installs cu128 torch==2.9.1 on G4 only when sm_120 is missing, and passes --no-compile
+    def _run_job_sh_stub(mf_env: dict[str, str], *, has_sm120: bool, tag: str) -> list[list[str]]:
+        run_d = tmp_path / f"job_sh_{tag}"
+        bin_d = run_d / "bin"
+        bin_d.mkdir(parents=True)
+        calls_log = run_d / "calls.jsonl"
+        stub = bin_d / "python"
+        stub.write_text(
+            "#!/usr/bin/env bash\n"
+            f"{sys.executable} -c 'import json, sys; "
+            f'open({json.dumps(str(calls_log))}, "a").write(json.dumps(sys.argv[1:]) + "\\n"); '
+            f'sys.exit({0 if has_sm120 else 1} if (len(sys.argv) > 1 and sys.argv[1] == "-c") else 0)\' '
+            '"$@"\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        cli_root = run_d / "cli_root"
+        (cli_root / "output").mkdir(parents=True)
+        (cli_root / "work").mkdir(parents=True)
+        inp_d = tmp_path / "pkt_g4_no_compile" / "inputs"
+        env = {
+            "PATH": f"{bin_d}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "COLAB_CLI_ROOT": str(cli_root),
+            "COLAB_INPUT_DIR": str(inp_d),
+            **{k: str(v) for k, v in mf_env.items()},
+        }
+        subprocess.run(
+            ["bash", str(ROOT / "research" / "v3_ppo" / "job.sh")],
+            env=env,
+            check=True,
+        )
+        return [
+            json.loads(ln)
+            for ln in calls_log.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+
+    # G4 missing sm_120 -> checks arch, installs cu128 torch==2.9.1, then execs ppo with --no-compile
+    calls_install = _run_job_sh_stub(mf_no_comp["env"], has_sm120=False, tag="g4_install")
+    assert len(calls_install) == 3
+    assert calls_install[0][0] == "-c"
+    assert calls_install[1][:3] == ["-m", "pip", "install"]
+    assert "https://download.pytorch.org/whl/cu128" in calls_install[1]
+    assert "torch==2.9.1" in calls_install[1]
+    assert calls_install[2][:2] == ["-m", "research.v3_ppo.ppo"]
+    assert "--no-compile" in calls_install[2]
+
+    # G4 already has sm_120 (from bootstrap.sh) -> skips pip install
+    calls_skip = _run_job_sh_stub(mf_no_comp["env"], has_sm120=True, tag="g4_skip")
+    assert len(calls_skip) == 2
+    assert calls_skip[0][0] == "-c"
+    assert calls_skip[1][:2] == ["-m", "research.v3_ppo.ppo"]
+
+    # Non-G4 (V3_PPO_TARGET_GPU absent) -> single python invocation, zero pip calls
+    non_g4_env = {k: v for k, v in mf_no_comp["env"].items() if k != "V3_PPO_TARGET_GPU"}
+    calls_non_g4 = _run_job_sh_stub(non_g4_env, has_sm120=False, tag="non_g4")
+    assert len(calls_non_g4) == 1
+    assert calls_non_g4[0][:2] == ["-m", "research.v3_ppo.ppo"]
+
+
+def test_l4_a100_h100_canary_train_eval_packets_byte_identical_vs_139433e4(
+    tmp_path: Path,
+) -> None:
+    """Prove L4, A100, and H100 canary, train, and eval packets are byte-identical vs main 139433e4."""
+    baseline_root = _materialize_baseline_root(tmp_path, "139433e4")
+
+    ckpt_dir = tmp_path / "eval_ckpts"
+    ckpt_dir.mkdir()
+    base_eval_cfg = V3PPOConfig(
+        game_config=GameV3Config(arena_radius=300.0, num_snakes=24),
+        num_envs=1,
+        learner_slots=8,
+        net_size="S",
+        amp=False,
+        use_channels_last=False,
+        rollout_len=2,
+        ppo_epochs=1,
+        minibatch_size=8,
+    )
+    cand_pt = ckpt_dir / "cand.pt"
+    ref_pt = ckpt_dir / "ref.pt"
+    V3PPOTrainer(base_eval_cfg, device="cpu").save_light_checkpoint(cand_pt)
+    V3PPOTrainer(
+        V3PPOConfig.from_dict({**base_eval_cfg.to_dict(), "seed": 202}), device="cpu"
+    ).save_light_checkpoint(ref_pt)
+
+    byte_script = tmp_path / "byte_check_139433e4.py"
+    byte_script.write_text(
+        """from __future__ import annotations
+import base64, json, shutil, sys
+from pathlib import Path
+
+repo_root = Path(sys.argv[1]).resolve()
+shared_pkt_root = Path(sys.argv[2]).resolve()
+out_json = Path(sys.argv[3]).resolve()
+git_repo = Path(sys.argv[4]).resolve()
+cand_pt = Path(sys.argv[5]).resolve()
+ref_pt = Path(sys.argv[6]).resolve()
+sys.path.insert(0, str(repo_root))
+
+import research.colab_cli.canary as _canary_mod
+import research.v3_ppo.prepare as prep_mod
+prep_mod.ROOT = git_repo
+_orig_exec_id = _canary_mod.executable_identity
+_canary_mod.executable_identity = lambda repo, commit=None: _orig_exec_id(
+    repo, commit or "139433e4"
+)
+
+snapshots = {}
+for gpu in ("L4", "A100", "H100"):
+    g = gpu.lower()
+    cases = {
+        f"canary_{g}": dict(mode="canary", gpu=gpu),
+        f"train_{g}": dict(
+            mode="train", gpu=gpu, hours=4.0, compile_model=True,
+            allow_missing_canary_receipt=True,
+        ),
+        f"eval_{g}": dict(
+            mode="eval", gpu=gpu, eval_mode="anchor",
+            eval_candidates=[cand_pt], eval_references=[ref_pt],
+            allow_missing_canary_receipt=True,
+        ),
+    }
+    for name, kw in cases.items():
+        if shared_pkt_root.exists():
+            shutil.rmtree(shared_pkt_root)
+        shared_pkt_root.mkdir(parents=True)
+        pkt_dir = shared_pkt_root / f"pkt_{name}"
+        out_dir = shared_pkt_root / f"out_{name}"
+        summary = prep_mod.prepare_v3_ppo_packet(
+            pkt_dir,
+            commit="139433e4",
+            output_dir=out_dir,
+            attempt="attempt-01",
+            allow_unmerged_commit=True,
+            **kw,
+        )
+        files_b64 = {}
+        for p in sorted(pkt_dir.rglob("*")):
+            if p.is_file():
+                files_b64[p.relative_to(pkt_dir).as_posix()] = base64.b64encode(
+                    p.read_bytes()
+                ).decode("ascii")
+        snapshots[name] = {
+            "summary_json": json.dumps(summary, indent=2, sort_keys=True),
+            "files_b64": files_b64,
+        }
+
+out_json.write_text(json.dumps(snapshots, sort_keys=True), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+
+    sub_env = {
+        **os.environ,
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+    }
+    shared_root = tmp_path / "shared_139433e4_pkts"
+    before_json = tmp_path / "snap_139433e4.json"
+    after_json = tmp_path / "snap_head_139433e4.json"
+    for root_arg, snap_out in ((baseline_root, before_json), (ROOT, after_json)):
+        subprocess.run(
+            [
+                sys.executable,
+                str(byte_script),
+                str(root_arg),
+                str(shared_root),
+                str(snap_out),
+                str(ROOT),
+                str(cand_pt),
+                str(ref_pt),
+            ],
+            env={**sub_env, "PYTHONPATH": str(root_arg)},
+            check=True,
+        )
+
+    assert json.loads(after_json.read_text(encoding="utf-8")) == json.loads(
+        before_json.read_text(encoding="utf-8")
+    )

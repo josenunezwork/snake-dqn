@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
@@ -286,16 +288,47 @@ OBS_METADATA_BYTES_PER_STEP: int = DEFAULT_OBS_LAYOUT.metadata_bytes_per_step
 OBS_BATCH_BYTES_PER_ROW: int = DEFAULT_OBS_LAYOUT.obs_batch_bytes_per_row
 BYTES_PER_LEARNER_STEP: int = DEFAULT_OBS_LAYOUT.bytes_per_learner_step
 
-# Target GPU VRAM budgets (bytes) and default training world counts enforced at packet preparation.
+# Target GPU allowlist, forecast rates (units/hour), hardware identity, VRAM budgets (bytes),
+# and default resident training world counts enforced at packet preparation and runtime admission.
+SUPPORTED_GPUS: tuple[str, ...] = ("L4", "A100", "H100", "G4")
+GPU_FORECAST_RATES_UPH: dict[str, float] = {
+    "L4": 1.54,
+    "A100": 8.0,
+    "H100": 12.0,
+    "G4": 10.05,
+}
+GPU_ANCHOR_MS_SCALE: dict[str, float] = {
+    "L4": 1.00,
+    "A100": 0.48,
+    "H100": 0.30,
+    "G4": 0.55,  # conservative provisional scale (~15% slower/tick than A100 until G4 smoke runs)
+}
+GPU_EXPECTED_COMPUTE_CAP: dict[str, tuple[int, int]] = {
+    "L4": (8, 9),
+    "A100": (8, 0),
+    "H100": (9, 0),
+    "G4": (12, 0),
+}
+GPU_EXPECTED_NAME_TOKENS: dict[str, tuple[str, ...]] = {
+    "L4": ("L4",),
+    "A100": ("A100",),
+    "H100": ("H100",),
+    "G4": ("RTX PRO 6000",),
+}
+G4_TORCH_WHEEL_INDEX_URL: str = "https://download.pytorch.org/whl/cu128"
+G4_TORCH_VERSION: str = "2.9.1"
+
 GPU_VRAM_BUDGET_BYTES: dict[str, int] = {
     "L4": 22 * 1_000_000_000,  # 22.0 GB usable budget on 22.03 GiB (23.62 GB) L4
     "A100": 40 * 1_000_000_000,  # 40.0 GB budget on A100-SXM4-40GB
     "H100": 80 * 1_000_000_000,  # 80.0 GB budget on H100-80GB
+    "G4": 96 * 1_000_000_000,  # 96.0 GB budget on RTX PRO 6000 Blackwell (96 GB)
 }
 GPU_DEFAULT_TRAIN_ENVS: dict[str, int] = {
     "L4": 128,
     "A100": 256,
     "H100": 512,
+    "G4": 256,
 }
 
 # Checkpoint sizing calibrated from real `pack_sim_state_dict` (`uint8` zlib level-1 chunks,
@@ -329,6 +362,7 @@ GPU_MAX_TOTAL_EXPORT_BYTES: dict[str, int] = {
     "L4": 12 * 1024 * 1024 * 1024,  # 12.0 GiB session cap (E=128, 24h M <= 11.32 GiB)
     "A100": 24 * 1024 * 1024 * 1024,  # 24.0 GiB session cap (E=256, 24h M <= 19.32 GiB)
     "H100": 40 * 1024 * 1024 * 1024,  # 40.0 GiB session cap (E=512, 24h M <= 35.33 GiB)
+    "G4": 40 * 1024 * 1024 * 1024,  # 40.0 GiB session cap (96 GB VRAM supports up to E=512)
 }
 
 # Train-mode wall-guard headroom constants (`prepare --mode train` only; canary & ruler untouched):
@@ -487,6 +521,223 @@ def default_train_envs_for_gpu(gpu: str) -> int:
     if gpu_norm not in GPU_DEFAULT_TRAIN_ENVS:
         raise ValueError(f"gpu must be one of {tuple(GPU_DEFAULT_TRAIN_ENVS)}, got {gpu!r}")
     return int(GPU_DEFAULT_TRAIN_ENVS[gpu_norm])
+
+
+_CUDA_ARCH_TOKEN_RE = re.compile(r"^(?:sm|compute)_(\d+)[af]?$")
+
+
+def parse_cuda_compute_cap_string(raw_cap: str) -> tuple[int, int]:
+    """Parse ``'major.minor'`` compute-capability text (e.g. ``'12.0'``) into ``(major, minor)``."""
+    parts = str(raw_cap).strip().split(".")
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        raise ValueError(f"Invalid CUDA compute capability string {raw_cap!r}; expected 'M.m'")
+    return int(parts[0]), int(parts[1])
+
+
+def is_cuda_capability_in_arch_list(
+    capability: tuple[int, int],
+    arch_list: Sequence[str],
+) -> bool:
+    """Return ``True`` iff ``capability`` is covered by ``torch.cuda.get_arch_list()``.
+
+    NVIDIA cubins are binary-compatible across minor revisions within the same major architecture
+    (for example ``sm_86``/``sm_80`` in official ``cu126`` wheels covers Ada L4 ``(8, 9)``), while
+    requiring an explicit ``major == cap_major`` entry with ``minor <= cap_minor`` (so Blackwell
+    G4 ``(12, 0)`` requires ``sm_120`` / ``compute_120`` and fails fast on ``cu126``).
+    """
+    cap_major, cap_minor = int(capability[0]), int(capability[1])
+    for tok in arch_list:
+        match = _CUDA_ARCH_TOKEN_RE.fullmatch(str(tok).strip())
+        if match is None:
+            continue
+        digits = match.group(1)
+        if len(digits) < 2:
+            continue
+        arch_major, arch_minor = int(digits[:-1]), int(digits[-1])
+        if arch_major == cap_major and arch_minor <= cap_minor:
+            return True
+    return False
+
+
+def validate_recorded_hardware_for_gpu(
+    hw_doc: Mapping[str, Any],
+    target_gpu: str,
+) -> dict[str, Any]:
+    """Validate recorded ``hardware.json`` / ``ready.json`` metadata against ``target_gpu``.
+
+    Enforces bidirectional G4 hardware admission: G4's recorded hardware (``kind='G4'``,
+    ``compute_cap='12.0'``, ``RTX PRO 6000`` Blackwell) is accepted ONLY for ``G4`` packets,
+    and ``G4`` packets reject any non-G4 / non-``12.0`` hardware record.
+    """
+    gpu_norm = str(target_gpu).strip().upper()
+    if gpu_norm not in SUPPORTED_GPUS:
+        raise ValueError(f"Unsupported target_gpu {target_gpu!r}; expected one of {SUPPORTED_GPUS}")
+    raw_hw = hw_doc.get("hardware") if isinstance(hw_doc.get("hardware"), Mapping) else hw_doc
+    if not isinstance(raw_hw, Mapping):
+        raise ValueError(f"Recorded hardware payload must be a JSON object, got {type(raw_hw)!r}")
+
+    require_full = "ready" in hw_doc
+    raw_kind = str(raw_hw.get("kind") or "").strip().upper()
+    if not raw_kind:
+        raise ValueError("Recorded hardware metadata is missing 'kind'")
+
+    raw_cap = raw_hw.get("compute_cap")
+    raw_name = str(raw_hw.get("name") or "").strip()
+    if require_full and (raw_cap is None or not str(raw_cap).strip() or not raw_name):
+        raise ValueError(
+            f"Recorded Colab hardware metadata is missing 'name' or 'compute_cap': {dict(raw_hw)!r}"
+        )
+
+    parsed_cap: tuple[int, int] | None = None
+    if raw_cap is not None and str(raw_cap).strip():
+        parsed_cap = parse_cuda_compute_cap_string(str(raw_cap))
+
+    name_upper = raw_name.upper()
+    is_g4_recorded = (
+        raw_kind == "G4"
+        or parsed_cap == (12, 0)
+        or "RTX PRO 6000" in name_upper
+        or "BLACKWELL" in name_upper
+    )
+    if is_g4_recorded and gpu_norm != "G4":
+        raise ValueError(
+            f"G4 hardware ({raw_name or raw_kind!r}, compute_cap={raw_cap!r}) "
+            f"is only admitted for --gpu G4 packets, got --gpu {gpu_norm!r}"
+        )
+    if raw_kind != gpu_norm:
+        raise ValueError(f"--gpu {gpu_norm!r} does not match recorded hardware kind {raw_kind!r}")
+
+    exp_cap = GPU_EXPECTED_COMPUTE_CAP[gpu_norm]
+    if parsed_cap is not None and parsed_cap != exp_cap:
+        raise ValueError(
+            f"--gpu {gpu_norm!r} requires compute capability {exp_cap[0]}.{exp_cap[1]}, "
+            f"but recorded hardware has compute_cap={raw_cap!r} ({raw_name or raw_kind!r})"
+        )
+    exp_tokens = GPU_EXPECTED_NAME_TOKENS[gpu_norm]
+    if raw_name and not any(tok in name_upper for tok in exp_tokens):
+        raise ValueError(
+            f"--gpu {gpu_norm!r} requires GPU name matching {exp_tokens}, "
+            f"but recorded hardware name is {raw_name!r}"
+        )
+    return {
+        "kind": raw_kind,
+        "name": raw_name or None,
+        "compute_cap": parsed_cap,
+    }
+
+
+def check_cuda_arch_and_hardware(
+    capability: tuple[int, int],
+    arch_list: Sequence[str],
+    *,
+    device_name: str = "",
+    target_gpu: str | None = None,
+    colab_root: str | Path | None = None,
+    torch_version: str | None = None,
+) -> dict[str, Any]:
+    """Fail fast if ``capability`` is absent from ``arch_list`` or violates G4 hardware admission."""
+    cap_major, cap_minor = int(capability[0]), int(capability[1])
+    cap_dot = f"{cap_major}.{cap_minor}"
+    cap_sm = f"sm_{cap_major}{cap_minor}"
+    arch_items = [str(a) for a in arch_list]
+    if not is_cuda_capability_in_arch_list((cap_major, cap_minor), arch_items):
+        ver_str = f" (torch {torch_version})" if torch_version else ""
+        hint = (
+            f"; install torch=={G4_TORCH_VERSION} from {G4_TORCH_WHEEL_INDEX_URL} for sm_120"
+            if (cap_major, cap_minor) == (12, 0)
+            else ""
+        )
+        raise RuntimeError(
+            f"CUDA device {device_name or 'cuda'!r} compute capability {cap_dot} ({cap_sm}) "
+            f"is not in torch.cuda.get_arch_list()={arch_items}{ver_str}{hint}"
+        )
+
+    eff_target = str(target_gpu).strip().upper() if target_gpu and str(target_gpu).strip() else None
+    name_upper = str(device_name or "").strip().upper()
+
+    ready_kind: str | None = None
+    if colab_root is not None and str(colab_root).strip():
+        ready_path = Path(str(colab_root)) / "ready.json"
+        if ready_path.is_file():
+            ready_doc = json.loads(ready_path.read_text(encoding="utf-8"))
+            if isinstance(ready_doc, Mapping):
+                if eff_target is not None:
+                    validate_recorded_hardware_for_gpu(ready_doc, eff_target)
+                hw_sub = ready_doc.get("hardware")
+                if isinstance(hw_sub, Mapping) and hw_sub.get("kind"):
+                    ready_kind = str(hw_sub["kind"]).strip().upper()
+
+    is_g4_live = (
+        (cap_major, cap_minor) == (12, 0)
+        or "RTX PRO 6000" in name_upper
+        or "BLACKWELL" in name_upper
+        or ready_kind == "G4"
+    )
+
+    if eff_target is not None:
+        if eff_target not in SUPPORTED_GPUS:
+            raise RuntimeError(
+                f"Unsupported V3_PPO_TARGET_GPU={target_gpu!r}; expected one of {SUPPORTED_GPUS}"
+            )
+        exp_cap = GPU_EXPECTED_COMPUTE_CAP[eff_target]
+        if (cap_major, cap_minor) != exp_cap:
+            raise RuntimeError(
+                f"Target GPU {eff_target!r} requires compute capability "
+                f"{exp_cap[0]}.{exp_cap[1]}, observed {cap_dot} on {device_name or 'cuda'!r}"
+            )
+        exp_tokens = GPU_EXPECTED_NAME_TOKENS[eff_target]
+        if name_upper and not any(tok in name_upper for tok in exp_tokens):
+            raise RuntimeError(
+                f"Target GPU {eff_target!r} requires device name matching {exp_tokens}, "
+                f"observed {device_name!r}"
+            )
+    elif colab_root is not None and str(colab_root).strip() and is_g4_live:
+        raise RuntimeError(
+            f"G4 hardware ({device_name or 'cuda'!r}, compute capability {cap_dot}) "
+            "is only admitted for --gpu G4 packets"
+        )
+
+    return {
+        "device_name": str(device_name or ""),
+        "capability": (cap_major, cap_minor),
+        "arch": cap_sm,
+        "arch_list": arch_items,
+        "target_gpu": eff_target,
+    }
+
+
+def verify_cuda_device_support(
+    device: Any,
+    *,
+    target_gpu: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Verify active CUDA device capability against ``torch.cuda.get_arch_list()`` and target GPU."""
+    dev_type = getattr(device, "type", None)
+    if dev_type is None:
+        dev_str = str(device).strip().lower()
+        if not dev_str.startswith("cuda"):
+            return None
+    elif dev_type != "cuda":
+        return None
+
+    import torch
+
+    dev_obj = device if isinstance(device, torch.device) else torch.device(device)
+    raw_cap = torch.cuda.get_device_capability(dev_obj)
+    cap = (int(raw_cap[0]), int(raw_cap[1]))
+    arch_list = list(torch.cuda.get_arch_list())
+    dev_name = str(torch.cuda.get_device_name(dev_obj))
+    env = os.environ if environ is None else environ
+    eff_target = target_gpu if target_gpu is not None else env.get("V3_PPO_TARGET_GPU")
+    return check_cuda_arch_and_hardware(
+        cap,
+        arch_list,
+        device_name=dev_name,
+        target_gpu=eff_target,
+        colab_root=env.get("COLAB_CLI_ROOT"),
+        torch_version=str(getattr(torch, "__version__", "")),
+    )
 
 
 class ConfigTypeError(TypeError, ValueError):
