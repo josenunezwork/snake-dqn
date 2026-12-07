@@ -273,13 +273,25 @@ class V3PPOTrainer:
         self.last_rollout_mean_ep_return: float = 0.0
         self.last_eval_metrics: dict[str, Any] | None = None
         self.world_resets_executed: int = 0
+        self.truncated_episodes_completed: int = 0
+        self.last_rollout_truncated_episodes: int = 0
+        self.last_rollout_mean_trunc_ep_return: float = 0.0
         self._world_age_cpu: np.ndarray | None = None
         self._world_reset_count_cpu: np.ndarray = np.zeros((self.sim.E,), dtype=np.int64)
-        if int(cfg.world_reset_age_ticks) > 0:
+        age_cap_init = int(cfg.world_reset_age_ticks)
+        if age_cap_init > 0:
             if mature_sim_state is not None:
-                self._world_age_cpu = (
+                loaded_ages = (
                     self.sim.world_ticks.detach().cpu().numpy().astype(np.int64, copy=True)
                 )
+                if bool(np.any(loaded_ages >= age_cap_init)) or (
+                    self.sim.E > 1
+                    and int(loaded_ages.max()) > 0
+                    and int(loaded_ages.min()) == int(loaded_ages.max())
+                ):
+                    self._apply_staggered_world_phases(salt=0)
+                else:
+                    self._world_age_cpu = loaded_ages
             else:
                 self._apply_staggered_world_phases(salt=0)
 
@@ -447,6 +459,12 @@ class V3PPOTrainer:
         env_idx = self.learner_index.env_idx
         slot_idx = self.learner_index.slot_idx
         age_cap = int(self.cfg.world_reset_age_ticks)
+        trunc_ep_ret_sum = (
+            torch.zeros((), dtype=torch.float32, device=self.device) if age_cap > 0 else None
+        )
+        trunc_ep_ret_count = (
+            torch.zeros((), dtype=torch.float32, device=self.device) if age_cap > 0 else None
+        )
         reset_boot_records: list[tuple[int, torch.Tensor, torch.Tensor]] = []
 
         if self.league is not None:
@@ -575,7 +593,15 @@ class V3PPOTrainer:
                 and reset_world_mask is not None
                 and reset_learner_m is not None
                 and self._world_age_cpu is not None
+                and trunc_ep_ret_sum is not None
+                and trunc_ep_ret_count is not None
             ):
+                reset_trunc_done = survived_m & reset_learner_m
+                trunc_ep_ret_sum = (
+                    trunc_ep_ret_sum
+                    + torch.where(reset_trunc_done, self.episode_return_acc, zeros_m).sum()
+                )
+                trunc_ep_ret_count = trunc_ep_ret_count + reset_trunc_done.to(torch.float32).sum()
                 self.episode_return_acc = torch.where(
                     reset_learner_m, zeros_m, self.episode_return_acc
                 )
@@ -592,7 +618,7 @@ class V3PPOTrainer:
                 self._world_age_cpu[reset_envs] = 0
                 self.world_resets_executed += int(reset_envs.size)
                 if self.league is not None:
-                    self.league.resample_worlds(reset_envs)
+                    self.league.on_worlds_reset(reset_envs, self.sim)
 
         if stage_timing:
             synchronize_device(self.device)
@@ -640,15 +666,36 @@ class V3PPOTrainer:
         mean_ret_t = torch.where(
             ep_ret_count > 0.0, ep_ret_sum / ep_ret_count.clamp_min(1.0), fallback_ret
         )
-        rollout_pair_cpu = torch.stack((ep_ret_count, mean_ret_t)).detach().cpu()
-        done_cnt_int = int(rollout_pair_cpu[0].item())
-        mean_ep_ret = float(rollout_pair_cpu[1].item())
+        if age_cap > 0 and trunc_ep_ret_sum is not None and trunc_ep_ret_count is not None:
+            mean_trunc_ret_t = torch.where(
+                trunc_ep_ret_count > 0.0,
+                trunc_ep_ret_sum / trunc_ep_ret_count.clamp_min(1.0),
+                torch.zeros_like(trunc_ep_ret_sum),
+            )
+            rollout_vec_cpu = (
+                torch.stack((ep_ret_count, mean_ret_t, trunc_ep_ret_count, mean_trunc_ret_t))
+                .detach()
+                .cpu()
+            )
+            done_cnt_int = int(rollout_vec_cpu[0].item())
+            mean_ep_ret = float(rollout_vec_cpu[1].item())
+            trunc_done_cnt_int = int(rollout_vec_cpu[2].item())
+            mean_trunc_ep_ret = float(rollout_vec_cpu[3].item())
+        else:
+            rollout_pair_cpu = torch.stack((ep_ret_count, mean_ret_t)).detach().cpu()
+            done_cnt_int = int(rollout_pair_cpu[0].item())
+            mean_ep_ret = float(rollout_pair_cpu[1].item())
+            trunc_done_cnt_int = 0
+            mean_trunc_ep_ret = 0.0
 
         synchronize_device(self.device)
         collect_sec = time.perf_counter() - t_start
 
         self.episodes_completed += done_cnt_int
         self.last_rollout_mean_ep_return = mean_ep_ret
+        self.truncated_episodes_completed += trunc_done_cnt_int
+        self.last_rollout_truncated_episodes = trunc_done_cnt_int
+        self.last_rollout_mean_trunc_ep_return = mean_trunc_ep_ret
         self.world_steps_collected += self.cfg.rollout_len * self.sim.E
         self.agent_steps_collected += self.cfg.rollout_len * self.sim.E * self.sim.N
         self.learner_steps_collected += self.cfg.rollout_len * self.M
@@ -934,6 +981,9 @@ class V3PPOTrainer:
                 out["league_snapshot_added"] = added_snapshot.label
         if int(self.cfg.world_reset_age_ticks) > 0:
             out["world_resets_executed"] = int(self.world_resets_executed)
+            out["truncated_episodes_completed"] = int(self.truncated_episodes_completed)
+            out["rollout_truncated_episodes"] = int(self.last_rollout_truncated_episodes)
+            out["mean_trunc_ep_return"] = round(self.last_rollout_mean_trunc_ep_return, 6)
         return out
 
     def run_evaluation(
@@ -1002,6 +1052,12 @@ class V3PPOTrainer:
             out["world_reset_state"] = {
                 "world_resets_executed": int(self.world_resets_executed),
                 "world_reset_count": self._world_reset_count_cpu.tolist(),
+                "world_age": (
+                    self._world_age_cpu.tolist() if self._world_age_cpu is not None else None
+                ),
+                "truncated_episodes_completed": int(self.truncated_episodes_completed),
+                "last_rollout_truncated_episodes": int(self.last_rollout_truncated_episodes),
+                "last_rollout_mean_trunc_ep_return": float(self.last_rollout_mean_trunc_ep_return),
             }
         return out
 
@@ -1065,6 +1121,7 @@ class V3PPOTrainer:
         raw_sim_sd = self.sim.state_dict()
         clean_streak = int(self.sim.clean_step_streak)
         total_worlds = int(self.sim.E)
+        league_self_snaps = self.league.export_self_snapshots() if self.league is not None else []
 
         serialized_shards: list[tuple[int, int, bytes]] = []
         w0 = 0
@@ -1078,7 +1135,7 @@ class V3PPOTrainer:
                     total_threshold_bytes=0,
                     tensor_min_bytes=_SIM_ZLIB_TENSOR_MIN_BYTES,
                 )
-                shard_obj = {
+                shard_obj: dict[str, Any] = {
                     "schema": V3_PPO_SIM_SHARD_SCHEMA,
                     "namespace": V3_PPO_NAMESPACE,
                     "world_start": w0,
@@ -1087,6 +1144,8 @@ class V3PPOTrainer:
                     "sim_clean_step_streak": clean_streak,
                     "sim_state_dict": packed_sub,
                 }
+                if w0 == 0 and league_self_snaps:
+                    shard_obj["league_self_snapshots"] = league_self_snaps
                 buf = io.BytesIO()
                 torch.save(shard_obj, buf)
                 payload_bytes = buf.getvalue()
@@ -1219,13 +1278,18 @@ class V3PPOTrainer:
             if isinstance(rng.get("perm_gen"), torch.Tensor):
                 self.perm_gen.set_state(rng["perm_gen"])
 
-        if self.league is not None and isinstance(ckpt.get("league_state"), dict):
-            self.league.load_state_dict(ckpt["league_state"])
         if int(self.cfg.world_reset_age_ticks) > 0 and isinstance(
             ckpt.get("world_reset_state"), dict
         ):
             wrs = ckpt["world_reset_state"]
             self.world_resets_executed = int(wrs.get("world_resets_executed", 0))
+            self.truncated_episodes_completed = int(wrs.get("truncated_episodes_completed", 0))
+            self.last_rollout_truncated_episodes = int(
+                wrs.get("last_rollout_truncated_episodes", 0)
+            )
+            self.last_rollout_mean_trunc_ep_return = float(
+                wrs.get("last_rollout_mean_trunc_ep_return", 0.0)
+            )
             saved_rc = wrs.get("world_reset_count")
             if isinstance(saved_rc, list) and len(saved_rc) == self.sim.E:
                 self._world_reset_count_cpu = np.asarray(saved_rc, dtype=np.int64)
@@ -1257,6 +1321,7 @@ class V3PPOTrainer:
         if ckpt_path.name.endswith(".index.json"):
             full_meta = verify_full_checkpoint_set(ckpt_path, require_markers=verify_markers)
             light_ckpt = torch.load(full_meta["light_path"], map_location="cpu", weights_only=False)
+            ckpt_cfg = V3PPOConfig.from_dict(light_ckpt["config"])
             recipe_change = self._validate_and_apply_light_dict(
                 light_ckpt,
                 restore_rng=restore_rng,
@@ -1273,10 +1338,43 @@ class V3PPOTrainer:
             )
             self.sim.load_state_dict(merged_sim_sd)
             self.sim.clean_step_streak = int(clean_streak)
-            if int(self.cfg.world_reset_age_ticks) > 0:
-                self._world_age_cpu = (
-                    self.sim.world_ticks.detach().cpu().numpy().astype(np.int64, copy=True)
+            age_cap = int(self.cfg.world_reset_age_ticks)
+            if age_cap > 0:
+                wrs_full = (
+                    light_ckpt.get("world_reset_state")
+                    if isinstance(light_ckpt.get("world_reset_state"), dict)
+                    else None
                 )
+                if int(ckpt_cfg.world_reset_age_ticks) > 0 and wrs_full is not None:
+                    saved_age = wrs_full.get("world_age")
+                    if isinstance(saved_age, list) and len(saved_age) == self.sim.E:
+                        cand_ages = np.asarray(saved_age, dtype=np.int64)
+                    else:
+                        cand_ages = (
+                            self.sim.world_ticks.detach().cpu().numpy().astype(np.int64, copy=True)
+                        )
+                    if bool(np.any(cand_ages >= age_cap)) or bool(np.any(cand_ages < 0)):
+                        self._apply_staggered_world_phases(salt=3000 + int(self.updates_completed))
+                    else:
+                        self._world_age_cpu = cand_ages
+                else:
+                    # Old FULL checkpoint saved with resets off: re-stagger across [0, A) so
+                    # worlds do not all reset simultaneously on the first resumed tick.
+                    self._apply_staggered_world_phases(salt=3000 + int(self.updates_completed))
+            if self.league is not None:
+                self.league.bind_sim(self.sim)
+                self_snaps = (
+                    (shard_objs[0].get("league_self_snapshots") or ()) if shard_objs else ()
+                )
+                if isinstance(light_ckpt.get("league_state"), dict):
+                    self.league.load_state_dict(
+                        light_ckpt["league_state"],
+                        self_snapshots=self_snaps,
+                        exact_seats=True,
+                        restore_rng=restore_rng,
+                    )
+                else:
+                    self.league.on_sim_reinitialized(self.sim)
             self.episode_return_acc.copy_(
                 light_ckpt["episode_return_acc"].to(device=self.device, dtype=torch.float32)
             )
@@ -1323,6 +1421,15 @@ class V3PPOTrainer:
                 )
             if int(self.cfg.world_reset_age_ticks) > 0:
                 self._apply_staggered_world_phases(salt=1000 + int(self.updates_completed))
+            if self.league is not None:
+                if isinstance(ckpt.get("league_state"), dict):
+                    self.league.load_state_dict(
+                        ckpt["league_state"],
+                        self_snapshots=None,
+                        exact_seats=False,
+                        restore_rng=restore_rng,
+                    )
+                self.league.on_sim_reinitialized(self.sim)
             self.episode_return_acc.zero_()
             self._bootstrap_obs_valid = False
             print(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +18,7 @@ from research.game_v3.rng import rng_u63_np
 from research.game_v3.sim import GameV3Sim, StepInfo
 from research.v3_ppo.config import (
     LeaguePoolEviction,
+    LeagueReassignMode,
     LeagueSamplingMode,
     NetSize,
     ObsLayout,
@@ -25,7 +27,7 @@ from research.v3_ppo.config import (
     default_actor_chunk_learners,
     obs_layout_from_game_config,
 )
-from research.v3_ppo.eval import scripted_opponent_actions
+from research.v3_ppo.eval import preserve_rng_state, scripted_opponent_actions
 from research.v3_ppo.net import EgoMultiScaleNet, EgoMultiScaleNetConfig
 
 LEAGUE_SEAT_STREAM_ID: int = 7101
@@ -33,6 +35,22 @@ LEAGUE_RESERVOIR_STREAM_ID: int = 7102
 LEAGUE_SAMPLE_STREAM_ID: int = 7103
 LEAGUE_ACT_GEN_SALT: int = 7104
 PFSP_EMA_ALPHA: float = 0.15
+# Net control-window mass rate scale (mass/acted-tick): 0.10 mass/tick = 100 mass/1k ticks = 1 logit
+PFSP_RATE_SCALE: float = 0.10
+
+
+def _pfsp_learner_win_share(learner_rate: float, member_rate: float) -> float:
+    """Map control-window net mass rate gap ``learner_rate - member_rate`` into ``(0, 1)``."""
+    logit = float(np.clip((learner_rate - member_rate) / PFSP_RATE_SCALE, -20.0, 20.0))
+    return float(1.0 / (1.0 + math.exp(-logit)))
+
+
+def _initial_seat_anchors(sim: GameV3Sim, index: LearnerIndex) -> torch.Tensor:
+    """Initialize control-window anchor lengths from ``sim.length`` (or ``start_length``)."""
+    start_l = float(sim.cfg.start_length)
+    cur_l = sim.length[index.env_idx, index.slot_idx].to(torch.float32)
+    cur_alive = sim.alive[index.env_idx, index.slot_idx]
+    return torch.where(cur_alive, cur_l, torch.full_like(cur_l, start_l))
 
 
 @dataclass(frozen=True)
@@ -94,7 +112,7 @@ def build_league_seat_layout(
 
 @dataclass
 class HistoricalPoolMember:
-    """Frozen neural opponent policy in the league historical pool plus running PFSP statistics."""
+    """Frozen neural opponent policy in the historical pool plus control-window PFSP stats."""
 
     member_id: int
     label: str
@@ -107,16 +125,24 @@ class HistoricalPoolMember:
     win_rate_ema: float = 0.5
     rollouts_observed: int = 0
     seat_ticks: int = 0
-    learner_mass_sum: float = 0.0
-    member_mass_sum: float = 0.0
+    member_net_mass: float = 0.0
+    member_mass_gained: float = 0.0
+    member_mass_lost: float = 0.0
+    learner_net_mass: float = 0.0
     member_kills: int = 0
     member_deaths: int = 0
 
     def summary_dict(self, *, sample_prob: float) -> dict[str, Any]:
         """Return compact JSON-serializable telemetry dictionary for logs and result summaries."""
-        denom = self.learner_mass_sum + self.member_mass_sum
-        cum_win_share = (self.learner_mass_sum / denom) if denom > 0.0 else 0.5
-        mean_len = (self.member_mass_sum / float(self.seat_ticks)) if self.seat_ticks > 0 else 0.0
+        if self.seat_ticks > 0:
+            inv_ticks = 1.0 / float(self.seat_ticks)
+            m_rate = float(self.member_net_mass) * inv_ticks
+            l_rate = float(self.learner_net_mass) * inv_ticks
+            cum_win_share = _pfsp_learner_win_share(l_rate, m_rate)
+            net_per_1k = 1000.0 * m_rate
+        else:
+            cum_win_share = 0.5
+            net_per_1k = 0.0
         return {
             "member_id": int(self.member_id),
             "label": str(self.label),
@@ -126,8 +152,11 @@ class HistoricalPoolMember:
             "source_sha256": str(self.source_sha256[:16]),
             "sample_prob": round(float(sample_prob), 4),
             "learner_win_ema": round(float(self.win_rate_ema), 4),
-            "cum_learner_mass_share": round(float(cum_win_share), 4),
-            "mean_alive_length": round(float(mean_len), 2),
+            "cum_learner_win_share": round(float(cum_win_share), 4),
+            "net_mass": round(float(self.member_net_mass), 2),
+            "mass_gained": round(float(self.member_mass_gained), 2),
+            "mass_lost": round(float(self.member_mass_lost), 2),
+            "net_mass_per_1k": round(float(net_per_1k), 2),
             "rollouts": int(self.rollouts_observed),
             "seat_ticks": int(self.seat_ticks),
             "kills": int(self.member_kills),
@@ -150,13 +179,14 @@ def _clone_actor_model(
     device: torch.device,
 ) -> tuple[EgoMultiScaleNet, str]:
     """Clone actor weights from ``src_model`` into a fresh frozen ``EgoMultiScaleNet``."""
-    net_cfg = EgoMultiScaleNetConfig.from_size(
-        cfg.net_size,
-        use_channels_last=bool(cfg.use_channels_last),
-        use_bf16_autocast=(bool(cfg.amp) and device.type == "cuda"),
-        fast_preprocess=bool(cfg.fast_learner_ops),
-    )
-    cloned = EgoMultiScaleNet(net_cfg).to(device)
+    with preserve_rng_state():
+        net_cfg = EgoMultiScaleNetConfig.from_size(
+            cfg.net_size,
+            use_channels_last=bool(cfg.use_channels_last),
+            use_bf16_autocast=(bool(cfg.amp) and device.type == "cuda"),
+            fast_preprocess=bool(cfg.fast_learner_ops),
+        )
+        cloned = EgoMultiScaleNet(net_cfg).to(device)
     src_sd = src_model.state_dict()
     cloned_sd = cloned.state_dict()
     hasher = hashlib.sha256()
@@ -172,6 +202,41 @@ def _clone_actor_model(
     cloned.load_state_dict(cloned_sd, strict=True)
     _freeze_model(cloned)
     return cloned, hasher.hexdigest()
+
+
+def _extract_actor_cpu_state_dict(model: EgoMultiScaleNet) -> dict[str, torch.Tensor]:
+    """Extract CPU actor-only tensors (excluding ``value_head.*``) for FULL checkpointing."""
+    return {
+        k: v.detach().cpu().clone()
+        for k, v in model.state_dict().items()
+        if not k.startswith("value_head.")
+    }
+
+
+def _build_frozen_actor_from_cpu_state(
+    actor_sd: Mapping[str, torch.Tensor],
+    *,
+    net_size: NetSize,
+    cfg: V3PPOConfig,
+    device: torch.device,
+) -> EgoMultiScaleNet:
+    """Reconstruct a frozen ``EgoMultiScaleNet`` from an actor-only state dict."""
+    with preserve_rng_state():
+        net_cfg = EgoMultiScaleNetConfig.from_size(
+            net_size,
+            use_channels_last=bool(cfg.use_channels_last),
+            use_bf16_autocast=(bool(cfg.amp) and device.type == "cuda"),
+            fast_preprocess=bool(cfg.fast_learner_ops),
+        )
+        model = EgoMultiScaleNet(net_cfg).to(device)
+    full_sd = model.state_dict()
+    with torch.no_grad():
+        for key, tensor_val in actor_sd.items():
+            if key in full_sd:
+                full_sd[key].copy_(tensor_val.to(device=device, dtype=full_sd[key].dtype))
+    model.load_state_dict(full_sd, strict=True)
+    _freeze_model(model)
+    return model
 
 
 def load_historical_pool_members(
@@ -278,6 +343,7 @@ class LeagueManager:
         initial_members: Sequence[HistoricalPoolMember] = (),
     ) -> None:
         self.cfg = cfg
+        self._sim_ref: GameV3Sim = sim
         self.device = sim.device
         self.seed = int(cfg.seed)
         self.num_envs = int(sim.E)
@@ -293,6 +359,7 @@ class LeagueManager:
         self.pfsp_power: float = float(cfg.league_pfsp_power)
         self.max_pool_size: int = int(cfg.league_max_pool_size)
         self.eviction_mode: LeaguePoolEviction = cfg.league_pool_eviction
+        self.reassign_mode: LeagueReassignMode = cfg.league_reassign_mode
         self.self_snapshot_every_updates: int = int(cfg.league_self_snapshot_every_updates)
         self.resample_every_updates: int = int(cfg.league_resample_every_updates)
 
@@ -301,45 +368,130 @@ class LeagueManager:
                 f"Initial historical pool size ({len(initial_members)}) exceeds "
                 f"league_max_pool_size ({self.max_pool_size})"
             )
+        self._initial_staged_members: tuple[HistoricalPoolMember, ...] = tuple(initial_members)
         self.pool: list[HistoricalPoolMember] = list(initial_members)
         self._next_member_id: int = len(self.pool)
         self.stream_seen_count: int = len(self.pool)
         self._seeded_fallback_placeholder: bool = False
         self.resample_counter: int = 0
+        self.seat_reassignments: int = 0
 
         self.opp_gen = torch.Generator(device=self.device)
         self.opp_gen.manual_seed(int(self.seed) + LEAGUE_ACT_GEN_SALT)
 
+        self._learner_index = LearnerIndex(sim, seat_layout.learner_mask)
+        self._learner_anchor_len: torch.Tensor = _initial_seat_anchors(sim, self._learner_index)
+
         self.hist_index: LearnerIndex | None = None
         self._hist_obs: ObservationBatch | None = None
+        self._hist_anchor_len: torch.Tensor | None = None
         if self.historical_slots > 0:
             self.hist_index = LearnerIndex(sim, seat_layout.historical_mask)
             self._hist_obs = allocate_obs_batch(sim, self.hist_index)
+            self._hist_anchor_len = _initial_seat_anchors(sim, self.hist_index)
+            hist_mask_cpu = seat_layout.historical_mask.detach().cpu().numpy()
+            self._hist_slots_by_world = np.stack(
+                [np.nonzero(hist_mask_cpu[e])[0].astype(np.int64) for e in range(self.num_envs)],
+                axis=0,
+            )
+            self._hist_env_grid = np.arange(self.num_envs, dtype=np.int64)[:, None]
+        else:
+            self._hist_slots_by_world = np.zeros((self.num_envs, 0), dtype=np.int64)
+            self._hist_env_grid = np.zeros((self.num_envs, 0), dtype=np.int64)
 
-        script_slots_list: list[np.ndarray] = []
         if self.scripted_slots > 0:
             script_mask_cpu = seat_layout.scripted_mask.detach().cpu().numpy()
-            for env_i in range(self.num_envs):
-                script_slots_list.append(np.nonzero(script_mask_cpu[env_i])[0].astype(np.int64))
-            self._script_slots_by_world = np.stack(script_slots_list, axis=0)
+            self._script_slots_by_world = np.stack(
+                [np.nonzero(script_mask_cpu[e])[0].astype(np.int64) for e in range(self.num_envs)],
+                axis=0,
+            )
+            self._script_env_grid = np.arange(self.num_envs, dtype=np.int64)[:, None]
         else:
             self._script_slots_by_world = np.zeros((self.num_envs, 0), dtype=np.int64)
+            self._script_env_grid = np.zeros((self.num_envs, 0), dtype=np.int64)
 
         self._world_hist_pool_idx = np.zeros((self.num_envs, self.historical_slots), dtype=np.int64)
         self._world_script_bot_idx = np.zeros((self.num_envs, self.scripted_slots), dtype=np.int64)
+        self._hist_reassign_count = np.zeros((self.num_envs, self.historical_slots), dtype=np.int64)
+        self._script_reassign_count = np.zeros((self.num_envs, self.scripted_slots), dtype=np.int64)
         self._flat_pool_idx_dev: torch.Tensor | None = None
         self._active_hist_groups: list[tuple[int, torch.Tensor]] = []
         self._active_script_groups: list[tuple[OpponentPolicy, torch.Tensor, torch.Tensor]] = []
 
-        # Per-rollout GPU accumulators (flushed once at rollout end; zero per-tick host syncs)
+        # Per-rollout GPU accumulators (flushed once at rollout end; zero per-tick stat host syncs)
         self._rollout_acc_ticks: torch.Tensor | None = None
-        self._rollout_acc_member_mass: torch.Tensor | None = None
-        self._rollout_acc_learner_mass: torch.Tensor | None = None
+        self._rollout_acc_member_net_mass: torch.Tensor | None = None
+        self._rollout_acc_member_gain: torch.Tensor | None = None
+        self._rollout_acc_member_loss: torch.Tensor | None = None
+        self._rollout_acc_learner_net_mass: torch.Tensor | None = None
         self._rollout_acc_kills: torch.Tensor | None = None
         self._rollout_acc_deaths: torch.Tensor | None = None
 
         if self.pool or self.scripted_slots > 0:
-            self.resample_worlds()
+            self.resample_worlds(sim=sim)
+
+    def bind_sim(self, sim: GameV3Sim) -> None:
+        """Update bound ``GameV3Sim`` reference (e.g. after LIGHT checkpoint reinitialization)."""
+        self._sim_ref = sim
+
+    def on_sim_reinitialized(self, sim: GameV3Sim) -> None:
+        """Reset control-window anchors and resample seats after fresh LIGHT world creation."""
+        self._sim_ref = sim
+        self._learner_anchor_len = _initial_seat_anchors(sim, self._learner_index)
+        if self.hist_index is not None:
+            self._hist_anchor_len = _initial_seat_anchors(sim, self.hist_index)
+        if self.pool or self.scripted_slots > 0:
+            self.resample_worlds(sim=sim)
+
+    def on_worlds_reset(
+        self,
+        world_indices: Sequence[int] | np.ndarray,
+        sim: GameV3Sim,
+    ) -> None:
+        """Reset learner/opponent anchors and reassign opponent policies on ``world_indices``."""
+        self._sim_ref = sim
+        envs = np.asarray(world_indices, dtype=np.int64).reshape(-1)
+        if envs.size == 0:
+            return
+        self._snap_anchors_for_worlds(envs, sim=sim, include_learners=True)
+        self.resample_worlds(envs, sim=sim)
+
+    def _snap_anchors_for_worlds(
+        self,
+        envs: np.ndarray,
+        *,
+        sim: GameV3Sim,
+        include_learners: bool,
+    ) -> None:
+        """Snap control-window anchor lengths to current ``sim.length`` for ``envs``."""
+        if envs.size == 0:
+            return
+        world_mask_np = np.zeros((self.num_envs,), dtype=bool)
+        world_mask_np[envs] = True
+        world_mask_dev = torch.as_tensor(world_mask_np, dtype=torch.bool, device=self.device)
+        if include_learners:
+            fresh_l = _initial_seat_anchors(sim, self._learner_index)
+            in_reset_l = world_mask_dev[self._learner_index.env_idx]
+            self._learner_anchor_len = torch.where(in_reset_l, fresh_l, self._learner_anchor_len)
+        if self.hist_index is not None and self._hist_anchor_len is not None:
+            fresh_h = _initial_seat_anchors(sim, self.hist_index)
+            in_reset_h = world_mask_dev[self.hist_index.env_idx]
+            self._hist_anchor_len = torch.where(in_reset_h, fresh_h, self._hist_anchor_len)
+
+    def _snap_hist_anchors_for_seat_mask(
+        self,
+        seat_mask_eh: np.ndarray,
+        *,
+        sim: GameV3Sim,
+    ) -> None:
+        """Snap historical control-window anchors to ``sim.length`` on boolean ``(E, H)`` mask."""
+        if self.hist_index is None or self._hist_anchor_len is None or not bool(seat_mask_eh.any()):
+            return
+        fresh_h = _initial_seat_anchors(sim, self.hist_index)
+        flat_mask_dev = torch.as_tensor(
+            seat_mask_eh.reshape(-1), dtype=torch.bool, device=self.device
+        )
+        self._hist_anchor_len = torch.where(flat_mask_dev, fresh_h, self._hist_anchor_len)
 
     def ensure_non_empty_pool(
         self,
@@ -365,7 +517,7 @@ class LeagueManager:
         self.stream_seen_count += 1
         self.pool.append(member)
         self._seeded_fallback_placeholder = True
-        self.resample_worlds()
+        self.resample_worlds(sim=self._sim_ref)
 
     def sampling_probabilities(self) -> np.ndarray:
         """Compute historical pool sampling probabilities under ``uniform`` or ``pfsp``."""
@@ -386,6 +538,8 @@ class LeagueManager:
     def resample_worlds(
         self,
         world_indices: Sequence[int] | np.ndarray | None = None,
+        *,
+        sim: GameV3Sim | None = None,
     ) -> None:
         """Deterministically sample historical pool & scripted bots for ``world_indices``."""
         if world_indices is None:
@@ -394,6 +548,9 @@ class LeagueManager:
             envs = np.asarray(world_indices, dtype=np.int64).reshape(-1)
         if envs.size == 0:
             return
+
+        eff_sim = self._sim_ref if sim is None else sim
+        self._sim_ref = eff_sim
 
         self.resample_counter += 1
         salt_base = int(self.resample_counter) * 1_000_003
@@ -415,6 +572,11 @@ class LeagueManager:
                 chosen = np.searchsorted(cdf, u, side="right")
                 chosen = np.clip(chosen, 0, len(self.pool) - 1)
                 self._world_hist_pool_idx[int(env_i), :] = chosen
+            self._hist_reassign_count[envs, :] += 1
+            self.seat_reassignments += int(envs.size * self.historical_slots)
+            # Any policy taking control of an existing snake starts its control window at the
+            # snake's CURRENT length so it never inherits credit/blame for prior body growth.
+            self._snap_anchors_for_worlds(envs, sim=eff_sim, include_learners=False)
 
         if self.scripted_slots > 0 and self.scripted_opponents:
             n_bots = len(self.scripted_opponents)
@@ -441,8 +603,65 @@ class LeagueManager:
                 order = np.argsort(perm_draws, kind="mergesort")
                 arr = np.asarray(items, dtype=np.int64)[order]
                 self._world_script_bot_idx[int(env_i), :] = arr
+            self._script_reassign_count[envs, :] += 1
+            self.seat_reassignments += int(envs.size * self.scripted_slots)
 
         self._rebuild_device_caches()
+
+    def _reassign_hist_seats_mask(self, mask_eh: np.ndarray) -> bool:
+        """Deterministically sample historical pool members for ``True`` seats in ``mask_eh``."""
+        if self.historical_slots <= 0 or not self.pool:
+            return False
+        resp_e, resp_h = np.nonzero(mask_eh)
+        if resp_e.size == 0:
+            return False
+        self._hist_reassign_count[resp_e, resp_h] += 1
+        counts = self._hist_reassign_count[resp_e, resp_h]
+        seat_keys = resp_e.astype(np.int64) * 1009 + resp_h.astype(np.int64)
+        draws = rng_u63_np(self.seed, counts, LEAGUE_SAMPLE_STREAM_ID + 100, seat_keys)
+        probs = self.sampling_probabilities()
+        cdf = np.cumsum(probs)
+        cdf[-1] = 1.0
+        u = draws.astype(np.float64) / float(1 << 63)
+        chosen = np.clip(np.searchsorted(cdf, u, side="right"), 0, len(self.pool) - 1)
+        self._world_hist_pool_idx[resp_e, resp_h] = chosen
+        self.seat_reassignments += int(resp_e.size)
+        return True
+
+    def _reassign_script_seats_mask(self, mask_es: np.ndarray) -> bool:
+        """Deterministically sample scripted bots for ``True`` seats in ``mask_es``."""
+        if self.scripted_slots <= 0 or not self.scripted_opponents:
+            return False
+        resp_se, resp_ss = np.nonzero(mask_es)
+        if resp_se.size == 0:
+            return False
+        self._script_reassign_count[resp_se, resp_ss] += 1
+        s_counts = self._script_reassign_count[resp_se, resp_ss]
+        s_keys = resp_se.astype(np.int64) * 1009 + resp_ss.astype(np.int64)
+        s_draws = rng_u63_np(self.seed, s_counts, LEAGUE_SAMPLE_STREAM_ID + 110, s_keys)
+        n_bots = len(self.scripted_opponents)
+        self._world_script_bot_idx[resp_se, resp_ss] = (s_draws % n_bots).astype(np.int64)
+        self.seat_reassignments += int(resp_se.size)
+        return True
+
+    def _maybe_reassign_respawned_seats(self, life_start_es: torch.Tensor) -> None:
+        """Reassign historical/scripted seats whose snake just spawned a fresh life."""
+        if (self.historical_slots <= 0 or not self.pool) and (
+            self.scripted_slots <= 0 or not self.scripted_opponents
+        ):
+            return
+        life_start_cpu = life_start_es.detach().cpu().numpy()
+        changed = False
+        if self.historical_slots > 0 and self.pool:
+            hist_resp = life_start_cpu[self._hist_env_grid, self._hist_slots_by_world]
+            if self._reassign_hist_seats_mask(hist_resp):
+                changed = True
+        if self.scripted_slots > 0 and self.scripted_opponents:
+            script_resp = life_start_cpu[self._script_env_grid, self._script_slots_by_world]
+            if self._reassign_script_seats_mask(script_resp):
+                changed = True
+        if changed:
+            self._rebuild_device_caches()
 
     def _rebuild_device_caches(self) -> None:
         """Precompute device index groups for zero-sync batched historical & scripted inference."""
@@ -500,9 +719,18 @@ class LeagueManager:
         if self._seeded_fallback_placeholder and len(self.pool) == 1:
             self._seeded_fallback_placeholder = False
             self.pool[0] = member
-            self.resample_worlds()
+            if self.reassign_mode == "periodic":
+                self.resample_worlds(sim=self._sim_ref)
+            else:
+                self._snap_anchors_for_worlds(
+                    np.arange(self.num_envs, dtype=np.int64),
+                    sim=self._sim_ref,
+                    include_learners=False,
+                )
+                self._rebuild_device_caches()
             return member
 
+        prev_ids = [m.member_id for m in self.pool]
         self.stream_seen_count += 1
         if len(self.pool) < self.max_pool_size:
             self.pool.append(member)
@@ -522,7 +750,18 @@ class LeagueManager:
             if slot < self.max_pool_size:
                 self.pool[slot] = member
 
-        self.resample_worlds()
+        if self.reassign_mode == "periodic":
+            self.resample_worlds(sim=self._sim_ref)
+        elif self.historical_slots > 0 and prev_ids:
+            new_idx_by_id = {m.member_id: idx for idx, m in enumerate(self.pool)}
+            remap = np.array([new_idx_by_id.get(old_id, -1) for old_id in prev_ids], dtype=np.int64)
+            mapped_idx = remap[self._world_hist_pool_idx]
+            evicted_mask = mapped_idx < 0
+            self._world_hist_pool_idx = np.where(evicted_mask, 0, mapped_idx)
+            if bool(evicted_mask.any()):
+                self._reassign_hist_seats_mask(evicted_mask)
+                self._snap_hist_anchors_for_seat_mask(evicted_mask, sim=self._sim_ref)
+            self._rebuild_device_caches()
         return member
 
     def maybe_step_update_hooks(
@@ -531,7 +770,7 @@ class LeagueManager:
         *,
         updates_completed: int,
     ) -> HistoricalPoolMember | None:
-        """Run periodic self-snapshot insertion and opponent seat resampling after an update."""
+        """Run periodic self-snapshot insertion and (in ``periodic`` mode) seat resampling."""
         added: HistoricalPoolMember | None = None
         if (
             self.historical_slots > 0
@@ -541,11 +780,12 @@ class LeagueManager:
         ):
             added = self.add_self_snapshot(raw_model, updates_completed=updates_completed)
         elif (
-            self.resample_every_updates > 0
+            self.reassign_mode == "periodic"
+            and self.resample_every_updates > 0
             and int(updates_completed) > 0
             and int(updates_completed) % self.resample_every_updates == 0
         ):
-            self.resample_worlds()
+            self.resample_worlds(sim=self._sim_ref)
         return added
 
     def begin_rollout_stats(self) -> None:
@@ -555,10 +795,16 @@ class LeagueManager:
             self._rollout_acc_ticks = None
             return
         self._rollout_acc_ticks = torch.zeros((p_cnt,), dtype=torch.float32, device=self.device)
-        self._rollout_acc_member_mass = torch.zeros(
+        self._rollout_acc_member_net_mass = torch.zeros(
             (p_cnt,), dtype=torch.float32, device=self.device
         )
-        self._rollout_acc_learner_mass = torch.zeros(
+        self._rollout_acc_member_gain = torch.zeros(
+            (p_cnt,), dtype=torch.float32, device=self.device
+        )
+        self._rollout_acc_member_loss = torch.zeros(
+            (p_cnt,), dtype=torch.float32, device=self.device
+        )
+        self._rollout_acc_learner_net_mass = torch.zeros(
             (p_cnt,), dtype=torch.float32, device=self.device
         )
         self._rollout_acc_kills = torch.zeros((p_cnt,), dtype=torch.float32, device=self.device)
@@ -571,6 +817,7 @@ class LeagueManager:
         world_actions: torch.Tensor,
     ) -> int:
         """Populate non-learner seats of ``world_actions`` in-place; return obs builds executed."""
+        self._sim_ref = sim
         obs_builds = 0
         if self.historical_slots > 0:
             if not self.pool:
@@ -636,47 +883,101 @@ class LeagueManager:
         acted_es: torch.Tensor,
         learner_index: LearnerIndex,
     ) -> None:
-        """Accumulate per-member mass share, kills, and deaths on GPU without host syncs."""
-        if (
-            self._rollout_acc_ticks is None
-            or self.hist_index is None
-            or self._flat_pool_idx_dev is None
-        ):
-            return
-        assert self._rollout_acc_member_mass is not None
-        assert self._rollout_acc_learner_mass is not None
-        assert self._rollout_acc_kills is not None
-        assert self._rollout_acc_deaths is not None
-
+        """Credit members strictly for control-window mass deltas/deaths, then handle respawns."""
+        start_len_f = float(self.cfg.game_config.start_length)
         post_len_f = info.length.to(torch.float32)
-        k_slots = int(self.seat_layout.learner_slots)
-        learner_world_mean = (
-            post_len_f[learner_index.env_idx, learner_index.slot_idx]
-            .view(self.num_envs, k_slots)
-            .mean(dim=1)
-        )
-        h_env = self.hist_index.env_idx
-        h_slot = self.hist_index.slot_idx
-        h_acted_f = acted_es[h_env, h_slot].to(torch.float32)
-        h_len = post_len_f[h_env, h_slot]
-        h_co_learner = learner_world_mean[h_env]
-        h_kills = h_acted_f * info.kill_credit[h_env, h_slot].to(torch.float32)
-        h_deaths = (acted_es[h_env, h_slot] & info.died[h_env, h_slot]).to(torch.float32)
-        ones = torch.ones_like(h_len)
+        prev_len_f = info.prev_length.to(torch.float32)
 
-        pool_idx = self._flat_pool_idx_dev
-        self._rollout_acc_ticks.scatter_add_(0, pool_idx, ones)
-        self._rollout_acc_member_mass.scatter_add_(0, pool_idx, h_len)
-        self._rollout_acc_learner_mass.scatter_add_(0, pool_idx, h_co_learner)
-        self._rollout_acc_kills.scatter_add_(0, pool_idx, h_kills)
-        self._rollout_acc_deaths.scatter_add_(0, pool_idx, h_deaths)
+        l_env = learner_index.env_idx
+        l_slot = learner_index.slot_idx
+        l_post = post_len_f[l_env, l_slot]
+        l_spawned = info.life_start[l_env, l_slot]
+
+        if (
+            self._rollout_acc_ticks is not None
+            and self.hist_index is not None
+            and self._flat_pool_idx_dev is not None
+            and self._hist_anchor_len is not None
+        ):
+            assert self._rollout_acc_member_net_mass is not None
+            assert self._rollout_acc_member_gain is not None
+            assert self._rollout_acc_member_loss is not None
+            assert self._rollout_acc_learner_net_mass is not None
+            assert self._rollout_acc_kills is not None
+            assert self._rollout_acc_deaths is not None
+
+            k_slots = int(self.seat_layout.learner_slots)
+            l_acted_b = acted_es[l_env, l_slot]
+            l_died_b = l_acted_b & info.died[l_env, l_slot]
+            l_surv_b = l_acted_b & (~info.died[l_env, l_slot])
+            l_prev = prev_len_f[l_env, l_slot]
+            l_surv_delta = l_post - l_prev
+            l_death_loss = (l_prev - self._learner_anchor_len).clamp_min(0.0) + start_len_f
+            zeros_l = torch.zeros_like(l_prev)
+            l_delta = torch.where(
+                l_surv_b, l_surv_delta, torch.where(l_died_b, -l_death_loss, zeros_l)
+            )
+            l_acted_cnt_w = l_acted_b.to(torch.float32).view(self.num_envs, k_slots).sum(dim=1)
+            l_delta_sum_w = l_delta.view(self.num_envs, k_slots).sum(dim=1)
+            learner_world_rate = torch.where(
+                l_acted_cnt_w > 0.0,
+                l_delta_sum_w / l_acted_cnt_w.clamp_min(1.0),
+                torch.zeros_like(l_delta_sum_w),
+            )
+
+            h_env = self.hist_index.env_idx
+            h_slot = self.hist_index.slot_idx
+            h_acted_b = acted_es[h_env, h_slot]
+            h_acted_f = h_acted_b.to(torch.float32)
+            h_died_b = h_acted_b & info.died[h_env, h_slot]
+            h_surv_b = h_acted_b & (~info.died[h_env, h_slot])
+            h_prev = prev_len_f[h_env, h_slot]
+            h_post = post_len_f[h_env, h_slot]
+            h_surv_delta = h_post - h_prev
+            zeros_h = torch.zeros_like(h_prev)
+            h_gain = torch.where(h_surv_b, h_surv_delta.clamp_min(0.0), zeros_h)
+            h_death_loss = (h_prev - self._hist_anchor_len).clamp_min(0.0) + start_len_f
+            h_loss = torch.where(
+                h_surv_b,
+                (-h_surv_delta).clamp_min(0.0),
+                torch.where(h_died_b, h_death_loss, zeros_h),
+            )
+            h_net = h_gain - h_loss
+            h_co_learner = h_acted_f * learner_world_rate[h_env]
+            h_kills = h_acted_f * info.kill_credit[h_env, h_slot].to(torch.float32)
+            h_deaths = h_died_b.to(torch.float32)
+
+            pool_idx = self._flat_pool_idx_dev
+            self._rollout_acc_ticks.scatter_add_(0, pool_idx, h_acted_f)
+            self._rollout_acc_member_net_mass.scatter_add_(0, pool_idx, h_net)
+            self._rollout_acc_member_gain.scatter_add_(0, pool_idx, h_gain)
+            self._rollout_acc_member_loss.scatter_add_(0, pool_idx, h_loss)
+            self._rollout_acc_learner_net_mass.scatter_add_(0, pool_idx, h_co_learner)
+            self._rollout_acc_kills.scatter_add_(0, pool_idx, h_kills)
+            self._rollout_acc_deaths.scatter_add_(0, pool_idx, h_deaths)
+
+            h_spawned = info.life_start[h_env, h_slot]
+            self._hist_anchor_len = torch.where(h_spawned, h_post, self._hist_anchor_len)
+        elif self.hist_index is not None and self._hist_anchor_len is not None:
+            h_env = self.hist_index.env_idx
+            h_slot = self.hist_index.slot_idx
+            h_post = post_len_f[h_env, h_slot]
+            h_spawned = info.life_start[h_env, h_slot]
+            self._hist_anchor_len = torch.where(h_spawned, h_post, self._hist_anchor_len)
+
+        self._learner_anchor_len = torch.where(l_spawned, l_post, self._learner_anchor_len)
+
+        if self.reassign_mode == "respawn":
+            self._maybe_reassign_respawned_seats(info.life_start)
 
     def finalize_rollout_stats(self) -> None:
-        """Transfer compact ``(P, 5)`` rollout stats once to CPU and update PFSP EMAs."""
+        """Transfer compact ``(P, 7)`` rollout stats once to CPU and update PFSP EMAs."""
         if self._rollout_acc_ticks is None or not self.pool:
             return
-        assert self._rollout_acc_member_mass is not None
-        assert self._rollout_acc_learner_mass is not None
+        assert self._rollout_acc_member_net_mass is not None
+        assert self._rollout_acc_member_gain is not None
+        assert self._rollout_acc_member_loss is not None
+        assert self._rollout_acc_learner_net_mass is not None
         assert self._rollout_acc_kills is not None
         assert self._rollout_acc_deaths is not None
 
@@ -684,8 +985,10 @@ class LeagueManager:
             torch.stack(
                 (
                     self._rollout_acc_ticks,
-                    self._rollout_acc_member_mass,
-                    self._rollout_acc_learner_mass,
+                    self._rollout_acc_member_net_mass,
+                    self._rollout_acc_member_gain,
+                    self._rollout_acc_member_loss,
+                    self._rollout_acc_learner_net_mass,
                     self._rollout_acc_kills,
                     self._rollout_acc_deaths,
                 ),
@@ -699,20 +1002,23 @@ class LeagueManager:
         for idx, member in enumerate(self.pool):
             if idx >= mat_cpu.shape[0]:
                 break
-            ticks_f, m_mass, l_mass, kills_f, deaths_f = mat_cpu[idx]
+            ticks_f, m_net, m_gain, m_loss, l_net, kills_f, deaths_f = mat_cpu[idx]
             ticks_i = int(round(float(ticks_f)))
             if ticks_i <= 0:
                 continue
+            inv_ticks = 1.0 / float(ticks_i)
+            m_rate = float(m_net) * inv_ticks
+            l_rate = float(l_net) * inv_ticks
+            win_share = _pfsp_learner_win_share(l_rate, m_rate)
+            alpha = 0.25 if member.rollouts_observed == 0 else PFSP_EMA_ALPHA
+            member.win_rate_ema = (1.0 - alpha) * member.win_rate_ema + alpha * win_share
             member.seat_ticks += ticks_i
-            member.member_mass_sum += float(m_mass)
-            member.learner_mass_sum += float(l_mass)
+            member.member_net_mass += float(m_net)
+            member.member_mass_gained += float(m_gain)
+            member.member_mass_lost += float(m_loss)
+            member.learner_net_mass += float(l_net)
             member.member_kills += int(round(float(kills_f)))
             member.member_deaths += int(round(float(deaths_f)))
-            denom = float(l_mass) + float(m_mass)
-            if denom > 1.0e-6:
-                win_share = float(l_mass) / denom
-                alpha = 0.25 if member.rollouts_observed == 0 else PFSP_EMA_ALPHA
-                member.win_rate_ema = (1.0 - alpha) * member.win_rate_ema + alpha * win_share
             member.rollouts_observed += 1
 
     def stats_summary(self) -> dict[str, Any]:
@@ -728,10 +1034,12 @@ class LeagueManager:
             "scripted_slots": int(self.scripted_slots),
             "sampling": str(self.sampling_mode),
             "pfsp_power": float(self.pfsp_power),
+            "reassign_mode": str(self.reassign_mode),
             "pool_size": len(self.pool),
             "max_pool_size": int(self.max_pool_size),
             "eviction": str(self.eviction_mode),
             "self_snapshot_every_updates": int(self.self_snapshot_every_updates),
+            "seat_reassignments": int(self.seat_reassignments),
             "scripted_opponents": list(self.scripted_opponents),
             "members": members_out,
         }
@@ -744,7 +1052,8 @@ class LeagueManager:
                 "label": m["label"],
                 "p": m["sample_prob"],
                 "win_ema": m["learner_win_ema"],
-                "len": m["mean_alive_length"],
+                "net_mass": m["net_mass"],
+                "net_1k": m["net_mass_per_1k"],
                 "ticks": m["seat_ticks"],
                 "k": m["kills"],
                 "d": m["deaths"],
@@ -757,25 +1066,66 @@ class LeagueManager:
         pool_str = f"{summary['pool_size']}/{summary['max_pool_size']}"
         return (
             f"V3_PPO_LEAGUE_STATS update={int(update)} "
-            f"seats={seats_str} sampling={summary['sampling']} pool_size={pool_str} "
+            f"seats={seats_str} sampling={summary['sampling']} "
+            f"reassign={summary['reassign_mode']} pool_size={pool_str} "
             f"scripted={json.dumps(summary['scripted_opponents'])} "
             f"members={json.dumps(compact_members, separators=(',', ':'))}"
         )
 
+    def export_self_snapshots(self) -> list[dict[str, Any]]:
+        """Export frozen actor weights for ``self_snapshot`` pool members (for FULL checkpoints)."""
+        out: list[dict[str, Any]] = []
+        for m in self.pool:
+            if m.origin == "self_snapshot":
+                out.append(
+                    {
+                        "member_id": int(m.member_id),
+                        "label": str(m.label),
+                        "net_size": str(m.net_size),
+                        "actor_chunk_learners": int(m.actor_chunk_learners),
+                        "source_sha256": str(m.source_sha256),
+                        "updates_completed": int(m.updates_completed),
+                        "actor_state_dict": _extract_actor_cpu_state_dict(m.model),
+                    }
+                )
+        return out
+
     def state_dict(self) -> dict[str, Any]:
-        """Serialize lightweight PFSP stats and RNG counters for checkpointing."""
+        """Serialize PFSP stats, ``opp_gen`` RNG state, seat assignments, and control anchors."""
         return {
+            "version": 2,
             "resample_counter": int(self.resample_counter),
             "stream_seen_count": int(self.stream_seen_count),
+            "next_member_id": int(self._next_member_id),
+            "seeded_fallback_placeholder": bool(self._seeded_fallback_placeholder),
+            "seat_reassignments": int(self.seat_reassignments),
+            "opp_gen_state": self.opp_gen.get_state().detach().cpu().clone(),
+            "world_hist_pool_idx": self._world_hist_pool_idx.tolist(),
+            "world_script_bot_idx": self._world_script_bot_idx.tolist(),
+            "hist_reassign_count": self._hist_reassign_count.tolist(),
+            "script_reassign_count": self._script_reassign_count.tolist(),
+            "hist_anchor_len": (
+                self._hist_anchor_len.detach().cpu().clone()
+                if self._hist_anchor_len is not None
+                else None
+            ),
+            "learner_anchor_len": self._learner_anchor_len.detach().cpu().clone(),
             "member_stats": [
                 {
-                    "label": m.label,
-                    "source_sha256": m.source_sha256,
+                    "member_id": int(m.member_id),
+                    "label": str(m.label),
+                    "origin": str(m.origin),
+                    "net_size": str(m.net_size),
+                    "actor_chunk_learners": int(m.actor_chunk_learners),
+                    "source_sha256": str(m.source_sha256),
+                    "updates_completed": int(m.updates_completed),
                     "win_rate_ema": float(m.win_rate_ema),
                     "rollouts_observed": int(m.rollouts_observed),
                     "seat_ticks": int(m.seat_ticks),
-                    "learner_mass_sum": float(m.learner_mass_sum),
-                    "member_mass_sum": float(m.member_mass_sum),
+                    "member_net_mass": float(m.member_net_mass),
+                    "member_mass_gained": float(m.member_mass_gained),
+                    "member_mass_lost": float(m.member_mass_lost),
+                    "learner_net_mass": float(m.learner_net_mass),
                     "member_kills": int(m.member_kills),
                     "member_deaths": int(m.member_deaths),
                 }
@@ -783,41 +1133,197 @@ class LeagueManager:
             ],
         }
 
-    def load_state_dict(self, state: Mapping[str, Any]) -> None:
-        """Restore PFSP stats for matching pool members and advance sampling salt."""
+    def load_state_dict(
+        self,
+        state: Mapping[str, Any],
+        *,
+        self_snapshots: Sequence[Mapping[str, Any]] | None = None,
+        exact_seats: bool = True,
+        restore_rng: bool = True,
+    ) -> None:
+        """Restore PFSP stats, ``opp_gen``, pool roster, and (when ``exact_seats``) seat state."""
         if not isinstance(state, Mapping):
             return
-        self.resample_counter = max(self.resample_counter, int(state.get("resample_counter", 0)))
+
+        with preserve_rng_state():
+            saved_list = state.get("member_stats")
+            if self_snapshots is not None and isinstance(saved_list, list):
+                staged_by_sha = {m.source_sha256: m for m in self._initial_staged_members}
+                staged_by_lbl = {m.label: m for m in self._initial_staged_members}
+                snap_by_id = {
+                    int(s["member_id"]): s
+                    for s in self_snapshots
+                    if isinstance(s, Mapping) and "member_id" in s and "actor_state_dict" in s
+                }
+                snap_by_sha = {
+                    str(s["source_sha256"]): s
+                    for s in self_snapshots
+                    if isinstance(s, Mapping) and s.get("source_sha256") and "actor_state_dict" in s
+                }
+                rebuilt_pool: list[HistoricalPoolMember] = []
+                can_rebuild_all = True
+                for entry in saved_list:
+                    if not isinstance(entry, Mapping):
+                        can_rebuild_all = False
+                        break
+                    origin = str(entry.get("origin", "staged"))
+                    sha = str(entry.get("source_sha256", ""))
+                    lbl = str(entry.get("label", ""))
+                    m_id = int(entry.get("member_id", len(rebuilt_pool)))
+                    if origin == "self_snapshot":
+                        snap = snap_by_id.get(m_id) or snap_by_sha.get(sha)
+                        if snap is None:
+                            can_rebuild_all = False
+                            break
+                        net_sz: NetSize = (
+                            "M" if str(snap.get("net_size", self.cfg.net_size)) == "M" else "S"
+                        )
+                        model_s = _build_frozen_actor_from_cpu_state(
+                            snap["actor_state_dict"],
+                            net_size=net_sz,
+                            cfg=self.cfg,
+                            device=self.device,
+                        )
+                        member_obj = HistoricalPoolMember(
+                            member_id=m_id,
+                            label=lbl,
+                            origin="self_snapshot",
+                            net_size=net_sz,
+                            actor_chunk_learners=int(
+                                entry.get(
+                                    "actor_chunk_learners",
+                                    default_actor_chunk_learners(net_sz),
+                                )
+                            ),
+                            source_sha256=sha,
+                            updates_completed=int(entry.get("updates_completed", 0)),
+                            model=model_s,
+                        )
+                    else:
+                        base_m = staged_by_sha.get(sha) or staged_by_lbl.get(lbl)
+                        if base_m is None:
+                            can_rebuild_all = False
+                            break
+                        member_obj = HistoricalPoolMember(
+                            member_id=m_id,
+                            label=lbl or base_m.label,
+                            origin="staged",
+                            net_size=base_m.net_size,
+                            actor_chunk_learners=base_m.actor_chunk_learners,
+                            source_sha256=base_m.source_sha256,
+                            updates_completed=base_m.updates_completed,
+                            model=base_m.model,
+                        )
+                    _apply_member_stat_entry(member_obj, entry)
+                    rebuilt_pool.append(member_obj)
+                if can_rebuild_all and len(rebuilt_pool) <= self.max_pool_size:
+                    self.pool = rebuilt_pool
+            elif isinstance(saved_list, list):
+                by_sha = {
+                    str(entry.get("source_sha256")): entry
+                    for entry in saved_list
+                    if isinstance(entry, Mapping) and entry.get("source_sha256")
+                }
+                by_label = {
+                    str(entry.get("label")): entry
+                    for entry in saved_list
+                    if isinstance(entry, Mapping) and entry.get("label")
+                }
+                for member in self.pool:
+                    match = by_sha.get(member.source_sha256) or by_label.get(member.label)
+                    if match is not None:
+                        _apply_member_stat_entry(member, match)
+
+        self.resample_counter = int(state.get("resample_counter", self.resample_counter))
         self.stream_seen_count = max(
-            self.stream_seen_count, int(state.get("stream_seen_count", len(self.pool)))
+            len(self.pool), int(state.get("stream_seen_count", self.stream_seen_count))
         )
-        saved_list = state.get("member_stats")
-        if isinstance(saved_list, list):
-            by_sha = {
-                str(entry.get("source_sha256")): entry
-                for entry in saved_list
-                if isinstance(entry, Mapping) and entry.get("source_sha256")
-            }
-            by_label = {
-                str(entry.get("label")): entry
-                for entry in saved_list
-                if isinstance(entry, Mapping) and entry.get("label")
-            }
-            for member in self.pool:
-                match = by_sha.get(member.source_sha256) or by_label.get(member.label)
-                if match is not None:
-                    member.win_rate_ema = float(match.get("win_rate_ema", member.win_rate_ema))
-                    member.rollouts_observed = int(
-                        match.get("rollouts_observed", member.rollouts_observed)
-                    )
-                    member.seat_ticks = int(match.get("seat_ticks", member.seat_ticks))
-                    member.learner_mass_sum = float(
-                        match.get("learner_mass_sum", member.learner_mass_sum)
-                    )
-                    member.member_mass_sum = float(
-                        match.get("member_mass_sum", member.member_mass_sum)
-                    )
-                    member.member_kills = int(match.get("member_kills", member.member_kills))
-                    member.member_deaths = int(match.get("member_deaths", member.member_deaths))
-        if self.pool or self.scripted_slots > 0:
-            self.resample_worlds()
+        self._next_member_id = max(
+            len(self.pool),
+            max((m.member_id + 1 for m in self.pool), default=0),
+            int(state.get("next_member_id", self._next_member_id)),
+        )
+        if "seeded_fallback_placeholder" in state:
+            self._seeded_fallback_placeholder = bool(state["seeded_fallback_placeholder"])
+        if "seat_reassignments" in state:
+            self.seat_reassignments = int(state["seat_reassignments"])
+
+        opp_gen_state = state.get("opp_gen_state")
+        if restore_rng and isinstance(opp_gen_state, torch.Tensor):
+            self.opp_gen.set_state(opp_gen_state.to(device="cpu", dtype=torch.uint8))
+
+        restored_exact_seats = False
+        if exact_seats:
+            hist_ok = self.historical_slots == 0
+            raw_hist_idx = state.get("world_hist_pool_idx")
+            if self.historical_slots > 0 and isinstance(raw_hist_idx, list) and self.pool:
+                arr_h = np.asarray(raw_hist_idx, dtype=np.int64)
+                if (
+                    arr_h.shape == (self.num_envs, self.historical_slots)
+                    and int(arr_h.min()) >= 0
+                    and int(arr_h.max()) < len(self.pool)
+                ):
+                    self._world_hist_pool_idx = arr_h.copy()
+                    raw_h_cnt = state.get("hist_reassign_count")
+                    if isinstance(raw_h_cnt, list):
+                        arr_hc = np.asarray(raw_h_cnt, dtype=np.int64)
+                        if arr_hc.shape == arr_h.shape:
+                            self._hist_reassign_count = arr_hc.copy()
+                    hist_ok = True
+
+            script_ok = self.scripted_slots == 0
+            raw_script_idx = state.get("world_script_bot_idx")
+            if (
+                self.scripted_slots > 0
+                and isinstance(raw_script_idx, list)
+                and self.scripted_opponents
+            ):
+                arr_s = np.asarray(raw_script_idx, dtype=np.int64)
+                if (
+                    arr_s.shape == (self.num_envs, self.scripted_slots)
+                    and int(arr_s.min()) >= 0
+                    and int(arr_s.max()) < len(self.scripted_opponents)
+                ):
+                    self._world_script_bot_idx = arr_s.copy()
+                    raw_s_cnt = state.get("script_reassign_count")
+                    if isinstance(raw_s_cnt, list):
+                        arr_sc = np.asarray(raw_s_cnt, dtype=np.int64)
+                        if arr_sc.shape == arr_s.shape:
+                            self._script_reassign_count = arr_sc.copy()
+                    script_ok = True
+
+            if hist_ok and script_ok:
+                saved_h_anc = state.get("hist_anchor_len")
+                if (
+                    self._hist_anchor_len is not None
+                    and isinstance(saved_h_anc, torch.Tensor)
+                    and tuple(saved_h_anc.shape) == tuple(self._hist_anchor_len.shape)
+                ):
+                    self._hist_anchor_len = saved_h_anc.to(
+                        device=self.device, dtype=torch.float32
+                    ).clone()
+                saved_l_anc = state.get("learner_anchor_len")
+                if isinstance(saved_l_anc, torch.Tensor) and tuple(saved_l_anc.shape) == tuple(
+                    self._learner_anchor_len.shape
+                ):
+                    self._learner_anchor_len = saved_l_anc.to(
+                        device=self.device, dtype=torch.float32
+                    ).clone()
+                self._rebuild_device_caches()
+                restored_exact_seats = True
+
+        if not restored_exact_seats and (self.pool or self.scripted_slots > 0):
+            self.resample_worlds(sim=self._sim_ref)
+
+
+def _apply_member_stat_entry(member: HistoricalPoolMember, entry: Mapping[str, Any]) -> None:
+    """Restore saved scalar PFSP and telemetry counters onto ``member``."""
+    member.win_rate_ema = float(entry.get("win_rate_ema", member.win_rate_ema))
+    member.rollouts_observed = int(entry.get("rollouts_observed", member.rollouts_observed))
+    member.seat_ticks = int(entry.get("seat_ticks", member.seat_ticks))
+    member.member_net_mass = float(entry.get("member_net_mass", member.member_net_mass))
+    member.member_mass_gained = float(entry.get("member_mass_gained", member.member_mass_gained))
+    member.member_mass_lost = float(entry.get("member_mass_lost", member.member_mass_lost))
+    member.learner_net_mass = float(entry.get("learner_net_mass", member.learner_net_mass))
+    member.member_kills = int(entry.get("member_kills", member.member_kills))
+    member.member_deaths = int(entry.get("member_deaths", member.member_deaths))

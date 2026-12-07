@@ -1377,6 +1377,7 @@ def test_recipe_override_allowlist_and_config_type_range_validation(tmp_path: Pa
         "league_self_snapshot_every_updates",
         "league_max_pool_size",
         "league_pool_eviction",
+        "league_reassign_mode",
         "league_resample_every_updates",
         "world_reset_age_ticks",
     )

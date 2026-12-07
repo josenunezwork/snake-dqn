@@ -214,6 +214,7 @@ class PreparePacketOptions:
     measured_packed_bytes_per_world: int | None = None
     measured_checkpoint_bytes: int | None = None
     historical_pool: tuple[Path, ...] = ()
+    log_update_times: bool = False
     attempt: str = "attempt-01"
     allow_unmerged_commit: bool = False
 
@@ -1534,6 +1535,10 @@ def _size_train_mode(
             max_wall_seconds=float(max_wall_sec_int),
         )
 
+    train_extra_env = {"V3_PPO_MAX_WALL_SECONDS": str(max_wall_sec_int)}
+    if opts.log_update_times:
+        train_extra_env["V3_PPO_LOG_UPDATE_TIMES"] = "1"
+
     return _SizedModePlan(
         job_id=f"v3-ppo-train-{ctx.gpu_slug}-{opts.attempt}",
         est_minutes=est_minutes,
@@ -1541,7 +1546,7 @@ def _size_train_mode(
         base_sec=base_sec,
         eff_sec=eff_sec,
         max_wall_sec_int=max_wall_sec_int,
-        extra_env={"V3_PPO_MAX_WALL_SECONDS": str(max_wall_sec_int)},
+        extra_env=train_extra_env,
         required_exports=list(TRAIN_REQUIRED_EXPORTS),
         resume_fields={
             "resume": {
@@ -3677,6 +3682,7 @@ def prepare_v3_ppo_packet(
     measured_packed_bytes_per_world: int | None = None,
     measured_checkpoint_bytes: int | None = None,
     historical_pool: Sequence[Path | str] = (),
+    log_update_times: bool = False,
     attempt: str = "attempt-01",
     allow_unmerged_commit: bool = False,
 ) -> dict[str, Any]:
@@ -3757,6 +3763,7 @@ def prepare_v3_ppo_packet(
         measured_packed_bytes_per_world=measured_packed_bytes_per_world,
         measured_checkpoint_bytes=measured_checkpoint_bytes,
         historical_pool=tuple(Path(p) for p in historical_pool),
+        log_update_times=bool(log_update_times),
         attempt=attempt,
         allow_unmerged_commit=allow_unmerged_commit,
     )
@@ -4015,6 +4022,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "historical_pool.bundle.pt for opponent league training."
         ),
     )
+    parser.add_argument(
+        "--log-update-times",
+        action="store_true",
+        help="Emit per-update upd_s/collect_s/learn_s timings on V3_PPO_PROGRESS lines.",
+    )
     parser.add_argument("--attempt", type=str, default="attempt-01")
     parser.add_argument("--allow-unmerged-commit", action="store_true")
     return parser
@@ -4125,6 +4137,7 @@ def options_from_cli_args(
         measured_packed_bytes_per_world=args.measured_packed_bytes_per_world,
         measured_checkpoint_bytes=args.measured_checkpoint_bytes,
         historical_pool=tuple(args.historical_pool or ()),
+        log_update_times=bool(args.log_update_times),
         attempt=args.attempt,
         allow_unmerged_commit=bool(args.allow_unmerged_commit),
     )

@@ -263,6 +263,7 @@ def _format_progress_line(
     wall_elapsed: float,
     eval_wall_total: float = 0.0,
     eval_metrics: dict[str, Any] | None = None,
+    log_update_times: bool = False,
 ) -> str:
     """Format one ``V3_PPO_PROGRESS`` telemetry line for a completed training update.
 
@@ -287,6 +288,12 @@ def _format_progress_line(
         f"eval_wall_s={eval_wall_total:.2f} "
         f"eval_wall_pct={eval_share_pct:.2f}"
     )
+    if log_update_times and "update_seconds" in step_metrics:
+        line += (
+            f" upd_s={float(step_metrics['update_seconds']):.3f}"
+            f" collect_s={float(step_metrics['collect_seconds']):.3f}"
+            f" learn_s={float(step_metrics['learn_seconds']):.3f}"
+        )
     if eval_metrics is not None and not bool(eval_metrics.get("aborted", False)):
         comb = eval_metrics["combined"]
         line += (
@@ -312,6 +319,9 @@ def _snapshot_clean_state(t_ref: V3PPOTrainer) -> dict[str, Any]:
         "learner_steps_collected": int(t_ref.learner_steps_collected),
         "episodes_completed": int(t_ref.episodes_completed),
         "last_rollout_mean_ep_return": float(t_ref.last_rollout_mean_ep_return),
+        "world_resets_executed": int(t_ref.world_resets_executed),
+        "truncated_episodes_completed": int(t_ref.truncated_episodes_completed),
+        "last_rollout_mean_trunc_ep_return": float(t_ref.last_rollout_mean_trunc_ep_return),
         "last_eval": t_ref.last_eval_metrics,
     }
 
@@ -1092,6 +1102,14 @@ def _stage_finalize_training_job(
         }
         if state.trainer.league is not None:
             result_payload["league_stats"] = state.trainer.league.stats_summary()
+        if int(state.cfg.world_reset_age_ticks) > 0:
+            result_payload["world_resets_executed"] = int(final_summary["world_resets_executed"])
+            result_payload["truncated_episodes_completed"] = int(
+                final_summary["truncated_episodes_completed"]
+            )
+            result_payload["last_rollout_mean_trunc_ep_return"] = round(
+                float(final_summary["last_rollout_mean_trunc_ep_return"]), 6
+            )
         write_create_only_json(result_path, result_payload)
     phase_stamp(
         "train_loop",
@@ -1115,6 +1133,7 @@ def run_training_job(
     max_session_export_bytes: int | None = None,
     allow_recipe_change: bool = False,
     historical_pool: Sequence[Path | str] | None = None,
+    log_update_times: bool | None = None,
     step_hook: Callable[[V3PPOTrainer, int], None] | None = None,
 ) -> dict[str, Any]:
     """Execute training loop with wall-clock eval, LIGHT/FULL checkpoints, and crash recovery.
@@ -1132,6 +1151,14 @@ def run_training_job(
         ``train_result.json`` even if the device context is dead.
     """
     eff_allow_recipe_change = bool(allow_recipe_change)
+    env_log_ut = parse_env_bool(
+        "V3_PPO_LOG_UPDATE_TIMES", os.environ.get("V3_PPO_LOG_UPDATE_TIMES")
+    )
+    eff_log_update_times = (
+        bool(log_update_times)
+        if log_update_times is not None
+        else bool(env_log_ut if env_log_ut is not None else False)
+    )
     out, wrk, work_ckpts, out_ckpts, eff_max_export_bytes = _stage_init_job_dirs_and_config(
         cfg=cfg,
         output_dir=output_dir,
@@ -1279,6 +1306,7 @@ def run_training_job(
                             wall_elapsed=now_mono - state.wall_t0,
                             eval_wall_total=state.eval_wall_seconds_total,
                             eval_metrics=eval_res,
+                            log_update_times=eff_log_update_times,
                         ),
                         flush=True,
                     )
@@ -1357,6 +1385,7 @@ class EffectiveTrainJobConfig:
     recipe_overrides: dict[str, Any] = field(default_factory=dict)
     allow_recipe_change: bool = False
     historical_pool: tuple[Path, ...] = ()
+    log_update_times: bool = False
 
 
 def _merge_config_json_overlay(
@@ -1507,6 +1536,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     parser.add_argument("--max-wall-seconds", type=float, default=None)
     parser.add_argument("--max-session-export-bytes", type=int, default=None)
+    parser.add_argument(
+        "--log-update-times",
+        dest="log_update_times",
+        action="store_true",
+        default=None,
+        help="Include per-update upd_s/collect_s/learn_s fields on V3_PPO_PROGRESS lines.",
+    )
     return parser
 
 
@@ -1681,6 +1717,14 @@ def resolve_effective_train_config(
         else bool(env_allow_recipe if env_allow_recipe is not None else False)
     )
 
+    env_log_ut = parse_env_bool("V3_PPO_LOG_UPDATE_TIMES", env.get("V3_PPO_LOG_UPDATE_TIMES"))
+    cli_log_ut = getattr(args, "log_update_times", None)
+    eff_log_update_times = (
+        bool(cli_log_ut)
+        if cli_log_ut is not None
+        else bool(env_log_ut if env_log_ut is not None else False)
+    )
+
     resolved_cfg = V3PPOConfig.from_dict(cfg_dict)
     resolved_recipe_overrides = recipe_overrides_from_default(resolved_cfg)
 
@@ -1696,6 +1740,7 @@ def resolve_effective_train_config(
         recipe_overrides=resolved_recipe_overrides,
         allow_recipe_change=eff_allow_recipe_change,
         historical_pool=(tuple(Path(p) for p in getattr(args, "historical_pool", None) or ())),
+        log_update_times=eff_log_update_times,
     )
 
 
@@ -1714,6 +1759,7 @@ def main(argv: list[str] | None = None) -> int:
         max_session_export_bytes=eff.max_session_export_bytes,
         allow_recipe_change=eff.allow_recipe_change,
         historical_pool=eff.historical_pool,
+        log_update_times=eff.log_update_times,
     )
     if res.get("status") != "PASS":
         return 1

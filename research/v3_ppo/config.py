@@ -168,6 +168,9 @@ VALID_LEAGUE_SAMPLING_MODES: tuple[LeagueSamplingMode, ...] = ("uniform", "pfsp"
 LeaguePoolEviction = Literal["fifo", "reservoir"]
 VALID_LEAGUE_POOL_EVICTIONS: tuple[LeaguePoolEviction, ...] = ("fifo", "reservoir")
 
+LeagueReassignMode = Literal["periodic", "respawn"]
+VALID_LEAGUE_REASSIGN_MODES: tuple[LeagueReassignMode, ...] = ("periodic", "respawn")
+
 DEFAULT_LEAGUE_SCRIPTED_OPPONENTS: tuple[OpponentPolicy, ...] = (
     "cut_off",
     "head_evader",
@@ -508,6 +511,22 @@ class ConfigTypeError(TypeError, ValueError):
     """Raised when a ``V3PPOConfig`` field receives a value of the wrong type."""
 
 
+_CORE_RECIPE_OVERRIDE_KEYS: tuple[str, ...] = (
+    "reward_alive_length_coef",
+    "reward_alive_const",
+    "reward_length_delta_coef",
+    "reward_kill_coef",
+    "reward_death_penalty",
+    "gamma",
+    "gae_lambda",
+    "entropy_coef",
+    "lr",
+    "ppo_epochs",
+    "minibatch_size",
+    "rollout_len",
+    "clip_ratio",
+)
+
 RECIPE_OVERRIDE_KEYS: tuple[str, ...] = (
     "reward_alive_length_coef",
     "reward_alive_const",
@@ -534,6 +553,7 @@ RECIPE_OVERRIDE_KEYS: tuple[str, ...] = (
     "league_self_snapshot_every_updates",
     "league_max_pool_size",
     "league_pool_eviction",
+    "league_reassign_mode",
     "league_resample_every_updates",
     "world_reset_age_ticks",
 )
@@ -650,7 +670,9 @@ class V3PPOConfig:
     reward_death_length_coef: float = 0.0
     reward_death_min_length: float | None = None
 
-    # Opt-in opponent league & staggered world resets (defaults = off / pure self-play)
+    # Opt-in opponent league & staggered world resets (defaults = off / pure self-play;
+    # `league_reassign_mode="respawn"` is recommended for experiments so opponent seats keep
+    # one policy per snake life / world reset rather than switching mid-life).
     league_learner_slots: int | None = None
     league_historical_slots: int = 0
     league_scripted_slots: int = 0
@@ -660,6 +682,7 @@ class V3PPOConfig:
     league_self_snapshot_every_updates: int = 0
     league_max_pool_size: int = 12
     league_pool_eviction: LeaguePoolEviction = "fifo"
+    league_reassign_mode: LeagueReassignMode = "periodic"
     league_resample_every_updates: int = 1
     world_reset_age_ticks: int = 0
 
@@ -754,6 +777,7 @@ class V3PPOConfig:
             "reward_death_mode",
             "league_sampling",
             "league_pool_eviction",
+            "league_reassign_mode",
         ):
             sv = getattr(self, str_name)
             if not isinstance(sv, str):
@@ -971,6 +995,11 @@ class V3PPOConfig:
             raise ValueError(
                 f"league_pool_eviction must be one of {VALID_LEAGUE_POOL_EVICTIONS}, "
                 f"got {self.league_pool_eviction!r}"
+            )
+        if self.league_reassign_mode not in VALID_LEAGUE_REASSIGN_MODES:
+            raise ValueError(
+                f"league_reassign_mode must be one of {VALID_LEAGUE_REASSIGN_MODES}, "
+                f"got {self.league_reassign_mode!r}"
             )
         if int(self.league_resample_every_updates) < 1:
             raise ValueError(
@@ -1212,14 +1241,17 @@ _DEFAULT_OMITTED_V3_PPO_FIELDS: tuple[tuple[str, Any], ...] = (
     ("league_learner_slots", None),
     ("league_historical_slots", 0),
     ("league_scripted_slots", 0),
+    ("league_scripted_opponents", ()),
     ("league_sampling", "uniform"),
     ("league_pfsp_power", 2.0),
     ("league_self_snapshot_every_updates", 0),
     ("league_max_pool_size", 12),
     ("league_pool_eviction", "fifo"),
+    ("league_reassign_mode", "periodic"),
     ("league_resample_every_updates", 1),
     ("world_reset_age_ticks", 0),
 )
+_DEFAULT_OMITTED_FIELD_DEFAULTS: dict[str, Any] = dict(_DEFAULT_OMITTED_V3_PPO_FIELDS)
 
 
 def _json_recipe_field_value(val: Any) -> Any:
@@ -1311,11 +1343,11 @@ EVAL_POLICY_CONFIG_KEYS: tuple[str, ...] = (
     "use_channels_last",
     "fast_learner_ops",
     "actor_chunk_learners",
-    # Full training setup and recipe fields for reporting
+    # Full training setup and core recipe fields (default-valued opt-in extensions omitted)
     "num_envs",
     "learner_slots",
     "opponent_policy",
-    *RECIPE_OVERRIDE_KEYS,
+    *_CORE_RECIPE_OVERRIDE_KEYS,
     "adam_eps",
     "weight_decay",
     "value_coef",
@@ -1331,8 +1363,9 @@ def extract_eval_policy_config_dict(cfg: V3PPOConfig) -> dict[str, Any]:
 
     Includes only the fields required by ``arena_eval`` to rebuild :class:`EgoMultiScaleNet` and
     verify compatibility (``game_config``, ``net_size``, ``amp``, ``use_channels_last``,
-    ``fast_learner_ops``, ``actor_chunk_learners``) plus the full training recipe and lineage
-    fields used in evaluation reports, omitting operational checkpoint/schedule/periodic-eval keys.
+    ``fast_learner_ops``, ``actor_chunk_learners``) plus the core training recipe and any
+    non-default opt-in league/reset/death fields, omitting operational checkpoint/schedule keys
+    and default-valued extension keys so default eval bundles match legacy ``main`` hashes.
     """
     out: dict[str, Any] = {
         "schema": V3_PPO_SCHEMA,
@@ -1340,14 +1373,24 @@ def extract_eval_policy_config_dict(cfg: V3PPOConfig) -> dict[str, Any]:
     }
     for key in EVAL_POLICY_CONFIG_KEYS:
         out[key] = _json_recipe_field_value(getattr(cfg, key))
+    for opt_key, default_val in _DEFAULT_OMITTED_V3_PPO_FIELDS:
+        val = getattr(cfg, opt_key)
+        if val != default_val:
+            out[opt_key] = _json_recipe_field_value(val)
     if cfg.recipe_change_history:
         out["recipe_change_history"] = [dict(entry) for entry in cfg.recipe_change_history]
     return out
 
 
 def extract_recipe_dict(cfg: V3PPOConfig) -> dict[str, Any]:
-    """Return all allow-listed recipe fields of ``cfg`` in canonical ``RECIPE_OVERRIDE_KEYS`` order."""
-    return {key: _json_recipe_field_value(getattr(cfg, key)) for key in RECIPE_OVERRIDE_KEYS}
+    """Return core recipe fields plus non-default opt-in fields in canonical order."""
+    out: dict[str, Any] = {}
+    for key in RECIPE_OVERRIDE_KEYS:
+        val = getattr(cfg, key)
+        if key in _DEFAULT_OMITTED_FIELD_DEFAULTS and val == _DEFAULT_OMITTED_FIELD_DEFAULTS[key]:
+            continue
+        out[key] = _json_recipe_field_value(val)
+    return out
 
 
 def recipe_overrides_from_default(
@@ -2244,7 +2287,11 @@ def estimate_train_wall_headroom(
     upload_rate_bps = float(assumed_upload_rate_mbps) * 1_000_000.0
     upload_sec = float(staged_in_bytes) / upload_rate_bps
 
-    if canary_eval_wall_seconds is not None:
+    eval_configured = (int(cfg.eval_every_updates) > 0) or (float(cfg.eval_every_minutes) > 0.0)
+    if not eval_configured:
+        eval_save_sec = float(TRAIN_FINAL_SAVE_AFTER_EVAL_ALLOWANCE_SECONDS)
+        eval_save_source = "save_only_eval_disabled"
+    elif canary_eval_wall_seconds is not None:
         eval_save_sec = float(canary_eval_wall_seconds) + float(
             TRAIN_FINAL_SAVE_AFTER_EVAL_ALLOWANCE_SECONDS
         )
