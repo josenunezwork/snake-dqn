@@ -1,4 +1,6 @@
-"""PPO self-play trainer, standalone arena evaluator, throughput ruler, and Colab packet builder for Game V3.1."""
+"""PPO self-play trainer, standalone arena evaluator, throughput ruler, and Colab packet builder
+for Game V3.1.
+"""
 
 from __future__ import annotations
 
@@ -335,7 +337,7 @@ _ARENA_EVAL_EXPORTS = frozenset(
 
 
 def __getattr__(name: str) -> Any:
-    """Lazily expose ``arena_eval`` symbols so ``python -m research.v3_ppo.arena_eval`` stays clean."""
+    """Lazily expose ``arena_eval`` symbols so ``python -m research.v3_ppo.arena_eval`` is clean."""
     if name in _ARENA_EVAL_EXPORTS:
         import research.v3_ppo.arena_eval as _ae
 

@@ -29,7 +29,6 @@ from research.v3_ppo.config import (
     DEFAULT_CHECKPOINT_SHARD_BYTES,
     GPU_MAX_TOTAL_EXPORT_BYTES,
     NONE_MODE_MAX_TOTAL_EXPORT_BYTES,
-    RECIPE_OVERRIDE_KEYS,
     TRAINER_CHECKPOINT_RESERVE_SECONDS,
     V3_PPO_NAMESPACE,
     VALID_FULL_EXPORT_MODES,
@@ -267,8 +266,9 @@ def _format_progress_line(
 ) -> str:
     """Format one ``V3_PPO_PROGRESS`` telemetry line for a completed training update.
 
-    Note: ``ep_ret`` (``step_metrics['mean_ep_return']``, also recorded in ``metrics/updates_*.jsonl``
-    and as ``last_rollout_mean_ep_return`` in ``train_result.json`` / checkpoints) is
+    Note: ``ep_ret`` (``step_metrics['mean_ep_return']``, also recorded in
+    ``metrics/updates_*.jsonl`` and as ``last_rollout_mean_ep_return`` in ``train_result.json`` /
+    checkpoints) is
     **recipe-dependent** because it sums ``cfg``'s ``reward_*`` terms over completed learner lives;
     compare policies across recipes using the recipe-invariant ``eval_*`` fields instead.
     """
@@ -1509,7 +1509,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--eval-opponents",
         type=str,
         default=None,
-        help="Comma-separated scripted opponents for periodic in-training eval (e.g. cut_off,head_evader).",
+        help=(
+            "Comma-separated scripted opponents for periodic in-training eval "
+            "(e.g. cut_off,head_evader)."
+        ),
     )
     parser.add_argument("--eval-estimated-seconds", type=float, default=None)
     parser.add_argument("--seed", type=int, default=None)

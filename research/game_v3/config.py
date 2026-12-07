@@ -92,7 +92,8 @@ def decode_occ_subtick(packed: Any) -> Any:
 
 
 def occ_entry_active(packed: Any, min_active_subtick: Any) -> Any:
-    """Return boolean mask where ``packed`` is non-empty and its subtick >= ``min_active_subtick``."""
+    """Return boolean mask where ``packed`` is non-empty and its subtick >= ``min_active_subtick``.
+    """
     return (packed >= 0) & ((packed >> OCC_OWNER_BITS) >= min_active_subtick)
 
 
@@ -490,7 +491,7 @@ def build_disc_offsets_np(
 
 
 def build_eat_offsets_np(cfg: GameV3Config) -> tuple[int, np.ndarray, np.ndarray]:
-    """Build sorted ``(max_eat_r_cells, dy, dx)`` candidate food-pickup cell offsets in ``int32``."""
+    """Build sorted ``(max_eat_r_cells, dy, dx)`` candidate food-pickup cell offsets (``int32``)."""
     max_eat_r_cells = (
         int(math.ceil((cfg.food_pickup_mult * cfg.max_body_radius) / cfg.cell_size)) + 1
     )
@@ -545,7 +546,7 @@ def init_food_num_batches(cfg: GameV3Config) -> int:
 
 
 def build_food_luts_np() -> tuple[np.ndarray, np.ndarray]:
-    """Build exact ``uint8`` lookup tables ``(ambient_lut, corpse_lut)`` over ``0..FOOD_LUT_MAX``."""
+    """Build exact ``uint8`` lookup tables ``(ambient_lut, corpse_lut)`` on ``0..FOOD_LUT_MAX``."""
     amb_lut = np.empty(FOOD_LUT_MAX + 1, dtype=np.uint8)
     cor_lut = np.empty(FOOD_LUT_MAX + 1, dtype=np.uint8)
     for m in range(FOOD_LUT_MAX + 1):

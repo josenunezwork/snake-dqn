@@ -453,11 +453,13 @@ GPU_MAX_TOTAL_EXPORT_BYTES: dict[str, int] = {
 
 # Train-mode wall-guard headroom constants (`prepare --mode train` only; canary & ruler untouched):
 #   headroom = setup_allowance (330 s, measured 240-325 s session-start-to-wall_t0)
-#            + staged_input_bytes / upload_rate (0 s on fresh runs; prior LIGHT/FULL upload on continuations)
+#            + staged_input_bytes / upload_rate (0 s on fresh runs; prior LIGHT/FULL upload on
+#              continuations)
 #            + final_eval_and_save_allowance
 #            + final_export_bytes / download_rate
 # Inside `V3_PPO_MAX_WALL_SECONDS = floor(timeout_s - headroom)`, `run_training_job` additionally
-# holds `checkpoint_reserve_sec = min(TRAINER_CHECKPOINT_RESERVE_SECONDS, max(5 s, 0.08 * max_wall))`
+# holds
+# `checkpoint_reserve_sec = min(TRAINER_CHECKPOINT_RESERVE_SECONDS, max(5 s, 0.08 * max_wall))`
 # (`90 s` on sessions >= 18.75 min) so the active rollout/PPO update finishes before wrap-up starts.
 TRAIN_SETUP_ALLOWANCE_SECONDS: float = 330.0
 TRAINER_CHECKPOINT_RESERVE_SECONDS: float = 90.0
@@ -473,11 +475,13 @@ ASSUMED_STAGED_INPUT_UPLOAD_RATE_BYTES_PER_SEC: float = (
 CANARY_MAX_ESTIMATED_UPLOAD_SECONDS: float = 100.0
 
 # Eval & eval-canary upload-time model (`prepare --mode eval` and `prepare --mode canary` with eval
-# policies). Mirrors the transport caps in `research/colab_cli/{policy,transfer_policy,canary,transfers}.py`
+# policies). Mirrors the transport caps in
+# `research/colab_cli/{policy,transfer_policy,canary,transfers}.py`
 # (`prepare.py` passes the live constants read from `research/colab_cli/` directly):
 #   - `DEFAULT_TRANSFER_SECONDS = MAX_UPLOAD_SECONDS = 150.0` s (`transfer_policy.py`, `canary.py`)
 #   - `UPLOAD_CHUNK_BYTES = 2 MiB` (`transfers.py`; files <= 2 MiB use 1 `PUT` + 1 `VERIFY_FILE`
-#     `exec`, files > 2 MiB use 2-worker 2 MiB chunk `PUT`s + 2 `exec`s: `CREATE_DIR` & `UPLOAD_ASSEMBLE`)
+#     `exec`, files > 2 MiB use 2-worker 2 MiB chunk `PUT`s + 2 `exec`s: `CREATE_DIR` &
+#     `UPLOAD_ASSEMBLE`)
 #   - `STAGING_CONTROL_SECONDS = 30.0` s, `BACKOFF_SECONDS = (2.0, 5.0)`,
 #     `STAGING_RECOVERY_SECONDS = 120.0` s (`policy.py`)
 #   - `supervisor.py` counts 2 fixed runtime files (`bootstrap.sh`, `source.py` -> 2 `VERIFY_FILE`
@@ -485,8 +489,9 @@ CANARY_MAX_ESTIMATED_UPLOAD_SECONDS: float = 100.0
 #   - Measured on 2026-11-12 Colab CLI logs/receipts: ~8.5% (`p_hang = 0.085`) of `colab exec`
 #     staging control calls hang (`30.0 s` timeout + `2.0 s` backoff + `~18.0 s` idle-helper probe
 #     & retry = `50.0 s` per hung call, bounded by `STAGING_RECOVERY_SECONDS = 120.0 s`), while
-#     2-worker `ContentsClient` chunk `PUT`s sustain `1.30 MB/s` (`59.33 MB` in `45.34 s`, `83.87 MB`
-#     in `57.84 s`). Packet must survive 1 base hung control call (`50.0 s`) plus expected hang cost
+#     2-worker `ContentsClient` chunk `PUT`s sustain `1.30 MB/s` (`59.33 MB` in `45.34 s`,
+#     `83.87 MB` in `57.84 s`). Packet must survive 1 base hung control call (`50.0 s`) plus
+#     expected hang cost
 #     across all `C = 2 + F_small + 2 * F_chunked` control calls (`0.085 * 50.0 * C = 4.25 * C` s).
 EVAL_UPLOAD_CAP_SECONDS: float = 150.0
 EVAL_UPLOAD_CHUNK_BYTES: int = 2 * 1024 * 1024
@@ -1818,7 +1823,8 @@ def check_minibatch_divisibility(cfg: V3PPOConfig) -> dict[str, Any] | None:
         raise ValueError(
             f"Refusing train packet: rows_per_update={rows_per_update} "
             f"(rollout_len={cfg.rollout_len} * total_learners={cfg.total_learners}) is not "
-            f"divisible by minibatch_size={mb_size} and would drop {dropped_rows}/{rows_per_update} "
+            f"divisible by minibatch_size={mb_size} and would drop "
+            f"{dropped_rows}/{rows_per_update} "
             f"rows ({dropped_pct:.2f}%) per PPO epoch, exceeding the 25% cap."
         )
     return {
