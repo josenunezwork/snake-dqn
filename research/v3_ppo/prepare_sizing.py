@@ -28,6 +28,7 @@ from research.v3_ppo.arena_eval import EVAL_REQUIRED_EXPORTS
 from research.v3_ppo.config import (
     GPU_VRAM_BUDGET_BYTES,
     FullExportMode,
+    ObsLayout,
     V3PPOConfig,
     assert_resume_config_compatible,
     build_recipe_change_record,
@@ -693,6 +694,7 @@ def _size_train_mode(
             f"Pinned commit {ctx.resolved_commit} is missing research/v3_ppo/scripted_opponents.py "
             "required for tactical league_scripted_opponents"
         )
+    pool_obs_layouts: list[ObsLayout] | None = None
     if ctx.historical_pool_spec is not None:
         if int(cfg_obj.league_historical_slots) <= 0:
             raise ValueError(
@@ -702,13 +704,19 @@ def _size_train_mode(
             raise ValueError(
                 "Incompatible game_config between --historical-pool checkpoints and training config"
             )
-        expected_pool_layout = obs_layout_from_ppo_config(cfg_obj).to_dict()
+        expected_pool_geom = obs_layout_from_ppo_config(cfg_obj).geometry_key()
+        pool_obs_layouts = []
         for rec in ctx.historical_pool_spec["records"]:
-            if rec.get("obs_layout") != expected_pool_layout:
+            raw_rec_layout = rec.get("obs_layout")
+            rec_layout = (
+                ObsLayout.from_dict(raw_rec_layout) if isinstance(raw_rec_layout, dict) else None
+            )
+            if rec_layout is None or rec_layout.geometry_key() != expected_pool_geom:
                 raise ValueError(
-                    "Incompatible obs_layout between --historical-pool checkpoints and "
+                    "Incompatible obs_layout geometry between --historical-pool checkpoints and "
                     "training config"
                 )
+            pool_obs_layouts.append(rec_layout)
     elif (
         int(cfg_obj.league_historical_slots) > 0
         and int(cfg_obj.league_self_snapshot_every_updates) <= 0
@@ -724,6 +732,7 @@ def _size_train_mode(
         historical_pool_net_sizes=(
             ctx.historical_pool_spec["net_sizes"] if ctx.historical_pool_spec is not None else None
         ),
+        historical_pool_obs_layouts=pool_obs_layouts,
     )
     minibatch_remainder = check_minibatch_divisibility(cfg_obj)
 

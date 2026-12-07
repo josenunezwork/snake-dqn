@@ -234,6 +234,17 @@ class ObsLayout:
         """Return ``(fine_size, mid_size, wide_size)`` spatial dimensions."""
         return (int(self.fine_size), int(self.mid_size), int(self.wide_size))
 
+    def geometry_key(self) -> tuple[int, int, int, tuple[int, int, int], int, int]:
+        """Return spatial/action/scalar geometry tuple invariant across ``ObsConfig`` flags."""
+        return (
+            int(self.fine_size),
+            int(self.mid_size),
+            int(self.wide_size),
+            (int(self.scales[0]), int(self.scales[1]), int(self.scales[2])),
+            int(self.scalar_dim),
+            int(self.num_actions),
+        )
+
     @property
     def raster_s1_bytes(self) -> int:
         """Byte count of one ``raster_s1`` ``uint8`` slice."""
@@ -2260,6 +2271,7 @@ def estimate_training_memory(
     *,
     gpu: str | None = None,
     historical_pool_net_sizes: Sequence[NetSize] | None = None,
+    historical_pool_obs_layouts: Sequence[ObsLayout] | None = None,
 ) -> dict[str, Any]:
     """Return complete memory breakdown for ``cfg`` (including actor chunk & eval) and GPU fit."""
     sim_mem = estimate_sim_memory_bytes(cfg.game_config, cfg.num_envs)
@@ -2316,8 +2328,16 @@ def estimate_training_memory(
             rem_slots * preset.memory_model_param_count * 4
         )
         layout = obs_layout_from_ppo_config(cfg)
+        pool_layouts = list(historical_pool_obs_layouts or ())
+        max_hist_obs_bytes = max(
+            [layout.obs_batch_bytes_per_row, *(ol.obs_batch_bytes_per_row for ol in pool_layouts)]
+        )
+        max_hist_obs_cfg = max(
+            [cfg.obs_config, *(ol.obs_config for ol in pool_layouts)],
+            key=lambda oc: oc.num_channels,
+        )
         hist_total_rows = int(cfg.num_envs) * int(cfg.league_historical_slots)
-        league_obs_bytes = hist_total_rows * layout.obs_batch_bytes_per_row
+        league_obs_bytes = hist_total_rows * max_hist_obs_bytes
         max_hist_net: NetSize = (
             "M"
             if (
@@ -2332,7 +2352,7 @@ def estimate_training_memory(
             net_size=max_hist_net,
             amp=bool(cfg.amp),
             game_cfg=cfg.game_config,
-            obs_config=cfg.obs_config,
+            obs_config=max_hist_obs_cfg,
         )
     league_resident_bytes = league_pool_weights_bytes + league_obs_bytes
 
@@ -2418,12 +2438,14 @@ def validate_memory_budget(
     gpu: str,
     *,
     historical_pool_net_sizes: Sequence[NetSize] | None = None,
+    historical_pool_obs_layouts: Sequence[ObsLayout] | None = None,
 ) -> dict[str, Any]:
     """Validate that ``cfg`` fits within ``gpu``'s VRAM budget; raise ``ValueError`` if not."""
     est = estimate_training_memory(
         cfg,
         gpu=gpu,
         historical_pool_net_sizes=historical_pool_net_sizes,
+        historical_pool_obs_layouts=historical_pool_obs_layouts,
     )
     if not est["fits_gpu_budget"]:
         league_res_bytes = int(est.get("league_pool_weights_bytes", 0)) + int(

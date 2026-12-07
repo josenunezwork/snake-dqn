@@ -482,3 +482,169 @@ def test_prepare_warm_start_and_mixed_15ch_vs_13ch_evaluators(tmp_path: Path) ->
     )
     assert rc == 0
     assert (eval_out_dir / "eval_result.json").is_file()
+
+
+def test_hermetic_mixed_obs_layout_in_league_and_prepare_packet(tmp_path: Path) -> None:
+    """15ch ttv learner runs with 13ch historical checkpoints (+ 15ch self-snapshots) and stages."""
+    from research.v3_ppo.league import load_historical_pool_members
+
+    ckpt_13, _ = _make_light_ckpt(tmp_path, name="hist_13", obs_ttv=False, seed=303)
+    ckpt_15_init, _ = _make_light_ckpt(
+        tmp_path, name="hist_15", obs_ttv=True, obs_cor=True, obs_heads=True, seed=404
+    )
+
+    for reassign_mode in ("periodic", "respawn"):
+        cfg_15 = V3PPOConfig(
+            game_config=GameV3Config(arena_radius=75.0, num_snakes=6),
+            num_envs=6,
+            league_learner_slots=3,
+            league_historical_slots=2,
+            league_scripted_slots=1,
+            league_scripted_opponents=("coiler", "head_evader"),
+            league_sampling="uniform",
+            league_reassign_mode=reassign_mode,
+            league_resample_every_updates=1,
+            league_self_snapshot_every_updates=1,
+            league_max_pool_size=4,
+            net_size="S",
+            rollout_len=4,
+            ppo_epochs=1,
+            minibatch_size=12,
+            amp=False,
+            use_channels_last=True,
+            deterministic=True,
+            seed=909,
+            eval_every_minutes=0.0,
+            eval_every_updates=0,
+            obs_ttv_channels=True,
+            obs_s16_corpse_lut_fix=True,
+            obs_enemy_head_visibility=True,
+        )
+        # Update 1 with only 13ch staged member -> 1 bootstrap + 2 * rollout_len builds
+        tr = V3PPOTrainer(cfg_15, device="cpu", historical_pool=[ckpt_13])
+        assert tr.league is not None
+        assert tr.obs_layout.channels == 15
+        assert [m.obs_layout.channels for m in tr.league.pool] == [13]
+
+        tr.train_step()
+        obs_u1 = tr.obs_builds_executed
+        assert obs_u1 == 1 + 2 * cfg_15.rollout_len
+        assert [m.obs_layout.channels for m in tr.league.pool] == [13, 15]
+
+        if reassign_mode == "respawn":
+            # Force a historical snake respawn on the next step to exercise device-side regrouping
+            h_slot0 = int(tr.league._hist_slots_by_world[0, 0])
+            tr.sim.alive[0, h_slot0] = False
+            tr.sim.respawn_timer[0, h_slot0] = 0
+            tr.league.resample_worlds(sim=tr.sim)
+
+        # Update 2: both 13ch staged and 15ch self:u1 active -> 3 * rollout_len builds
+        tr.train_step()
+        assert tr.updates_completed == 2
+        active_ch = {
+            tr.league.pool[p_i].obs_layout.channels
+            for p_i in set(tr.league._world_hist_pool_idx.reshape(-1).tolist())
+        }
+        assert active_ch == {13, 15}
+        assert (tr.obs_builds_executed - obs_u1) == 3 * cfg_15.rollout_len
+        total_grp_rows = sum(g.learner_index.count for g in tr.league._active_hist_obs_groups)
+        assert total_grp_rows == cfg_15.num_envs * cfg_15.league_historical_slots
+
+        if reassign_mode == "periodic":
+            light_mix = tmp_path / "mixed_league_light_u0000002.pt"
+            tr.save_light_checkpoint(light_mix)
+            tr_res = V3PPOTrainer(
+                cfg_15, device="cpu", historical_pool=[ckpt_13, ckpt_15_init]
+            )
+            tr_res.load_checkpoint(light_mix)
+            assert tr_res.league is not None
+            assert 13 in [m.obs_layout.channels for m in tr_res.league.pool]
+            assert 15 in [m.obs_layout.channels for m in tr_res.league.pool]
+
+    # Spatial geometry mismatch (e.g. fine_size 16 vs 24) is still refused:
+    bad_layout = obs_layout_from_ppo_config(cfg_15)
+    bad_layout_diff_geom = type(bad_layout)(
+        **{**bad_layout.to_dict(), "fine_size": 16, "scales": bad_layout.scales}
+    )
+    with pytest.raises(ValueError, match="geometry does not match"):
+        load_historical_pool_members(
+            cfg=cfg_15,
+            obs_layout=bad_layout_diff_geom,
+            device=torch.device("cpu"),
+            checkpoint_paths=[ckpt_13],
+        )
+
+    # Packet preparation accepts 13ch --historical-pool in a 15ch ttv training recipe:
+    from tests.test_v3_ppo_league import _save_dummy_light_ckpt
+
+    std_13_ckpt = _save_dummy_light_ckpt(
+        tmp_path / "std_13_pool.pt", seed=505, game_cfg=GameV3Config()
+    )
+    train_pkt = tmp_path / "pkt_train_15ch_with_13ch_pool"
+    res = prepare_v3_ppo_packet(
+        train_pkt,
+        commit="HEAD",
+        mode="train",
+        gpu="L4",
+        attempt="mixobs001",
+        hours=0.5,
+        num_envs=4,
+        rollout_len=4,
+        eval_every_minutes=0.0,
+        historical_pool=[std_13_ckpt],
+        recipe_json=json.dumps(
+            {
+                "league_learner_slots": 16,
+                "league_historical_slots": 4,
+                "league_scripted_slots": 4,
+                "league_reassign_mode": "periodic",
+                "minibatch_size": 32,
+                "obs_ttv_channels": True,
+                "obs_s16_corpse_lut_fix": True,
+                "obs_enemy_head_visibility": True,
+            }
+        ),
+        allow_missing_canary_receipt=True,
+        allow_unmerged_commit=True,
+    )
+    assert res["historical_pool_upload"]["num_policies"] == 1
+
+
+@pytest.mark.skipif(not G1_CKPT_PATH.is_file(), reason="Local g1 checkpoint artifact not present")
+def test_real_g1_13ch_as_historical_member_of_ttv_learner_cpu_update(tmp_path: Path) -> None:
+    """Real g1 (13-ch) runs as a historical league member of a 15-ch ttv learner for 1 update."""
+    cfg_ttv = V3PPOConfig(
+        game_config=GameV3Config(),
+        num_envs=2,
+        league_learner_slots=16,
+        league_historical_slots=4,
+        league_scripted_slots=4,
+        league_scripted_opponents=("coiler", "corpse_vulture", "wall_pincher", "head_evader"),
+        league_reassign_mode="periodic",
+        league_self_snapshot_every_updates=1,
+        league_max_pool_size=4,
+        net_size="S",
+        rollout_len=2,
+        ppo_epochs=1,
+        minibatch_size=32,
+        amp=False,
+        use_channels_last=True,
+        deterministic=True,
+        seed=1207,
+        eval_every_minutes=0.0,
+        eval_every_updates=0,
+        obs_ttv_channels=True,
+        obs_s16_corpse_lut_fix=True,
+        obs_enemy_head_visibility=True,
+    )
+    trainer = V3PPOTrainer(cfg_ttv, device="cpu", historical_pool=[G1_CKPT_PATH])
+    assert trainer.league is not None
+    assert trainer.obs_layout.channels == 15
+    assert len(trainer.league.pool) == 1
+    assert trainer.league.pool[0].obs_layout.channels == 13
+
+    trainer.train_step()
+    assert trainer.updates_completed == 1
+    assert trainer.obs_builds_executed == 1 + 2 * cfg_ttv.rollout_len
+    assert trainer.league.pool[0].seat_ticks > 0
+    assert [m.obs_layout.channels for m in trainer.league.pool] == [13, 15]

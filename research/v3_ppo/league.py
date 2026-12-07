@@ -13,10 +13,18 @@ from typing import Any
 import numpy as np
 import torch
 
-from research.game_v3.obs import LearnerIndex, ObservationBatch, allocate_obs_batch, build_obs
+from research.game_v3.obs import (
+    NUM_RASTER_CHANNELS_WITH_TTV,
+    LearnerIndex,
+    ObsConfig,
+    ObservationBatch,
+    allocate_obs_batch,
+    build_obs,
+)
 from research.game_v3.rng import rng_u63_np, rng_u63_torch
 from research.game_v3.sim import GameV3Sim, StepInfo
 from research.v3_ppo.config import (
+    DEFAULT_OBS_LAYOUT,
     LeaguePoolEviction,
     LeagueReassignMode,
     LeagueSamplingMode,
@@ -25,6 +33,7 @@ from research.v3_ppo.config import (
     OpponentPolicy,
     V3PPOConfig,
     default_actor_chunk_learners,
+    obs_layout_from_game_config,
     obs_layout_from_ppo_config,
 )
 from research.v3_ppo.eval import preserve_rng_state
@@ -123,6 +132,7 @@ class HistoricalPoolMember:
     source_sha256: str
     updates_completed: int
     model: EgoMultiScaleNet
+    obs_layout: ObsLayout = DEFAULT_OBS_LAYOUT
     win_rate_ema: float = 0.5
     rollouts_observed: int = 0
     seat_ticks: int = 0
@@ -163,6 +173,17 @@ class HistoricalPoolMember:
             "kills": int(self.member_kills),
             "deaths": int(self.member_deaths),
         }
+
+
+@dataclass
+class _HistObsGroup:
+    """Active historical ``ObsConfig`` batch and its per-member sub-slices."""
+
+    obs_config: ObsConfig
+    learner_index: LearnerIndex
+    obs_batch: ObservationBatch
+    members: list[tuple[int, torch.Tensor, tuple[int, int] | None]]
+    hist_flat_rows: torch.Tensor | None
 
 
 def _freeze_model(model: EgoMultiScaleNet) -> EgoMultiScaleNet:
@@ -337,10 +358,10 @@ def load_historical_pool_members(
                 f"Historical pool policy {pol.label!r} ({pol.source_checkpoint_path}) "
                 f"game_config does not match current trainer game_config"
             )
-        if pol.obs_layout != obs_layout:
+        if pol.obs_layout.geometry_key() != obs_layout.geometry_key():
             raise ValueError(
                 f"Historical pool policy {pol.label!r} obs_layout {pol.obs_layout.to_dict()} "
-                f"does not match trainer obs_layout {obs_layout.to_dict()}"
+                f"geometry does not match trainer obs_layout {obs_layout.to_dict()}"
             )
         _freeze_model(pol.model)
         if bool(cfg.compile_model) and hasattr(torch, "compile"):
@@ -355,6 +376,7 @@ def load_historical_pool_members(
                 source_sha256=str(pol.source_checkpoint_sha256),
                 updates_completed=int(pol.updates_completed),
                 model=pol.model,
+                obs_layout=pol.obs_layout,
             )
         )
     return members
@@ -531,6 +553,7 @@ class LeagueManager:
         self._active_hist_groups: list[
             tuple[int, torch.Tensor, tuple[int, int] | None]
         ] = []
+        self._active_hist_obs_groups: list[_HistObsGroup] = []
         self._script_role_masks_dev: dict[OpponentPolicy, torch.Tensor] = {}
 
         # Per-rollout GPU accumulators (flushed once at rollout end; zero per-tick stat host syncs)
@@ -717,6 +740,7 @@ class LeagueManager:
             source_sha256=sha,
             updates_completed=int(updates_completed),
             model=cloned,
+            obs_layout=self.obs_layout,
         )
         self._next_member_id += 1
         self.stream_seen_count += 1
@@ -933,6 +957,171 @@ class LeagueManager:
             )
             self._device_seats_dirty = True
 
+    def _rebuild_hist_obs_groups_from_cpu(self, flat_idx: np.ndarray) -> None:
+        """Group active historical seats by ``ObsConfig`` using host ``flat_idx``."""
+        self._active_hist_obs_groups.clear()
+        if self.historical_slots <= 0 or not self._active_hist_groups:
+            return
+        assert self.hist_index is not None
+        unique_cfgs = list(
+            dict.fromkeys(
+                self.pool[p_idx].obs_layout.obs_config
+                for p_idx, _, _ in self._active_hist_groups
+            )
+        )
+        if len(unique_cfgs) == 1:
+            only_cfg = unique_cfgs[0]
+            if (
+                self._hist_obs is None
+                or self._hist_obs._obs_config != only_cfg
+                or self._hist_obs._learner_index is not self.hist_index
+            ):
+                self._hist_obs = allocate_obs_batch(
+                    self._sim_ref, self.hist_index, obs_config=only_cfg
+                )
+            self._active_hist_obs_groups.append(
+                _HistObsGroup(
+                    obs_config=only_cfg,
+                    learner_index=self.hist_index,
+                    obs_batch=self._hist_obs,
+                    members=list(self._active_hist_groups),
+                    hist_flat_rows=None,
+                )
+            )
+            return
+
+        # Multiple active ObsConfigs: partition M_hist seats so total resident rows == M_hist.
+        self._hist_obs = None
+        for grp_cfg in unique_cfgs:
+            grp_p_list = [
+                p_idx
+                for p_idx, _, _ in self._active_hist_groups
+                if self.pool[p_idx].obs_layout.obs_config == grp_cfg
+            ]
+            in_grp_np = np.isin(flat_idx, grp_p_list)
+            flat_rows_np = np.nonzero(in_grp_np)[0].astype(np.int64)
+            grp_mask_np = np.zeros((self.num_envs, self.num_snakes), dtype=bool)
+            grp_mask_np[self._hist_env_grid, self._hist_slots_by_world] = in_grp_np.reshape(
+                self.num_envs, self.historical_slots
+            )
+            grp_mask_dev = torch.as_tensor(grp_mask_np, dtype=torch.bool, device=self.device)
+            grp_idx = LearnerIndex(self._sim_ref, grp_mask_dev)
+            grp_obs = allocate_obs_batch(self._sim_ref, grp_idx, obs_config=grp_cfg)
+            grp_pool_np = flat_idx[flat_rows_np]
+            grp_members: list[tuple[int, torch.Tensor, tuple[int, int] | None]] = []
+            for p_idx in grp_p_list:
+                sub_rows = np.nonzero(grp_pool_np == p_idx)[0]
+                if sub_rows.size > 0:
+                    r0 = int(sub_rows[0])
+                    r1 = int(sub_rows[-1]) + 1
+                    sub_contig: tuple[int, int] | None = (
+                        (r0, r1) if (r1 - r0 == int(sub_rows.size)) else None
+                    )
+                    grp_members.append(
+                        (
+                            p_idx,
+                            torch.as_tensor(sub_rows, dtype=torch.long, device=self.device),
+                            sub_contig,
+                        )
+                    )
+            self._active_hist_obs_groups.append(
+                _HistObsGroup(
+                    obs_config=grp_cfg,
+                    learner_index=grp_idx,
+                    obs_batch=grp_obs,
+                    members=grp_members,
+                    hist_flat_rows=torch.as_tensor(
+                        flat_rows_np, dtype=torch.long, device=self.device
+                    ),
+                )
+            )
+
+    def _rebuild_hist_obs_groups_from_device(self, counts_list: Sequence[int]) -> None:
+        """Group active historical seats by ``ObsConfig`` on device after respawn changes."""
+        self._active_hist_obs_groups.clear()
+        if (
+            self.historical_slots <= 0
+            or not self._active_hist_groups
+            or self._flat_pool_idx_dev is None
+        ):
+            return
+        assert self.hist_index is not None
+        unique_cfgs = list(
+            dict.fromkeys(
+                self.pool[p_idx].obs_layout.obs_config
+                for p_idx, _, _ in self._active_hist_groups
+            )
+        )
+        if len(unique_cfgs) == 1:
+            only_cfg = unique_cfgs[0]
+            if (
+                self._hist_obs is None
+                or self._hist_obs._obs_config != only_cfg
+                or self._hist_obs._learner_index is not self.hist_index
+            ):
+                self._hist_obs = allocate_obs_batch(
+                    self._sim_ref, self.hist_index, obs_config=only_cfg
+                )
+            self._active_hist_obs_groups.append(
+                _HistObsGroup(
+                    obs_config=only_cfg,
+                    learner_index=self.hist_index,
+                    obs_batch=self._hist_obs,
+                    members=list(self._active_hist_groups),
+                    hist_flat_rows=None,
+                )
+            )
+            return
+
+        self._hist_obs = None
+        m_hist = self.hist_index.count
+        for grp_cfg in unique_cfgs:
+            grp_entries = [
+                (p_idx, r_idx)
+                for p_idx, r_idx, _ in self._active_hist_groups
+                if self.pool[p_idx].obs_layout.obs_config == grp_cfg
+            ]
+            in_grp_dev = torch.zeros((m_hist,), dtype=torch.bool, device=self.device)
+            for _, r_idx in grp_entries:
+                in_grp_dev[r_idx] = True
+            flat_rows_dev = torch.nonzero(in_grp_dev, as_tuple=False).squeeze(1)
+            grp_mask_en = torch.zeros(
+                (self.num_envs, self.num_snakes), dtype=torch.bool, device=self.device
+            )
+            grp_mask_en[self._hist_env_grid_dev, self._hist_slots_by_world_dev] = (
+                in_grp_dev.view(self.num_envs, self.historical_slots)
+            )
+            grp_idx = LearnerIndex(self._sim_ref, grp_mask_en)
+            grp_obs = allocate_obs_batch(self._sim_ref, grp_idx, obs_config=grp_cfg)
+            grp_members: list[tuple[int, torch.Tensor, tuple[int, int] | None]] = []
+            if len(grp_entries) == 1:
+                only_p = grp_entries[0][0]
+                g_cnt = grp_idx.count
+                grp_members.append(
+                    (
+                        only_p,
+                        torch.arange(g_cnt, dtype=torch.long, device=self.device),
+                        (0, g_cnt),
+                    )
+                )
+            else:
+                grp_flat_pool = self._flat_pool_idx_dev.index_select(0, flat_rows_dev)
+                order_sub = torch.argsort(grp_flat_pool, stable=True)
+                off = 0
+                for p_idx, _ in grp_entries:
+                    c_i = int(counts_list[p_idx])
+                    grp_members.append((p_idx, order_sub[off : off + c_i], None))
+                    off += c_i
+            self._active_hist_obs_groups.append(
+                _HistObsGroup(
+                    obs_config=grp_cfg,
+                    learner_index=grp_idx,
+                    obs_batch=grp_obs,
+                    members=grp_members,
+                    hist_flat_rows=flat_rows_dev,
+                )
+            )
+
     def _refresh_respawn_hist_groups_if_needed(self) -> None:
         """Refresh ``_active_hist_groups`` on device if a respawn occurred since last forward."""
         if (
@@ -966,6 +1155,7 @@ class LeagueManager:
                     (0, total_m),
                 )
             )
+            self._rebuild_hist_obs_groups_from_device(counts_list)
             return
         order_dev = torch.argsort(self._flat_pool_idx_dev, stable=True)
         offset = 0
@@ -975,6 +1165,7 @@ class LeagueManager:
                     (p_idx, order_dev[offset : offset + cnt], None)
                 )
                 offset += cnt
+        self._rebuild_hist_obs_groups_from_device(counts_list)
 
     def _rebuild_device_caches(self) -> None:
         """Precompute device index groups and shared-frame role masks for zero-sync inference."""
@@ -982,6 +1173,7 @@ class LeagueManager:
         self._pool_cdf_cache_key = None
         self._respawn_hist_changed_dev = None
         self._active_hist_groups.clear()
+        self._active_hist_obs_groups.clear()
         if self.historical_slots > 0:
             self._hist_pool_idx_dev = torch.as_tensor(
                 self._world_hist_pool_idx_cpu, dtype=torch.long, device=self.device
@@ -1007,6 +1199,7 @@ class LeagueManager:
                             contig,
                         )
                     )
+            self._rebuild_hist_obs_groups_from_cpu(flat_idx)
         else:
             self._flat_pool_idx_dev = None
 
@@ -1045,6 +1238,7 @@ class LeagueManager:
             source_sha256=sha,
             updates_completed=int(updates_completed),
             model=cloned,
+            obs_layout=self.obs_layout,
             win_rate_ema=init_win,
         )
         self._next_member_id += 1
@@ -1195,53 +1389,65 @@ class LeagueManager:
                 raise RuntimeError(
                     "LeagueManager has historical_slots > 0 but historical pool is empty"
                 )
-            assert (
-                self.hist_index is not None
-                and self._hist_obs is not None
-                and self._hist_actions_buf is not None
-            )
+            assert self.hist_index is not None and self._hist_actions_buf is not None
             self._refresh_respawn_hist_groups_if_needed()
-            obs_h = build_obs(sim, learner_index=self.hist_index, out=self._hist_obs)
-            obs_builds = 1
-            m_hist = self.hist_index.count
-            if (
-                len(self._active_hist_groups) == 1
-                and self._active_hist_groups[0][2] == (0, m_hist)
-            ):
-                only_member = self.pool[self._active_hist_groups[0][0]]
-                hist_actions = self._act_historical_member(
-                    only_member,
-                    obs_h.raster_s1,
-                    obs_h.raster_s4,
-                    obs_h.raster_s16,
-                    obs_h.scalars,
-                    obs_h.action_mask,
+            assert bool(self._active_hist_obs_groups)
+            hist_actions = self._hist_actions_buf
+            for obs_grp in self._active_hist_obs_groups:
+                obs_h = build_obs(
+                    sim,
+                    learner_index=obs_grp.learner_index,
+                    out=obs_grp.obs_batch,
+                    obs_config=obs_grp.obs_config,
                 )
-            else:
-                hist_actions = self._hist_actions_buf
-                for p_idx, row_idx, contig in self._active_hist_groups:
-                    member = self.pool[p_idx]
-                    if contig is not None:
-                        r0, r1 = contig
-                        acts = self._act_historical_member(
-                            member,
-                            obs_h.raster_s1[r0:r1],
-                            obs_h.raster_s4[r0:r1],
-                            obs_h.raster_s16[r0:r1],
-                            obs_h.scalars[r0:r1],
-                            obs_h.action_mask[r0:r1],
-                        )
-                        hist_actions[r0:r1] = acts
+                obs_builds += 1
+                grp_n = obs_grp.learner_index.count
+                if len(obs_grp.members) == 1 and obs_grp.members[0][2] == (0, grp_n):
+                    only_member = self.pool[obs_grp.members[0][0]]
+                    grp_acts = self._act_historical_member(
+                        only_member,
+                        obs_h.raster_s1,
+                        obs_h.raster_s4,
+                        obs_h.raster_s16,
+                        obs_h.scalars,
+                        obs_h.action_mask,
+                    )
+                    if obs_grp.hist_flat_rows is None:
+                        hist_actions = grp_acts
                     else:
-                        acts = self._act_historical_member(
-                            member,
-                            obs_h.raster_s1.index_select(0, row_idx),
-                            obs_h.raster_s4.index_select(0, row_idx),
-                            obs_h.raster_s16.index_select(0, row_idx),
-                            obs_h.scalars.index_select(0, row_idx),
-                            obs_h.action_mask.index_select(0, row_idx),
-                        )
-                        hist_actions.index_copy_(0, row_idx, acts)
+                        hist_actions.index_copy_(0, obs_grp.hist_flat_rows, grp_acts)
+                else:
+                    for p_idx, row_idx, contig in obs_grp.members:
+                        member = self.pool[p_idx]
+                        if contig is not None:
+                            r0, r1 = contig
+                            acts = self._act_historical_member(
+                                member,
+                                obs_h.raster_s1[r0:r1],
+                                obs_h.raster_s4[r0:r1],
+                                obs_h.raster_s16[r0:r1],
+                                obs_h.scalars[r0:r1],
+                                obs_h.action_mask[r0:r1],
+                            )
+                            if obs_grp.hist_flat_rows is None:
+                                hist_actions[r0:r1] = acts
+                            else:
+                                hist_actions.index_copy_(0, obs_grp.hist_flat_rows[r0:r1], acts)
+                        else:
+                            acts = self._act_historical_member(
+                                member,
+                                obs_h.raster_s1.index_select(0, row_idx),
+                                obs_h.raster_s4.index_select(0, row_idx),
+                                obs_h.raster_s16.index_select(0, row_idx),
+                                obs_h.scalars.index_select(0, row_idx),
+                                obs_h.action_mask.index_select(0, row_idx),
+                            )
+                            target_rows = (
+                                row_idx
+                                if obs_grp.hist_flat_rows is None
+                                else obs_grp.hist_flat_rows.index_select(0, row_idx)
+                            )
+                            hist_actions.index_copy_(0, target_rows, acts)
             world_actions[self.hist_index.env_idx, self.hist_index.slot_idx] = hist_actions
 
         if self.scripted_slots > 0 and self.scripted_opponents:
@@ -1471,6 +1677,7 @@ class LeagueManager:
                         "source_sha256": str(m.source_sha256),
                         "updates_completed": int(m.updates_completed),
                         "actor_dtype": "bfloat16" if compact_bf16 else "float32",
+                        "obs_layout": m.obs_layout.to_dict(),
                         "actor_state_dict": _extract_actor_cpu_state_dict(
                             m.model, compact_bf16=compact_bf16
                         ),
@@ -1574,6 +1781,23 @@ class LeagueManager:
                             cfg=self.cfg,
                             device=self.device,
                         )
+                        raw_snap_layout = snap.get("obs_layout")
+                        if isinstance(raw_snap_layout, dict):
+                            snap_layout = ObsLayout.from_dict(raw_snap_layout)
+                        elif model_s.cfg.in_channels == self.obs_layout.channels:
+                            snap_layout = self.obs_layout
+                        else:
+                            snap_layout = obs_layout_from_game_config(
+                                self.cfg.game_config,
+                                obs_config=ObsConfig(
+                                    ttv_channels=(
+                                        model_s.cfg.in_channels == NUM_RASTER_CHANNELS_WITH_TTV
+                                    )
+                                ),
+                            )
+                        if snap_layout.geometry_key() != self.obs_layout.geometry_key():
+                            can_rebuild_all = False
+                            continue
                         member_obj = HistoricalPoolMember(
                             member_id=m_id,
                             label=lbl,
@@ -1588,6 +1812,7 @@ class LeagueManager:
                             source_sha256=sha,
                             updates_completed=int(entry.get("updates_completed", 0)),
                             model=model_s,
+                            obs_layout=snap_layout,
                         )
                         _apply_member_stat_entry(member_obj, entry)
                         restored_snaps_only.append(member_obj)
@@ -1606,6 +1831,7 @@ class LeagueManager:
                             source_sha256=base_m.source_sha256,
                             updates_completed=base_m.updates_completed,
                             model=base_m.model,
+                            obs_layout=base_m.obs_layout,
                         )
                         _apply_member_stat_entry(member_obj, entry)
                     rebuilt_pool.append(member_obj)
@@ -1639,6 +1865,7 @@ class LeagueManager:
                             source_sha256=base_m.source_sha256,
                             updates_completed=base_m.updates_completed,
                             model=base_m.model,
+                            obs_layout=base_m.obs_layout,
                         )
                         match_s = by_sha.get(base_m.source_sha256) or by_label.get(base_m.label)
                         if match_s is not None:
