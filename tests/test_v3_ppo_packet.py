@@ -3613,3 +3613,344 @@ out_json.write_text(json.dumps(snapshots, sort_keys=True), encoding="utf-8")
                 "unit_cap",
             ):
                 assert sum_after[k] == sum_before[k], (case_name, k)
+
+
+RUN3_CONTINUATION_OUTPUT_DIR = (
+    Path.home()
+    / "Projects"
+    / "ml"
+    / "snake-dqn-artifacts"
+    / "big-lever"
+    / "exp"
+    / "argon-20261026"
+    / "v3-ppo-train-a100-schc1t01-039"
+    / "output"
+)
+
+
+@pytest.mark.skipif(
+    not RUN3_CONTINUATION_OUTPUT_DIR.is_dir(),
+    reason="Local run-3 artifact directory not present",
+)
+def test_real_run3_l4_canary_prepare_under_22gb_and_cpu_staged_verify_scales_with_reduced_envs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """L4 canary for 256-world run-3 LIGHT continuation fits <22 GB and verifies at reduced envs."""
+    import torch
+
+    import research.v3_ppo.resume as resume_mod
+
+    # 1. `prepare --mode canary --gpu L4 --prior-output-dir <run-3>` (no --num-envs/--recipe-json,
+    #    matching gpu_hunt) reports peak < 22.0 GB and stages the newest run-3 LIGHT checkpoint.
+    rc = prepare_main(
+        [
+            "--mode",
+            "canary",
+            "--gpu",
+            "L4",
+            "--commit",
+            "HEAD",
+            "--prior-output-dir",
+            str(RUN3_CONTINUATION_OUTPUT_DIR),
+            "--output-dir",
+            str(tmp_path / "out_canary_l4_run3"),
+            "--packet",
+            str(tmp_path / "pkt_canary_l4_run3"),
+            "--allow-unmerged-commit",
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "V3_PPO_CANARY_MEMORY " in captured.err
+    summary = json.loads(captured.out)
+    mem = summary["memory_estimate"]
+    assert mem["gpu"] == "L4"
+    assert mem["gpu_budget_bytes"] == 22_000_000_000
+    assert mem["fits_gpu_budget"] is True
+    assert mem["estimated_peak_bytes"] < 22_000_000_000
+    assert mem["estimated_peak_gb"] < 22.0
+    assert mem["staged_checkpoint_kind"] == "light"
+    assert mem["staged_checkpoint_num_envs"] == 256
+    assert mem["staged_verify_num_envs"] == 8
+    assert mem["staged_verify_peak_bytes"] < 4_000_000_000
+
+    # 2. Run the real canary staged-verify path on CPU on the staged run-3 checkpoint at reduced
+    #    num_envs (2, 4, and default canary_envs=8). Guard V3PPOTrainer.__init__ against >16 envs
+    #    so unfixed code fails immediately instead of allocating 23+ GB on the host.
+    orig_trainer_init = V3PPOTrainer.__init__
+    observed_init_envs: list[int] = []
+
+    def _guarded_trainer_init(self: V3PPOTrainer, cfg: V3PPOConfig, *args: Any, **kw: Any) -> None:
+        observed_init_envs.append(int(cfg.num_envs))
+        if int(cfg.num_envs) > 16:
+            raise AssertionError(
+                f"Canary staged-verify attempted unreduced {cfg.num_envs}-world trainer allocation"
+            )
+        orig_trainer_init(self, cfg, *args, **kw)
+
+    monkeypatch.setattr(resume_mod.V3PPOTrainer, "__init__", _guarded_trainer_init)
+
+    mf = json.loads((tmp_path / "pkt_canary_l4_run3" / "dispatch-manifest.json").read_text())
+    staged_in = _stage_manifest_inputs(mf, tmp_path / "remote_inputs_run3")
+    staged_ledger = staged_in / "verified-ledger.json"
+
+    by_envs: dict[int, dict[str, Any]] = {}
+    for verify_envs in (2, 4, 8):
+        res = ruler_mod._canary_stage_verify_staged_input(
+            input_dir=staged_in,
+            ledger_path=staged_ledger,
+            resolved_dev=torch.device("cpu"),
+            canary_envs=verify_envs,
+        )
+        assert res is not None
+        assert res["kind"] == "light"
+        assert res["updates_completed"] == 12075
+        assert res["checkpoint_num_envs"] == 256
+        assert res["verified_num_envs"] == verify_envs
+        assert res["forward_actions"] == verify_envs * 24
+        by_envs[verify_envs] = res
+
+    assert observed_init_envs == [2, 4, 8]
+    # Allocated simulator, rollout storage, total tensor bytes, and peak memory scale with the
+    # reduced num_envs (2 -> 4 -> 8), staying < 1.0 GB rather than the 256-world > 23 GB footprint.
+    r2, r4, r8 = by_envs[2], by_envs[4], by_envs[8]
+    assert r4["verified_rollout_storage_bytes"] == 2 * r2["verified_rollout_storage_bytes"]
+    assert r8["verified_rollout_storage_bytes"] == 2 * r4["verified_rollout_storage_bytes"]
+    per_world_delta_2_to_4 = (r4["verified_allocated_bytes"] - r2["verified_allocated_bytes"]) // 2
+    per_world_delta_4_to_8 = (r8["verified_allocated_bytes"] - r4["verified_allocated_bytes"]) // 4
+    assert per_world_delta_2_to_4 == per_world_delta_4_to_8
+    assert per_world_delta_2_to_4 > 80_000_000
+    unreduced_256_bytes = r2["verified_allocated_bytes"] + 254 * per_world_delta_2_to_4
+    assert unreduced_256_bytes > 22_000_000_000
+    assert r8["verified_allocated_bytes"] < 1_000_000_000
+    assert r2["peak_memory_bytes"] < r4["peak_memory_bytes"] < r8["peak_memory_bytes"]
+    assert r8["peak_memory_bytes"] < 1_500_000_000
+
+
+def test_canary_staged_verify_preserves_integrity_checks_and_refuses_oom_canary_packets(
+    tmp_path: Path,
+) -> None:
+    """Reduced-env canary verification enforces all integrity checks; prepare refuses OOM canary."""
+    from dataclasses import replace
+
+    import torch
+
+    from research.v3_ppo.checkpoint_io import V3_PPO_FULL_INDEX_SCHEMA, V3_PPO_SIM_SHARD_SCHEMA
+    from research.v3_ppo.exports import write_create_only_artifact, write_create_only_json
+    from research.v3_ppo.resume import verify_staged_checkpoint
+    from tests.test_v3_ppo_arena_eval import _write_synthetic_light_checkpoint_fast
+
+    # 1. Build a real 6-world LIGHT checkpoint and verify at reduced num_envs=2 via canary stage 1
+    base_cfg = V3PPOConfig(
+        game_config=GameV3Config(arena_radius=60.0, num_snakes=6),
+        num_envs=6,
+        learner_slots=4,
+        rollout_len=4,
+        ppo_epochs=1,
+        minibatch_size=8,
+        amp=False,
+        use_channels_last=False,
+        total_updates=1,
+        eval_every_minutes=0.0,
+        eval_every_updates=0,
+    )
+    prior_tr = V3PPOTrainer(base_cfg, device="cpu")
+    prior_tr.train_step()
+    prior_dir = tmp_path / "prior_6w"
+    ckpt_pt = prior_dir / "exports" / "checkpoints" / "light_u0000001.pt"
+    prior_tr.save_light_checkpoint(ckpt_pt)
+
+    pkt_ok = tmp_path / "pkt_canary_6w"
+    prepare_v3_ppo_packet(
+        pkt_ok,
+        commit="HEAD",
+        mode="canary",
+        gpu="L4",
+        prior_output_dir=prior_dir,
+        output_dir=tmp_path / "out_canary_6w",
+        allow_unmerged_commit=True,
+    )
+    in_ok = pkt_ok / "inputs"
+    ledger_ok = in_ok / "verified-ledger.json"
+    ver_ok = ruler_mod._canary_stage_verify_staged_input(
+        input_dir=in_ok,
+        ledger_path=ledger_ok,
+        resolved_dev=torch.device("cpu"),
+        canary_envs=2,
+    )
+    assert ver_ok is not None
+    assert ver_ok["checkpoint_num_envs"] == 6
+    assert ver_ok["verified_num_envs"] == 2
+    assert ver_ok["forward_actions"] == 8
+
+    # Integrity check A: SHA-256 mismatch in staged file rejected by canary stage 1
+    tampered_sha_dir = tmp_path / "tampered_sha"
+    shutil.copytree(in_ok, tampered_sha_dir)
+    with (tampered_sha_dir / ckpt_pt.name).open("ab") as fh:
+        fh.write(b"\x00")
+    with pytest.raises(ValueError, match="Staged checkpoint SHA-256 mismatch"):
+        ruler_mod._canary_stage_verify_staged_input(
+            input_dir=tampered_sha_dir,
+            ledger_path=tampered_sha_dir / "verified-ledger.json",
+            resolved_dev=torch.device("cpu"),
+            canary_envs=2,
+        )
+
+    # Helper to clone raw checkpoint payload and run reduced-env verify_staged_checkpoint
+    base_raw = torch.load(ckpt_pt, map_location="cpu", weights_only=False)
+
+    def _save_mutated(name: str, mutator: Any) -> Path:
+        cloned = torch.load(ckpt_pt, map_location="cpu", weights_only=False)
+        mutator(cloned)
+        dst = tmp_path / name
+        torch.save(cloned, dst)
+        return dst
+
+    # Integrity check B: schema / namespace tampering rejected
+    bad_ns = _save_mutated("bad_ns.pt", lambda d: d.__setitem__("namespace", "foreign-ns"))
+    with pytest.raises(ValueError, match="Foreign checkpoint namespace"):
+        verify_staged_checkpoint(bad_ns, device="cpu", verify_markers=False, light_max_num_envs=2)
+
+    # Integrity check C: config / obs_layout incompatibility rejected
+    def _corrupt_obs_layout(d: dict[str, Any]) -> None:
+        d["obs_layout"] = {**d["obs_layout"], "fine_size": 48}
+
+    bad_layout = _save_mutated("bad_layout.pt", _corrupt_obs_layout)
+    with pytest.raises(ValueError, match="obs_layout"):
+        verify_staged_checkpoint(
+            bad_layout, device="cpu", verify_markers=False, light_max_num_envs=2
+        )
+
+    # Integrity check D: learner_mask corruption in tail world (world 5 > verified_num_envs=2)
+    def _corrupt_tail_mask(d: dict[str, Any]) -> None:
+        m = d["learner_mask"].clone()
+        m[5, :] = True
+        d["learner_mask"] = m
+
+    bad_mask = _save_mutated("bad_mask.pt", _corrupt_tail_mask)
+    with pytest.raises(ValueError, match="learner_mask"):
+        verify_staged_checkpoint(bad_mask, device="cpu", verify_markers=False, light_max_num_envs=2)
+
+    # Integrity check E: missing weight tensor in model_state_dict rejected
+    def _drop_weight(d: dict[str, Any]) -> None:
+        sd = dict(d["model_state_dict"])
+        sd.pop(next(iter(sd)))
+        d["model_state_dict"] = sd
+
+    bad_weights = _save_mutated("bad_weights.pt", _drop_weight)
+    with pytest.raises((RuntimeError, ValueError)):
+        verify_staged_checkpoint(
+            bad_weights, device="cpu", verify_markers=False, light_max_num_envs=2
+        )
+
+    # Integrity check F: NaN weight tensor caught by the 1-forward-pass verification
+    def _nan_weight(d: dict[str, Any]) -> None:
+        sd = {
+            k: (v.clone() if isinstance(v, torch.Tensor) else v)
+            for k, v in d["model_state_dict"].items()
+        }
+        first_w = next(k for k in sd if k.endswith(".weight"))
+        sd[first_w].fill_(float("nan"))
+        d["model_state_dict"] = sd
+
+    assert isinstance(base_raw, dict)
+    nan_weights = _save_mutated("nan_weights.pt", _nan_weight)
+    with pytest.raises(ValueError, match="forward verification produced non-finite"):
+        verify_staged_checkpoint(
+            nan_weights, device="cpu", verify_markers=False, light_max_num_envs=2
+        )
+
+    # 2. Admission refusal: a 256-world FULL continuation checkpoint cannot reduce num_envs, so
+    #    `prepare --mode canary --gpu L4` must refuse it (27.46 GB > 22.00 GB) while A100 admits it.
+    full_256_dir = tmp_path / "prior_full_256" / "exports" / "checkpoints"
+    full_256_dir.mkdir(parents=True)
+    light_256_src = _write_synthetic_light_checkpoint_fast(
+        tmp_path / "synth_256.pt", net_size="S", seed=77
+    )
+    raw_256 = torch.load(light_256_src, map_location="cpu", weights_only=False)
+    cfg_256 = replace(V3PPOConfig.from_dict(raw_256["config"]), num_envs=256, rollout_len=32)
+    raw_256["config"] = cfg_256.to_dict()
+    light_256_dst = full_256_dir / "light_u0000100.pt"
+    light_256_sha = write_create_only_artifact(light_256_dst, lambda tmp: torch.save(raw_256, tmp))
+    shard_256_dst = full_256_dir / "full_u0000100.sim_shard000.pt"
+    shard_payload = {
+        "schema": V3_PPO_SIM_SHARD_SCHEMA,
+        "namespace": cfg_256.to_dict().get("namespace", "v3-ppo-20261111"),
+        "world_start": 0,
+        "world_end": 256,
+        "total_worlds": 256,
+        "sim_state_dict": {"config": cfg_256.game_config.to_dict(), "num_envs": 256, "tick": 0},
+    }
+    shard_256_sha = write_create_only_artifact(
+        shard_256_dst, lambda tmp: torch.save(shard_payload, tmp)
+    )
+    write_create_only_json(
+        full_256_dir / "full_u0000100.index.json",
+        {
+            "schema": V3_PPO_FULL_INDEX_SCHEMA,
+            "namespace": "v3-ppo-20261111",
+            "updates_completed": 100,
+            "world_steps_collected": 3200,
+            "agent_steps_collected": 76800,
+            "num_envs": 256,
+            "obs_layout": raw_256["obs_layout"],
+            "light_checkpoint": {
+                "filename": light_256_dst.name,
+                "sha256": light_256_sha,
+                "size_bytes": int(light_256_dst.stat().st_size),
+            },
+            "shards": [
+                {
+                    "shard_index": 0,
+                    "filename": shard_256_dst.name,
+                    "world_start": 0,
+                    "world_end": 256,
+                    "sha256": shard_256_sha,
+                    "size_bytes": int(shard_256_dst.stat().st_size),
+                }
+            ],
+        },
+    )
+    with pytest.raises(ValueError, match="Refusing configuration that exceeds L4 memory budget"):
+        prepare_v3_ppo_packet(
+            tmp_path / "pkt_canary_full256_l4",
+            commit="HEAD",
+            mode="canary",
+            gpu="L4",
+            prior_output_dir=tmp_path / "prior_full_256",
+            output_dir=tmp_path / "out_canary_full256_l4",
+            allow_unmerged_commit=True,
+        )
+    a100_full_ok = prepare_v3_ppo_packet(
+        tmp_path / "pkt_canary_full256_a100",
+        commit="HEAD",
+        mode="canary",
+        gpu="A100",
+        prior_output_dir=tmp_path / "prior_full_256",
+        output_dir=tmp_path / "out_canary_full256_a100",
+        allow_unmerged_commit=True,
+    )
+    assert a100_full_ok["memory_estimate"]["fits_gpu_budget"] is True
+    assert a100_full_ok["memory_estimate"]["staged_verify_num_envs"] == 256
+
+    # Oversized LIGHT checkpoint whose 8-world verification itself exceeds L4's 22 GB budget is
+    # also refused by `prepare --mode canary --gpu L4`.
+    huge_light_dir = tmp_path / "prior_huge_light" / "exports" / "checkpoints"
+    huge_light_dir.mkdir(parents=True)
+    raw_huge = dict(raw_256)
+    raw_huge["config"] = replace(cfg_256, num_envs=256, rollout_len=1536).to_dict()
+    write_create_only_artifact(
+        huge_light_dir / "light_u0000100.pt", lambda tmp: torch.save(raw_huge, tmp)
+    )
+    with pytest.raises(ValueError, match="Refusing configuration that exceeds L4 memory budget"):
+        prepare_v3_ppo_packet(
+            tmp_path / "pkt_canary_hugelight_l4",
+            commit="HEAD",
+            mode="canary",
+            gpu="L4",
+            prior_output_dir=tmp_path / "prior_huge_light",
+            output_dir=tmp_path / "out_canary_hugelight_l4",
+            allow_unmerged_commit=True,
+        )

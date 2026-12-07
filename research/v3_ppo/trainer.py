@@ -1323,6 +1323,16 @@ class V3PPOTrainer:
                         f"trainer obs_layout {self.obs_layout.to_dict()}"
                     )
 
+        saved_ep_ret = ckpt.get("episode_return_acc")
+        if saved_ep_ret is not None and (
+            not isinstance(saved_ep_ret, torch.Tensor)
+            or saved_ep_ret.dtype != torch.float32
+            or tuple(saved_ep_ret.shape) != (ckpt_cfg.total_learners,)
+        ):
+            raise ValueError(
+                "Checkpoint episode_return_acc does not match checkpoint config total_learners"
+            )
+
         saved_mask = ckpt.get("learner_mask")
         if require_matching_learner_mask and isinstance(saved_mask, torch.Tensor):
             saved_mask_dev = saved_mask.to(device=self.device, dtype=torch.bool)
@@ -1337,7 +1347,9 @@ class V3PPOTrainer:
                 min_e = min(int(saved_mask_dev.shape[0]), int(cur_mask.shape[0]))
                 expected_k = int(saved_mask_dev[0].sum().item()) if min_e > 0 else 0
                 mask_ok = min_e == 0 or (
-                    bool(torch.equal(saved_mask_dev[:min_e], cur_mask[:min_e]))
+                    int(saved_mask_dev.shape[0]) == int(ckpt_cfg.num_envs)
+                    and bool(torch.equal(saved_mask_dev[:min_e], cur_mask[:min_e]))
+                    and bool((saved_mask_dev.sum(dim=1) == expected_k).all().item())
                     and bool((cur_mask.sum(dim=1) == expected_k).all().item())
                 )
             else:
@@ -1529,6 +1541,9 @@ class V3PPOTrainer:
                 self.cfg.num_envs,
                 stream_id=2000 + int(self.updates_completed),
             )
+            if self.league is not None:
+                self.league._sim_ref = None  # type: ignore[assignment]
+            del self.sim
             with torch.no_grad():
                 self.sim = GameV3Sim(
                     self.cfg.game_config,
@@ -1539,6 +1554,7 @@ class V3PPOTrainer:
             if int(self.cfg.world_reset_age_ticks) > 0:
                 self._apply_staggered_world_phases(salt=1000 + int(self.updates_completed))
             if self.league is not None:
+                self.league.bind_sim(self.sim)
                 if isinstance(ckpt.get("league_state"), dict):
                     raw_light_snaps = ckpt.get("league_self_snapshots")
                     light_snaps = raw_light_snaps if isinstance(raw_light_snaps, list) else None

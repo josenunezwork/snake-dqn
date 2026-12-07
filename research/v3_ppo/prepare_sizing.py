@@ -39,6 +39,7 @@ from research.v3_ppo.config import (
     estimate_training_memory,
     format_minibatch_remainder_warning,
     format_recipe_overrides,
+    get_net_preset,
     merge_and_append_recipe_history,
     obs_layout_from_ppo_config,
     validate_checkpoint_export_caps,
@@ -67,6 +68,7 @@ from research.v3_ppo.prepare_options import (
 )
 from research.v3_ppo.ruler import (
     CANARY_REQUIRED_EXPORTS,
+    DEFAULT_CANARY_ENVS,
     DEFAULT_CANARY_EVAL_TIMED_TICKS,
     DEFAULT_RULER_ENVS,
     DEFAULT_RULER_LEARNERS,
@@ -239,6 +241,142 @@ def _staged_checkpoint_bytes(ctx: _ValidatedPacketContext) -> int:
     return ckpt_bytes + pool_bytes
 
 
+def _size_and_validate_canary_runtime_memory(
+    opts: PreparePacketOptions,
+    ctx: _ValidatedPacketContext,
+    *,
+    canary_train_envs: int,
+) -> tuple[dict[str, Any], bool]:
+    """Validate GPU VRAM across canary stages (staged verify, ruler/resume, default-eval).
+
+    Returns ``(memory_estimate, report_in_summary)`` where ``report_in_summary`` is ``True``
+    when ``--mode canary`` stages a reduced-``num_envs`` LIGHT checkpoint, a FULL checkpoint,
+    or a historical pool bundle (preserving byte-identical summaries for default no-prior
+    packets and ``num_envs <= DEFAULT_CANARY_ENVS`` golden fixtures).
+    """
+    compile_on = bool(opts.compile_model)
+    fast_on = _on_by_default(opts.fast_learner_ops)
+    default_eval_stage_est = validate_memory_budget(
+        V3PPOConfig(
+            num_envs=int(canary_train_envs),
+            compile_model=compile_on,
+            fast_learner_ops=fast_on,
+        ),
+        ctx.gpu_norm,
+    )
+    ruler_stage_est = validate_memory_budget(
+        V3PPOConfig(
+            game_config=GameV3Config(arena_radius=120.0, num_snakes=12),
+            num_envs=int(DEFAULT_CANARY_ENVS),
+            net_size="M",
+            rollout_len=4,
+            compile_model=compile_on,
+            fast_learner_ops=fast_on,
+            eval_every_minutes=0.0,
+            eval_every_updates=0,
+        ),
+        ctx.gpu_norm,
+    )
+
+    budget_bytes = GPU_VRAM_BUDGET_BYTES[ctx.gpu_norm]
+    pool_verify_peak_bytes = 0
+    if ctx.historical_pool_spec is not None:
+        pool_weights_bytes = sum(
+            get_net_preset(ns).memory_model_param_count * 4
+            for ns in ctx.historical_pool_spec["net_sizes"]
+        )
+        pool_verify_peak_bytes = int(
+            pool_weights_bytes + int(default_eval_stage_est["cuda_runtime_reserve_bytes"])
+        )
+        if pool_verify_peak_bytes > budget_bytes:
+            raise ValueError(
+                f"Refusing canary packet on {ctx.gpu_norm}: staged historical_pool verification "
+                f"({pool_verify_peak_bytes / 1e9:.2f} GB) exceeds "
+                f"{budget_bytes / 1e9:.2f} GB budget."
+            )
+
+    stage1_est: dict[str, Any] | None = None
+    staged_cfg = ctx.prior.staged_base_cfg if ctx.prior.kind == "checkpoint" else None
+    ckpt_kind = "none"
+    verified_num_envs = 0
+    if staged_cfg is not None:
+        if staged_cfg.league_enabled and "research/v3_ppo/league.py" not in ctx.source_paths:
+            raise ValueError(
+                f"Pinned commit {ctx.resolved_commit} is missing research/v3_ppo/league.py "
+                "required for opponent league"
+            )
+        if (
+            any(
+                op in TACTICAL_SCRIPTED_OPPONENTS
+                for op in staged_cfg.resolved_league_scripted_opponents
+            )
+            and "research/v3_ppo/scripted_opponents.py" not in ctx.source_paths
+        ):
+            raise ValueError(
+                f"Pinned commit {ctx.resolved_commit} is missing "
+                "research/v3_ppo/scripted_opponents.py required for tactical "
+                "league_scripted_opponents"
+            )
+        ckpt_kind = str((ctx.prior.chosen_checkpoint or {}).get("kind", "light"))
+        if ckpt_kind == "full":
+            verified_num_envs = int(staged_cfg.num_envs)
+        else:
+            verify_cap = min(max(2, int(DEFAULT_CANARY_ENVS)), max(1, int(canary_train_envs)))
+            verified_num_envs = min(int(staged_cfg.num_envs), verify_cap)
+        stage1_verify_cfg = replace(
+            staged_cfg,
+            num_envs=verified_num_envs,
+            eval_every_minutes=0.0,
+            eval_every_updates=0,
+            compile_model=False,
+        )
+        stage1_est = validate_memory_budget(stage1_verify_cfg, ctx.gpu_norm)
+
+    peak_bytes = max(
+        int(default_eval_stage_est["estimated_peak_bytes"]),
+        int(ruler_stage_est["estimated_peak_bytes"]),
+        int(stage1_est["estimated_peak_bytes"]) if stage1_est is not None else 0,
+        int(pool_verify_peak_bytes),
+    )
+    canary_mem_est: dict[str, Any] = {
+        "gpu": ctx.gpu_norm,
+        "gpu_budget_bytes": int(budget_bytes),
+        "gpu_budget_gb": round(budget_bytes / 1.0e9, 3),
+        "fits_gpu_budget": bool(peak_bytes <= budget_bytes),
+        "estimated_peak_bytes": int(peak_bytes),
+        "estimated_peak_gb": round(peak_bytes / 1.0e9, 3),
+        "estimated_peak_gib": round(peak_bytes / float(1024**3), 3),
+        "headroom_bytes": int(budget_bytes - peak_bytes),
+        "canary_resident_train_envs": int(canary_train_envs),
+        "default_eval_stage_peak_bytes": int(default_eval_stage_est["estimated_peak_bytes"]),
+        "default_eval_stage_peak_gb": float(default_eval_stage_est["estimated_peak_gb"]),
+        "ruler_stage_peak_bytes": int(ruler_stage_est["estimated_peak_bytes"]),
+    }
+    if stage1_est is not None and staged_cfg is not None:
+        canary_mem_est["staged_checkpoint_kind"] = ckpt_kind
+        canary_mem_est["staged_checkpoint_num_envs"] = int(staged_cfg.num_envs)
+        canary_mem_est["staged_verify_num_envs"] = int(verified_num_envs)
+        canary_mem_est["staged_verify_peak_bytes"] = int(stage1_est["estimated_peak_bytes"])
+        canary_mem_est["staged_verify_peak_gb"] = float(stage1_est["estimated_peak_gb"])
+    if pool_verify_peak_bytes > 0:
+        canary_mem_est["historical_pool_verify_peak_bytes"] = int(pool_verify_peak_bytes)
+
+    if staged_cfg is not None or ctx.historical_pool_spec is not None:
+        print(
+            f"V3_PPO_CANARY_MEMORY {json.dumps(canary_mem_est, sort_keys=True)}",
+            file=sys.stderr,
+            flush=True,
+        )
+    report_in_summary = bool(
+        ctx.historical_pool_spec is not None
+        or (
+            staged_cfg is not None
+            and (verified_num_envs < int(staged_cfg.num_envs) or ckpt_kind == "full")
+        )
+    )
+    return canary_mem_est, report_in_summary
+
+
 def _size_canary_mode(
     opts: PreparePacketOptions,
     ctx: _ValidatedPacketContext,
@@ -257,9 +395,10 @@ def _size_canary_mode(
     base_sec = est_minutes * 60.0
     eff_sec = timeout_minutes * 60.0
     max_wall_sec_int = int(CANARY_WALL_GUARD_SECONDS)
+    canary_train_envs = int(default_train_envs_for_gpu(ctx.gpu_norm))
     extra_env: dict[str, str] = {
         "V3_PPO_MAX_WALL_SECONDS": str(max_wall_sec_int),
-        "V3_PPO_CANARY_TRAIN_ENVS": str(default_train_envs_for_gpu(ctx.gpu_norm)),
+        "V3_PPO_CANARY_TRAIN_ENVS": str(canary_train_envs),
         "SNAKE_COLAB_CANARY": "1",
         "SNAKE_COLAB_CANARY_PACKAGE": FAMILY_PACKAGE,
     }
@@ -270,9 +409,15 @@ def _size_canary_mode(
     if opts.fast_learner_ops is False:
         extra_env["V3_PPO_FAST_LEARNER_OPS"] = "0"
 
+    canary_runtime_mem, report_canary_mem = _size_and_validate_canary_runtime_memory(
+        opts,
+        ctx,
+        canary_train_envs=canary_train_envs,
+    )
+
     required_exports = list(CANARY_REQUIRED_EXPORTS)
     eval_policy_specs: tuple[dict[str, Any], ...] = ()
-    memory_estimate: dict[str, Any] | None = None
+    memory_estimate: dict[str, Any] | None = canary_runtime_mem if report_canary_mem else None
     anchor_ledger_spec: dict[str, Any] | None = None
     anchor_capacity: dict[str, Any] | None = None
     if opts.has_eval_inputs:

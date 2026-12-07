@@ -75,6 +75,7 @@ DEFAULT_RULER_LEARNERS: tuple[int, ...] = (24, 8)
 DEFAULT_RULER_ROLLOUT_LEN: int = 32
 DEFAULT_RULER_WARMUP_UPDATES: int = 1
 DEFAULT_RULER_TIMED_UPDATES: int = 2
+DEFAULT_CANARY_ENVS: int = 8
 DEFAULT_CANARY_EVAL_TIMED_TICKS: int = 200
 DEFAULT_CANARY_EVAL_WARMUP_TICKS: int = 10
 
@@ -1073,18 +1074,42 @@ def _copy_verified_export_single_inode(src: Path, dst: Path) -> str:
     return write_create_only_artifact(dst, lambda tmp, s=src: shutil.copyfile(s, tmp))
 
 
+def _resolve_canary_staged_verify_max_envs(
+    *,
+    canary_envs: int = DEFAULT_CANARY_ENVS,
+    canary_train_envs: int | None = None,
+) -> int:
+    """Return reduced ``num_envs`` cap used to verify a staged LIGHT checkpoint in canary."""
+    env_train_envs = (
+        int(os.environ["V3_PPO_CANARY_TRAIN_ENVS"])
+        if os.environ.get("V3_PPO_CANARY_TRAIN_ENVS")
+        else None
+    )
+    explicit_train_envs = (
+        int(canary_train_envs) if canary_train_envs is not None else env_train_envs
+    )
+    if explicit_train_envs is not None and explicit_train_envs < 1:
+        raise ValueError(f"canary_train_envs must be >= 1, got {explicit_train_envs}")
+    verify_cap = max(2, int(canary_envs))
+    if explicit_train_envs is not None:
+        verify_cap = min(verify_cap, explicit_train_envs)
+    return verify_cap
+
+
 def _canary_stage_verify_staged_input(
     *,
     input_dir: Path | None,
     ledger_path: Path | None,
     resolved_dev: torch.device,
+    canary_envs: int = DEFAULT_CANARY_ENVS,
+    canary_train_envs: int | None = None,
 ) -> dict[str, Any] | None:
     """Stage 1 of canary suite: validate optional staged continuation checkpoint & league pool."""
     staged_pool = validate_staged_historical_pool(input_dir=input_dir, ledger_path=ledger_path)
     if staged_pool is not None:
         from research.v3_ppo.arena_eval import load_eval_policy_bundle
 
-        _ = load_eval_policy_bundle(
+        load_eval_policy_bundle(
             staged_pool["bundle_path"],
             device=resolved_dev,
             expected_bundle_sha256=str(staged_pool["sha256"]),
@@ -1095,17 +1120,38 @@ def _canary_stage_verify_staged_input(
     staged_meta = validate_staged_ledger_resume(input_dir=input_dir, ledger_path=ledger_path)
     if staged_meta is None:
         return None
+    verify_max_envs = _resolve_canary_staged_verify_max_envs(
+        canary_envs=canary_envs,
+        canary_train_envs=canary_train_envs,
+    )
+    _cleanup_device_memory(resolved_dev)
+    synchronize_device(resolved_dev)
+    _reset_peak_memory(resolved_dev)
     verified_meta = verify_staged_checkpoint(
         Path(staged_meta["path"]),
         device=resolved_dev,
         verify_markers=False,
+        light_max_num_envs=verify_max_envs,
     )
+    verify_peak_bytes = int(verified_meta["peak_memory_bytes"])
+    if resolved_dev.type == "cuda":
+        verify_peak_bytes = max(
+            verify_peak_bytes,
+            _read_peak_memory_bytes(resolved_dev, fallback_bytes=verify_peak_bytes),
+        )
     staged_verification = {
         "kind": str(verified_meta["checkpoint_kind"]),
         "relpath": str(staged_meta["relpath"]),
         "sha256": str(staged_meta["sha256"]),
         "num_shards": int(verified_meta["num_shards"]),
         "updates_completed": int(verified_meta["updates_completed"]),
+        "checkpoint_num_envs": int(verified_meta["checkpoint_num_envs"]),
+        "verified_num_envs": int(verified_meta["verified_num_envs"]),
+        "verified_sim_bytes": int(verified_meta["verified_sim_bytes"]),
+        "verified_rollout_storage_bytes": int(verified_meta["verified_rollout_storage_bytes"]),
+        "verified_allocated_bytes": int(verified_meta["verified_allocated_bytes"]),
+        "peak_memory_bytes": int(verify_peak_bytes),
+        "forward_actions": int(verified_meta["forward_actions"]),
     }
     _cleanup_device_memory(resolved_dev)
     return staged_verification
@@ -2096,7 +2142,7 @@ def run_canary_suite(
     input_dir: Path | None = None,
     ledger_path: Path | None = None,
     max_wall_seconds: float | None = None,
-    canary_envs: int = 8,
+    canary_envs: int = DEFAULT_CANARY_ENVS,
     canary_arena_radius: float = 120.0,
     canary_num_snakes: int = 12,
     canary_rollout_len: int = 4,
@@ -2121,6 +2167,8 @@ def run_canary_suite(
         input_dir=input_dir,
         ledger_path=ledger_path,
         resolved_dev=resolved_dev,
+        canary_envs=canary_envs,
+        canary_train_envs=canary_train_envs,
     )
 
     n_snakes = max(6, int(canary_num_snakes))
@@ -2247,7 +2295,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ledger", type=Path, default=None)
 
     parser.add_argument("--canary-suite", action="store_true")
-    parser.add_argument("--canary-envs", type=int, default=8)
+    parser.add_argument("--canary-envs", type=int, default=DEFAULT_CANARY_ENVS)
     parser.add_argument("--canary-arena-radius", type=float, default=120.0)
     parser.add_argument("--canary-num-snakes", type=int, default=12)
     parser.add_argument("--canary-rollout-len", type=int, default=4)

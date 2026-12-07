@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import psutil
 import torch
 
-from research.arena_ppo.runtime import sha256_file, verify_completed_artifact
+from research.arena_ppo.runtime import (
+    sha256_file,
+    synchronize_device,
+    verify_completed_artifact,
+)
+from research.game_v3.obs import build_obs
 from research.v3_ppo.checkpoint_io import (
     INIT_ANCHOR_LIGHT_NAME,
     V3_PPO_FULL_INDEX_SCHEMA,
@@ -17,6 +24,7 @@ from research.v3_ppo.checkpoint_io import (
     verify_light_checkpoint,
 )
 from research.v3_ppo.config import V3_PPO_NAMESPACE, V3PPOConfig
+from research.v3_ppo.eval import preserve_rng_state
 from research.v3_ppo.exports import artifact_or_sidecar_exists, write_create_only_json
 from research.v3_ppo.trainer import V3PPOTrainer
 
@@ -188,27 +196,141 @@ def resolve_resume_checkpoint(
     return None
 
 
+def _read_process_rss_bytes() -> int:
+    """Return current process RSS in bytes, or ``0`` if unavailable."""
+    try:
+        return int(psutil.Process().memory_info().rss)
+    except Exception:
+        return 0
+
+
+def _sum_unique_tensor_bytes(obj: Any, seen_ptrs: set[int]) -> int:
+    """Sum physical storage bytes across unique ``torch.Tensor`` storages in ``obj``."""
+    if isinstance(obj, torch.Tensor):
+        if obj.numel() == 0:
+            return 0
+        storage = obj.untyped_storage()
+        ptr = int(storage.data_ptr())
+        if ptr and ptr in seen_ptrs:
+            return 0
+        if ptr:
+            seen_ptrs.add(ptr)
+        return int(storage.nbytes())
+    if isinstance(obj, dict):
+        return sum(_sum_unique_tensor_bytes(v, seen_ptrs) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return sum(_sum_unique_tensor_bytes(v, seen_ptrs) for v in obj)
+    return 0
+
+
+def _verify_loaded_trainer_forward_and_footprint(
+    trainer: V3PPOTrainer,
+    *,
+    ckpt_path: Path,
+    rss_before_bytes: int,
+) -> dict[str, int]:
+    """Execute one observation + policy/value forward pass and measure resident tensor footprint."""
+    with preserve_rng_state(), torch.no_grad():
+        obs = build_obs(
+            trainer.sim,
+            learner_index=trainer.learner_index,
+            out=trainer._bootstrap_obs,
+            obs_config=trainer.obs_layout.obs_config,
+        )
+        fwd_rows = min(int(trainer.M), int(trainer.cfg.resolved_actor_chunk_learners))
+        fwd = trainer.model.act(
+            obs.raster_s1[:fwd_rows],
+            obs.raster_s4[:fwd_rows],
+            obs.raster_s16[:fwd_rows],
+            obs.scalars[:fwd_rows],
+            action_mask=obs.action_mask[:fwd_rows],
+            greedy=True,
+        )
+        if (
+            tuple(fwd.actions.shape) != (fwd_rows,)
+            or not bool(torch.isfinite(fwd.values).all().item())
+            or not bool(torch.isfinite(fwd.log_probs).all().item())
+        ):
+            raise ValueError(
+                f"Checkpoint forward verification produced non-finite or malformed outputs "
+                f"at {ckpt_path}"
+            )
+        synchronize_device(trainer.device)
+
+    sim_bytes = _sum_unique_tensor_bytes(vars(trainer.sim), set())
+    rollout_storage_bytes = int(trainer.buffer.nbytes_total()) + _sum_unique_tensor_bytes(
+        vars(trainer._bootstrap_obs), set()
+    )
+    allocated_bytes = _sum_unique_tensor_bytes(
+        [
+            vars(trainer.sim),
+            vars(trainer.buffer),
+            vars(trainer._bootstrap_obs),
+            trainer.episode_return_acc,
+            vars(trainer.learner_index),
+            list(trainer.raw_model.parameters()),
+            list(trainer.raw_model.buffers()),
+            trainer.optimizer.state,
+            vars(trainer.league) if trainer.league is not None else None,
+        ],
+        set(),
+    )
+    if trainer.device.type == "cuda":
+        peak_bytes = max(allocated_bytes, int(torch.cuda.max_memory_allocated(trainer.device)))
+    elif trainer.device.type == "mps" and hasattr(torch.mps, "current_allocated_memory"):
+        peak_bytes = max(allocated_bytes, int(torch.mps.current_allocated_memory()))
+    else:
+        rss_delta = max(0, _read_process_rss_bytes() - max(0, int(rss_before_bytes)))
+        peak_bytes = max(allocated_bytes, rss_delta)
+    return {
+        "verified_num_envs": int(trainer.cfg.num_envs),
+        "verified_sim_bytes": int(sim_bytes),
+        "verified_rollout_storage_bytes": int(rollout_storage_bytes),
+        "verified_allocated_bytes": int(allocated_bytes),
+        "peak_memory_bytes": int(peak_bytes),
+        "forward_actions": int(fwd_rows),
+    }
+
+
 def verify_staged_checkpoint(
     path: Path,
     *,
     device: str | torch.device = "cpu",
     verify_markers: bool = True,
+    light_max_num_envs: int | None = None,
 ) -> dict[str, Any]:
-    """Validate FULL `.index.json` or LIGHT `.pt` by restoring a trainer."""
+    """Validate FULL `.index.json` or LIGHT `.pt` by restoring a trainer and running 1 forward."""
     ckpt_path = Path(path)
+    rss_before = _read_process_rss_bytes()
     if ckpt_path.name.endswith(".index.json"):
         full_meta = verify_full_checkpoint_set(ckpt_path, require_markers=verify_markers)
-        cfg = V3PPOConfig.from_dict(full_meta["config"])
-        trainer = V3PPOTrainer(cfg, device=device)
-        trainer.load_checkpoint(ckpt_path, verify_markers=verify_markers, restore_rng=False)
+        ckpt_cfg = V3PPOConfig.from_dict(full_meta["config"])
+        verify_cfg = replace(
+            ckpt_cfg,
+            compile_model=False,
+            eval_every_minutes=0.0,
+            eval_every_updates=0,
+        )
+        trainer = V3PPOTrainer(verify_cfg, device=device)
+        try:
+            trainer.load_checkpoint(ckpt_path, verify_markers=verify_markers, restore_rng=False)
+            footprint = _verify_loaded_trainer_forward_and_footprint(
+                trainer, ckpt_path=ckpt_path, rss_before_bytes=rss_before
+            )
+            updates_completed = int(trainer.updates_completed)
+            agent_steps_collected = int(trainer.agent_steps_collected)
+        finally:
+            del trainer
         return {
             "schema": V3_PPO_FULL_INDEX_SCHEMA,
             "namespace": V3_PPO_NAMESPACE,
             "checkpoint_kind": "full",
             "num_shards": int(full_meta["num_shards"]),
             "sha256": str(full_meta["sha256"]),
-            "updates_completed": int(trainer.updates_completed),
-            "agent_steps_collected": int(trainer.agent_steps_collected),
+            "updates_completed": updates_completed,
+            "agent_steps_collected": agent_steps_collected,
+            "checkpoint_num_envs": int(ckpt_cfg.num_envs),
+            **footprint,
         }
 
     if verify_markers:
@@ -216,17 +338,45 @@ def verify_staged_checkpoint(
     raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     if not isinstance(raw, dict) or raw.get("schema") != V3_PPO_LIGHT_CHECKPOINT_SCHEMA:
         raise ValueError(f"Invalid v3_ppo checkpoint at {ckpt_path}")
-    cfg = V3PPOConfig.from_dict(raw["config"])
-    trainer = V3PPOTrainer(cfg, device=device)
-    load_info = trainer.load_checkpoint(ckpt_path, verify_markers=verify_markers, restore_rng=False)
+    raw_schema = str(raw["schema"])
+    raw_namespace = str(raw.get("namespace", ""))
+    ckpt_cfg = V3PPOConfig.from_dict(raw["config"])
+    if light_max_num_envs is not None:
+        if int(light_max_num_envs) < 1:
+            raise ValueError(f"light_max_num_envs must be >= 1, got {light_max_num_envs}")
+        eff_num_envs = min(int(ckpt_cfg.num_envs), int(light_max_num_envs))
+    else:
+        eff_num_envs = int(ckpt_cfg.num_envs)
+    verify_cfg = replace(
+        ckpt_cfg,
+        num_envs=eff_num_envs,
+        compile_model=False,
+        eval_every_minutes=0.0,
+        eval_every_updates=0,
+    )
+    del raw
+    trainer = V3PPOTrainer(verify_cfg, device=device)
+    try:
+        load_info = trainer.load_checkpoint(
+            ckpt_path, verify_markers=verify_markers, restore_rng=False
+        )
+        footprint = _verify_loaded_trainer_forward_and_footprint(
+            trainer, ckpt_path=ckpt_path, rss_before_bytes=rss_before
+        )
+        updates_completed = int(trainer.updates_completed)
+        agent_steps_collected = int(trainer.agent_steps_collected)
+    finally:
+        del trainer
     return {
-        "schema": str(raw["schema"]),
-        "namespace": str(raw["namespace"]),
+        "schema": raw_schema,
+        "namespace": raw_namespace,
         "checkpoint_kind": str(load_info["checkpoint_kind"]),
         "num_shards": int(load_info["num_shards"]),
         "sha256": sha256_file(ckpt_path),
-        "updates_completed": int(trainer.updates_completed),
-        "agent_steps_collected": int(trainer.agent_steps_collected),
+        "updates_completed": updates_completed,
+        "agent_steps_collected": agent_steps_collected,
+        "checkpoint_num_envs": int(ckpt_cfg.num_envs),
+        **footprint,
     }
 
 
