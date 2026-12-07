@@ -22,7 +22,7 @@ def test_source_fetch_gets_its_own_allowance_without_relaunch(
     _isolate_account: harness._TransportClock,
     seconds: int,
 ) -> None:
-    """Real Broker/CLI subprocess path; single 165s+ source hang retries inside SOURCE_RECOVERY_SECONDS."""
+    """Real Broker/CLI subprocess path; one 165s+ source hang retries in SOURCE_RECOVERY_SECONDS."""
     binary = harness._fake_env(
         monkeypatch,
         tmp_path,

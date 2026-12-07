@@ -38,7 +38,6 @@ from research.v3_ppo.arena_eval import (
     build_rotated_seat_assignment,
     classify_step_deaths,
     discover_round_robin_checkpoints,
-    estimate_eval_memory,
     evaluate_head_to_head,
     evaluate_long_game,
     evaluate_round_robin,
@@ -51,7 +50,6 @@ from research.v3_ppo.arena_eval import (
 from research.v3_ppo.arena_eval import main as arena_eval_main
 from research.v3_ppo.arena_eval import (
     select_pairs_per_batch,
-    validate_pair_unit_reuse,
     write_eval_policy_bundle,
     write_policy_only_checkpoint,
     write_weights_only_eval_bundle,
@@ -142,7 +140,7 @@ def _strip_wall_times(obj: Any) -> Any:
 
 
 def test_action_parity_with_trainer_sampled_and_greedy(tmp_path: Path) -> None:
-    """``arena_eval`` policy loading, obs building, and ``act_policy_chunked`` match trainer bit-for-bit."""
+    """``arena_eval`` policy loading, obs building, ``act_policy_chunked`` match trainer bitwise."""
     ckpt_path, trainer = _make_tiny_light_checkpoint(
         tmp_path,
         name="parity_s",
@@ -446,7 +444,7 @@ def test_cpu_determinism_heterogeneous_nets_and_provenance(tmp_path: Path) -> No
 
 
 def test_long_game_life_age_world_age_bins_and_round_robin(tmp_path: Path) -> None:
-    """Long-game life-age/world-age bins partition window steps cleanly; round-robin resumes pairs."""
+    """Long-game life-age/world-age bins partition window steps; round-robin resumes pairs."""
     ckpt_a, _ = _make_tiny_light_checkpoint(
         tmp_path, name="rr_a", net_size="S", seed=1, arena_radius=60.0, num_snakes=6
     )
@@ -554,7 +552,7 @@ def test_long_game_life_age_world_age_bins_and_round_robin(tmp_path: Path) -> No
 
 
 def test_prepare_eval_packet_and_import_walker(tmp_path: Path) -> None:
-    """``prepare --mode eval`` builds a valid manifest and ``runtime_source_paths`` covers all imports."""
+    """``prepare --mode eval`` builds a valid manifest; ``runtime_source_paths`` covers imports."""
     shipped = set(runtime_source_paths("HEAD"))
     assert "research/v3_ppo/arena_eval.py" in shipped
     imported = _walk_transitive_project_imports(
@@ -781,7 +779,7 @@ def test_prepare_eval_packet_and_import_walker(tmp_path: Path) -> None:
 
 
 def test_batched_round_robin_identical_to_standalone_h2h_and_sequential(tmp_path: Path) -> None:
-    """Batched 3-policy round-robin matches 3 standalone H2Hs, sequential fallback, and split batches."""
+    """Batched 3-policy round-robin matches 3 standalone H2Hs, sequential fallback, splits."""
     ckpt_0, _ = _make_tiny_light_checkpoint(
         tmp_path, name="b_p0", net_size="S", seed=101, arena_radius=65.0, num_snakes=6
     )
@@ -1067,7 +1065,7 @@ def test_pair_continuation_partial_batching_and_complete_reuse_key(tmp_path: Pat
 
 
 def test_vram_sizing_batch_splitting_and_canary_timing_gate(tmp_path: Path) -> None:
-    """Checks 360-world L4/A100 VRAM sizing, automatic batch splitting, and 1.5x canary timing gate."""
+    """Checks 360-world L4/A100 VRAM sizing, automatic batch splitting, 1.5x canary timing gate."""
     default_game = GameV3Config()  # R=600, N=24, max_length=2048
 
     # 6 policies (15 pairs x 24 worlds = 360 worlds) on L4 (22 GB) and A100 (40 GB)
@@ -1189,7 +1187,8 @@ def test_vram_sizing_batch_splitting_and_canary_timing_gate(tmp_path: Path) -> N
     assert "1.50x margin" in batched_ok["eval_plan"]["sizing_arithmetic"]
 
     # Sequential 15-pair round robin at 44 ms/tick:
-    # 15 batches * 4500 ticks = 67,500 ticks * 0.044 s * 1.5x = 4455.0 s (74.25 min) -> REFUSED on 60m session!
+    # 15 batches * 4500 ticks = 67,500 ticks * 0.044 s * 1.5x = 4455.0 s (74.25 min)
+    # -> REFUSED on 60m session!
     with pytest.raises(ValueError, match="exceeds 60.0 min session cap"):
         prepare_v3_ppo_packet(
             tmp_path / "pkt_seq_44ms_refused",
@@ -1209,7 +1208,7 @@ def test_vram_sizing_batch_splitting_and_canary_timing_gate(tmp_path: Path) -> N
 
 
 def test_standings_headline_mass_share_ranking_and_spread_reporting(tmp_path: Path) -> None:
-    """Standings rank by mean_pairwise_mass_share with 95% CIs; markdown prints spread & half-width."""
+    """Standings rank by mean_pairwise_mass_share with 95% CIs; markdown prints the spread."""
     c0, _ = _make_tiny_light_checkpoint(
         tmp_path, name="rank_p0", net_size="S", seed=41, arena_radius=60.0, num_snakes=6
     )
@@ -1572,7 +1571,8 @@ def test_policy_only_deterministic_bytes_and_round_robin_original_hash_reuse(
                     "from research.v3_ppo.arena_eval import "
                     "write_eval_policy_bundle, write_policy_only_checkpoint; "
                     f"write_policy_only_checkpoint(Path({str(c0)!r}), Path({str(dst_p)!r})); "
-                    f"write_eval_policy_bundle({[str(x) for x in (c0, c1, c2)]!r}, Path({str(dst_b)!r}))"
+                    f"write_eval_policy_bundle({[str(x) for x in (c0, c1, c2)]!r}, "
+                    f"Path({str(dst_b)!r}))"
                 ),
             ],
             cwd=str(ROOT),
@@ -1790,7 +1790,9 @@ def _write_synthetic_light_checkpoint_fast(
         seed=seed,
     )
     model = EgoMultiScaleNet(
-        EgoMultiScaleNetConfig.from_size(net_size, use_channels_last=True, use_bf16_autocast=False)  # type: ignore[arg-type]
+        EgoMultiScaleNetConfig.from_size(
+            net_size, use_channels_last=True, use_bf16_autocast=False  # type: ignore[arg-type]
+        )
     )
     with torch.no_grad():
         for param in model.parameters():
@@ -1828,7 +1830,7 @@ def test_prepare_upload_print_and_canary_100s_refusal_with_fitting_policy_count(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """`prepare --mode eval` & `canary` model upload time from bytes + file count via `colab_cli` caps."""
+    """`prepare --mode eval` & `canary` model upload time from bytes + files via colab_cli caps."""
     assert ASSUMED_STAGED_INPUT_UPLOAD_RATE_MBPS == 1.0
     assert CANARY_MAX_ESTIMATED_UPLOAD_SECONDS == 100.0
     assert EVAL_UPLOAD_CAP_SECONDS == float(colab_canary.MAX_UPLOAD_SECONDS) == 150.0
@@ -1942,8 +1944,9 @@ def test_prepare_upload_print_and_canary_100s_refusal_with_fitting_policy_count(
     assert ok_eval_5m["eval_plan"]["estimated_upload_seconds"] <= 150.0
 
     # 3. File-count sensitivity at FIXED policy bytes: adding 1 reused pair file (`<= 2 MiB`)
-    #    to the exact same 5 M policies raises staged files 2 -> 3 (`control_calls` 5 -> 6, +7.25 s),
-    #    crossing 150.0 s and refusing `prepare --mode eval` with `at most 4 of the 5 policies would fit`!
+    #    to the exact same 5 M policies raises staged files 2 -> 3 (`control_calls` 5 -> 6,
+    #    +7.25 s), crossing 150.0 s and refusing `prepare --mode eval` with
+    #    `at most 4 of the 5 policies would fit`!
     prior_pair_dir = tmp_path / "prior_5m_one_pair"
     (prior_pair_dir / "pairs").mkdir(parents=True)
     pair_payload = {
@@ -2012,7 +2015,10 @@ def test_prepare_upload_print_and_canary_100s_refusal_with_fitting_policy_count(
         )
         with pytest.raises(
             ValueError,
-            match=r"at most 7 of the 8 supplied policies in order would fit.*5 policies at the largest",
+            match=(
+                r"at most 7 of the 8 supplied policies in order would fit"
+                r".*5 policies at the largest"
+            ),
         ):
             prepare_v3_ppo_packet(
                 tmp_path / f"pkt_{mode_name}_hetero_refused",

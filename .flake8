@@ -24,3 +24,6 @@ per-file-ignores =
     tests/test_s18_kl_contrast_audit_outer_v1.py: E501
     tests/test_s18_kl_contrast_outer_v1.py: E501
     tests/test_v8_admission_evidence.py: F401
+    # Generated golden digests (one long JSON string per line); rewritten by
+    # `python tests/test_game_v3_golden_trace.py --write`.
+    tests/test_game_v3_golden_data.py: E501

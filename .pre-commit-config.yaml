@@ -26,7 +26,13 @@ repos:
         entry: ./venv/bin/python -m flake8
         language: system
         types: [python]
-        files: ^(src/|web/backend/|web/serve\.py$|conftest\.py$|scripts/|tools/ops/|tests/)
+        files: ^(src/|web/backend/|web/serve\.py$|conftest\.py$|scripts/|tools/ops/|tools/repo_lint/|tests/)
+      - id: repo-lint
+        name: repository rules (tools/repo_lint)
+        entry: ./venv/bin/python -m tools.repo_lint
+        language: system
+        pass_filenames: false
+        always_run: true
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0
     hooks:

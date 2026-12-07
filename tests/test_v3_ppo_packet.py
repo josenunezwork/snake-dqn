@@ -1320,7 +1320,7 @@ out_json.write_text(json.dumps(results, sort_keys=True), encoding="utf-8")
 
 
 def test_prepare_and_job_sh_effective_configs_match_e2865f93_baseline(tmp_path: Path) -> None:
-    """Prove canary/ruler/train packets match e2865f93 effective configs (with earlier wall guard)."""
+    """Prove canary/ruler/train packets match e2865f93 effective configs (earlier wall guard)."""
     baseline_root = _materialize_baseline_root(tmp_path, "e2865f93")
     probe_script = _write_effective_packet_probe_script(tmp_path / "probe_effective_packets.py")
 
@@ -1676,7 +1676,9 @@ out_json.write_text(json.dumps(snapshots, sort_keys=True), encoding="utf-8")
             int(mf_a["env"]["V3_PPO_MAX_SESSION_EXPORT_BYTES"]) == NONE_MODE_MAX_TOTAL_EXPORT_BYTES
         )
 
-        exp_cfg = V3PPOConfig(num_envs=n_envs, net_size=net_sz, full_exports="none")  # type: ignore[arg-type]
+        exp_cfg = V3PPOConfig(
+            num_envs=n_envs, net_size=net_sz, full_exports="none"  # type: ignore[arg-type]
+        )
         exp_caps = estimate_checkpoint_export_caps(
             exp_cfg, gpu=gpu_kind, max_wall_seconds=h_val * 3600.0
         )
@@ -3067,7 +3069,7 @@ def test_prepare_minibatch_remainder_warning_and_25pct_drop_refusal(
 def test_train_canary_ruler_and_light_continuation_packets_byte_identical_vs_185d6b8d(
     tmp_path: Path,
 ) -> None:
-    """Prove train, train-canary, ruler, and training LIGHT continuation are byte-identical vs 185d6b8d."""
+    """Prove train, train-canary, ruler, training LIGHT continuation byte-identical vs 185d6b8d."""
     baseline_root = _materialize_baseline_root(tmp_path, "185d6b8d")
 
     # Build a real prior LIGHT checkpoint (with optimizer + scaler + RNG) for training continuation
@@ -3181,7 +3183,7 @@ out_json.write_text(json.dumps(snapshots, sort_keys=True), encoding="utf-8")
     snap_after = json.loads(after_json.read_text(encoding="utf-8"))
     assert snap_after == snap_before
 
-    # Verify training continuation staged the full LIGHT checkpoint (with optimizer_state_dict intact)
+    # Verify training continuation staged the full LIGHT checkpoint (optimizer_state_dict intact)
     import torch as _torch
 
     staged_cont_ckpt = shared_root / "pkt_train_cont_l4" / "inputs" / "light_u0000001.pt"

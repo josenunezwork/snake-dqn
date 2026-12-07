@@ -38,7 +38,8 @@ test-web:
 lint:
 	$(PY) -m black --check --line-length 100 --extend-exclude '$(BOUND_BLACK_EXCLUDE)' $(SRC)
 	$(PY) -m isort --profile black --check-only $(BOUND_ISORT_SKIP_GLOBS) $(SRC)
-	$(PY) -m flake8 $(SRC) web/serve.py conftest.py scripts tools/ops tests
+	$(PY) -m flake8 $(SRC) web/serve.py conftest.py scripts tools/ops tools/repo_lint tests
+	$(PY) -m tools.repo_lint
 
 format:
 	$(PY) -m isort --profile black $(BOUND_ISORT_SKIP_GLOBS) $(SRC)

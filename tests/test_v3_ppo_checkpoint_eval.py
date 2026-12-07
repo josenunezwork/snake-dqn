@@ -1984,11 +1984,13 @@ def test_continuation_recipe_change_refusal_allowed_history_and_optimizer_state(
     assert ckpt2_raw["config"]["recipe_change_history"] == expected_hist2
     assert ckpt2_raw["optimizer_state_dict"]["param_groups"][0]["lr"] == pytest.approx(1.0e-4)
     step_u4 = int(next(iter(ckpt2_raw["optimizer_state_dict"]["state"].values()))["step"])
-    # Run 2 alone can take at most (4*4*4 / 16) * 2 * 2 == 16 optimizer steps; step_u4 > step_u2 > 16
+    # Run 2 alone can take at most (4*4*4 / 16) * 2 * 2 == 16 optimizer steps;
+    # step_u4 > step_u2 > 16
     # proves AdamW step/moment buffers from run 1 were preserved across the recipe change!
     assert step_u4 > step_u2
 
-    # 5. Multi-hop: from `out2`, a new recipe change WITHOUT `--allow-recipe-change` is still refused,
+    # 5. Multi-hop: from `out2`, a new recipe change WITHOUT `--allow-recipe-change` is still
+    #    refused,
     #    same-recipe continuation preserves history, and a second `--allow-recipe-change` appends!
     staged_cfg2_u6 = V3PPOConfig.from_dict({**staged_cfg2.to_dict(), "total_updates": 6})
     with pytest.raises(
@@ -2175,7 +2177,7 @@ def test_periodic_mode_wall_guard_race_during_checkpoint_never_publishes_full_be
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When wall guard trips during `work/` LIGHT save, no extra update starts and LIGHT precedes FULL."""
+    """When wall guard trips during `work/` LIGHT save, no new update starts; LIGHT before FULL."""
     fake_clock = {"t": 1000.0}
     monkeypatch.setattr(job_mod.time, "monotonic", lambda: fake_clock["t"])
 
@@ -2337,7 +2339,7 @@ def test_recipe_change_continuation_and_second_continuation_execute_through_real
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Execute a `prepare --allow-recipe-change` packet and a 2nd no-flag continuation via `job.sh`."""
+    """Run a `prepare --allow-recipe-change` packet and a 2nd no-flag continuation via `job.sh`."""
     from research.v3_ppo.prepare import main as prepare_cli_main
 
     job_sh_path = ROOT / "research" / "v3_ppo" / "job.sh"

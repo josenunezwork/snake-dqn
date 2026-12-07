@@ -1464,7 +1464,8 @@ def test_recipe_override_allowlist_and_config_type_range_validation(tmp_path: Pa
                 environ={},
             )
 
-    # Setting recipe fields equal to code defaults (including preset minibatch_size) reports no overrides
+    # Setting recipe fields equal to code defaults (including preset minibatch_size) reports
+    # no overrides
     eff_default_eq_s = resolve_effective_train_config(
         parser.parse_args(
             [
@@ -1498,7 +1499,7 @@ def test_recipe_override_allowlist_and_config_type_range_validation(tmp_path: Pa
 
 
 def test_config_overlay_validates_recipe_change_history_and_minibatch_divisibility() -> None:
-    """`recipe_change_history` passes through env/CLI overlays with strict validation; mb remainder checked."""
+    """`recipe_change_history` passes env/CLI overlays, strictly validated; mb remainder checked."""
     from research.v3_ppo.config import (
         check_minibatch_divisibility,
         format_minibatch_remainder_warning,
