@@ -2043,6 +2043,7 @@ def immutable_config_diff(
     candidate: V3PPOConfig,
     *,
     allow_recipe_change: bool = False,
+    allow_num_envs_change: bool = False,
 ) -> dict[str, tuple[Any, Any]]:
     """Return ``{key: (reference_val, candidate_val)}`` for mismatched resume-immutable keys."""
     ref_dict = reference.to_dict()
@@ -2051,6 +2052,8 @@ def immutable_config_diff(
     diffs: dict[str, tuple[Any, Any]] = {}
     for key in sorted(set(ref_dict) | set(cand_dict)):
         if key in RESUME_MUTABLE_CONFIG_KEYS or key == "schema":
+            continue
+        if allow_num_envs_change and key == "num_envs":
             continue
         if key == "obs_ttv_channels":
             ref_ttv = bool(reference.obs_ttv_channels)
@@ -2087,6 +2090,7 @@ def assert_resume_config_compatible(
     candidate: V3PPOConfig,
     *,
     allow_recipe_change: bool = False,
+    allow_num_envs_change: bool = False,
     context: str = "Checkpoint config mismatch",
     reference_label: str = "ckpt",
     candidate_label: str = "current",
@@ -2096,6 +2100,7 @@ def assert_resume_config_compatible(
         reference,
         candidate,
         allow_recipe_change=allow_recipe_change,
+        allow_num_envs_change=allow_num_envs_change,
     )
     if diffs:
         key, (ref_val, cand_val) = next(iter(diffs.items()))
@@ -2103,6 +2108,11 @@ def assert_resume_config_compatible(
             hint = (
                 " (set obs_warm_start_adapter=True with --allow-recipe-change to warm-start "
                 "a 13-channel checkpoint into the 15-channel input adapter)"
+            )
+        elif key == "num_envs":
+            hint = (
+                " (changing num_envs on continuation requires a LIGHT checkpoint, "
+                "not a simulator FULL checkpoint)"
             )
         elif not allow_recipe_change and key in RECIPE_OVERRIDE_KEYS:
             hint = (

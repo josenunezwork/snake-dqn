@@ -2558,3 +2558,205 @@ def test_recipe_change_continuation_and_second_continuation_execute_through_real
     )
     assert ckpt3["recipe_change_history"] == expected_hist
     assert ckpt3["config"]["recipe_change_history"] == expected_hist
+
+
+RUN3_OUTPUT_DIR = (
+    Path.home()
+    / "Projects"
+    / "ml"
+    / "snake-dqn-artifacts"
+    / "big-lever"
+    / "exp"
+    / "argon-20261026"
+    / "v3-ppo-train-a100-schc1t01-039"
+    / "output"
+)
+
+
+def test_light_continuation_allows_num_envs_override_and_refuses_full_resume(
+    tmp_path: Path,
+) -> None:
+    """LIGHT continuation permits changing num_envs while FULL/exact resume refuses it."""
+    from dataclasses import replace
+
+    from research.v3_ppo.ppo import publish_checkpoint_to_output
+
+    base_cfg = _tiny_cfg(num_envs=4, total_updates=1, eval_every_updates=0, learner_slots=4)
+    prior_tr = V3PPOTrainer(base_cfg, device="cpu")
+    prior_tr.train_step()
+
+    # 1. Export a LIGHT-only prior directory (num_envs=4) and a FULL prior directory (num_envs=4)
+    light_prior_dir = tmp_path / "prior_light_only"
+    light_work = tmp_path / "work_light" / "light_u0000001.pt"
+    prior_tr.save_light_checkpoint(light_work)
+    publish_checkpoint_to_output(
+        light_work,
+        light_prior_dir / "exports" / "checkpoints",
+        reason="completed",
+        counters={"updates_completed": 1, "agent_steps_collected": 144, "world_steps_collected": 6},
+    )
+
+    full_prior_dir = tmp_path / "prior_full"
+    full_idx = prior_tr.save_full_checkpoint(tmp_path / "work_full", tag="u0000001")
+    publish_checkpoint_to_output(
+        full_idx,
+        full_prior_dir / "exports" / "checkpoints",
+        reason="completed",
+        counters={"updates_completed": 1, "agent_steps_collected": 144, "world_steps_collected": 6},
+    )
+
+    # 2. FULL resume refuses num_envs override in both trainer.load_checkpoint and prepare!
+    smaller_cfg = replace(base_cfg, num_envs=2, total_updates=2)
+    full_tr = V3PPOTrainer(smaller_cfg, device="cpu")
+    with pytest.raises(ValueError, match="Checkpoint config mismatch on 'num_envs'"):
+        full_tr.load_checkpoint(full_idx)
+
+    with pytest.raises(ValueError, match="Continuation checkpoint config mismatch on 'num_envs'"):
+        prepare_v3_ppo_packet(
+            tmp_path / "pkt_full_num_envs",
+            commit="HEAD",
+            mode="train",
+            gpu="L4",
+            hours=1.0,
+            num_envs=2,
+            prior_output_dir=full_prior_dir,
+            prior_kind="checkpoint",
+            allow_missing_canary_receipt=True,
+            allow_unmerged_commit=True,
+            output_dir=tmp_path / "out_full_num_envs",
+        )
+
+    # 3. LIGHT continuation permits num_envs override (both shrinking 4->2 and growing 4->6)
+    #    without --allow-recipe-change, stages packet cleanly, and executes run_training_job!
+    pkt_light = tmp_path / "pkt_light_num_envs"
+    out_light = tmp_path / "out_light_num_envs"
+    prep_summary = prepare_v3_ppo_packet(
+        pkt_light,
+        commit="HEAD",
+        mode="train",
+        gpu="L4",
+        hours=1.0,
+        num_envs=2,
+        prior_output_dir=light_prior_dir,
+        prior_kind="checkpoint",
+        allow_missing_canary_receipt=True,
+        allow_unmerged_commit=True,
+        output_dir=out_light,
+    )
+    assert prep_summary["memory_estimate"]["num_envs"] == 2
+    mf_light = json.loads((pkt_light / "dispatch-manifest.json").read_text(encoding="utf-8"))
+    staged_cfg = V3PPOConfig.from_dict(json.loads(mf_light["env"]["V3_PPO_CONFIG_JSON"]))
+    assert staged_cfg.num_envs == 2
+
+    run_cfg = replace(staged_cfg, total_updates=2, eval_every_minutes=0.0)
+    res = run_training_job(
+        cfg=run_cfg,
+        output_dir=out_light,
+        work_dir=tmp_path / "work_cont_2",
+        device="cpu",
+        input_dir=pkt_light / "inputs",
+        ledger_path=pkt_light / "inputs" / "verified-ledger.json",
+    )
+    assert res["status"] == "PASS"
+    assert res["updates_completed"] == 2
+    assert res["updates_this_session"] == 1
+    assert res["resumed_from"]["checkpoint_kind"] == "light"
+    assert res["resumed_from"]["worlds_reinitialized"] is True
+
+    # Exact in-place resume in existing output_dir still refuses changing num_envs!
+    with pytest.raises(ValueError, match="Existing config.json mismatch on immutable key"):
+        run_training_job(
+            cfg=replace(run_cfg, num_envs=4, total_updates=3),
+            output_dir=out_light,
+            work_dir=tmp_path / "work_cont_exact_mismatch",
+            device="cpu",
+        )
+
+    # Growing num_envs (4 -> 6) on LIGHT checkpoint also works cleanly
+    grow_tr = V3PPOTrainer(replace(base_cfg, num_envs=6, total_updates=2), device="cpu")
+    grow_info = grow_tr.load_checkpoint(light_work)
+    assert grow_info["checkpoint_kind"] == "light"
+    assert grow_tr.sim.E == 6
+    grow_step = grow_tr.train_step()
+    assert grow_tr.updates_completed == 2
+    assert grow_step["agent_steps"] == 6 * 6 * 6
+
+
+@pytest.mark.skipif(
+    not RUN3_OUTPUT_DIR.is_dir(), reason="Local run-3 artifact directory not present"
+)
+def test_real_run3_light_continuation_num_envs_4_cpu_update_and_l4_128w_sizing(
+    tmp_path: Path,
+) -> None:
+    """Resume real 256-world run-3 LIGHT checkpoint on CPU at num_envs=4 and size L4 at 128w."""
+    from dataclasses import replace
+
+    from research.v3_ppo.prepare import _resolve_verified_prior_checkpoint
+
+    chosen = _resolve_verified_prior_checkpoint(RUN3_OUTPUT_DIR)
+    assert chosen is not None
+    assert chosen["kind"] == "light"
+    r3_cfg = V3PPOConfig.from_dict(chosen["config"])
+    assert r3_cfg.num_envs == 256
+
+    # 1. Resume newest run-3 LIGHT checkpoint on CPU at num_envs=4 for 1 update
+    cpu_cfg = replace(
+        r3_cfg,
+        num_envs=4,
+        compile_model=False,
+        eval_every_minutes=0.0,
+        eval_every_updates=0,
+    )
+    trainer = V3PPOTrainer(cpu_cfg, device="cpu")
+    load_info = trainer.load_checkpoint(chosen["path"])
+    assert load_info["checkpoint_kind"] == "light"
+    assert load_info["worlds_reinitialized"] is True
+    u0 = int(chosen["updates_completed"])
+    assert trainer.updates_completed == u0
+    assert trainer.sim.E == 4
+    step_metrics = trainer.train_step()
+    assert trainer.updates_completed == u0 + 1
+    assert step_metrics["agent_steps"] == 4 * 24 * 32
+
+    # 2. L4 packet sizing at 128 worlds, rollout_len=32 passes 22.0 GB budget with eval off
+    #    and with in-training eval on at reduced eval_envs=64 (and default 192).
+    s_eval_off = prepare_v3_ppo_packet(
+        tmp_path / "pkt_r3_l4_128_eval_off",
+        commit="HEAD",
+        mode="train",
+        gpu="L4",
+        hours=4.0,
+        num_envs=128,
+        eval_every_minutes=0.0,
+        prior_output_dir=RUN3_OUTPUT_DIR,
+        prior_kind="checkpoint",
+        allow_missing_canary_receipt=True,
+        allow_unmerged_commit=True,
+        output_dir=tmp_path / "out_r3_l4_128_eval_off",
+    )
+    mem_off = s_eval_off["memory_estimate"]
+    assert mem_off["num_envs"] == 128
+    assert mem_off["rollout_len"] == 32
+    assert mem_off["fits_gpu_budget"] is True
+    assert mem_off["estimated_peak_bytes"] <= 22_000_000_000
+
+    s_eval_64 = prepare_v3_ppo_packet(
+        tmp_path / "pkt_r3_l4_128_eval_64",
+        commit="HEAD",
+        mode="train",
+        gpu="L4",
+        hours=4.0,
+        num_envs=128,
+        eval_envs=64,
+        prior_output_dir=RUN3_OUTPUT_DIR,
+        prior_kind="checkpoint",
+        allow_missing_canary_receipt=True,
+        allow_unmerged_commit=True,
+        output_dir=tmp_path / "out_r3_l4_128_eval_64",
+    )
+    mem_64 = s_eval_64["memory_estimate"]
+    assert mem_64["num_envs"] == 128
+    assert mem_64["rollout_len"] == 32
+    assert mem_64["eval_overhead_bytes"] > 0
+    assert mem_64["fits_gpu_budget"] is True
+    assert mem_64["estimated_peak_bytes"] <= 22_000_000_000

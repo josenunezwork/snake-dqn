@@ -636,10 +636,15 @@ def _size_train_mode(
 
     recipe_change_rec: dict[str, Any] | None = None
     if staged_base_cfg is not None:
+        prior_is_light = (
+            ctx.prior.chosen_checkpoint is not None
+            and ctx.prior.chosen_checkpoint.get("kind") == "light"
+        )
         assert_resume_config_compatible(
             staged_base_cfg,
             cfg_obj,
             allow_recipe_change=bool(opts.allow_recipe_change),
+            allow_num_envs_change=prior_is_light,
             context="Continuation checkpoint config mismatch",
             reference_label="ckpt",
             candidate_label="requested",

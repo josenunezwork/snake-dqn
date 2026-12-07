@@ -1280,6 +1280,7 @@ class V3PPOTrainer:
         *,
         restore_rng: bool,
         allow_recipe_change: bool = False,
+        allow_num_envs_change: bool = False,
         require_matching_learner_mask: bool = True,
     ) -> dict[str, Any] | None:
         ckpt_cfg = V3PPOConfig.from_dict(ckpt["config"])
@@ -1287,6 +1288,7 @@ class V3PPOTrainer:
             ckpt_cfg,
             self.cfg,
             allow_recipe_change=allow_recipe_change,
+            allow_num_envs_change=allow_num_envs_change,
             context="Checkpoint config mismatch",
             reference_label="ckpt",
             candidate_label="current",
@@ -1320,9 +1322,24 @@ class V3PPOTrainer:
 
         saved_mask = ckpt.get("learner_mask")
         if require_matching_learner_mask and isinstance(saved_mask, torch.Tensor):
-            if not torch.equal(
-                saved_mask.to(device=self.device, dtype=torch.bool), self.learner_index.mask
+            saved_mask_dev = saved_mask.to(device=self.device, dtype=torch.bool)
+            cur_mask = self.learner_index.mask
+            if (
+                allow_num_envs_change
+                and saved_mask_dev.ndim == 2
+                and cur_mask.ndim == 2
+                and saved_mask_dev.shape[1] == cur_mask.shape[1]
+                and saved_mask_dev.shape[0] != cur_mask.shape[0]
             ):
+                min_e = min(int(saved_mask_dev.shape[0]), int(cur_mask.shape[0]))
+                expected_k = int(saved_mask_dev[0].sum().item()) if min_e > 0 else 0
+                mask_ok = min_e == 0 or (
+                    bool(torch.equal(saved_mask_dev[:min_e], cur_mask[:min_e]))
+                    and bool((cur_mask.sum(dim=1) == expected_k).all().item())
+                )
+            else:
+                mask_ok = bool(torch.equal(saved_mask_dev, cur_mask))
+            if not mask_ok:
                 raise ValueError(
                     "Checkpoint learner_mask does not match current trainer learner_mask"
                 )
@@ -1499,6 +1516,7 @@ class V3PPOTrainer:
                 ckpt,
                 restore_rng=restore_rng,
                 allow_recipe_change=allow_recipe_change,
+                allow_num_envs_change=True,
                 require_matching_learner_mask=(not allow_recipe_change),
             )
             fresh_seeds = derive_world_seeds(

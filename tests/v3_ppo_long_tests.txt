@@ -32,6 +32,7 @@ tests/test_v3_ppo_checkpoint_eval.py::test_in_session_restart_recovers_from_chec
 tests/test_v3_ppo_checkpoint_eval.py::test_in_session_restart_tags_generation_and_refuses_stale_light_on_full_save         # 7
 tests/test_v3_ppo_checkpoint_eval.py::test_light_exports_maintain_real_interval_after_periodic_full_cap_reached            # 19
 tests/test_v3_ppo_checkpoint_eval.py::test_periodic_evaluation_runs_single_sim_pass_and_leaves_training_bit_identical      # 10
+tests/test_v3_ppo_checkpoint_eval.py::test_real_run3_light_continuation_num_envs_4_cpu_update_and_l4_128w_sizing           # 28
 tests/test_v3_ppo_checkpoint_eval.py::test_recipe_change_continuation_and_second_continuation_execute_through_real_job_sh  # 6
 tests/test_v3_ppo_checkpoint_eval.py::test_unthrottled_light_exports_bounded_full_and_immutable_sha256                     # 7
 tests/test_v3_ppo_checkpoint_eval.py::test_update_based_periodic_checkpoints_obey_session_export_byte_cap                  # 6
