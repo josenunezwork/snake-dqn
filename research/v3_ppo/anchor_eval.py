@@ -16,9 +16,9 @@ import math
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import numpy as np
 import torch
@@ -57,12 +57,12 @@ from research.v3_ppo.config import (
 from research.v3_ppo.eval import (
     derive_world_seeds,
     preserve_rng_state,
-    scripted_opponent_actions,
 )
 from research.v3_ppo.exports import (
     artifact_or_sidecar_exists,
     write_create_only_json,
 )
+from research.v3_ppo.scripted_opponents import scripted_multi_opponent_actions
 from research.v3_ppo.trainer import StopRequestedError, seed_everything
 
 V3_ANCHOR_EVAL_SCHEMA: str = "v3-ppo-anchor-eval/v1"
@@ -78,6 +78,74 @@ DEFAULT_ANCHOR_REFERENCE_TEMPERATURE: float = 1.0
 DEFAULT_ANCHOR_HEADLINE_METRIC: str = "window"
 DEFAULT_ANCHOR_TELEMETRY: bool = False
 VALID_ANCHOR_HEADLINE_METRICS: tuple[str, ...] = ("window", "final")
+
+VALID_ANCHOR_POOLS: tuple[str, ...] = ("v1", "v2")
+ANCHOR_HELDOUT_EVAL_SEED: int = 20270101
+"""Held-out anchor evaluation seed: use only for final confirmation, never for tuning."""
+
+VALID_ANCHOR_SEED_BANKS: tuple[str, ...] = ("dev", "heldout")
+ANCHOR_SEED_BANKS: dict[str, int] = {
+    "dev": DEFAULT_EVAL_SEED,
+    "heldout": ANCHOR_HELDOUT_EVAL_SEED,  # use only for final confirmation, never for tuning
+}
+
+
+@dataclass(frozen=True)
+class AnchorPoolReferenceSpec:
+    """Committed SHA-256 specification for a frozen reference policy in a named anchor pool."""
+
+    role_key: str
+    net_size: str
+    checkpoint_sha256: str
+    seats: int
+
+
+ANCHOR_POOL_V1_REFERENCE_SPECS: tuple[AnchorPoolReferenceSpec, ...] = (
+    AnchorPoolReferenceSpec(
+        role_key="rwakc2-a-001:u12232",
+        net_size="S",
+        checkpoint_sha256="585b718f470a18c0ce7ee5de1d40807f4e79ab2ca9eae1c47efa8c221656157a",
+        seats=4,
+    ),
+    AnchorPoolReferenceSpec(
+        role_key="rwak4-a-002:u7090",
+        net_size="S",
+        checkpoint_sha256="770a7cba750c86edb9c748d92277442edf012bf1f7b0153f80ba18b4cd917c96",
+        seats=4,
+    ),
+)
+ANCHOR_POOL_V1_OPPONENT_SEAT_COUNTS: tuple[int, ...] = (4, 4, 4, 4)
+
+ANCHOR_POOL_V2_REFERENCE_SPECS: tuple[AnchorPoolReferenceSpec, ...] = (
+    AnchorPoolReferenceSpec(
+        role_key="g1a-002:u9075",
+        net_size="S",
+        checkpoint_sha256="6deca8bafb8cc586289c13f4c6b2c7e3ab8b4ec0033a52485cc850c590d07450",
+        seats=4,
+    ),
+    AnchorPoolReferenceSpec(
+        role_key="rwakc2-a-001:u12232",
+        net_size="S",
+        checkpoint_sha256="585b718f470a18c0ce7ee5de1d40807f4e79ab2ca9eae1c47efa8c221656157a",
+        seats=3,
+    ),
+    AnchorPoolReferenceSpec(
+        role_key="mnrc1t01-043:u5360",
+        net_size="M",
+        checkpoint_sha256="b597ea512830628cc153adb5461d9cb5081c9acb66bc02c0fc393135ffaf575b",
+        seats=3,
+    ),
+)
+ANCHOR_POOL_V2_SCRIPTED_OPPONENTS: tuple[OpponentPolicy, ...] = (
+    "cut_off",
+    "corpse_vulture",
+    "wall_pincher",
+    "ambusher",
+)
+ANCHOR_POOL_V2_SCRIPTED_SEATS: tuple[int, ...] = (1, 2, 2, 1)
+ANCHOR_POOL_V2_OPPONENT_SEAT_COUNTS: tuple[int, ...] = (4, 3, 3, 1, 2, 2, 1)
+
+_T = TypeVar("_T")
 
 ANCHOR_CANDIDATE_REUSE_KEY_FIELDS: tuple[str, ...] = (
     "arena_radius",
@@ -207,6 +275,151 @@ def normalize_anchor_headline_metric(metric: str | None) -> str:
     )
 
 
+def normalize_anchor_pool(pool: str | None) -> str | None:
+    """Validate optional named anchor reference pool (``'v1'`` or ``'v2'``)."""
+    if pool is None:
+        return None
+    cleaned = str(pool).strip().lower()
+    if not cleaned:
+        return None
+    if cleaned not in VALID_ANCHOR_POOLS:
+        raise ValueError(f"anchor_pool must be one of {VALID_ANCHOR_POOLS}, got {pool!r}")
+    return cleaned
+
+
+def get_anchor_pool_spec(pool: str) -> dict[str, Any]:
+    """Return frozen reference specs, scripted bots, and fixed 16-seat split for ``pool``."""
+    norm = normalize_anchor_pool(pool)
+    if norm == "v1":
+        return {
+            "name": "v1",
+            "reference_specs": ANCHOR_POOL_V1_REFERENCE_SPECS,
+            "scripted_opponents": DEFAULT_ANCHOR_SCRIPTED_OPPONENTS,
+            "opponent_seat_counts": ANCHOR_POOL_V1_OPPONENT_SEAT_COUNTS,
+        }
+    if norm == "v2":
+        return {
+            "name": "v2",
+            "reference_specs": ANCHOR_POOL_V2_REFERENCE_SPECS,
+            "scripted_opponents": ANCHOR_POOL_V2_SCRIPTED_OPPONENTS,
+            "opponent_seat_counts": ANCHOR_POOL_V2_OPPONENT_SEAT_COUNTS,
+        }
+    raise ValueError(f"anchor_pool must be one of {VALID_ANCHOR_POOLS}, got {pool!r}")
+
+
+def resolve_anchor_pool_items(
+    pool: str,
+    items: Sequence[_T],
+    *,
+    get_sha256: Callable[[_T], str],
+    source_label: str = "--references",
+) -> list[_T]:
+    """Select and canonically order reference items matching ``pool``'s committed SHA-256s."""
+    spec = get_anchor_pool_spec(pool)
+    ref_specs: tuple[AnchorPoolReferenceSpec, ...] = spec["reference_specs"]
+    by_sha: dict[str, _T] = {}
+    for item in items:
+        sha = str(get_sha256(item)).strip().lower()
+        if sha not in by_sha:
+            by_sha[sha] = item
+
+    missing: list[str] = []
+    ordered: list[_T] = []
+    for r_spec in ref_specs:
+        req_sha = r_spec.checkpoint_sha256.lower()
+        found = by_sha.get(req_sha)
+        if found is None:
+            missing.append(f"{r_spec.role_key} ({r_spec.net_size}, sha256={req_sha[:16]}...)")
+        else:
+            ordered.append(found)
+
+    if missing:
+        raise ValueError(
+            f"--anchor-pool {spec['name']} requires reference checkpoints matching committed "
+            f"SHA-256s via {source_label}; missing: {', '.join(missing)}"
+        )
+    return ordered
+
+
+def normalize_anchor_seed_bank(seed_bank: str | None) -> str | None:
+    """Validate optional named anchor seed bank (``'dev'`` or ``'heldout'``).
+
+    ``'heldout'`` maps to :data:`ANCHOR_HELDOUT_EVAL_SEED` (``20270101``): use only for final
+    confirmation, never for tuning.
+    """
+    if seed_bank is None:
+        return None
+    cleaned = str(seed_bank).strip().lower()
+    if not cleaned:
+        return None
+    if cleaned not in VALID_ANCHOR_SEED_BANKS:
+        raise ValueError(
+            f"anchor_seed_bank must be one of {VALID_ANCHOR_SEED_BANKS}, got {seed_bank!r}"
+        )
+    return cleaned
+
+
+def resolve_anchor_seed(
+    *,
+    seed: int | None = None,
+    anchor_seed: int | None = None,
+    seed_bank: str | None = None,
+) -> tuple[int, str | None]:
+    """Resolve effective anchor evaluation seed and validate seed/seed-bank consistency."""
+    if seed is not None and anchor_seed is not None and int(seed) != int(anchor_seed):
+        raise ValueError(f"Conflicting eval_seed={seed} and anchor_seed={anchor_seed}")
+    explicit_seed = (
+        int(anchor_seed) if anchor_seed is not None else (int(seed) if seed is not None else None)
+    )
+    norm_bank = normalize_anchor_seed_bank(seed_bank)
+    if norm_bank is not None:
+        bank_seed = int(ANCHOR_SEED_BANKS[norm_bank])
+        if explicit_seed is not None and explicit_seed != bank_seed:
+            raise ValueError(
+                f"Conflicting seed={explicit_seed} and anchor_seed_bank={norm_bank!r} "
+                f"(expected {bank_seed})"
+            )
+        return bank_seed, norm_bank
+    return (DEFAULT_EVAL_SEED if explicit_seed is None else explicit_seed), None
+
+
+def normalize_anchor_opponent_seat_counts(
+    opponent_seat_counts: Sequence[int] | None,
+    *,
+    num_opponents: int,
+    opp_seats: int,
+) -> tuple[int, ...] | None:
+    """Validate optional fixed integer seat split across ``num_opponents`` opponent roles."""
+    if opponent_seat_counts is None:
+        return None
+    if isinstance(opponent_seat_counts, (str, bytes)) or not isinstance(
+        opponent_seat_counts, Sequence
+    ):
+        raise ValueError(
+            "opponent_seat_counts must be a sequence of positive ints, "
+            f"got {opponent_seat_counts!r}"
+        )
+    counts: list[int] = []
+    for raw_c in opponent_seat_counts:
+        if isinstance(raw_c, bool) or not isinstance(raw_c, (int, np.integer)):
+            raise ValueError(f"opponent_seat_counts entries must be ints >= 1, got {raw_c!r}")
+        c_val = int(raw_c)
+        if c_val < 1:
+            raise ValueError(f"opponent_seat_counts entries must be >= 1, got {c_val}")
+        counts.append(c_val)
+    if len(counts) != int(num_opponents):
+        raise ValueError(
+            f"opponent_seat_counts length ({len(counts)}) must match total opponents "
+            f"({num_opponents})"
+        )
+    if sum(counts) != int(opp_seats):
+        raise ValueError(
+            f"sum(opponent_seat_counts)={sum(counts)} must equal non-candidate seats "
+            f"num_snakes - learner_slots = {opp_seats}"
+        )
+    return tuple(counts)
+
+
 def candidate_unit_id(
     source_checkpoint_sha256: str,
     *,
@@ -247,6 +460,8 @@ def build_anchor_candidate_reuse_key(
     scripted_opponents: Sequence[str],
     temperature: float = DEFAULT_ANCHOR_TEMPERATURE,
     reference_temperature: float = DEFAULT_ANCHOR_REFERENCE_TEMPERATURE,
+    opponent_seat_counts: Sequence[int] | None = None,
+    anchor_pool: str | None = None,
 ) -> dict[str, Any]:
     """Build immutable reuse key binding a completed ``candidates/cand_*.json`` unit."""
     t_val = validate_anchor_temperature(temperature, field_name="temperature")
@@ -254,6 +469,7 @@ def build_anchor_candidate_reuse_key(
         reference_temperature,
         field_name="reference_temperature",
     )
+    norm_pool = normalize_anchor_pool(anchor_pool)
     out: dict[str, Any] = {
         "arena_radius": round(float(arena_radius), 4),
         "num_envs": int(num_envs),
@@ -270,6 +486,10 @@ def build_anchor_candidate_reuse_key(
     if not greedy and (t_val != 1.0 or rt_val != 1.0):
         out["temperature"] = t_val
         out["reference_temperature"] = rt_val
+    if opponent_seat_counts is not None:
+        out["opponent_seat_counts"] = [int(c) for c in opponent_seat_counts]
+    if norm_pool is not None:
+        out["anchor_pool"] = norm_pool
     return out
 
 
@@ -307,6 +527,11 @@ def extract_anchor_candidate_reuse_key(unit_payload: Mapping[str, Any]) -> dict[
         rk["scripted_opponents"], (str, bytes)
     ):
         raise ValueError("Anchor candidate reuse_key.scripted_opponents must be a list")
+    raw_seat_counts = rk.get("opponent_seat_counts")
+    if raw_seat_counts is not None and (
+        not isinstance(raw_seat_counts, Sequence) or isinstance(raw_seat_counts, (str, bytes))
+    ):
+        raise ValueError("Anchor candidate reuse_key.opponent_seat_counts must be a list")
     eff_t, eff_rt = _effective_reuse_key_temperatures(rk)
     return build_anchor_candidate_reuse_key(
         arena_radius=float(rk["arena_radius"]),
@@ -322,6 +547,10 @@ def extract_anchor_candidate_reuse_key(unit_payload: Mapping[str, Any]) -> dict[
         scripted_opponents=[str(x) for x in rk["scripted_opponents"]],
         temperature=(1.0 if bool(rk["greedy"]) else eff_t),
         reference_temperature=(1.0 if bool(rk["greedy"]) else eff_rt),
+        opponent_seat_counts=(
+            [int(x) for x in raw_seat_counts] if raw_seat_counts is not None else None
+        ),
+        anchor_pool=(str(rk["anchor_pool"]) if rk.get("anchor_pool") is not None else None),
     )
 
 
@@ -350,6 +579,9 @@ def validate_anchor_candidate_unit_reuse(
         mismatches["temperature"] = (act_t, exp_t)
     if act_rt != exp_rt:
         mismatches["reference_temperature"] = (act_rt, exp_rt)
+    for opt_key in ("opponent_seat_counts", "anchor_pool"):
+        if actual.get(opt_key) != expected_key.get(opt_key):
+            mismatches[opt_key] = (actual.get(opt_key), expected_key.get(opt_key))
     if mismatches:
         detail = ", ".join(
             f"{k}={got!r} != expected {exp!r}" for k, (got, exp) in mismatches.items()
@@ -371,15 +603,17 @@ def build_anchor_seat_assignment(
     num_opponents: int,
     *,
     seed: int,
+    opponent_seat_counts: Sequence[int] | None = None,
     device: torch.device | str = "cpu",
 ) -> torch.Tensor:
     """Build fixed SplitMix64-seeded ``(E, N)`` role assignment identical for every candidate.
 
     Role ``0`` denotes the candidate's ``learner_slots`` seats in each world; roles
     ``1 .. num_opponents`` denote the reference policies followed by the scripted opponents.
-    Remainder opponent seats when ``(num_snakes - learner_slots) % num_opponents != 0`` rotate
-    across worlds so every opponent role gets balanced representation, and all ``N`` seats in each
-    world ``e`` are permuted across spawn slots using ``rng_u63_np(seed, 3200 + e, 77, slots)``.
+    When ``opponent_seat_counts`` is provided, each opponent role receives its exact specified
+    seat count in every world; otherwise remainder seats rotate evenly across worlds, and all
+    ``N`` seats in each world ``e`` are permuted across spawn slots using
+    ``rng_u63_np(seed, 3200 + e, 77, slots)``.
     """
     e_cnt = int(num_envs)
     n_cnt = int(num_snakes)
@@ -402,16 +636,26 @@ def build_anchor_seat_assignment(
             f"learner_slots={m_cand} occupies all num_snakes={n_cnt} seats; opponent pool cannot "
             f"be assigned ({k_opp} opponents supplied)."
         )
+    fixed_counts = normalize_anchor_opponent_seat_counts(
+        opponent_seat_counts,
+        num_opponents=k_opp,
+        opp_seats=opp_seats,
+    )
 
     role_grid = np.zeros((e_cnt, n_cnt), dtype=np.int64)
     slots = np.arange(n_cnt, dtype=np.int64)
     for e_idx in range(e_cnt):
         if opp_seats == 0:
             row = np.zeros((n_cnt,), dtype=np.int64)
+        elif fixed_counts is not None:
+            roles_list: list[int] = [0] * m_cand
+            for opp_idx, seat_c in enumerate(fixed_counts):
+                roles_list.extend([opp_idx + 1] * seat_c)
+            row = np.asarray(roles_list, dtype=np.int64)
         else:
             base_cnt = opp_seats // k_opp
             rem_cnt = opp_seats % k_opp
-            roles_list: list[int] = [0] * m_cand
+            roles_list = [0] * m_cand
             for opp_idx in range(k_opp):
                 extra = 1 if ((opp_idx - e_idx) % k_opp) < rem_cnt else 0
                 roles_list.extend([opp_idx + 1] * (base_cnt + extra))
@@ -501,7 +745,8 @@ def evaluate_single_anchor_candidate(
     candidate: LoadedEvalPolicy,
     references: Sequence[LoadedEvalPolicy],
     *,
-    scripted_opponents: Sequence[OpponentPolicy] = DEFAULT_ANCHOR_SCRIPTED_OPPONENTS,
+    scripted_opponents: Sequence[OpponentPolicy] | str | None = None,
+    opponent_seat_counts: Sequence[int] | None = None,
     num_envs: int = DEFAULT_ANCHOR_NUM_ENVS,
     learner_slots: int = DEFAULT_ANCHOR_LEARNER_SLOTS,
     burnin_ticks: int = DEFAULT_ANCHOR_BURNIN_TICKS,
@@ -592,6 +837,7 @@ def evaluate_single_anchor_candidate(
             m_cand,
             num_opponents,
             seed=int(seed),
+            opponent_seat_counts=opponent_seat_counts,
             device=dev,
         )
         seats_per_world_np = (
@@ -708,13 +954,11 @@ def evaluate_single_anchor_candidate(
                 )
                 world_actions_flat.index_copy_(0, flat_idx_by_neural[r_idx], acts_r)
 
-            world_actions = world_actions_flat.view(e_cnt, n_cnt)
-            for opp_kind, role_mask in scripted_role_masks.items():
-                world_actions = torch.where(
-                    role_mask,
-                    scripted_opponent_actions(sim, opp_kind),
-                    world_actions,
-                )
+            world_actions = scripted_multi_opponent_actions(
+                sim,
+                scripted_role_masks,
+                world_actions_flat.view(e_cnt, n_cnt),
+            )
 
             in_window = tick >= burnin
             if eff_telemetry and in_window:
@@ -1577,7 +1821,10 @@ def evaluate_anchor(
     candidates: Sequence[LoadedEvalPolicy],
     references: Sequence[LoadedEvalPolicy],
     *,
-    scripted_opponents: Sequence[OpponentPolicy] = DEFAULT_ANCHOR_SCRIPTED_OPPONENTS,
+    scripted_opponents: Sequence[OpponentPolicy] | str | None = None,
+    opponent_seat_counts: Sequence[int] | None = None,
+    anchor_pool: str | None = None,
+    seed_bank: str | None = None,
     num_envs: int = DEFAULT_ANCHOR_NUM_ENVS,
     learner_slots: int = DEFAULT_ANCHOR_LEARNER_SLOTS,
     burnin_ticks: int = DEFAULT_ANCHOR_BURNIN_TICKS,
@@ -1588,7 +1835,7 @@ def evaluate_anchor(
     reference_temperature: float | None = None,
     headline_metric: str = DEFAULT_ANCHOR_HEADLINE_METRIC,
     telemetry: bool = DEFAULT_ANCHOR_TELEMETRY,
-    seed: int = DEFAULT_EVAL_SEED,
+    seed: int | None = None,
     bootstrap_samples: int = DEFAULT_BOOTSTRAP_SAMPLES,
     deterministic: bool = True,
     arena_radius: float | None = None,
@@ -1626,8 +1873,49 @@ def evaluate_anchor(
     )
     eff_headline = normalize_anchor_headline_metric(headline_metric)
     multi_temp = len(eff_temps) > 1
+    eff_seed, norm_seed_bank = resolve_anchor_seed(seed=seed, seed_bank=seed_bank)
+    norm_pool = normalize_anchor_pool(anchor_pool)
+    if norm_pool is not None:
+        pool_spec = get_anchor_pool_spec(norm_pool)
+        pool_scripted: tuple[OpponentPolicy, ...] = pool_spec["scripted_opponents"]
+        pool_seat_counts: tuple[int, ...] = pool_spec["opponent_seat_counts"]
+        if scripted_opponents is not None:
+            parsed_req_scr = parse_anchor_scripted_opponents(scripted_opponents)
+            if parsed_req_scr != pool_scripted:
+                raise ValueError(
+                    f"Conflicting scripted_opponents={parsed_req_scr!r} for "
+                    f"anchor_pool={norm_pool!r} (expected {pool_scripted!r})"
+                )
+        scripted_tuple = pool_scripted
+        if (
+            opponent_seat_counts is not None
+            and tuple(int(c) for c in opponent_seat_counts) != pool_seat_counts
+        ):
+            raise ValueError(
+                f"Conflicting opponent_seat_counts={list(opponent_seat_counts)!r} for "
+                f"anchor_pool={norm_pool!r} (expected {list(pool_seat_counts)!r})"
+            )
+        eff_seat_counts: tuple[int, ...] | None = pool_seat_counts
+        if not references:
+            raise ValueError(
+                f"--anchor-pool {norm_pool} requires explicit reference checkpoints via "
+                "--references"
+            )
+        eff_references: Sequence[LoadedEvalPolicy] = resolve_anchor_pool_items(
+            norm_pool,
+            [*references, *candidates],
+            get_sha256=lambda pol: pol.source_checkpoint_sha256,
+            source_label="--references",
+        )
+    else:
+        scripted_tuple = parse_anchor_scripted_opponents(scripted_opponents)
+        eff_references = references
+        eff_seat_counts = (
+            tuple(int(c) for c in opponent_seat_counts)
+            if opponent_seat_counts is not None
+            else None
+        )
 
-    scripted_tuple = parse_anchor_scripted_opponents(scripted_opponents)
     dedup_candidates: list[LoadedEvalPolicy] = []
     seen_cand_shas: set[str] = set()
     for cand in candidates:
@@ -1636,7 +1924,7 @@ def evaluate_anchor(
             seen_cand_shas.add(c_sha)
             dedup_candidates.append(cand)
 
-    game_cfg = validate_compatible_policies([*dedup_candidates, *references])
+    game_cfg = validate_compatible_policies([*dedup_candidates, *eff_references])
     if arena_radius is not None:
         if float(arena_radius) <= 0.0:
             raise ValueError(f"arena_radius must be > 0, got {arena_radius}")
@@ -1646,23 +1934,30 @@ def evaluate_anchor(
     m_cand = int(learner_slots)
     burnin = int(burnin_ticks)
     window = int(window_ticks)
+    if eff_seat_counts is not None:
+        eff_seat_counts = normalize_anchor_opponent_seat_counts(
+            eff_seat_counts,
+            num_opponents=len(eff_references) + len(scripted_tuple),
+            opp_seats=n_cnt - m_cand,
+        )
 
     # Validate seat assignment up front before running any candidate.
     seat_preview = build_anchor_seat_assignment(
         e_cnt,
         n_cnt,
         m_cand,
-        len(references) + len(scripted_tuple),
-        seed=int(seed),
+        len(eff_references) + len(scripted_tuple),
+        seed=int(eff_seed),
+        opponent_seat_counts=eff_seat_counts,
         device="cpu",
     )
-    num_roles = 1 + len(references) + len(scripted_tuple)
+    num_roles = 1 + len(eff_references) + len(scripted_tuple)
     mean_seats_by_role = [
         round(float((seat_preview == r_idx).sum(dim=1).to(torch.float64).mean().item()), 4)
         for r_idx in range(num_roles)
     ]
 
-    ref_shas = [str(r.source_checkpoint_sha256) for r in references]
+    ref_shas = [str(r.source_checkpoint_sha256) for r in eff_references]
     scripted_names = [str(s) for s in scripted_tuple]
     verified_map = dict(verified_candidate_paths or {})
 
@@ -1690,12 +1985,14 @@ def evaluate_anchor(
             burnin_ticks=burnin,
             window_ticks=window,
             greedy=bool(greedy),
-            seed=int(seed),
+            seed=int(eff_seed),
             candidate_sha256=cand.source_checkpoint_sha256,
             reference_sha256s=ref_shas,
             scripted_opponents=scripted_names,
             temperature=(1.0 if greedy else cand_t),
             reference_temperature=(1.0 if greedy else eff_ref_temp),
+            opponent_seat_counts=eff_seat_counts,
+            anchor_pool=norm_pool,
         )
         if uid in verified_map:
             v_file = Path(verified_map[uid])
@@ -1762,8 +2059,9 @@ def evaluate_anchor(
         try:
             cand_entry = evaluate_single_anchor_candidate(
                 cand_for_run,
-                references,
+                eff_references,
                 scripted_opponents=scripted_tuple,
+                opponent_seat_counts=eff_seat_counts,
                 num_envs=e_cnt,
                 learner_slots=m_cand,
                 burnin_ticks=burnin,
@@ -1772,7 +2070,7 @@ def evaluate_anchor(
                 temperature=(1.0 if greedy else cand_t),
                 reference_temperature=(1.0 if greedy else eff_ref_temp),
                 telemetry=bool(telemetry),
-                seed=seed,
+                seed=eff_seed,
                 bootstrap_samples=bootstrap_samples,
                 deterministic=deterministic,
                 arena_radius=float(game_cfg.arena_radius),
@@ -1792,7 +2090,7 @@ def evaluate_anchor(
                         "schema": V3_ANCHOR_EVAL_CANDIDATE_SCHEMA,
                         "namespace": V3_PPO_NAMESPACE,
                         "unit_id": uid,
-                        "seed": int(seed),
+                        "seed": int(eff_seed),
                         "reuse_key": exp_rk,
                         "candidate_sha256": cand.source_checkpoint_sha256,
                         "candidate_result": cand_entry,
@@ -1866,19 +2164,58 @@ def evaluate_anchor(
     pairwise_comparisons = _compute_pairwise_anchor_comparisons(
         standings,
         headline_metric=eff_headline,
-        seed=int(seed),
+        seed=int(eff_seed),
         bootstrap_samples=int(bootstrap_samples),
         learner_slots=m_cand,
         num_snakes=n_cnt,
     )
 
-    opp_descs = _build_opponent_descriptors(references, scripted_tuple)
+    opp_descs = _build_opponent_descriptors(eff_references, scripted_tuple)
     for idx_o, o_desc in enumerate(opp_descs):
         o_desc["seats_per_world"] = mean_seats_by_role[idx_o + 1]
 
     dev = next(dedup_candidates[0].model.parameters()).device
     reported_temps = [0.0] if greedy else [float(t) for t in eff_temps]
     reported_ref_t = 0.0 if greedy else float(eff_ref_temp)
+    eval_cfg_doc: dict[str, Any] = {
+        "num_candidate_policies": len(dedup_candidates),
+        "num_candidates_requested": len(eval_entries),
+        "num_candidates_completed": len(cand_results),
+        "num_candidates_reused": reused_count,
+        "num_candidates_computed": computed_count,
+        "temperatures": reported_temps,
+        "reference_temperature": reported_ref_t,
+        "headline_metric": primary_key,
+        "telemetry": bool(telemetry),
+        "num_references": len(eff_references),
+        "scripted_opponents": scripted_names,
+        "num_envs": e_cnt,
+        "num_snakes": n_cnt,
+        "learner_slots": m_cand,
+        "candidate_seats_per_world": mean_seats_by_role[0],
+        "burnin_ticks": burnin,
+        "window_ticks": window,
+        "total_ticks_per_candidate": burnin + window,
+        "arena_radius": float(game_cfg.arena_radius),
+        "start_length": int(game_cfg.start_length),
+        "obs_layout": obs_layout_from_game_config(game_cfg).to_dict(),
+    }
+    ref_pool_doc: dict[str, Any] = {
+        "references": [
+            ref_pol.provenance_dict(policy_index=idx) for idx, ref_pol in enumerate(eff_references)
+        ],
+        "scripted_opponents": scripted_names,
+        "opponents": opp_descs,
+    }
+    if norm_pool is not None:
+        eval_cfg_doc["anchor_pool"] = norm_pool
+        ref_pool_doc["anchor_pool"] = norm_pool
+    if eff_seat_counts is not None:
+        eval_cfg_doc["opponent_seat_counts"] = list(eff_seat_counts)
+        ref_pool_doc["opponent_seat_counts"] = list(eff_seat_counts)
+    if norm_seed_bank is not None:
+        eval_cfg_doc["seed_bank"] = norm_seed_bank
+
     out_payload: dict[str, Any] = {
         "schema": V3_ANCHOR_EVAL_SCHEMA,
         "namespace": V3_PPO_NAMESPACE,
@@ -1890,40 +2227,12 @@ def evaluate_anchor(
         "telemetry": bool(telemetry),
         "temperatures": reported_temps,
         "reference_temperature": reported_ref_t,
-        "seed": int(seed),
+        "seed": int(eff_seed),
         "bootstrap_samples": int(bootstrap_samples),
         "aborted": bool(aborted),
         "wall_seconds": round(float(total_wall), 4),
-        "eval_config": {
-            "num_candidate_policies": len(dedup_candidates),
-            "num_candidates_requested": len(eval_entries),
-            "num_candidates_completed": len(cand_results),
-            "num_candidates_reused": reused_count,
-            "num_candidates_computed": computed_count,
-            "temperatures": reported_temps,
-            "reference_temperature": reported_ref_t,
-            "headline_metric": primary_key,
-            "telemetry": bool(telemetry),
-            "num_references": len(references),
-            "scripted_opponents": scripted_names,
-            "num_envs": e_cnt,
-            "num_snakes": n_cnt,
-            "learner_slots": m_cand,
-            "candidate_seats_per_world": mean_seats_by_role[0],
-            "burnin_ticks": burnin,
-            "window_ticks": window,
-            "total_ticks_per_candidate": burnin + window,
-            "arena_radius": float(game_cfg.arena_radius),
-            "start_length": int(game_cfg.start_length),
-            "obs_layout": obs_layout_from_game_config(game_cfg).to_dict(),
-        },
-        "reference_pool": {
-            "references": [
-                ref_pol.provenance_dict(policy_index=idx) for idx, ref_pol in enumerate(references)
-            ],
-            "scripted_opponents": scripted_names,
-            "opponents": opp_descs,
-        },
+        "eval_config": eval_cfg_doc,
+        "reference_pool": ref_pool_doc,
         "policies": [
             cand.provenance_dict(policy_index=idx) for idx, cand in enumerate(dedup_candidates)
         ],
@@ -1933,6 +2242,10 @@ def evaluate_anchor(
         "standings": ranked_standings,
         "pairwise_comparisons": pairwise_comparisons,
     }
+    if norm_pool is not None:
+        out_payload["anchor_pool"] = norm_pool
+    if norm_seed_bank is not None:
+        out_payload["seed_bank"] = norm_seed_bank
     return out_payload
 
 
@@ -1994,12 +2307,19 @@ def format_anchor_markdown(result: Mapping[str, Any]) -> str:
     )
 
     act_mode = _format_action_mode_summary(result)
+    pool_tag = result.get("anchor_pool") or cfg.get("anchor_pool")
+    bank_tag = result.get("seed_bank") or cfg.get("seed_bank")
+    extra_hdr = ""
+    if pool_tag is not None:
+        extra_hdr += f" | **Pool:** `{pool_tag}`"
+    if bank_tag is not None:
+        extra_hdr += f" | **Seed Bank:** `{bank_tag}`"
     lines: list[str] = [
         "# Game V3.1 Anchor Evaluation Report",
         "",
         f"- **Mode:** `anchor` | **Commit:** `{result.get('code_commit', 'unknown')}` | "
         f"**Device:** `{result.get('device')}` | **Action Selection:** "
-        f"`{act_mode}` | **Seed:** `{result.get('seed')}`",
+        f"`{act_mode}` | **Seed:** `{result.get('seed')}`{extra_hdr}",
         f"- **Horizon per Candidate:** `{cfg.get('num_envs')}` worlds × "
         f"(`{cfg.get('burnin_ticks')}` burn-in + `{cfg.get('window_ticks')}` window = "
         f"`{cfg.get('total_ticks_per_candidate')}` ticks), "

@@ -1847,6 +1847,14 @@ def _canary_stage_eval_smoke(
             eff_smoke_telemetry = str(
                 env_map.get("V3_PPO_ANCHOR_TELEMETRY", "")
             ).strip() == "1" or bool(anchor_spec_doc.get("telemetry", False))
+            eff_smoke_pool = env_map.get("V3_PPO_ANCHOR_POOL") or anchor_spec_doc.get("anchor_pool")
+            raw_smoke_seats = anchor_spec_doc.get("opponent_seat_counts")
+            eff_smoke_seat_counts = (
+                [int(x) for x in raw_smoke_seats]
+                if isinstance(raw_smoke_seats, Sequence)
+                and not isinstance(raw_smoke_seats, (str, bytes))
+                else None
+            )
             eff_anchor_ls = (
                 int(learner_slots)
                 if learner_slots is not None
@@ -1886,7 +1894,9 @@ def _canary_stage_eval_smoke(
                 _ = evaluate_anchor(
                     [w_cand],
                     anchor_refs,
-                    scripted_opponents=anchor_scripted,
+                    scripted_opponents=(None if eff_smoke_pool else anchor_scripted),
+                    opponent_seat_counts=eff_smoke_seat_counts,
+                    anchor_pool=eff_smoke_pool,
                     num_envs=eff_envs,
                     learner_slots=eff_anchor_ls,
                     burnin_ticks=0,
@@ -1910,7 +1920,9 @@ def _canary_stage_eval_smoke(
             eval_res = evaluate_anchor(
                 [timed_cand],
                 anchor_refs,
-                scripted_opponents=anchor_scripted,
+                scripted_opponents=(None if eff_smoke_pool else anchor_scripted),
+                opponent_seat_counts=eff_smoke_seat_counts,
+                anchor_pool=eff_smoke_pool,
                 num_envs=eff_envs,
                 learner_slots=eff_anchor_ls,
                 burnin_ticks=timed_burnin,

@@ -45,12 +45,19 @@ from research.v3_ppo.anchor_eval import (
     DEFAULT_ANCHOR_REFERENCE_TEMPERATURE,
     DEFAULT_ANCHOR_SCRIPTED_OPPONENTS,
     DEFAULT_ANCHOR_WINDOW_TICKS,
+    VALID_ANCHOR_POOLS,
+    VALID_ANCHOR_SEED_BANKS,
     build_anchor_candidate_reuse_key,
     candidate_unit_id,
     format_anchor_temperature,
+    get_anchor_pool_spec,
     normalize_anchor_headline_metric,
+    normalize_anchor_opponent_seat_counts,
+    normalize_anchor_pool,
     parse_anchor_scripted_opponents,
     parse_anchor_temperatures,
+    resolve_anchor_pool_items,
+    resolve_anchor_seed,
     validate_anchor_candidate_unit_reuse,
     validate_anchor_temperature,
 )
@@ -136,6 +143,7 @@ from research.v3_ppo.ruler import (
     _parse_int_csv,
     _parse_nets_csv,
 )
+from research.v3_ppo.scripted_opponents import TACTICAL_SCRIPTED_OPPONENTS
 
 ROOT = Path(__file__).resolve().parents[2]
 FAMILY_SCRIPT = "research/v3_ppo/job.sh"
@@ -194,6 +202,8 @@ class PreparePacketOptions:
     eval_references: tuple[Path, ...] = ()
     eval_labels: tuple[str, ...] | None = None
     eval_reference_labels: tuple[str, ...] | None = None
+    anchor_pool: str | None = None
+    anchor_seed_bank: str | None = None
     anchor_scripted: str | None = None
     anchor_worlds: int | None = None
     anchor_learner_slots: int | None = None
@@ -864,7 +874,9 @@ def _stage_validate_options(opts: PreparePacketOptions) -> _ValidatedPacketConte
         opts.eval_mode is None and bool(opts.eval_candidates)
     )
     has_anchor_v2_opt = (
-        opts.anchor_worlds is not None
+        opts.anchor_pool is not None
+        or opts.anchor_seed_bank is not None
+        or opts.anchor_worlds is not None
         or opts.anchor_learner_slots is not None
         or opts.anchor_seed is not None
         or opts.anchor_temperature is not None
@@ -895,14 +907,21 @@ def _stage_validate_options(opts: PreparePacketOptions) -> _ValidatedPacketConte
                 f"Conflicting learner_slots={opts.learner_slots} and "
                 f"anchor_learner_slots={opts.anchor_learner_slots}"
             )
-        if (
-            opts.anchor_seed is not None
-            and opts.eval_seed is not None
-            and int(opts.anchor_seed) != int(opts.eval_seed)
-        ):
-            raise ValueError(
-                f"Conflicting eval_seed={opts.eval_seed} and anchor_seed={opts.anchor_seed}"
-            )
+        resolve_anchor_seed(
+            seed=opts.eval_seed,
+            anchor_seed=opts.anchor_seed,
+            seed_bank=opts.anchor_seed_bank,
+        )
+        if opts.anchor_pool is not None:
+            pool_spec = get_anchor_pool_spec(opts.anchor_pool)
+            if opts.anchor_scripted is not None:
+                req_scr = parse_anchor_scripted_opponents(opts.anchor_scripted)
+                if req_scr != pool_spec["scripted_opponents"]:
+                    raise ValueError(
+                        f"Conflicting anchor_scripted={opts.anchor_scripted!r} for "
+                        f"anchor_pool={pool_spec['name']!r} "
+                        f"(expected {pool_spec['scripted_opponents']!r})"
+                    )
         parse_anchor_temperatures(opts.anchor_temperature, opts.anchor_temperatures)
         if opts.anchor_reference_temperature is not None:
             validate_anchor_temperature(
@@ -926,26 +945,29 @@ def _stage_validate_options(opts: PreparePacketOptions) -> _ValidatedPacketConte
             "required for --eval-mode anchor"
         )
     wants_harder_scripted = (
-        opts.opponent_policy in ("head_evader", "cut_off")
+        opts.opponent_policy in TACTICAL_SCRIPTED_OPPONENTS
         or (
             opts.eval_opponents is not None
             and any(
-                op in ("head_evader", "cut_off")
+                op in TACTICAL_SCRIPTED_OPPONENTS
                 for op in parse_opponent_policies(opts.eval_opponents)
             )
         )
         or (
             is_anchor_req
-            and any(
-                op in ("head_evader", "cut_off")
-                for op in parse_anchor_scripted_opponents(opts.anchor_scripted)
+            and (
+                opts.anchor_pool is not None
+                or any(
+                    op in TACTICAL_SCRIPTED_OPPONENTS
+                    for op in parse_anchor_scripted_opponents(opts.anchor_scripted)
+                )
             )
         )
     )
     if wants_harder_scripted and "research/v3_ppo/scripted_opponents.py" not in source_paths:
         raise ValueError(
             f"Pinned commit {resolved_commit} is missing research/v3_ppo/scripted_opponents.py "
-            "required for head_evader / cut_off scripted opponents"
+            "required for tactical scripted opponents"
         )
 
     gpu_slug = gpu_norm.lower()
@@ -1061,6 +1083,10 @@ def _size_canary_mode(
             anchor_ledger_spec = dict(layout["anchor_ledger_spec"])
             scripted_ops = anchor_ledger_spec["scripted_opponents"]
             extra_env["V3_PPO_ANCHOR_SCRIPTED"] = ",".join(scripted_ops) if scripted_ops else "none"
+            if "anchor_pool" in anchor_ledger_spec:
+                extra_env["V3_PPO_ANCHOR_POOL"] = str(anchor_ledger_spec["anchor_pool"])
+            if "seed_bank" in anchor_ledger_spec:
+                extra_env["V3_PPO_ANCHOR_SEED_BANK"] = str(anchor_ledger_spec["seed_bank"])
             if "temperatures" in anchor_ledger_spec:
                 extra_env["V3_PPO_ANCHOR_TEMPERATURES"] = ",".join(
                     format_anchor_temperature(float(t)) for t in anchor_ledger_spec["temperatures"]
@@ -1080,6 +1106,7 @@ def _size_canary_mode(
                 candidate_net_sizes=layout["candidate_net_sizes"],
                 reference_net_sizes=layout["reference_net_sizes"],
                 scripted_opponents=tuple(scripted_ops),
+                opponent_seat_counts=anchor_ledger_spec.get("opponent_seat_counts"),
                 eff_envs=int(layout["eff_envs"]),
                 eff_learner_slots=int(layout["eff_learner_slots"]),
                 eff_burnin=int(layout["eff_burnin"]),
@@ -1309,10 +1336,10 @@ def _train_eval_cost_scale_vs_default(
         float(int(cfg_obj.eval_burnin_ticks) + int(cfg_obj.eval_ticks)) / default_total_ticks
     )
     opp_weights = [
-        1.15 if op in ("cut_off", "head_evader") else 1.0 for op in cfg_obj.eval_opponents
+        1.15 if op in TACTICAL_SCRIPTED_OPPONENTS else 1.0 for op in cfg_obj.eval_opponents
     ]
     default_opp_weights = [
-        1.15 if op in ("cut_off", "head_evader") else 1.0 for op in default_opponents
+        1.15 if op in TACTICAL_SCRIPTED_OPPONENTS else 1.0 for op in default_opponents
     ]
     opp_ratio = float(sum(opp_weights)) / float(max(1e-9, sum(default_opp_weights)))
     return max(0.05, env_ratio * tick_ratio * opp_ratio)
@@ -1611,27 +1638,54 @@ def _resolve_eval_policy_specs(
         cand_sources = opts.eval_candidates if opts.eval_candidates else opts.eval_policies
         if not cand_sources:
             raise ValueError("--eval-mode anchor requires --candidates DIR_OR_LIST")
+        norm_pool = normalize_anchor_pool(opts.anchor_pool)
         cand_paths = discover_eval_checkpoints(cand_sources, min_checkpoints=1)
         ref_paths = (
             discover_eval_checkpoints(opts.eval_references, min_checkpoints=0)
             if opts.eval_references
             else []
         )
-        scripted_ops = parse_anchor_scripted_opponents(opts.anchor_scripted)
+        if norm_pool is not None and not ref_paths:
+            raise ValueError(
+                f"--anchor-pool {norm_pool} requires --references supplying checkpoint paths "
+                "matching the pool's committed SHA-256s"
+            )
         if opts.eval_labels is not None:
             resolve_unique_labels(cand_paths, opts.eval_labels)
-        if opts.eval_reference_labels is not None and ref_paths:
+        if norm_pool is None and opts.eval_reference_labels is not None and ref_paths:
             resolve_unique_labels(ref_paths, opts.eval_reference_labels)
 
         cand_records, ref_game_dict, ref_layout_dict = _load_and_validate_checkpoint_records(
             cand_paths
         )
-        ref_records, ref_game_dict, ref_layout_dict = _load_and_validate_checkpoint_records(
+        all_ref_records, ref_game_dict, ref_layout_dict = _load_and_validate_checkpoint_records(
             ref_paths,
             ref_game_dict=ref_game_dict,
             ref_layout_dict=ref_layout_dict,
             ref_first_path=cand_paths[0],
         )
+        opponent_seat_counts: list[int] | None = None
+        if norm_pool is not None:
+            pool_spec = get_anchor_pool_spec(norm_pool)
+            if opts.anchor_scripted is not None:
+                req_scr = parse_anchor_scripted_opponents(opts.anchor_scripted)
+                if req_scr != pool_spec["scripted_opponents"]:
+                    raise ValueError(
+                        f"Conflicting anchor_scripted={opts.anchor_scripted!r} for "
+                        f"anchor_pool={norm_pool!r} (expected {pool_spec['scripted_opponents']!r})"
+                    )
+            ref_records = resolve_anchor_pool_items(
+                norm_pool,
+                [*all_ref_records, *cand_records],
+                get_sha256=lambda rec: str(rec["src_sha256"]),
+                source_label="--references",
+            )
+            scripted_ops = pool_spec["scripted_opponents"]
+            opponent_seat_counts = [int(c) for c in pool_spec["opponent_seat_counts"]]
+        else:
+            ref_records = all_ref_records
+            scripted_ops = parse_anchor_scripted_opponents(opts.anchor_scripted)
+
         cand_labels = resolve_unique_labels(
             [Path(rec["src_path"]) for rec in cand_records],
             opts.eval_labels,
@@ -1693,6 +1747,8 @@ def _resolve_eval_policy_specs(
             "candidate_bundle_indices": cand_bundle_indices,
             "reference_bundle_indices": ref_bundle_indices,
             "scripted_opponents": list(scripted_ops),
+            "anchor_pool": norm_pool,
+            "opponent_seat_counts": opponent_seat_counts,
         }
         return (
             eff_eval_mode,
@@ -1760,6 +1816,7 @@ def _estimate_anchor_ms_per_tick(
     cand_net_size: NetSize,
     ref_net_sizes: Sequence[NetSize],
     scripted_opponents: Sequence[OpponentPolicy],
+    opponent_seat_counts: Sequence[int] | None = None,
 ) -> float:
     """Calibrated GPU per-tick estimate for anchor evaluation (anchored to L4/A100 eval logs)."""
     gpu_scale_map = {"L4": 1.00, "A100": 0.48, "H100": 0.30}
@@ -1777,14 +1834,22 @@ def _estimate_anchor_ms_per_tick(
 
     ref_ms = 0.0
     if opp_seats > 0 and num_opp_types > 0 and ref_net_sizes:
-        seats_per_opp = float(opp_seats) / float(num_opp_types)
-        for r_net in ref_net_sizes:
-            ref_ms += float(e_cnt) * seats_per_opp * row_ms_map[str(r_net)]
+        if opponent_seat_counts is not None and len(opponent_seat_counts) == num_opp_types:
+            for r_net, r_seats in zip(ref_net_sizes, opponent_seat_counts[: len(ref_net_sizes)]):
+                ref_ms += float(e_cnt) * float(r_seats) * row_ms_map[str(r_net)]
+        else:
+            seats_per_opp = float(opp_seats) / float(num_opp_types)
+            for r_net in ref_net_sizes:
+                ref_ms += float(e_cnt) * seats_per_opp * row_ms_map[str(r_net)]
 
-    num_hard_scripted = sum(1 for op in scripted_opponents if op in ("cut_off", "head_evader"))
+    num_hard_scripted = sum(1 for op in scripted_opponents if op in TACTICAL_SCRIPTED_OPPONENTS)
     num_easy_scripted = len(scripted_opponents) - num_hard_scripted
     world_sim_ms = float(e_cnt) * (1.15 if num_hard_scripted > 0 else 0.80)
-    launch_ms = 38.0 + 11.5 * float(num_hard_scripted) + 3.0 * float(num_easy_scripted)
+    base_hard = min(2, num_hard_scripted)
+    extra_hard = max(0, num_hard_scripted - 2)
+    launch_ms = (
+        38.0 + 11.5 * float(base_hard) + 3.5 * float(extra_hard) + 3.0 * float(num_easy_scripted)
+    )
     return round(gpu_scale * (launch_ms + world_sim_ms + cand_ms + ref_ms), 4)
 
 
@@ -1872,6 +1937,7 @@ def _compute_anchor_capacity_summary(
     candidate_net_sizes: Sequence[NetSize],
     reference_net_sizes: Sequence[NetSize],
     scripted_opponents: Sequence[OpponentPolicy],
+    opponent_seat_counts: Sequence[int] | None = None,
     eff_envs: int,
     eff_learner_slots: int,
     eff_burnin: int,
@@ -1907,6 +1973,7 @@ def _compute_anchor_capacity_summary(
         cand_net_size=worst_cand_net,
         ref_net_sizes=reference_net_sizes,
         scripted_opponents=scripted_opponents,
+        opponent_seat_counts=opponent_seat_counts,
     )
     pkt_model_ms = _estimate_anchor_ms_per_tick(
         gpu_norm,
@@ -1916,6 +1983,7 @@ def _compute_anchor_capacity_summary(
         cand_net_size=worst_cand_net,
         ref_net_sizes=reference_net_sizes,
         scripted_opponents=scripted_opponents,
+        opponent_seat_counts=opponent_seat_counts,
     )
     if measured_or_assumed_ms_per_tick is not None:
         timing_scale = float(measured_or_assumed_ms_per_tick) / max(1e-6, canary_stage_model_ms)
@@ -1960,6 +2028,7 @@ def _compute_anchor_capacity_summary(
             cand_net_size="S",
             ref_net_sizes=reference_net_sizes,
             scripted_opponents=scripted_opponents,
+            opponent_seat_counts=opponent_seat_counts,
         )
         m_cur_model_ms = _estimate_anchor_ms_per_tick(
             gpu_norm,
@@ -1969,6 +2038,7 @@ def _compute_anchor_capacity_summary(
             cand_net_size="M",
             ref_net_sizes=reference_net_sizes,
             scripted_opponents=scripted_opponents,
+            opponent_seat_counts=opponent_seat_counts,
         )
         s_2s_model_ms = _estimate_anchor_ms_per_tick(
             gpu_norm,
@@ -2167,11 +2237,19 @@ def _resolve_and_validate_eval_layout(
     ) = _resolve_eval_policy_specs(opts)
     n_snakes = int(eval_game_cfg.num_snakes)
 
-    eff_eval_seed = (
-        int(opts.anchor_seed)
-        if opts.anchor_seed is not None
-        else (int(opts.eval_seed) if opts.eval_seed is not None else int(DEFAULT_EVAL_SEED))
-    )
+    if eff_eval_mode == "anchor":
+        eff_eval_seed, norm_seed_bank = resolve_anchor_seed(
+            seed=opts.eval_seed,
+            anchor_seed=opts.anchor_seed,
+            seed_bank=opts.anchor_seed_bank,
+        )
+    else:
+        norm_seed_bank = None
+        eff_eval_seed = (
+            int(opts.anchor_seed)
+            if opts.anchor_seed is not None
+            else (int(opts.eval_seed) if opts.eval_seed is not None else int(DEFAULT_EVAL_SEED))
+        )
     eff_anchor_temps = parse_anchor_temperatures(opts.anchor_temperature, opts.anchor_temperatures)
     eff_anchor_ref_temp = (
         DEFAULT_ANCHOR_REFERENCE_TEMPERATURE
@@ -2250,6 +2328,12 @@ def _resolve_and_validate_eval_layout(
             raise ValueError(
                 f"anchor mode with learner_slots={eff_learner_slots} < {n_snakes} requires "
                 "at least one reference checkpoint or scripted opponent"
+            )
+        if anchor_meta.get("opponent_seat_counts") is not None:
+            normalize_anchor_opponent_seat_counts(
+                anchor_meta["opponent_seat_counts"],
+                num_opponents=len(ref_records) + len(scripted_ops),
+                opp_seats=n_snakes - eff_learner_slots,
             )
 
     if eff_eval_mode == "head-to-head" and eff_envs % len(policy_specs) != 0:
@@ -2337,6 +2421,8 @@ def _resolve_and_validate_eval_layout(
                 scripted_opponents=scripted_ops,
                 temperature=(1.0 if opts.eval_greedy else exp_cand_t),
                 reference_temperature=(1.0 if opts.eval_greedy else eff_anchor_ref_temp),
+                opponent_seat_counts=anchor_meta.get("opponent_seat_counts"),
+                anchor_pool=anchor_meta.get("anchor_pool"),
             )
             parsed_cand = json.loads(cand_json.read_text(encoding="utf-8"))
             validate_anchor_candidate_unit_reuse(
@@ -2434,6 +2520,7 @@ def _resolve_and_validate_eval_layout(
             learner_slots=eff_learner_slots,
             num_reference_policies=len(ref_records),
             num_scripted_opponents=len(anchor_meta["scripted_opponents"]),
+            opponent_seat_counts=anchor_meta.get("opponent_seat_counts"),
             amp=eff_amp,
             gpu=ctx.gpu_norm,
         )
@@ -2453,6 +2540,14 @@ def _resolve_and_validate_eval_layout(
             "scripted_opponents": list(anchor_meta["scripted_opponents"]),
             "learner_slots": int(eff_learner_slots),
         }
+        if anchor_meta.get("anchor_pool") is not None:
+            anchor_ledger_spec["anchor_pool"] = str(anchor_meta["anchor_pool"])
+        if anchor_meta.get("opponent_seat_counts") is not None:
+            anchor_ledger_spec["opponent_seat_counts"] = [
+                int(c) for c in anchor_meta["opponent_seat_counts"]
+            ]
+        if norm_seed_bank is not None:
+            anchor_ledger_spec["seed_bank"] = norm_seed_bank
         if not opts.eval_greedy and eff_anchor_temps != (1.0,):
             anchor_ledger_spec["temperatures"] = [float(t) for t in eff_anchor_temps]
         if not opts.eval_greedy and eff_anchor_ref_temp != 1.0:
@@ -2620,6 +2715,7 @@ def _size_eval_mode(
             cand_net_size=worst_c_net,
             ref_net_sizes=layout["reference_net_sizes"],
             scripted_opponents=anchor_ledger_spec["scripted_opponents"],
+            opponent_seat_counts=anchor_ledger_spec.get("opponent_seat_counts"),
         )
         timing_source = "calibrated_gpu_model"
     else:
@@ -2650,6 +2746,7 @@ def _size_eval_mode(
             candidate_net_sizes=layout["candidate_net_sizes"],
             reference_net_sizes=layout["reference_net_sizes"],
             scripted_opponents=tuple(anchor_ledger_spec["scripted_opponents"]),
+            opponent_seat_counts=anchor_ledger_spec.get("opponent_seat_counts"),
             eff_envs=eff_envs,
             eff_learner_slots=eff_learner_slots,
             eff_burnin=eff_burnin,
@@ -2755,6 +2852,10 @@ def _size_eval_mode(
         assert anchor_ledger_spec is not None
         scripted_ops = anchor_ledger_spec["scripted_opponents"]
         extra_env["V3_PPO_ANCHOR_SCRIPTED"] = ",".join(scripted_ops) if scripted_ops else "none"
+        if "anchor_pool" in anchor_ledger_spec:
+            extra_env["V3_PPO_ANCHOR_POOL"] = str(anchor_ledger_spec["anchor_pool"])
+        if "seed_bank" in anchor_ledger_spec:
+            extra_env["V3_PPO_ANCHOR_SEED_BANK"] = str(anchor_ledger_spec["seed_bank"])
         if "temperatures" in anchor_ledger_spec:
             extra_env["V3_PPO_ANCHOR_TEMPERATURES"] = ",".join(
                 format_anchor_temperature(float(t)) for t in anchor_ledger_spec["temperatures"]
@@ -2812,6 +2913,12 @@ def _size_eval_mode(
         eval_plan["num_reference_policies"] = len(anchor_ledger_spec["reference_bundle_indices"])
         eval_plan["scripted_opponents"] = list(anchor_ledger_spec["scripted_opponents"])
         eval_plan["learner_slots"] = eff_learner_slots
+        if "anchor_pool" in anchor_ledger_spec:
+            eval_plan["anchor_pool"] = str(anchor_ledger_spec["anchor_pool"])
+        if "opponent_seat_counts" in anchor_ledger_spec:
+            eval_plan["opponent_seat_counts"] = list(anchor_ledger_spec["opponent_seat_counts"])
+        if "seed_bank" in anchor_ledger_spec:
+            eval_plan["seed_bank"] = str(anchor_ledger_spec["seed_bank"])
         if "temperatures" in anchor_ledger_spec:
             eval_plan["temperatures"] = list(anchor_ledger_spec["temperatures"])
         if "reference_temperature" in anchor_ledger_spec:
@@ -3694,6 +3801,8 @@ def prepare_v3_ppo_packet(
     eval_references: Sequence[Path | str] = (),
     eval_labels: Sequence[str] | None = None,
     eval_reference_labels: Sequence[str] | None = None,
+    anchor_pool: str | None = None,
+    anchor_seed_bank: str | None = None,
     anchor_scripted: str | None = None,
     anchor_worlds: int | None = None,
     anchor_learner_slots: int | None = None,
@@ -3781,6 +3890,8 @@ def prepare_v3_ppo_packet(
         eval_reference_labels=(
             tuple(eval_reference_labels) if eval_reference_labels is not None else None
         ),
+        anchor_pool=anchor_pool,
+        anchor_seed_bank=anchor_seed_bank,
         anchor_scripted=anchor_scripted,
         anchor_worlds=anchor_worlds,
         anchor_learner_slots=anchor_learner_slots,
@@ -3970,6 +4081,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional unique display labels matching --references in anchor mode.",
     )
     parser.add_argument(
+        "--anchor-pool",
+        choices=VALID_ANCHOR_POOLS,
+        default=None,
+        help=(
+            "Named fixed anchor pool ('v2': frozen g1 [4], rwakc2 [3], medium mnrc1t01 [3] + "
+            "scripted cut_off [1], corpse_vulture [2], wall_pincher [2], ambusher [1], matched "
+            "by SHA-256 against --references)."
+        ),
+    )
+    parser.add_argument(
+        "--anchor-seed-bank",
+        choices=VALID_ANCHOR_SEED_BANKS,
+        default=None,
+        help=(
+            "Named anchor seed bank ('dev' = 20261112; 'heldout' = 20270101 — "
+            "use only for final confirmation, never for tuning)."
+        ),
+    )
+    parser.add_argument(
         "--anchor-scripted",
         "--eval-scripted-opponents",
         "--scripted-opponents",
@@ -4131,15 +4261,16 @@ def options_from_cli_args(
                 parser.error(msg)
             raise ValueError(msg)
 
-    if (
-        args.eval_seed is not None
-        and args.anchor_seed is not None
-        and int(args.eval_seed) != int(args.anchor_seed)
-    ):
-        msg = f"Conflicting --eval-seed ({args.eval_seed}) and --anchor-seed ({args.anchor_seed})"
+    try:
+        resolve_anchor_seed(
+            seed=args.eval_seed,
+            anchor_seed=args.anchor_seed,
+            seed_bank=args.anchor_seed_bank,
+        )
+    except ValueError as exc:
         if parser is not None:
-            parser.error(msg)
-        raise ValueError(msg)
+            parser.error(str(exc))
+        raise
     ppo_cfg: V3PPOConfig | None = None
     explicit_total_updates = False
     explicit_eval_estimated_seconds = False
@@ -4205,6 +4336,8 @@ def options_from_cli_args(
         eval_reference_labels=(
             tuple(args.eval_reference_labels) if args.eval_reference_labels is not None else None
         ),
+        anchor_pool=args.anchor_pool,
+        anchor_seed_bank=args.anchor_seed_bank,
         anchor_scripted=args.anchor_scripted,
         anchor_worlds=args.anchor_worlds,
         anchor_learner_slots=args.anchor_learner_slots,

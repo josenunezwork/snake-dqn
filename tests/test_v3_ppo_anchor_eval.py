@@ -65,7 +65,17 @@ from research.v3_ppo.prepare import (
     _train_eval_cost_scale_vs_default,
     prepare_v3_ppo_packet,
 )
-from research.v3_ppo.scripted_opponents import cut_off_actions, head_evader_actions
+from research.v3_ppo.scripted_opponents import (
+    SCRIPTED_OPPONENT_REGISTRY,
+    TACTICAL_SCRIPTED_OPPONENTS,
+    ambusher_actions,
+    coiler_actions,
+    corpse_vulture_actions,
+    cut_off_actions,
+    head_evader_actions,
+    scripted_multi_opponent_actions,
+    wall_pincher_actions,
+)
 from research.v3_ppo.trainer import seed_everything
 from tests.test_v3_ppo_arena_eval import (
     _make_tiny_light_checkpoint,
@@ -2136,3 +2146,326 @@ def test_default_anchor_packet_matches_main_139433e4_golden_sha256s(tmp_path: Pa
     assert _norm_sha256(eval_pkt / "verified-ledger.json") == golden_ledger_sha
     assert _norm_sha256(eval_pkt / "inputs" / "verified-ledger.json") == golden_ledger_sha
     assert sha256_file(eval_pkt / "inputs" / "policies_bundle.eval.pt") == golden_bundle_sha
+
+
+def test_new_tactical_bots_slice_parity_multi_opponent_identity_and_beat_food_seeking() -> None:
+    """New tactical bots have zero host syncs, slice/multi-frame parity, and beat `food_seeking`."""
+    expected_tactical = {
+        "head_evader",
+        "cut_off",
+        "coiler",
+        "corpse_vulture",
+        "wall_pincher",
+        "ambusher",
+    }
+    assert TACTICAL_SCRIPTED_OPPONENTS == expected_tactical
+    assert expected_tactical.issubset(SCRIPTED_OPPONENT_REGISTRY.keys())
+
+    cfg = GameV3Config(arena_radius=180.0, num_snakes=16)
+    sim_a = GameV3Sim(cfg, num_envs=4, device="cpu", seeds=[31415 + i for i in range(4)])
+    sim_b = GameV3Sim(cfg, num_envs=4, device="cpu", seeds=[31415 + i for i in range(4)])
+    for _ in range(25):
+        sim_a.step(food_seeking_actions(sim_a))
+        sim_b.step(food_seeking_actions(sim_b))
+
+    new_bots = (
+        ("coiler", coiler_actions),
+        ("corpse_vulture", corpse_vulture_actions),
+        ("wall_pincher", wall_pincher_actions),
+        ("ambusher", ambusher_actions),
+    )
+    for name, fn in new_bots:
+        act_1 = fn(sim_a)
+        act_2 = fn(sim_b)
+        assert act_1.shape == (4, 16), name
+        assert int(act_1.min().item()) >= 0, name
+        assert int(act_1.max().item()) < NUM_ACTIONS, name
+        assert torch.equal(act_1, act_2), name
+        sliced = torch.cat(
+            [
+                fn(_SimWorldSlice(sim_a, 0, 2)),  # type: ignore[arg-type]
+                fn(_SimWorldSlice(sim_a, 2, 4)),  # type: ignore[arg-type]
+            ],
+            dim=0,
+        )
+        assert torch.equal(act_1, sliced), f"{name} failed _SimWorldSlice parity"
+
+    # Shared _TacticalBaseFrame multi-opponent dispatch matches standalone calls bit-for-bit.
+    role_masks = {
+        "cut_off": torch.zeros((4, 16), dtype=torch.bool),
+        "corpse_vulture": torch.zeros((4, 16), dtype=torch.bool),
+        "wall_pincher": torch.zeros((4, 16), dtype=torch.bool),
+        "ambusher": torch.zeros((4, 16), dtype=torch.bool),
+    }
+    role_masks["cut_off"][:, 0:3] = True
+    role_masks["corpse_vulture"][:, 3:6] = True
+    role_masks["wall_pincher"][:, 6:9] = True
+    role_masks["ambusher"][:, 9:12] = True
+    base_acts = torch.full((4, 16), 2, dtype=torch.long)
+    fused_acts = scripted_multi_opponent_actions(sim_a, role_masks, base_acts)
+    manual_acts = base_acts.clone()
+    for b_name, b_mask in role_masks.items():
+        manual_acts = torch.where(b_mask, SCRIPTED_OPPONENT_REGISTRY[b_name](sim_a), manual_acts)
+    assert torch.equal(fused_acts, manual_acts)
+
+    # Mixed-world 7v7 head-to-head vs food_seeking across 4 dense worlds.
+    h2h_cfg = GameV3Config(arena_radius=140.0, num_snakes=14)
+    for opp_name, opp_fn in new_bots:
+        sim = GameV3Sim(h2h_cfg, num_envs=4, device="cpu", seeds=[20261220 + i for i in range(4)])
+        mask_bot = torch.zeros((4, 14), dtype=torch.bool)
+        mask_bot[0::2, :7] = True
+        mask_bot[1::2, 7:] = True
+        bot_kills = 0
+        food_kills = 0
+        bot_deaths = 0
+        food_deaths = 0
+        for t in range(440):
+            act_b = opp_fn(sim)
+            act_f = food_seeking_actions(sim)
+            info = sim.step(torch.where(mask_bot, act_b, act_f))
+            if t >= 60:
+                died = info.died
+                ks = info.killer_id
+                bot_deaths += int((died & mask_bot).sum().item())
+                food_deaths += int((died & (~mask_bot)).sum().item())
+                valid_k = died & (ks >= 0) & (ks < 14)
+                if bool(valid_k.any().item()):
+                    killer_is_bot = torch.gather(mask_bot, 1, ks.clamp(0, 13).to(torch.int64))
+                    bot_kills += int((valid_k & (~mask_bot) & killer_is_bot).sum().item())
+                    food_kills += int((valid_k & mask_bot & (~killer_is_bot)).sum().item())
+        assert bot_kills > food_kills, f"{opp_name} kills {bot_kills} <= {food_kills}"
+        assert bot_deaths < food_deaths, f"{opp_name} deaths {bot_deaths} >= {food_deaths}"
+
+
+def test_anchor_pool_v2_seat_split_sha_resolution_and_heldout_seed_bank(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`--anchor-pool v2` & `--anchor-seed-bank heldout` wire cleanly with zero local paths."""
+    for py_file in sorted((ROOT / "research" / "v3_ppo").glob("*.py")):
+        txt = py_file.read_text(encoding="utf-8")
+        assert "/Users/" not in txt, f"Hard-coded Mac path in {py_file}"
+
+    assert anchor_eval_mod.ANCHOR_HELDOUT_EVAL_SEED != DEFAULT_EVAL_SEED
+    assert anchor_eval_mod.ANCHOR_SEED_BANKS == {
+        "dev": DEFAULT_EVAL_SEED,
+        "heldout": anchor_eval_mod.ANCHOR_HELDOUT_EVAL_SEED,
+    }
+    assert anchor_eval_mod.ANCHOR_POOL_V2_SCRIPTED_OPPONENTS == (
+        "cut_off",
+        "corpse_vulture",
+        "wall_pincher",
+        "ambusher",
+    )
+    assert anchor_eval_mod.ANCHOR_POOL_V2_OPPONENT_SEAT_COUNTS == (4, 3, 3, 1, 2, 2, 1)
+    assert sum(anchor_eval_mod.ANCHOR_POOL_V2_OPPONENT_SEAT_COUNTS) == 16
+    assert sum(anchor_eval_mod.ANCHOR_POOL_V2_OPPONENT_SEAT_COUNTS[:3]) == 10  # >50% neural
+
+    # Non-uniform seat assignment check on 24 snakes (8 candidate + 16 pool seats).
+    seats_v2 = build_anchor_seat_assignment(
+        3,
+        24,
+        8,
+        7,
+        seed=20261112,
+        opponent_seat_counts=anchor_eval_mod.ANCHOR_POOL_V2_OPPONENT_SEAT_COUNTS,
+    )
+    expected_role_counts = [8, 4, 3, 3, 1, 2, 2, 1]
+    for r_id, exp_c in enumerate(expected_role_counts):
+        assert torch.all((seats_v2 == r_id).sum(dim=1) == exp_c)
+    with pytest.raises(ValueError, match="sum\\(opponent_seat_counts\\)"):
+        build_anchor_seat_assignment(
+            2, 24, 8, 7, seed=1, opponent_seat_counts=(4, 3, 3, 1, 2, 2, 2)
+        )
+
+    # Build synthetic 24-snake checkpoints (g1, plateau, rwakc2, mnrc1 M, plus unused extra)
+    # and monkeypatch ANCHOR_POOL_V2_REFERENCE_SPECS to test full v2 SHA-matching hermetically.
+    c_g1, _ = _make_tiny_light_checkpoint(
+        tmp_path, name="syn_g1", net_size="S", seed=2101, arena_radius=85.0, num_snakes=24
+    )
+    c_plat, _ = _make_tiny_light_checkpoint(
+        tmp_path, name="syn_plat", net_size="S", seed=2102, arena_radius=85.0, num_snakes=24
+    )
+    r_rwakc2, _ = _make_tiny_light_checkpoint(
+        tmp_path, name="syn_rwakc2", net_size="S", seed=2103, arena_radius=85.0, num_snakes=24
+    )
+    r_med, _ = _make_tiny_light_checkpoint(
+        tmp_path, name="syn_mnrc1", net_size="M", seed=2104, arena_radius=85.0, num_snakes=24
+    )
+    r_extra, _ = _make_tiny_light_checkpoint(
+        tmp_path, name="syn_unused", net_size="S", seed=2105, arena_radius=85.0, num_snakes=24
+    )
+
+    syn_specs = (
+        anchor_eval_mod.AnchorPoolReferenceSpec("syn_g1", "S", sha256_file(c_g1), 4),
+        anchor_eval_mod.AnchorPoolReferenceSpec("syn_rwakc2", "S", sha256_file(r_rwakc2), 3),
+        anchor_eval_mod.AnchorPoolReferenceSpec("syn_mnrc1", "M", sha256_file(r_med), 3),
+    )
+    monkeypatch.setattr(anchor_eval_mod, "ANCHOR_POOL_V2_REFERENCE_SPECS", syn_specs)
+
+    # Missing required reference SHA-256 is refused cleanly.
+    with pytest.raises(ValueError, match="missing: syn_mnrc1"):
+        prepare_v3_ppo_packet(
+            tmp_path / "pkt_v2_missing_ref",
+            commit="HEAD",
+            mode="eval",
+            gpu="L4",
+            eval_mode="anchor",
+            anchor_pool="v2",
+            eval_candidates=(c_g1, c_plat),
+            eval_references=(c_g1, r_rwakc2),
+            assume_ms_per_tick=30.0,
+            allow_missing_canary_receipt=True,
+            output_dir=tmp_path / "out_v2_missing_ref",
+            allow_unmerged_commit=True,
+        )
+
+    # Seed bank conflict with explicit seed is refused on both prepare and arena_eval CLIs.
+    with pytest.raises(
+        ValueError, match="Conflicting seed=20261112 and anchor_seed_bank='heldout'"
+    ):
+        prepare_v3_ppo_packet(
+            tmp_path / "pkt_bad_bank",
+            commit="HEAD",
+            mode="eval",
+            gpu="L4",
+            eval_mode="anchor",
+            anchor_pool="v2",
+            anchor_seed_bank="heldout",
+            anchor_seed=DEFAULT_EVAL_SEED,
+            eval_candidates=(c_g1,),
+            eval_references=(c_g1, r_rwakc2, r_med),
+            assume_ms_per_tick=30.0,
+            allow_missing_canary_receipt=True,
+            output_dir=tmp_path / "out_bad_bank",
+            allow_unmerged_commit=True,
+        )
+
+    # Superset + reversed --references list file resolves exact 3 v2 refs & deduplicates c_g1!
+    ref_list_txt = tmp_path / "refs_superset.txt"
+    ref_list_txt.write_text(f"{r_extra}\n{r_med}\n{r_rwakc2}\n", encoding="utf-8")
+
+    can_pkt = prepare_v3_ppo_packet(
+        tmp_path / "pkt_v2_can",
+        commit="HEAD",
+        mode="canary",
+        gpu="L4",
+        eval_mode="anchor",
+        anchor_pool="v2",
+        anchor_seed_bank="heldout",
+        eval_candidates=(c_g1, c_plat),
+        eval_references=(ref_list_txt,),
+        anchor_worlds=2,
+        eval_burnin_ticks=4,
+        eval_window_ticks=12,
+        anchor_telemetry=True,
+        output_dir=tmp_path / "out_v2_can",
+        allow_unmerged_commit=True,
+    )
+    can_mf = json.loads(Path(can_pkt["manifest_path"]).read_text(encoding="utf-8"))
+    assert can_mf["env"]["V3_PPO_ANCHOR_POOL"] == "v2"
+    assert can_mf["env"]["V3_PPO_ANCHOR_SEED_BANK"] == "heldout"
+    assert can_mf["env"]["V3_PPO_ANCHOR_SCRIPTED"] == "cut_off,corpse_vulture,wall_pincher,ambusher"
+    colab_schema.validate_manifest(can_mf)
+    colab_supervisor.validate(can_mf)
+    colab_canary.check(can_mf, ROOT)
+    rcpt = _build_synthetic_canary_receipt(can_mf, "L4")
+
+    ev_pkt = prepare_v3_ppo_packet(
+        tmp_path / "pkt_v2_ev",
+        commit="HEAD",
+        mode="eval",
+        gpu="L4",
+        eval_mode="anchor",
+        anchor_pool="v2",
+        anchor_seed_bank="heldout",
+        eval_candidates=(c_g1, c_plat),
+        eval_references=(ref_list_txt,),
+        anchor_worlds=2,
+        eval_burnin_ticks=4,
+        eval_window_ticks=12,
+        anchor_telemetry=True,
+        canary_receipt=rcpt,
+        output_dir=tmp_path / "out_v2_ev",
+        allow_unmerged_commit=True,
+    )
+    ev_ledger = json.loads((tmp_path / "pkt_v2_ev" / "verified-ledger.json").read_text())
+    # r_extra was filtered out; c_g1 deduplicated -> exactly 4 policies in bundle!
+    assert len(ev_ledger["eval_policies"]) == 4
+    assert ev_ledger["anchor_eval"]["anchor_pool"] == "v2"
+    assert ev_ledger["anchor_eval"]["seed_bank"] == "heldout"
+    assert ev_ledger["anchor_eval"]["opponent_seat_counts"] == [4, 3, 3, 1, 2, 2, 1]
+    assert ev_ledger["anchor_eval"]["reference_sha256s"] == [
+        sha256_file(c_g1),
+        sha256_file(r_rwakc2),
+        sha256_file(r_med),
+    ]
+    ev_mf = json.loads(Path(ev_pkt["manifest_path"]).read_text(encoding="utf-8"))
+    assert ev_mf["env"]["V3_PPO_EVAL_SEED"] == str(anchor_eval_mod.ANCHOR_HELDOUT_EVAL_SEED)
+
+    # Run staged Colab-style CLI (passing both --seed and --anchor-seed-bank as job.sh does)
+    # after deleting original checkpoint files to prove zero local path dependency on Colab!
+    moved_dir = tmp_path / "moved_away"
+    moved_dir.mkdir()
+    for src_f in (c_g1, c_plat, r_rwakc2, r_med, r_extra):
+        shutil.move(str(src_f), str(moved_dir / src_f.name))
+
+    capsys.readouterr()
+    out_run = tmp_path / "out_v2_run"
+    rc = arena_eval_main(
+        [
+            "--input-dir",
+            str(tmp_path / "pkt_v2_ev" / "inputs"),
+            "--ledger",
+            str(tmp_path / "pkt_v2_ev" / "inputs" / "verified-ledger.json"),
+            "--mode",
+            "anchor",
+            "--anchor-pool",
+            "v2",
+            "--anchor-seed-bank",
+            "heldout",
+            "--seed",
+            str(anchor_eval_mod.ANCHOR_HELDOUT_EVAL_SEED),
+            "--num-envs",
+            "2",
+            "--burnin-ticks",
+            "4",
+            "--window-ticks",
+            "12",
+            "--anchor-telemetry",
+            "--bootstrap-samples",
+            "50",
+            "--device",
+            "cpu",
+            "--output-dir",
+            str(out_run),
+        ]
+    )
+    assert rc == 0
+    res_v2 = json.loads((out_run / "eval_result.json").read_text(encoding="utf-8"))
+    assert res_v2["anchor_pool"] == "v2"
+    assert res_v2["seed_bank"] == "heldout"
+    assert res_v2["seed"] == anchor_eval_mod.ANCHOR_HELDOUT_EVAL_SEED
+    assert [o["seats_per_world"] for o in res_v2["reference_pool"]["opponents"]] == [
+        4.0,
+        3.0,
+        3.0,
+        1.0,
+        2.0,
+        2.0,
+        1.0,
+    ]
+    md_v2 = (out_run / "summary.md").read_text(encoding="utf-8")
+    assert "**Pool:** `v2`" in md_v2
+    assert "**Seed Bank:** `heldout`" in md_v2
+
+    # anchor_combine refuses merging v2 session with a modified-pool session.
+    bad_v1_dir = tmp_path / "fake_v1_sess"
+    bad_v1_dir.mkdir()
+    fake_v1 = copy.deepcopy(res_v2)
+    fake_v1.pop("anchor_pool", None)
+    fake_v1["eval_config"].pop("anchor_pool", None)
+    (bad_v1_dir / "eval_result.json").write_text(json.dumps(fake_v1) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="anchor_pool"):
+        combine_anchor_results(tmp_path / "comb_bad_pool", [out_run, bad_v1_dir])

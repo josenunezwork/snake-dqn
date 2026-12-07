@@ -164,6 +164,12 @@ elif [ "$MODE" = "eval" ]; then
   if [ -n "${V3_PPO_EVAL_OPPONENT_POLICY:-}" ]; then
     EVAL_ARGS+=(--opponent-policy "$V3_PPO_EVAL_OPPONENT_POLICY")
   fi
+  if [ -n "${V3_PPO_ANCHOR_POOL:-}" ]; then
+    EVAL_ARGS+=(--anchor-pool "$V3_PPO_ANCHOR_POOL")
+  fi
+  if [ -n "${V3_PPO_ANCHOR_SEED_BANK:-}" ]; then
+    EVAL_ARGS+=(--anchor-seed-bank "$V3_PPO_ANCHOR_SEED_BANK")
+  fi
   if [ -n "${V3_PPO_ANCHOR_SCRIPTED:-}" ]; then
     EVAL_ARGS+=(--anchor-scripted "$V3_PPO_ANCHOR_SCRIPTED")
   fi

@@ -119,8 +119,17 @@ def _extract_session_signature(payload: Mapping[str, Any], *, src_label: str) ->
     if not isinstance(cands_raw, Sequence) or isinstance(cands_raw, (str, bytes)) or not cands_raw:
         raise ValueError(f"{src_label}: anchor result contains zero completed candidates")
 
+    opps_raw = ref_pool.get("opponents", [])
+    seats_by_opp = (
+        [round(float(o["seats_per_world"]), 4) for o in opps_raw if "seats_per_world" in o]
+        if isinstance(opps_raw, Sequence) and not isinstance(opps_raw, (str, bytes))
+        else []
+    )
+    raw_seat_counts = cfg.get("opponent_seat_counts", ref_pool.get("opponent_seat_counts"))
     sig: dict[str, Any] = {
         "seed": int(payload["seed"]),
+        "seed_bank": payload.get("seed_bank", cfg.get("seed_bank")),
+        "anchor_pool": payload.get("anchor_pool", cfg.get("anchor_pool")),
         "num_envs": int(cfg["num_envs"]),
         "num_snakes": int(cfg["num_snakes"]),
         "learner_slots": int(cfg["learner_slots"]),
@@ -130,6 +139,10 @@ def _extract_session_signature(payload: Mapping[str, Any], *, src_label: str) ->
         "reference_sha256s": ref_shas,
         "reference_temperature": eff_ref_temp,
         "scripted_opponents": scripted_list,
+        "opponent_seat_counts": (
+            [int(x) for x in raw_seat_counts] if raw_seat_counts is not None else None
+        ),
+        "seats_per_world": seats_by_opp,
     }
     if cfg.get("obs_layout") is not None:
         sig["obs_layout"] = dict(cfg["obs_layout"])
@@ -184,6 +197,8 @@ def combine_anchor_results(
     ref_file, ref_payload, ref_sig = loaded_sessions[0]
     compare_keys = (
         "seed",
+        "seed_bank",
+        "anchor_pool",
         "num_envs",
         "num_snakes",
         "learner_slots",
@@ -193,6 +208,8 @@ def combine_anchor_results(
         "reference_sha256s",
         "reference_temperature",
         "scripted_opponents",
+        "opponent_seat_counts",
+        "seats_per_world",
     )
     for cur_file, _, cur_sig in loaded_sessions[1:]:
         mismatches: list[str] = []
@@ -468,6 +485,10 @@ def combine_anchor_results(
         "standings": ranked_standings,
         "pairwise_comparisons": pairwise_comparisons,
     }
+    if ref_sig.get("anchor_pool") is not None:
+        combined_payload["anchor_pool"] = ref_sig["anchor_pool"]
+    if ref_sig.get("seed_bank") is not None:
+        combined_payload["seed_bank"] = ref_sig["seed_bank"]
 
     out_path.mkdir(parents=True, exist_ok=True)
     json_sha = write_create_only_json(out_json_path, combined_payload)
