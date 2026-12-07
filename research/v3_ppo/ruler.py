@@ -58,6 +58,7 @@ from research.v3_ppo.job import run_training_job
 from research.v3_ppo.net import build_ego_multiscale_net
 from research.v3_ppo.resume import (
     resolve_resume_checkpoint,
+    validate_staged_historical_pool,
     validate_staged_ledger_resume,
     verify_staged_checkpoint,
     write_latest_checkpoint_manifest,
@@ -1076,7 +1077,19 @@ def _canary_stage_verify_staged_input(
     ledger_path: Path | None,
     resolved_dev: torch.device,
 ) -> dict[str, Any] | None:
-    """Stage 1 of canary suite: validate optional staged continuation checkpoint."""
+    """Stage 1 of canary suite: validate optional staged continuation checkpoint & league pool."""
+    staged_pool = validate_staged_historical_pool(input_dir=input_dir, ledger_path=ledger_path)
+    if staged_pool is not None:
+        from research.v3_ppo.arena_eval import load_eval_policy_bundle
+
+        _ = load_eval_policy_bundle(
+            staged_pool["bundle_path"],
+            device=resolved_dev,
+            expected_bundle_sha256=str(staged_pool["sha256"]),
+            expected_policies=staged_pool["policies"],
+            compile_model=False,
+        )
+        _cleanup_device_memory(resolved_dev)
     staged_meta = validate_staged_ledger_resume(input_dir=input_dir, ledger_path=ledger_path)
     if staged_meta is None:
         return None

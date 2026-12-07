@@ -1357,6 +1357,9 @@ def test_recipe_override_allowlist_and_config_type_range_validation(tmp_path: Pa
         "reward_length_delta_coef",
         "reward_kill_coef",
         "reward_death_penalty",
+        "reward_death_mode",
+        "reward_death_length_coef",
+        "reward_death_min_length",
         "gamma",
         "gae_lambda",
         "entropy_coef",
@@ -1365,6 +1368,18 @@ def test_recipe_override_allowlist_and_config_type_range_validation(tmp_path: Pa
         "minibatch_size",
         "rollout_len",
         "clip_ratio",
+        "league_learner_slots",
+        "league_historical_slots",
+        "league_scripted_slots",
+        "league_scripted_opponents",
+        "league_sampling",
+        "league_pfsp_power",
+        "league_self_snapshot_every_updates",
+        "league_max_pool_size",
+        "league_pool_eviction",
+        "league_reassign_mode",
+        "league_resample_every_updates",
+        "world_reset_age_ticks",
     )
     assert RECIPE_OVERRIDE_KEYS == expected_allowlist
     assert format_recipe_overrides({}) == "none"

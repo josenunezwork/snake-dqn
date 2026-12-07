@@ -53,15 +53,18 @@ from research.v3_ppo.exports import (
     exported_payload_bytes,
     write_create_only_json,
 )
+from research.v3_ppo.league import HistoricalPoolMember, load_historical_pool_members
 from research.v3_ppo.resume import (
     resolve_resume_checkpoint,
     select_best_resume_candidate,
+    validate_staged_historical_pool,
     validate_staged_ledger_resume,
     write_latest_checkpoint_manifest,
 )
 from research.v3_ppo.trainer import StopRequestedError, V3PPOTrainer
 
 V3_PPO_TRAIN_RESULT_SCHEMA = "v3-ppo-train-result/v1"
+LEAGUE_LOG_INTERVAL_UPDATES: int = 25
 
 
 # ---------------------------------------------------------------------------
@@ -260,6 +263,7 @@ def _format_progress_line(
     wall_elapsed: float,
     eval_wall_total: float = 0.0,
     eval_metrics: dict[str, Any] | None = None,
+    log_update_times: bool = False,
 ) -> str:
     """Format one ``V3_PPO_PROGRESS`` telemetry line for a completed training update.
 
@@ -284,6 +288,12 @@ def _format_progress_line(
         f"eval_wall_s={eval_wall_total:.2f} "
         f"eval_wall_pct={eval_share_pct:.2f}"
     )
+    if log_update_times and "update_seconds" in step_metrics:
+        line += (
+            f" upd_s={float(step_metrics['update_seconds']):.3f}"
+            f" collect_s={float(step_metrics['collect_seconds']):.3f}"
+            f" learn_s={float(step_metrics['learn_seconds']):.3f}"
+        )
     if eval_metrics is not None and not bool(eval_metrics.get("aborted", False)):
         comb = eval_metrics["combined"]
         line += (
@@ -309,6 +319,9 @@ def _snapshot_clean_state(t_ref: V3PPOTrainer) -> dict[str, Any]:
         "learner_steps_collected": int(t_ref.learner_steps_collected),
         "episodes_completed": int(t_ref.episodes_completed),
         "last_rollout_mean_ep_return": float(t_ref.last_rollout_mean_ep_return),
+        "world_resets_executed": int(t_ref.world_resets_executed),
+        "truncated_episodes_completed": int(t_ref.truncated_episodes_completed),
+        "last_rollout_mean_trunc_ep_return": float(t_ref.last_rollout_mean_trunc_ep_return),
         "last_eval": t_ref.last_eval_metrics,
     }
 
@@ -365,6 +378,8 @@ class _JobRunState:
     published_periodic_fulls: int = 0
     last_measured_full_bytes: int | None = None
     allow_recipe_change: bool = False
+    historical_pool_paths: tuple[Path, ...] = ()
+    staged_pool_meta: dict[str, Any] | None = None
 
     def wall_expired(self) -> bool:
         if self.max_wall_seconds is None:
@@ -417,6 +432,47 @@ def _stage_init_job_dirs_and_config(
     return out, wrk, work_ckpts, out_ckpts, eff_max_export_bytes
 
 
+def _load_initial_league_pool_for_job(
+    *,
+    cfg: V3PPOConfig,
+    device: str | torch.device,
+    staged_pool_meta: dict[str, Any] | None,
+    historical_pool_paths: Sequence[Path | str] | None,
+) -> list[HistoricalPoolMember]:
+    """Load initial historical pool members from staged bundle and/or CLI ``--historical-pool``."""
+    if not cfg.league_enabled or int(cfg.league_historical_slots) <= 0:
+        return []
+    from research.arena_ppo.runtime import normalize_device
+    from research.v3_ppo.config import obs_layout_from_game_config
+    from research.v3_ppo.eval import preserve_rng_state
+
+    dev = normalize_device(device)
+    obs_layout = obs_layout_from_game_config(cfg.game_config)
+    extra_paths: list[Path] = []
+    if historical_pool_paths:
+        from research.v3_ppo.arena_eval import discover_eval_checkpoints
+
+        extra_paths = discover_eval_checkpoints(
+            [Path(p) for p in historical_pool_paths], min_checkpoints=1
+        )
+    with preserve_rng_state():
+        return load_historical_pool_members(
+            cfg=cfg,
+            obs_layout=obs_layout,
+            device=dev,
+            bundle_path=(
+                Path(staged_pool_meta["bundle_path"]) if staged_pool_meta is not None else None
+            ),
+            expected_bundle_sha256=(
+                str(staged_pool_meta["sha256"]) if staged_pool_meta is not None else None
+            ),
+            expected_entries=(
+                staged_pool_meta["policies"] if staged_pool_meta is not None else None
+            ),
+            checkpoint_paths=extra_paths if extra_paths else None,
+        )
+
+
 def _stage_init_trainer_and_resume(
     *,
     cfg: V3PPOConfig,
@@ -426,10 +482,18 @@ def _stage_init_trainer_and_resume(
     work_ckpts: Path,
     out_ckpts: Path,
     allow_recipe_change: bool = False,
-) -> tuple[V3PPOTrainer, dict[str, Any] | None, dict[str, Any] | None]:
+    historical_pool_paths: Sequence[Path | str] | None = None,
+) -> tuple[V3PPOTrainer, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
     """Construct trainer, load best resume checkpoint if present, or write ``u0000000`` anchor."""
     staged_meta = validate_staged_ledger_resume(input_dir=input_dir, ledger_path=ledger_path)
-    trainer = V3PPOTrainer(cfg, device=device)
+    staged_pool_meta = validate_staged_historical_pool(input_dir=input_dir, ledger_path=ledger_path)
+    init_pool = _load_initial_league_pool_for_job(
+        cfg=cfg,
+        device=device,
+        staged_pool_meta=staged_pool_meta,
+        historical_pool_paths=historical_pool_paths,
+    )
+    trainer = V3PPOTrainer(cfg, device=device, historical_pool=init_pool)
     resumed_from: dict[str, Any] | None = None
 
     initial_cand = select_best_resume_candidate(
@@ -480,7 +544,7 @@ def _stage_init_trainer_and_resume(
         if not artifact_or_sidecar_exists(init_anchor):
             trainer.save_light_checkpoint(init_anchor, restart_generation=0)
 
-    return trainer, staged_meta, resumed_from
+    return trainer, staged_meta, resumed_from, staged_pool_meta
 
 
 def _stage_recover_trainer_in_session(state: _JobRunState, exc: RuntimeError) -> None:
@@ -517,7 +581,13 @@ def _stage_recover_trainer_in_session(state: _JobRunState, exc: RuntimeError) ->
     if rec_dev.type == "cuda":
         torch.cuda.empty_cache()
 
-    state.trainer = V3PPOTrainer(state.cfg, device=rec_dev)
+    init_pool = _load_initial_league_pool_for_job(
+        cfg=state.cfg,
+        device=rec_dev,
+        staged_pool_meta=state.staged_pool_meta,
+        historical_pool_paths=state.historical_pool_paths,
+    )
+    state.trainer = V3PPOTrainer(state.cfg, device=rec_dev, historical_pool=init_pool)
     rec_cand = select_best_resume_candidate(
         work_ckpts=state.work_ckpts,
         out_ckpts=state.out_ckpts,
@@ -983,6 +1053,11 @@ def _stage_finalize_training_job(
         if state.updates_this_session > 0
         else 0.0
     )
+    if state.trainer.league is not None and state.updates_this_session > 0:
+        print(
+            state.trainer.league.format_log_line(update=int(final_summary["updates_completed"])),
+            flush=True,
+        )
     result_path = state.out / "train_result.json"
     if not artifact_or_sidecar_exists(result_path):
         result_payload = {
@@ -1025,6 +1100,16 @@ def _stage_finalize_training_job(
             "config": state.cfg.to_dict(),
             "wall_seconds": round(total_wall_sec, 4),
         }
+        if state.trainer.league is not None:
+            result_payload["league_stats"] = state.trainer.league.stats_summary()
+        if int(state.cfg.world_reset_age_ticks) > 0:
+            result_payload["world_resets_executed"] = int(final_summary["world_resets_executed"])
+            result_payload["truncated_episodes_completed"] = int(
+                final_summary["truncated_episodes_completed"]
+            )
+            result_payload["last_rollout_mean_trunc_ep_return"] = round(
+                float(final_summary["last_rollout_mean_trunc_ep_return"]), 6
+            )
         write_create_only_json(result_path, result_payload)
     phase_stamp(
         "train_loop",
@@ -1047,6 +1132,8 @@ def run_training_job(
     max_wall_seconds: float | None = None,
     max_session_export_bytes: int | None = None,
     allow_recipe_change: bool = False,
+    historical_pool: Sequence[Path | str] | None = None,
+    log_update_times: bool | None = None,
     step_hook: Callable[[V3PPOTrainer, int], None] | None = None,
 ) -> dict[str, Any]:
     """Execute training loop with wall-clock eval, LIGHT/FULL checkpoints, and crash recovery.
@@ -1064,6 +1151,14 @@ def run_training_job(
         ``train_result.json`` even if the device context is dead.
     """
     eff_allow_recipe_change = bool(allow_recipe_change)
+    env_log_ut = parse_env_bool(
+        "V3_PPO_LOG_UPDATE_TIMES", os.environ.get("V3_PPO_LOG_UPDATE_TIMES")
+    )
+    eff_log_update_times = (
+        bool(log_update_times)
+        if log_update_times is not None
+        else bool(env_log_ut if env_log_ut is not None else False)
+    )
     out, wrk, work_ckpts, out_ckpts, eff_max_export_bytes = _stage_init_job_dirs_and_config(
         cfg=cfg,
         output_dir=output_dir,
@@ -1072,7 +1167,8 @@ def run_training_job(
         allow_recipe_change=eff_allow_recipe_change,
     )
     wall_t0 = time.monotonic()
-    trainer, staged_meta, resumed_from = _stage_init_trainer_and_resume(
+    eff_hist_paths = tuple(Path(p) for p in historical_pool) if historical_pool else ()
+    trainer, staged_meta, resumed_from, staged_pool_meta = _stage_init_trainer_and_resume(
         cfg=cfg,
         device=device,
         input_dir=input_dir,
@@ -1080,6 +1176,7 @@ def run_training_job(
         work_ckpts=work_ckpts,
         out_ckpts=out_ckpts,
         allow_recipe_change=eff_allow_recipe_change,
+        historical_pool_paths=eff_hist_paths,
     )
     cfg = trainer.cfg
     cfg_json_path = out / "config.json"
@@ -1118,6 +1215,8 @@ def run_training_job(
         last_eval_mono=now_init,
         est_light_bytes=get_net_preset(cfg.net_size).est_light_checkpoint_bytes,
         allow_recipe_change=eff_allow_recipe_change,
+        historical_pool_paths=eff_hist_paths,
+        staged_pool_meta=staged_pool_meta,
     )
 
     with SignalStopFlag() as stop_flag:
@@ -1207,9 +1306,21 @@ def run_training_job(
                             wall_elapsed=now_mono - state.wall_t0,
                             eval_wall_total=state.eval_wall_seconds_total,
                             eval_metrics=eval_res,
+                            log_update_times=eff_log_update_times,
                         ),
                         flush=True,
                     )
+                    if state.trainer.league is not None and (
+                        state.updates_this_session == 1
+                        or "league_snapshot_added" in step_metrics
+                        or int(state.trainer.updates_completed) % LEAGUE_LOG_INTERVAL_UPDATES == 0
+                    ):
+                        print(
+                            state.trainer.league.format_log_line(
+                                update=int(state.trainer.updates_completed)
+                            ),
+                            flush=True,
+                        )
                     # Compute boundary stop decision ONCE per update and reuse it for both
                     # `final_boundary` and loop exit so a due periodic FULL can never publish
                     # before the final LIGHT if `wall_expired()` trips during checkpointing.
@@ -1273,6 +1384,8 @@ class EffectiveTrainJobConfig:
     max_session_export_bytes: int | None
     recipe_overrides: dict[str, Any] = field(default_factory=dict)
     allow_recipe_change: bool = False
+    historical_pool: tuple[Path, ...] = ()
+    log_update_times: bool = False
 
 
 def _merge_config_json_overlay(
@@ -1342,6 +1455,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=None,
         help="Permit allow-listed recipe field changes when resuming from a checkpoint.",
+    )
+    parser.add_argument(
+        "--historical-pool",
+        nargs="+",
+        type=Path,
+        default=None,
+        help="Checkpoint file(s), directory, or .txt/.json list for opponent league historical pool.",
     )
 
     parser.add_argument("--num-envs", type=int, default=None)
@@ -1416,6 +1536,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     parser.add_argument("--max-wall-seconds", type=float, default=None)
     parser.add_argument("--max-session-export-bytes", type=int, default=None)
+    parser.add_argument(
+        "--log-update-times",
+        dest="log_update_times",
+        action="store_true",
+        default=None,
+        help="Include per-update upd_s/collect_s/learn_s fields on V3_PPO_PROGRESS lines.",
+    )
     return parser
 
 
@@ -1590,6 +1717,14 @@ def resolve_effective_train_config(
         else bool(env_allow_recipe if env_allow_recipe is not None else False)
     )
 
+    env_log_ut = parse_env_bool("V3_PPO_LOG_UPDATE_TIMES", env.get("V3_PPO_LOG_UPDATE_TIMES"))
+    cli_log_ut = getattr(args, "log_update_times", None)
+    eff_log_update_times = (
+        bool(cli_log_ut)
+        if cli_log_ut is not None
+        else bool(env_log_ut if env_log_ut is not None else False)
+    )
+
     resolved_cfg = V3PPOConfig.from_dict(cfg_dict)
     resolved_recipe_overrides = recipe_overrides_from_default(resolved_cfg)
 
@@ -1604,6 +1739,8 @@ def resolve_effective_train_config(
         max_session_export_bytes=eff_max_export_bytes,
         recipe_overrides=resolved_recipe_overrides,
         allow_recipe_change=eff_allow_recipe_change,
+        historical_pool=(tuple(Path(p) for p in getattr(args, "historical_pool", None) or ())),
+        log_update_times=eff_log_update_times,
     )
 
 
@@ -1621,6 +1758,8 @@ def main(argv: list[str] | None = None) -> int:
         max_wall_seconds=eff.max_wall_seconds,
         max_session_export_bytes=eff.max_session_export_bytes,
         allow_recipe_change=eff.allow_recipe_change,
+        historical_pool=eff.historical_pool,
+        log_update_times=eff.log_update_times,
     )
     if res.get("status") != "PASS":
         return 1
