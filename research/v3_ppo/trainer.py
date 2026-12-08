@@ -1424,6 +1424,7 @@ class V3PPOTrainer:
             update=int(self.updates_completed),
             reference=ckpt_cfg,
             candidate=self.cfg,
+            include_num_envs=allow_num_envs_change,
         )
         if ckpt_cfg.recipe_change_history or recipe_change is not None:
             self.cfg = merge_and_append_recipe_history(

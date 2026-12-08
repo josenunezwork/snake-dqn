@@ -2644,9 +2644,12 @@ def test_light_continuation_allows_num_envs_override_and_refuses_full_resume(
         output_dir=out_light,
     )
     assert prep_summary["memory_estimate"]["num_envs"] == 2
+    expected_num_envs_rec = {"update": 1, "changed_fields": {"num_envs": {"old": 4, "new": 2}}}
+    assert prep_summary["recipe_change"] == expected_num_envs_rec
     mf_light = json.loads((pkt_light / "dispatch-manifest.json").read_text(encoding="utf-8"))
     staged_cfg = V3PPOConfig.from_dict(json.loads(mf_light["env"]["V3_PPO_CONFIG_JSON"]))
     assert staged_cfg.num_envs == 2
+    assert list(staged_cfg.recipe_change_history) == [expected_num_envs_rec]
 
     run_cfg = replace(staged_cfg, total_updates=2, eval_every_minutes=0.0)
     res = run_training_job(
@@ -2662,6 +2665,15 @@ def test_light_continuation_allows_num_envs_override_and_refuses_full_resume(
     assert res["updates_this_session"] == 1
     assert res["resumed_from"]["checkpoint_kind"] == "light"
     assert res["resumed_from"]["worlds_reinitialized"] is True
+    assert res["resumed_from"]["recipe_change"] == expected_num_envs_rec
+    assert res["config"]["recipe_change_history"] == [expected_num_envs_rec]
+    out_light_cfg = json.loads((out_light / "config.json").read_text(encoding="utf-8"))
+    assert out_light_cfg["recipe_change_history"] == [expected_num_envs_rec]
+    cont_light_raw = torch.load(
+        out_light / "checkpoints" / "light_u0000002.pt", map_location="cpu", weights_only=False
+    )
+    assert cont_light_raw["recipe_change_history"] == [expected_num_envs_rec]
+    assert cont_light_raw["config"]["recipe_change_history"] == [expected_num_envs_rec]
 
     # Exact in-place resume in existing output_dir still refuses changing num_envs!
     with pytest.raises(ValueError, match="Existing config.json mismatch on immutable key"):
@@ -2676,6 +2688,9 @@ def test_light_continuation_allows_num_envs_override_and_refuses_full_resume(
     grow_tr = V3PPOTrainer(replace(base_cfg, num_envs=6, total_updates=2), device="cpu")
     grow_info = grow_tr.load_checkpoint(light_work)
     assert grow_info["checkpoint_kind"] == "light"
+    expected_grow_rec = {"update": 1, "changed_fields": {"num_envs": {"old": 4, "new": 6}}}
+    assert grow_info["recipe_change"] == expected_grow_rec
+    assert list(grow_tr.cfg.recipe_change_history) == [expected_grow_rec]
     assert grow_tr.sim.E == 6
     grow_step = grow_tr.train_step()
     assert grow_tr.updates_completed == 2

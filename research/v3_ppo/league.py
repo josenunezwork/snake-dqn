@@ -1,4 +1,23 @@
-"""Mixed-seat opponent league (frozen historical pool + scripted bots + PFSP) for Game V3.1 PPO."""
+"""Mixed-seat opponent league (frozen historical pool + scripted bots + PFSP) for Game V3.1 PPO.
+
+Runtime & synchronization profile:
+  - ``league_reassign_mode="periodic"`` runs with zero per-tick host synchronizations during
+    rollouts. ``league_historical_per_world=False`` (default) preserves per-seat historical pool
+    sampling; ``league_historical_per_world=True`` assigns one historical pool member per world on
+    ``resample_worlds`` for contiguous forward slices and unconfounded co-world learner PFSP rates.
+  - ``league_reassign_mode="respawn"`` updates seat RNG draws and scripted bot masks on device
+    without ``_rebuild_device_caches()`` calls. When ``len(pool) > 1``,
+    ``_refresh_respawn_hist_groups_if_needed`` performs one compact ``(2 + P)``-int64
+    ``.cpu().tolist()`` header transfer per tick after respawn checks so eager ``model.act`` only
+    dispatches active pool members, and with mixed historical ``ObsConfig`` layouts (`13`-ch +
+    `15`-ch) reuses per-layout ``LearnerIndex`` / ``ObservationBatch`` buffers unless a respawning
+    seat switches between distinct ``ObsConfig`` layouts.
+  - Respawn-mode parity scope: device-side respawn matches CPU mask reassignment bit-for-bit on
+    CPU/CUDA (`float64` CDF) with a single ``ObsConfig`` and uncompiled ``fp32`` actors; MPS uses a
+    ``float32`` CDF, mixed ``ObsConfig`` pools order ``opp_gen`` draws by
+    ``(obs_config, member_id)``, and ``bf16`` / ``torch.compile`` may reorder floating-point
+    reductions.
+"""
 
 from __future__ import annotations
 
@@ -412,6 +431,7 @@ class LeagueManager:
         self.max_pool_size: int = int(cfg.league_max_pool_size)
         self.eviction_mode: LeaguePoolEviction = cfg.league_pool_eviction
         self.reassign_mode: LeagueReassignMode = cfg.league_reassign_mode
+        self.historical_per_world: bool = bool(cfg.league_historical_per_world)
         self.self_snapshot_every_updates: int = int(cfg.league_self_snapshot_every_updates)
         self.resample_every_updates: int = int(cfg.league_resample_every_updates)
 
@@ -547,6 +567,10 @@ class LeagueManager:
             (self.num_envs, self.num_snakes), -1, dtype=torch.long, device=self.device
         )
         self._respawn_hist_changed_dev: torch.Tensor | None = None
+        self._respawn_obs_cfg_changed_dev: torch.Tensor | None = None
+        self._pool_obs_cfg_cache_key: tuple[ObsConfig, ...] | None = None
+        self._pool_obs_cfg_id_dev: torch.Tensor | None = None
+        self._pool_obs_cfg_unique_count: int = 0
         self._pool_cdf_cache_key: tuple[Any, ...] | None = None
         self._pool_cdf_dev: torch.Tensor | None = None
         self._flat_pool_idx_dev: torch.Tensor | None = None
@@ -568,8 +592,16 @@ class LeagueManager:
         if self.pool or self.scripted_slots > 0:
             self.resample_worlds(sim=sim)
 
+    def _refresh_script_role_masks_from_cpu(self) -> None:
+        """Rebuild cached ``_script_role_masks_dev`` from synced ``_world_script_bot_idx_cpu``."""
+        self._script_role_masks_dev.clear()
+        if self.scripted_slots > 0 and self.scripted_opponents:
+            for b_idx, bot_name in enumerate(self.scripted_opponents):
+                if bool(np.any(self._world_script_bot_idx_cpu == b_idx)):
+                    self._script_role_masks_dev[bot_name] = self._script_bot_en_dev == b_idx
+
     def _sync_device_seats_to_cpu(self) -> None:
-        """Flush device-resident respawn seat updates back to CPU mirrors on demand."""
+        """Flush device-resident respawn seat updates back to CPU mirrors and refresh role masks."""
         if not self._device_seats_dirty:
             return
         if self.historical_slots > 0:
@@ -586,6 +618,7 @@ class LeagueManager:
             self._script_reassign_count_cpu = (
                 self._script_reassign_count_dev.detach().cpu().numpy().astype(np.int64, copy=True)
             )
+            self._refresh_script_role_masks_from_cpu()
         self._seat_reassignments_cpu += int(
             self._seat_reassignments_delta_dev.detach().cpu().item()
         )
@@ -657,6 +690,23 @@ class LeagueManager:
             self._pool_cdf_dev = torch.as_tensor(cdf, dtype=cdf_dtype, device=self.device)
             self._pool_cdf_cache_key = key
         return self._pool_cdf_dev
+
+    def _get_pool_obs_cfg_id_dev(self) -> tuple[torch.Tensor, int]:
+        """Return cached ``(pool_obs_cfg_id_dev, num_unique_obs_cfgs)`` for ``self.pool``."""
+        key = tuple(m.obs_layout.obs_config for m in self.pool)
+        if self._pool_obs_cfg_id_dev is None or self._pool_obs_cfg_cache_key != key:
+            unique_map: dict[ObsConfig, int] = {}
+            ids: list[int] = []
+            for oc in key:
+                gid = unique_map.get(oc)
+                if gid is None:
+                    gid = len(unique_map)
+                    unique_map[oc] = gid
+                ids.append(gid)
+            self._pool_obs_cfg_id_dev = torch.tensor(ids, dtype=torch.long, device=self.device)
+            self._pool_obs_cfg_unique_count = len(unique_map)
+            self._pool_obs_cfg_cache_key = key
+        return self._pool_obs_cfg_id_dev, self._pool_obs_cfg_unique_count
 
     def bind_sim(self, sim: GameV3Sim) -> None:
         """Update bound ``GameV3Sim`` reference (e.g. after LIGHT checkpoint reinitialization)."""
@@ -790,8 +840,8 @@ class LeagueManager:
             cdf = np.cumsum(probs)
             cdf[-1] = 1.0
             scale = float(1 << 63)
-            if self.reassign_mode == "periodic":
-                # Assign one historical pool member per world so co-world historical seats
+            if self.reassign_mode == "periodic" and self.historical_per_world:
+                # Opt-in: assign one historical pool member per world so co-world historical seats
                 # form contiguous batches and PFSP co-world learner rates stay unconfounded.
                 draws_w = rng_u63_np(
                     self.seed,
@@ -919,11 +969,24 @@ class LeagueManager:
                     .clamp(0, len(self.pool) - 1)
                     .view(self.num_envs, self.historical_slots)
                 )
-                resp_any = hist_resp.any()
+                hist_member_changed = hist_resp & (chosen_h != self._hist_pool_idx_dev)
+                resp_any = hist_member_changed.any()
                 if self._respawn_hist_changed_dev is None:
                     self._respawn_hist_changed_dev = resp_any
                 else:
                     self._respawn_hist_changed_dev = self._respawn_hist_changed_dev | resp_any
+                cfg_ids_dev, n_unique_cfgs = self._get_pool_obs_cfg_id_dev()
+                if n_unique_cfgs > 1:
+                    cfg_changed = hist_member_changed & (
+                        cfg_ids_dev[chosen_h] != cfg_ids_dev[self._hist_pool_idx_dev]
+                    )
+                    cfg_any = cfg_changed.any()
+                    if self._respawn_obs_cfg_changed_dev is None:
+                        self._respawn_obs_cfg_changed_dev = cfg_any
+                    else:
+                        self._respawn_obs_cfg_changed_dev = (
+                            self._respawn_obs_cfg_changed_dev | cfg_any
+                        )
             self._hist_reassign_count_dev = new_h_counts
             self._hist_pool_idx_dev = torch.where(hist_resp, chosen_h, self._hist_pool_idx_dev)
             self._flat_pool_idx_dev = self._hist_pool_idx_dev.reshape(-1)
@@ -1036,14 +1099,19 @@ class LeagueManager:
                 )
             )
 
-    def _rebuild_hist_obs_groups_from_device(self, counts_list: Sequence[int]) -> None:
+    def _rebuild_hist_obs_groups_from_device(
+        self,
+        counts_list: Sequence[int],
+        *,
+        obs_cfg_changed: bool = True,
+    ) -> None:
         """Group active historical seats by ``ObsConfig`` on device after respawn changes."""
-        self._active_hist_obs_groups.clear()
         if (
             self.historical_slots <= 0
             or not self._active_hist_groups
             or self._flat_pool_idx_dev is None
         ):
+            self._active_hist_obs_groups.clear()
             return
         assert self.hist_index is not None
         unique_cfgs = list(
@@ -1053,6 +1121,7 @@ class LeagueManager:
             )
         )
         if len(unique_cfgs) == 1:
+            self._active_hist_obs_groups.clear()
             only_cfg = unique_cfgs[0]
             if (
                 self._hist_obs is None
@@ -1073,6 +1142,55 @@ class LeagueManager:
             )
             return
 
+        prev_by_cfg = {g.obs_config: g for g in self._active_hist_obs_groups}
+        can_reuse_layout_partitions = (
+            not obs_cfg_changed
+            and len(prev_by_cfg) == len(unique_cfgs)
+            and set(prev_by_cfg.keys()) == set(unique_cfgs)
+            and all(g.hist_flat_rows is not None for g in prev_by_cfg.values())
+        )
+        if can_reuse_layout_partitions:
+            reused_groups: list[_HistObsGroup] = []
+            for grp_cfg in unique_cfgs:
+                prev_grp = prev_by_cfg[grp_cfg]
+                assert prev_grp.hist_flat_rows is not None
+                grp_entries = [
+                    (p_idx, r_idx)
+                    for p_idx, r_idx, _ in self._active_hist_groups
+                    if self.pool[p_idx].obs_layout.obs_config == grp_cfg
+                ]
+                grp_members_reused: list[tuple[int, torch.Tensor, tuple[int, int] | None]] = []
+                if len(grp_entries) == 1:
+                    only_p = grp_entries[0][0]
+                    g_cnt = prev_grp.learner_index.count
+                    grp_members_reused.append(
+                        (
+                            only_p,
+                            torch.arange(g_cnt, dtype=torch.long, device=self.device),
+                            (0, g_cnt),
+                        )
+                    )
+                else:
+                    grp_flat_pool = self._flat_pool_idx_dev.index_select(0, prev_grp.hist_flat_rows)
+                    order_sub = torch.argsort(grp_flat_pool, stable=True)
+                    off = 0
+                    for p_idx, _ in grp_entries:
+                        c_i = int(counts_list[p_idx])
+                        grp_members_reused.append((p_idx, order_sub[off : off + c_i], None))
+                        off += c_i
+                reused_groups.append(
+                    _HistObsGroup(
+                        obs_config=grp_cfg,
+                        learner_index=prev_grp.learner_index,
+                        obs_batch=prev_grp.obs_batch,
+                        members=grp_members_reused,
+                        hist_flat_rows=prev_grp.hist_flat_rows,
+                    )
+                )
+            self._active_hist_obs_groups = reused_groups
+            return
+
+        self._active_hist_obs_groups.clear()
         self._hist_obs = None
         m_hist = self.hist_index.count
         for grp_cfg in unique_cfgs:
@@ -1130,19 +1248,29 @@ class LeagueManager:
             or len(self.pool) <= 1
         ):
             self._respawn_hist_changed_dev = None
+            self._respawn_obs_cfg_changed_dev = None
             return
         p_cnt = len(self.pool)
         counts_dev = torch.bincount(self._flat_pool_idx_dev, minlength=p_cnt)
+        cfg_flag_dev = (
+            self._respawn_obs_cfg_changed_dev.view(1).to(torch.int64)
+            if self._respawn_obs_cfg_changed_dev is not None
+            else torch.zeros((1,), dtype=torch.int64, device=self.device)
+        )
         header_cpu = (
-            torch.cat((self._respawn_hist_changed_dev.view(1).to(torch.int64), counts_dev))
+            torch.cat(
+                (self._respawn_hist_changed_dev.view(1).to(torch.int64), cfg_flag_dev, counts_dev)
+            )
             .detach()
             .cpu()
             .tolist()
         )
         self._respawn_hist_changed_dev = None
+        self._respawn_obs_cfg_changed_dev = None
         if int(header_cpu[0]) == 0:
             return
-        counts_list = [int(c) for c in header_cpu[1:]]
+        obs_cfg_changed = int(header_cpu[1]) != 0
+        counts_list = [int(c) for c in header_cpu[2:]]
         active_members = [p_i for p_i, c in enumerate(counts_list) if c > 0]
         self._active_hist_groups.clear()
         if len(active_members) == 1:
@@ -1155,7 +1283,9 @@ class LeagueManager:
                     (0, total_m),
                 )
             )
-            self._rebuild_hist_obs_groups_from_device(counts_list)
+            self._rebuild_hist_obs_groups_from_device(
+                counts_list, obs_cfg_changed=obs_cfg_changed
+            )
             return
         order_dev = torch.argsort(self._flat_pool_idx_dev, stable=True)
         offset = 0
@@ -1165,13 +1295,17 @@ class LeagueManager:
                     (p_idx, order_dev[offset : offset + cnt], None)
                 )
                 offset += cnt
-        self._rebuild_hist_obs_groups_from_device(counts_list)
+        self._rebuild_hist_obs_groups_from_device(
+            counts_list, obs_cfg_changed=obs_cfg_changed
+        )
 
     def _rebuild_device_caches(self) -> None:
         """Precompute device index groups and shared-frame role masks for zero-sync inference."""
         self._sync_device_seats_to_cpu()
         self._pool_cdf_cache_key = None
+        self._pool_obs_cfg_cache_key = None
         self._respawn_hist_changed_dev = None
+        self._respawn_obs_cfg_changed_dev = None
         self._active_hist_groups.clear()
         self._active_hist_obs_groups.clear()
         if self.historical_slots > 0:
@@ -1216,9 +1350,7 @@ class LeagueManager:
                 self._script_bot_en_dev[
                     self._script_env_grid_dev, self._script_slots_by_world_dev
                 ] = self._script_bot_idx_dev
-                for b_idx, bot_name in enumerate(self.scripted_opponents):
-                    if bool(np.any(self._world_script_bot_idx_cpu == b_idx)):
-                        self._script_role_masks_dev[bot_name] = self._script_bot_en_dev == b_idx
+                self._refresh_script_role_masks_from_cpu()
 
     def add_self_snapshot(
         self,

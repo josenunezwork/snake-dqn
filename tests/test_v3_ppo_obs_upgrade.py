@@ -648,3 +648,90 @@ def test_real_g1_13ch_as_historical_member_of_ttv_learner_cpu_update(tmp_path: P
     assert trainer.obs_builds_executed == 1 + 2 * cfg_ttv.rollout_len
     assert trainer.league.pool[0].seat_ticks > 0
     assert [m.obs_layout.channels for m in trainer.league.pool] == [13, 15]
+
+
+def test_mixed_obs_layout_respawn_reuses_obs_batches_within_same_layout(tmp_path: Path) -> None:
+    """Respawning within the same ObsConfig reuses LearnerIndex/ObservationBatch in mixed pools."""
+    import numpy as np
+
+    from research.game_v3.sim import StepInfo
+
+    ckpt_13, _ = _make_light_ckpt(tmp_path, name="m2_hist_13", obs_ttv=False, seed=601)
+    ckpt_15a, _ = _make_light_ckpt(
+        tmp_path, name="m2_hist_15a", obs_ttv=True, obs_cor=True, obs_heads=True, seed=602
+    )
+    ckpt_15b, _ = _make_light_ckpt(
+        tmp_path, name="m2_hist_15b", obs_ttv=True, obs_cor=True, obs_heads=True, seed=603
+    )
+    cfg = V3PPOConfig(
+        game_config=GameV3Config(arena_radius=75.0, num_snakes=6),
+        num_envs=4,
+        league_learner_slots=3,
+        league_historical_slots=2,
+        league_scripted_slots=1,
+        league_scripted_opponents=("coiler", "head_evader"),
+        league_sampling="pfsp",
+        league_reassign_mode="respawn",
+        net_size="S",
+        rollout_len=2,
+        ppo_epochs=1,
+        minibatch_size=12,
+        amp=False,
+        use_channels_last=False,
+        deterministic=True,
+        seed=919,
+        eval_every_minutes=0.0,
+        eval_every_updates=0,
+        obs_ttv_channels=True,
+        obs_s16_corpse_lut_fix=True,
+        obs_enemy_head_visibility=True,
+    )
+    tr = V3PPOTrainer(cfg, device="cpu", historical_pool=[ckpt_13, ckpt_15a, ckpt_15b])
+    assert tr.league is not None
+    league = tr.league
+
+    # Seed an explicit mixed assignment: env 0 gets member 0 (13ch), envs 1..3 get member 1 (15ch)
+    league._world_hist_pool_idx = np.array([[0, 0], [1, 1], [1, 1], [1, 2]], dtype=np.int64)
+    league._rebuild_device_caches()
+    assert len(league._active_hist_obs_groups) == 2
+    prev_indices = [g.learner_index for g in league._active_hist_obs_groups]
+    prev_batches = [g.obs_batch for g in league._active_hist_obs_groups]
+
+    # Bias PFSP strongly toward member 2 (also 15ch) and member 1 (15ch), ~0 toward member 0 (13ch),
+    # then respawn a 15ch seat until it switches from member 1 -> member 2 (same 15ch ObsConfig!).
+    league.pool[0].win_rate_ema = 0.95  # score 0.05 -> tiny weight
+    league.pool[1].win_rate_ema = 0.95  # score 0.05 -> tiny weight
+    league.pool[2].win_rate_ema = 0.00  # score 1.00 -> >99% weight
+    league._pool_cdf_cache_key = None
+
+    target_slot = int(league._hist_slots_by_world[1, 0])
+    for _ in range(8):
+        if int(league._hist_pool_idx_dev[1, 0].item()) == 2:
+            break
+        ls = torch.zeros((4, 6), dtype=torch.bool)
+        ls[1, target_slot] = True
+        pl = torch.full((4, 6), 10, dtype=torch.int32)
+        league.record_step_stats(
+            info=StepInfo(
+                alive=torch.ones((4, 6), dtype=torch.bool),
+                life_start=ls,
+                died=torch.zeros((4, 6), dtype=torch.bool),
+                truncated=torch.zeros((4, 6), dtype=torch.bool),
+                in_respawn_delay=torch.zeros((4, 6), dtype=torch.bool),
+                length=pl,
+                prev_length=pl,
+                mass_eaten=torch.zeros((4, 6), dtype=torch.int32),
+                killer_id=torch.full((4, 6), -1, dtype=torch.int32),
+                kill_credit=torch.zeros((4, 6), dtype=torch.int32),
+                life_age=torch.ones((4, 6), dtype=torch.int32),
+            ),
+            acted_es=~ls,
+            learner_index=tr.learner_index,
+        )
+    assert int(league._hist_pool_idx_dev[1, 0].item()) == 2
+
+    world_acts = torch.full((4, 6), 2, dtype=torch.long)
+    obs_builds = league.fill_opponent_actions(tr.sim, world_acts)
+    assert obs_builds == 2
+    assert [g.learner_index for g in league._active_hist_obs_groups] == prev_indices
+    assert [g.obs_batch for g in league._active_hist_obs_groups] == prev_batches

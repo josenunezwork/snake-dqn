@@ -676,6 +676,8 @@ def _stage_write_manifest(
     if opts.allow_recipe_change:
         summary["allow_recipe_change"] = True
         summary["recipe_change"] = sized.recipe_change
+    elif sized.recipe_change is not None:
+        summary["recipe_change"] = sized.recipe_change
     if sized.eval_plan is not None:
         assert eval_upload_est is not None
         summary["eval_plan"] = {

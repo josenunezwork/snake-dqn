@@ -1379,6 +1379,7 @@ def test_recipe_override_allowlist_and_config_type_range_validation(tmp_path: Pa
         "league_pool_eviction",
         "league_reassign_mode",
         "league_resample_every_updates",
+        "league_historical_per_world",
         "world_reset_age_ticks",
         "obs_ttv_channels",
         "obs_ttv_horizon",
@@ -1532,6 +1533,7 @@ def test_config_overlay_validates_recipe_change_history_and_minibatch_divisibili
             "changed_fields": {
                 "gamma": {"old": 0.99, "new": 0.995},
                 "minibatch_size": {"old": None, "new": 512},
+                "num_envs": {"old": 256, "new": 128},
             },
         }
     ]
@@ -1558,7 +1560,9 @@ def test_config_overlay_validates_recipe_change_history_and_minibatch_divisibili
         [{"update": True, "changed_fields": {"gamma": {"old": 0.99, "new": 0.995}}}],
         [{"update": 2, "extra": 1, "changed_fields": {"gamma": {"old": 0.99, "new": 0.995}}}],
         [{"update": 2, "changed_fields": {}}],
-        [{"update": 2, "changed_fields": {"num_envs": {"old": 4, "new": 8}}}],
+        [{"update": 2, "changed_fields": {"value_coef": {"old": 0.5, "new": 1.0}}}],
+        [{"update": 2, "changed_fields": {"num_envs": {"old": 4, "new": 0}}}],
+        [{"update": 2, "changed_fields": {"num_envs": {"old": 4, "new": 4}}}],
         [{"update": 2, "changed_fields": {"gamma": {"old": 0.99, "new": 0.995, "extra": 0}}}],
         [{"update": 2, "changed_fields": {"gamma": {"old": 0.99, "new": 1.5}}}],
         [{"update": 2, "changed_fields": {"ppo_epochs": {"old": 2, "new": "3"}}}],

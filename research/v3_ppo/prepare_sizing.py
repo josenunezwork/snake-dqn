@@ -815,8 +815,9 @@ def _size_train_mode(
                 update=chosen_u,
                 reference=staged_base_cfg,
                 candidate=cfg_obj,
+                include_num_envs=prior_is_light,
             )
-            if opts.allow_recipe_change
+            if (opts.allow_recipe_change or prior_is_light)
             else None
         )
         if staged_base_cfg.recipe_change_history or recipe_change_rec is not None:

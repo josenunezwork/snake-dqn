@@ -78,8 +78,12 @@ def compute_step_reward(
         ``L0 = cfg.resolved_reward_death_min_length`` (default ``game_config.start_length``).
       - ``"potential"``: Ng et al. (1999) potential-based shaping with ``Phi(s) = c * L(s)`` when
         alive and ``Phi(dead) = 0`` (``c = cfg.reward_death_length_coef``), adding
-        ``c * (gamma * length - prev_length)`` on surviving steps and ``-c * prev_length`` on
-        dying steps on top of ``-reward_death_penalty``.
+        ``c * (gamma * length - prev_length) = -c * (1 - gamma) * length + c * dL`` on surviving
+        steps and ``-c * prev_length`` on dying steps on top of ``-reward_death_penalty``.
+        Combined with ``alpha * length + d * dL`` (``alpha = cfg.reward_alive_length_coef``),
+        surviving ticks pay ``[alpha - c * (1 - gamma)] * length + (d + c) * dL``; ``V3PPOConfig``
+        enforces ``reward_alive_length_coef >= reward_death_length_coef * (1 - gamma)`` so
+        cruising at constant length (``dL = 0``) never incurs a negative per-tick length tax.
 
     Note on simultaneous kills + death: ``GameV3Sim`` awards ``StepInfo.kill_credit`` even when
     the killer dies on the same tick (game rule). In ``compute_step_reward``, dying ticks pay

@@ -80,6 +80,7 @@ def test_defaults_unchanged_and_default_to_dict_omits_new_fields() -> None:
     assert cfg.league_pool_eviction == "fifo"
     assert cfg.league_reassign_mode == "periodic"
     assert cfg.league_resample_every_updates == 1
+    assert cfg.league_historical_per_world is False
     assert cfg.world_reset_age_ticks == 0
     assert cfg.reward_death_mode == "flat"
     assert cfg.reward_death_length_coef == 0.0
@@ -98,6 +99,7 @@ def test_defaults_unchanged_and_default_to_dict_omits_new_fields() -> None:
         "league_pool_eviction",
         "league_reassign_mode",
         "league_resample_every_updates",
+        "league_historical_per_world",
         "world_reset_age_ticks",
         "reward_death_mode",
         "reward_death_length_coef",
@@ -125,6 +127,7 @@ def test_defaults_unchanged_and_default_to_dict_omits_new_fields() -> None:
         league_pool_eviction="reservoir",
         league_reassign_mode="respawn",
         league_resample_every_updates=5,
+        league_historical_per_world=True,
         world_reset_age_ticks=9000,
         reward_death_mode="length",
         reward_death_length_coef=0.04,
@@ -1092,9 +1095,13 @@ def test_length_scaled_and_potential_death_reward_hand_made_cases() -> None:
         atol=1e-6,
     )
 
-    for bad_alive_coef in (0.0, -0.0001):
+    # Potential shaping adds c*(gamma*L_t - L_{t-1}) = -c*(1-gamma)*L_t + c*dL_t on surviving
+    # ticks, so cruising at constant length has slope [reward_alive_length_coef - c*(1-gamma)]*L_t.
+    # For gamma=0.99, c=0.01, c*(1-gamma) = 0.0001; any value < 0.0001 (even > 0) must be refused.
+    for bad_alive_coef in (-0.0001, 0.0, 0.00005, 0.000099):
         with pytest.raises(
-            ValueError, match="reward_death_mode='potential' requires reward_alive_length_coef > 0"
+            ValueError,
+            match=r"reward_alive_length_coef >= reward_death_length_coef \* \(1 - gamma\)",
         ):
             V3PPOConfig(
                 gamma=0.99,
@@ -1127,6 +1134,26 @@ def test_length_scaled_and_potential_death_reward_hand_made_cases() -> None:
         ),
         atol=1e-6,
     )
+    # At the exact offsetting boundary alpha == c*(1-gamma) == 0.0001, cruising at constant
+    # length (dL=0, kills=0, alive_const=0) imposes zero length tax at both L=10 and L=600.
+    cruise_len = torch.tensor([[10, 600]], dtype=torch.int32)
+    cruise_info = StepInfo(
+        alive=torch.ones((1, 2), dtype=torch.bool),
+        life_start=torch.zeros((1, 2), dtype=torch.bool),
+        died=torch.zeros((1, 2), dtype=torch.bool),
+        truncated=torch.zeros((1, 2), dtype=torch.bool),
+        in_respawn_delay=torch.zeros((1, 2), dtype=torch.bool),
+        length=cruise_len,
+        prev_length=cruise_len,
+        mass_eaten=torch.zeros((1, 2), dtype=torch.int32),
+        killer_id=torch.full((1, 2), -1, dtype=torch.int32),
+        kill_credit=torch.zeros((1, 2), dtype=torch.int32),
+        life_age=torch.full((1, 2), 20, dtype=torch.int32),
+    )
+    rew_cruise = compute_step_reward(
+        cruise_info, torch.ones((1, 2), dtype=torch.bool), cfg_pot
+    )
+    assert torch.allclose(rew_cruise, torch.zeros((1, 2), dtype=torch.float32), atol=1e-7)
 
 
 def test_prepare_stages_historical_pool_and_refuses_vram_or_upload_overflow(
@@ -1250,13 +1277,111 @@ def test_prepare_stages_historical_pool_and_refuses_vram_or_upload_overflow(
         )
 
 
+def test_respawn_scripted_seats_refresh_role_masks_across_rollouts_after_finalize(
+    tmp_path: Path,
+) -> None:
+    """Respawning scripted seats + finalize_rollout_stats keeps role masks & actions exact."""
+    from research.v3_ppo.eval import scripted_opponent_actions
+
+    g_cfg = _tiny_game_cfg(num_snakes=12)
+    ckpts = [
+        _save_dummy_light_ckpt(tmp_path / f"b1_h_{i}.pt", seed=1400 + i, game_cfg=g_cfg)
+        for i in range(3)
+    ]
+    bots = ("coiler", "corpse_vulture", "wall_pincher", "head_evader")
+    cfg = V3PPOConfig(
+        game_config=g_cfg,
+        num_envs=3,
+        learner_slots=4,
+        league_historical_slots=4,
+        league_scripted_slots=4,
+        league_scripted_opponents=bots,
+        league_sampling="pfsp",
+        league_reassign_mode="respawn",
+        rollout_len=3,
+        minibatch_size=12,
+        ppo_epochs=1,
+        amp=False,
+        use_channels_last=False,
+        eval_every_minutes=0.0,
+        seed=20261208,
+    )
+    tr = V3PPOTrainer(cfg, device="cpu", historical_pool=ckpts)
+    assert tr.league is not None
+    league = tr.league
+    script_slots = league._script_slots_by_world
+
+    def _assert_scripted_actions_match_current_bots(world_actions: torch.Tensor) -> None:
+        cur_assign = league._world_script_bot_idx_cpu
+        ref_by_bot = [scripted_opponent_actions(tr.sim, b_name) for b_name in bots]
+        for env_i in range(3):
+            for sub_s in range(4):
+                slot_i = int(script_slots[env_i, sub_s])
+                bot_i = int(cur_assign[env_i, sub_s])
+                assert int(world_actions[env_i, slot_i].item()) == int(
+                    ref_by_bot[bot_i][env_i, slot_i].item()
+                ), f"Stale action at rollout seat (env={env_i}, sub={sub_s}, slot={slot_i})"
+
+    # Run 5 rollouts: respawn scripted seats -> finalize_rollout_stats() -> fill_opponent_actions
+    for rollout_idx in range(5):
+        league.begin_rollout_stats()
+        # Force scripted respawns (all seats on even rollouts, staggered subset on odd rollouts)
+        for rep in range(2 if rollout_idx % 2 == 1 else 4):
+            ls = torch.zeros((3, 12), dtype=torch.bool)
+            for env_i in range(3):
+                for sub_s, slot_s in enumerate(script_slots[env_i]):
+                    if rollout_idx % 2 == 0 or ((env_i + sub_s + rep + rollout_idx) % 2 == 0):
+                        ls[env_i, int(slot_s)] = True
+            pl = torch.full((3, 12), 10, dtype=torch.int32)
+            league.record_step_stats(
+                info=StepInfo(
+                    alive=torch.ones((3, 12), dtype=torch.bool),
+                    life_start=ls,
+                    died=torch.zeros((3, 12), dtype=torch.bool),
+                    truncated=torch.zeros((3, 12), dtype=torch.bool),
+                    in_respawn_delay=torch.zeros((3, 12), dtype=torch.bool),
+                    length=pl,
+                    prev_length=pl,
+                    mass_eaten=torch.zeros((3, 12), dtype=torch.int32),
+                    killer_id=torch.full((3, 12), -1, dtype=torch.int32),
+                    kill_credit=torch.zeros((3, 12), dtype=torch.int32),
+                    life_age=torch.ones((3, 12), dtype=torch.int32),
+                ),
+                acted_es=~ls,
+                learner_index=tr.learner_index,
+            )
+        assert league._device_seats_dirty is True
+        league.finalize_rollout_stats()
+        assert league._device_seats_dirty is False
+
+        # Drive multiple post-finalize ticks without new respawns and verify every scripted seat
+        for _ in range(2):
+            world_acts = torch.full((3, 12), 2, dtype=torch.long)
+            league.fill_opponent_actions(tr.sim, world_acts)
+            _assert_scripted_actions_match_current_bots(world_acts)
+            tr.sim.step(world_acts, truncate=False)
+
+        # Every cached mask must also match _script_bot_en_dev after finalize_rollout_stats()
+        for b_idx, b_name in enumerate(bots):
+            cur_mask = league._script_bot_en_dev == b_idx
+            cached_mask = league._script_role_masks_dev.get(b_name)
+            if cached_mask is None:
+                assert not bool(cur_mask.any().item()), f"{b_name} missing from cached masks"
+            else:
+                assert torch.equal(cached_mask, cur_mask), f"{b_name} cached mask is stale"
+
+
 def test_league_shared_tactical_frame_device_respawn_per_world_batching_and_compiled_pool(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify 1 tactical frame/tick, 0 respawn rebuilds, per-world periodic, and compiled pool."""
+    """Verify per-seat vs opt-in per-world periodic, compiled pool, and multi-rollout respawn."""
+    from dataclasses import replace
+
+    from research.game_v3.rng import rng_u63_np
     import research.v3_ppo.scripted_opponents as scripted_mod
     from research.v3_ppo.eval import scripted_opponent_actions
+    from research.v3_ppo.league import LEAGUE_SAMPLE_STREAM_ID
 
     g_cfg = _tiny_game_cfg(num_snakes=12)
     ckpts = [
@@ -1265,20 +1390,17 @@ def test_league_shared_tactical_frame_device_respawn_per_world_batching_and_comp
     ]
     tactical_bots = ("coiler", "corpse_vulture", "wall_pincher", "head_evader")
 
-    # 1. Periodic mode: 1 historical member per world, 1 tactical frame/tick, compiled actors!
-    cfg_periodic = V3PPOConfig(
+    # 1a. Default periodic (`league_historical_per_world=False`) preserves legacy per-seat draws
+    cfg_periodic_default = V3PPOConfig(
         game_config=g_cfg,
         num_envs=4,
         learner_slots=4,
         league_historical_slots=4,
         league_scripted_slots=4,
         league_scripted_opponents=tactical_bots,
-        league_sampling="pfsp",
+        league_sampling="uniform",
         league_reassign_mode="periodic",
         league_resample_every_updates=8,
-        league_self_snapshot_every_updates=1,
-        league_max_pool_size=6,
-        compile_model=True,
         rollout_len=2,
         minibatch_size=16,
         ppo_epochs=1,
@@ -1287,12 +1409,41 @@ def test_league_shared_tactical_frame_device_respawn_per_world_batching_and_comp
         eval_every_minutes=0.0,
         seed=20261207,
     )
+    assert cfg_periodic_default.league_historical_per_world is False
+    tr_def = V3PPOTrainer(cfg_periodic_default, device="cpu", historical_pool=ckpts)
+    assert tr_def.league is not None
+    salt_base = int(tr_def.league.resample_counter) * 1_000_003
+    exp_draws = rng_u63_np(
+        cfg_periodic_default.seed,
+        LEAGUE_SAMPLE_STREAM_ID,
+        (salt_base + np.arange(4, dtype=np.int64))[:, None],
+        np.arange(4, dtype=np.int64)[None, :],
+    )
+    exp_cdf = np.cumsum(tr_def.league.sampling_probabilities())
+    exp_cdf[-1] = 1.0
+    exp_per_seat = np.clip(
+        np.searchsorted(exp_cdf, exp_draws.astype(np.float64) / float(1 << 63), side="right"),
+        0,
+        len(ckpts) - 1,
+    )
+    assert np.array_equal(tr_def.league._world_hist_pool_idx, exp_per_seat)
+    assert any(len(set(row)) > 1 for row in tr_def.league._world_hist_pool_idx.tolist())
+
+    # 1b. Opt-in `league_historical_per_world=True`: 1 historical member/world, 1 tactical frame
+    cfg_periodic = replace(
+        cfg_periodic_default,
+        league_sampling="pfsp",
+        league_historical_per_world=True,
+        league_self_snapshot_every_updates=1,
+        league_max_pool_size=6,
+        compile_model=True,
+    )
     tr_per = V3PPOTrainer(cfg_periodic, device="cpu", historical_pool=ckpts)
     assert tr_per.league is not None
     for m in tr_per.league.pool:
         assert m.model.is_compiled is True
 
-    # Each world gets 1 historical policy across its 4 historical seats in periodic mode
+    # Each world gets 1 historical policy across its 4 historical seats when opt-in key is True
     for env_i in range(4):
         row_vals = tr_per.league._world_hist_pool_idx[env_i].tolist()
         assert len(set(row_vals)) == 1
@@ -1326,7 +1477,12 @@ def test_league_shared_tactical_frame_device_respawn_per_world_batching_and_comp
     assert tr_per.league.pool[-1].origin == "self_snapshot"
     assert tr_per.league.pool[-1].model.is_compiled is True
 
-    # 2. Respawn mode: zero _rebuild_device_caches() calls during per-tick respawns + rollouts!
+    # 2. Respawn mode across 4 rollouts with finalize_rollout_stats() in between:
+    #    - 0 _rebuild_device_caches() calls during per-tick respawns + rollout finalizations
+    #    - 1 tactical base frame per tick
+    #    - exact parity on CPU (fp64 CDF, single ObsConfig, uncompiled fp32) against a shadow
+    #      reference trainer using CPU _reassign_*_seats_mask + _rebuild_device_caches + per-bot
+    #      scripted_opponent_actions across all 4 rollouts and finalizations!
     cfg_resp = V3PPOConfig(
         game_config=g_cfg,
         num_envs=3,
@@ -1343,49 +1499,144 @@ def test_league_shared_tactical_frame_device_respawn_per_world_batching_and_comp
         use_channels_last=False,
         eval_every_minutes=0.0,
         seed=20261208,
+        deterministic=True,
     )
     tr_resp = V3PPOTrainer(cfg_resp, device="cpu", historical_pool=ckpts[:3])
-    assert tr_resp.league is not None
+    tr_ref = V3PPOTrainer(cfg_resp, device="cpu", historical_pool=ckpts[:3])
+    assert tr_resp.league is not None and tr_ref.league is not None
+    L_fast = tr_resp.league
+    L_ref = tr_ref.league
+
     rebuild_calls = 0
-    orig_rebuild = tr_resp.league._rebuild_device_caches
+    orig_rebuild = L_fast._rebuild_device_caches
 
     def _counted_rebuild() -> None:
         nonlocal rebuild_calls
         rebuild_calls += 1
         orig_rebuild()
 
-    monkeypatch.setattr(tr_resp.league, "_rebuild_device_caches", _counted_rebuild)
-    prev_reassignments = tr_resp.league.seat_reassignments
+    monkeypatch.setattr(L_fast, "_rebuild_device_caches", _counted_rebuild)
 
-    # Force respawns on both historical and scripted seats, then run fill_opponent_actions
-    life_start = torch.zeros((3, 12), dtype=torch.bool)
-    life_start[0, int(tr_resp.league._hist_slots_by_world[0, 0])] = True
-    life_start[2, int(tr_resp.league._hist_slots_by_world[2, 1])] = True
-    life_start[1, int(tr_resp.league._script_slots_by_world[1, 2])] = True
-    post_len = torch.full((3, 12), 10, dtype=torch.int32)
-    tr_resp.league.record_step_stats(
-        info=StepInfo(
-            alive=torch.ones((3, 12), dtype=torch.bool),
-            life_start=life_start,
-            died=torch.zeros((3, 12), dtype=torch.bool),
-            truncated=torch.zeros((3, 12), dtype=torch.bool),
-            in_respawn_delay=torch.zeros((3, 12), dtype=torch.bool),
-            length=post_len,
-            prev_length=post_len,
-            mass_eaten=torch.zeros((3, 12), dtype=torch.int32),
-            killer_id=torch.full((3, 12), -1, dtype=torch.int32),
-            kill_credit=torch.zeros((3, 12), dtype=torch.int32),
-            life_age=torch.ones((3, 12), dtype=torch.int32),
-        ),
-        acted_es=~life_start,
-        learner_index=tr_resp.learner_index,
-    )
-    base_frame_calls = 0
-    resp_acts = torch.full((3, 12), 2, dtype=torch.long)
-    tr_resp.league.fill_opponent_actions(tr_resp.sim, resp_acts)
-    assert rebuild_calls == 0
-    assert base_frame_calls == 1
-    assert tr_resp.league.seat_reassignments == prev_reassignments + 3
+    def _ref_cpu_respawn(info_ref: StepInfo, acted_ref: torch.Tensor) -> None:
+        # Run stats accumulation without device-side respawn, then execute CPU mask reassignment
+        saved_mode = L_ref.reassign_mode
+        L_ref.reassign_mode = "periodic"
+        L_ref.record_step_stats(
+            info=info_ref, acted_es=acted_ref, learner_index=tr_ref.learner_index
+        )
+        L_ref.reassign_mode = saved_mode
+        ls_cpu = info_ref.life_start.detach().cpu().numpy()
+        changed_h = L_ref._reassign_hist_seats_mask(
+            ls_cpu[L_ref._hist_env_grid, L_ref._hist_slots_by_world]
+        )
+        changed_s = L_ref._reassign_script_seats_mask(
+            ls_cpu[L_ref._script_env_grid, L_ref._script_slots_by_world]
+        )
+        if changed_h or changed_s:
+            L_ref._rebuild_device_caches()
+
+    def _ref_fill_opponent_actions(sim_ref: GameV3Sim, out_acts: torch.Tensor) -> None:
+        # Historical forward via reference caches, scripted actions via standalone per-bot calls
+        saved_script_slots = L_ref.scripted_slots
+        L_ref.scripted_slots = 0
+        L_ref.fill_opponent_actions(sim_ref, out_acts)
+        L_ref.scripted_slots = saved_script_slots
+        assign_cpu = L_ref._world_script_bot_idx
+        for b_i, b_nm in enumerate(tactical_bots):
+            bot_full = scripted_opponent_actions(sim_ref, b_nm)
+            ep, sp = np.nonzero(assign_cpu == b_i)
+            for ev, sv in zip(ep.tolist(), sp.tolist()):
+                sl = int(L_ref._script_slots_by_world[ev, sv])
+                out_acts[ev, sl] = bot_full[ev, sl]
+
+    total_forced_reassignments = 0
+    for r_idx in range(4):
+        L_fast.begin_rollout_stats()
+        L_ref.begin_rollout_stats()
+        for t_idx in range(cfg_resp.rollout_len):
+            # Force historical + scripted deaths before stepping on tick 1 of each rollout so real
+            # simulator respawns (or explicit life_start ticks) occur across every rollout!
+            base_frame_calls = 0
+            acts_fast = torch.full((3, 12), 2, dtype=torch.long)
+            L_fast.fill_opponent_actions(tr_resp.sim, acts_fast)
+            assert base_frame_calls == 1
+
+            acts_ref = torch.full((3, 12), 2, dtype=torch.long)
+            _ref_fill_opponent_actions(tr_ref.sim, acts_ref)
+            assert torch.equal(
+                acts_fast, acts_ref
+            ), f"Action mismatch at rollout={r_idx} tick={t_idx}"
+
+            acted_fast = tr_resp.sim.alive & (~tr_resp.sim.truncated_pending)
+            acted_ref = tr_ref.sim.alive & (~tr_ref.sim.truncated_pending)
+            is_end = t_idx == (cfg_resp.rollout_len - 1)
+            info_f = tr_resp.sim.step(acts_fast, truncate=is_end)
+            info_r = tr_ref.sim.step(acts_ref, truncate=is_end)
+
+            # Inject deterministic seat respawns on every tick so assignments mutate continuously
+            forced_ls = info_f.life_start.clone()
+            h_e = (r_idx + t_idx) % 3
+            h_sub = (r_idx * 2 + t_idx) % 4
+            s_e = (r_idx + t_idx + 1) % 3
+            s_sub = (r_idx + t_idx * 3) % 4
+            forced_ls[h_e, int(L_fast._hist_slots_by_world[h_e, h_sub])] = True
+            forced_ls[s_e, int(L_fast._script_slots_by_world[s_e, s_sub])] = True
+            for sub_extra in range(4):
+                if r_idx % 2 == 0:
+                    extra_e = (s_e + 1) % 3
+                    extra_slot = int(L_fast._script_slots_by_world[extra_e, sub_extra])
+                    forced_ls[extra_e, extra_slot] = True
+            total_forced_reassignments += int(
+                forced_ls[L_fast._hist_env_grid, L_fast._hist_slots_by_world].sum().item()
+                + forced_ls[L_fast._script_env_grid, L_fast._script_slots_by_world].sum().item()
+            )
+            info_f_mod = StepInfo(
+                alive=info_f.alive | forced_ls,
+                life_start=forced_ls,
+                died=info_f.died & (~forced_ls),
+                truncated=info_f.truncated,
+                in_respawn_delay=info_f.in_respawn_delay,
+                length=torch.where(forced_ls, torch.full_like(info_f.length, 10), info_f.length),
+                prev_length=info_f.prev_length,
+                mass_eaten=info_f.mass_eaten,
+                killer_id=info_f.killer_id,
+                kill_credit=info_f.kill_credit,
+                life_age=info_f.life_age,
+            )
+            info_r_mod = StepInfo(
+                alive=info_r.alive | forced_ls,
+                life_start=forced_ls.clone(),
+                died=info_r.died & (~forced_ls),
+                truncated=info_r.truncated,
+                in_respawn_delay=info_r.in_respawn_delay,
+                length=torch.where(forced_ls, torch.full_like(info_r.length, 10), info_r.length),
+                prev_length=info_r.prev_length,
+                mass_eaten=info_r.mass_eaten,
+                killer_id=info_r.killer_id,
+                kill_credit=info_r.kill_credit,
+                life_age=info_r.life_age,
+            )
+            L_fast.record_step_stats(
+                info=info_f_mod,
+                acted_es=acted_fast & (~forced_ls),
+                learner_index=tr_resp.learner_index,
+            )
+            _ref_cpu_respawn(info_r_mod, acted_ref & (~forced_ls))
+
+        L_fast.finalize_rollout_stats()
+        L_ref.finalize_rollout_stats()
+        assert rebuild_calls == 0
+        assert L_fast.seat_reassignments == L_ref.seat_reassignments
+        assert np.array_equal(L_fast._world_hist_pool_idx, L_ref._world_hist_pool_idx)
+        assert np.array_equal(L_fast._world_script_bot_idx, L_ref._world_script_bot_idx)
+        assert [m.win_rate_ema for m in L_fast.pool] == pytest.approx(
+            [m.win_rate_ema for m in L_ref.pool], abs=1e-12
+        )
+        assert [m.member_net_mass for m in L_fast.pool] == pytest.approx(
+            [m.member_net_mass for m in L_ref.pool], abs=1e-6
+        )
+
+    assert total_forced_reassignments >= 36
 
 
 def test_self_snapshots_survive_light_checkpoint_continuation_in_compact_bf16(

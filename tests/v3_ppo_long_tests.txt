@@ -9,6 +9,7 @@ tests/test_v3_ppo_anchor_eval.py::test_anchor_eval_cpu_determinism_and_candidate
 tests/test_v3_ppo_anchor_eval.py::test_anchor_pool_v2_seat_split_sha_resolution_and_heldout_seed_bank                      # 31
 tests/test_v3_ppo_anchor_eval.py::test_anchor_v2_temperatures_telemetry_pairwise_and_multi_temp_independence               # 66
 tests/test_v3_ppo_anchor_eval.py::test_prepare_anchor_capacity_print_60min_refusal_and_canary_binding                      # 30
+tests/test_v3_ppo_anchor_eval.py::test_prepare_anchor_v2_flags_canary_and_multi_temp_continuation                          # 32
 tests/test_v3_ppo_anchor_eval.py::test_scripted_opponents_batched_slice_parity_and_beat_food_seeking                       # 5
 tests/test_v3_ppo_arena_eval.py::test_batched_round_robin_identical_to_standalone_h2h_and_sequential                       # 40
 tests/test_v3_ppo_arena_eval.py::test_cpu_determinism_heterogeneous_nets_and_provenance                                    # 8
@@ -40,6 +41,7 @@ tests/test_v3_ppo_packet.py::test_canary_and_ruler_packets_byte_for_byte_identic
 tests/test_v3_ppo_packet.py::test_canary_completed_exports_never_mutate_for_supervisor_and_have_st_nlink_1                 # 13
 tests/test_v3_ppo_packet.py::test_canary_eval_resident_train_sim_combined_peak_and_prepare_eval_estimate_propagation       # 20
 tests/test_v3_ppo_packet.py::test_canary_suite_default_eval_uses_full_production_eval_config                               # 12
+tests/test_v3_ppo_packet.py::test_l4_a100_h100_canary_train_eval_packets_byte_identical_vs_139433e4                        # 32
 tests/test_v3_ppo_packet.py::test_light_only_prior_output_continuation_prepare_canary_and_train_without_error_warnings     # 17
 tests/test_v3_ppo_packet.py::test_no_recipe_json_packets_byte_for_byte_identical_vs_d11d603d                               # 6
 tests/test_v3_ppo_packet.py::test_prepare_canary_ruler_train_and_continuation_validate_with_colab_cli                      # 66

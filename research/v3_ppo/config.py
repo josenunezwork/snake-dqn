@@ -906,8 +906,14 @@ RECIPE_OVERRIDE_KEYS: tuple[str, ...] = (
     "league_pool_eviction",
     "league_reassign_mode",
     "league_resample_every_updates",
+    "league_historical_per_world",
     "world_reset_age_ticks",
     *OBS_RECIPE_OVERRIDE_KEYS,
+)
+
+RECIPE_CHANGE_HISTORY_KEYS: tuple[str, ...] = (
+    *RECIPE_OVERRIDE_KEYS,
+    "num_envs",
 )
 
 _V3_PPO_INT_FIELDS: tuple[str, ...] = (
@@ -988,6 +994,7 @@ _V3_PPO_BOOL_FIELDS: tuple[str, ...] = (
     "normalize_advantages",
     "eval_greedy",
     "deterministic",
+    "league_historical_per_world",
     "obs_ttv_channels",
     "obs_s16_corpse_lut_fix",
     "obs_enemy_head_visibility",
@@ -1040,7 +1047,8 @@ class V3PPOConfig:
 
     # Opt-in opponent league & staggered world resets (defaults = off / pure self-play;
     # `league_reassign_mode="periodic"` is the recommended zero-sync path for training recipes,
-    # e.g. with `league_resample_every_updates=8`, assigning one historical member per world).
+    # e.g. with `league_resample_every_updates=8`, and `league_historical_per_world=True` opts
+    # into assigning one historical member per world while default `False` samples per seat).
     league_learner_slots: int | None = None
     league_historical_slots: int = 0
     league_scripted_slots: int = 0
@@ -1052,6 +1060,7 @@ class V3PPOConfig:
     league_pool_eviction: LeaguePoolEviction = "fifo"
     league_reassign_mode: LeagueReassignMode = "periodic"
     league_resample_every_updates: int = 1
+    league_historical_per_world: bool = False
     world_reset_age_ticks: int = 0
 
     # Schedule, two-tier atomic checkpointing (every LIGHT exported at
@@ -1173,7 +1182,7 @@ class V3PPOConfig:
                 f"got {type(self.recipe_change_history)!r}"
             )
         norm_history: list[dict[str, Any]] = []
-        allowed_recipe_set = set(RECIPE_OVERRIDE_KEYS)
+        allowed_history_set = set(RECIPE_CHANGE_HISTORY_KEYS)
         for idx_h, entry in enumerate(self.recipe_change_history):
             if not isinstance(entry, Mapping):
                 raise ConfigTypeError(
@@ -1198,7 +1207,7 @@ class V3PPOConfig:
                 )
             norm_ch: dict[str, dict[str, Any]] = {}
             for ch_k, ch_v in sorted(ch_fields.items()):
-                if ch_k not in allowed_recipe_set:
+                if ch_k not in allowed_history_set:
                     raise ValueError(
                         f"Unsupported key {ch_k!r} in recipe_change_history[{idx_h}].changed_fields"
                     )
@@ -1302,16 +1311,28 @@ class V3PPOConfig:
                 f"reward_death_mode must be one of {VALID_REWARD_DEATH_MODES}, "
                 f"got {self.reward_death_mode!r}"
             )
-        if self.reward_death_mode == "potential" and float(self.reward_alive_length_coef) <= 0.0:
-            raise ValueError(
-                "reward_death_mode='potential' requires reward_alive_length_coef > 0 "
-                "(with reward_alive_length_coef <= 0 it imposes a -c*(1-gamma)*L per-tick "
-                "cruising tax on large snakes); use reward_death_mode='length' instead"
-            )
         if float(self.reward_death_length_coef) < 0.0:
             raise ValueError(
                 f"reward_death_length_coef must be >= 0, got {self.reward_death_length_coef}"
             )
+        if self.reward_death_mode == "potential":
+            alive_c = float(self.reward_alive_length_coef)
+            death_c = float(self.reward_death_length_coef)
+            gamma_v = float(self.gamma)
+            min_alive_c = death_c * (1.0 - gamma_v)
+            if alive_c < min_alive_c and not math.isclose(
+                alive_c, min_alive_c, rel_tol=1e-12, abs_tol=0.0
+            ):
+                raise ValueError(
+                    "reward_death_mode='potential' requires "
+                    "reward_alive_length_coef >= reward_death_length_coef * (1 - gamma) "
+                    "(derivation: surviving shaping c*(gamma*L_t - L_{t-1}) = "
+                    "-c*(1 - gamma)*L_t + c*dL_t combines with alpha*L_t + d*dL_t to give "
+                    "[alpha - c*(1 - gamma)]*L_t + (d + c)*dL_t, so at constant length dL_t=0 "
+                    f"alpha={alive_c:g} < c*(1 - gamma)={min_alive_c:g} imposes a "
+                    f"{alive_c - min_alive_c:g}*L_t per-tick cruising tax on large snakes); "
+                    "increase reward_alive_length_coef or use reward_death_mode='length'"
+                )
         if self.reward_death_min_length is not None and (
             not math.isfinite(self.reward_death_min_length)
             or float(self.reward_death_min_length) < 0.0
@@ -1643,6 +1664,7 @@ _DEFAULT_OMITTED_V3_PPO_FIELDS: tuple[tuple[str, Any], ...] = (
     ("league_pool_eviction", "fifo"),
     ("league_reassign_mode", "periodic"),
     ("league_resample_every_updates", 1),
+    ("league_historical_per_world", False),
     ("world_reset_age_ticks", 0),
 )
 _DEFAULT_OMITTED_FIELD_DEFAULTS: dict[str, Any] = dict(_DEFAULT_OMITTED_V3_PPO_FIELDS)
@@ -2008,9 +2030,12 @@ def build_recipe_change_record(
     update: int,
     reference: V3PPOConfig,
     candidate: V3PPOConfig,
+    include_num_envs: bool = False,
 ) -> dict[str, Any] | None:
     """Build ``{'update': update, 'changed_fields': {k: {'old': o, 'new': n}}}`` or ``None``."""
     diffs = recipe_config_diff(reference, candidate)
+    if include_num_envs and int(reference.num_envs) != int(candidate.num_envs):
+        diffs["num_envs"] = (int(reference.num_envs), int(candidate.num_envs))
     if not diffs:
         return None
     return {
