@@ -1,151 +1,193 @@
 # snake-dqn
 
-A reinforcement-learning project for a multi-snake, slither.io-style arena.
-Agents train with DQN-family methods. A FastAPI + React web app streams
-server-side games to the browser, where you can watch the trained agent or play
-against it. No command in this repository replaces the served checkpoint
-silently. Releases are explicit and need the owner's OK.
+**Deep reinforcement learning for a multiplayer, slither.io-style snake arena,
+from a GPU simulator to a playable web app.**
 
-![architecture](docs/architecture.svg)
+<p align="center">
+  <img src="docs/media/v3_follow.gif" width="420" alt="Game v3: camera following the longest snake; 24 snakes all controlled by the same PPO policy">
+  <img src="docs/media/v3_arena.gif" width="420" alt="Game v3: the whole circular arena with 24 PPO snakes">
+</p>
+<p align="center"><sub>
+  <b>Game v3</b>: 24 snakes, continuous steering, boost, circular arena. Every snake here is
+  the same trained policy (“run 3”, ~1M parameters, 2.4 billion agent steps of self-play PPO).
+  Left: the camera follows the longest snake. Right: the whole arena. Rendered with
+  <a href="tools/media/render_v3.py"><code>tools/media/render_v3.py</code></a>.
+</sub></p>
 
-## Served Watch & Play setup (as of 2026-11-04, T34 CLOSED)
+The project trains agents that eat, grow, cut each other off and avoid trapping
+themselves, then measures them honestly against fixed opponents. It has two
+generations:
 
-Start with **[docs/INDEX.md](docs/INDEX.md)** for the full project map and
-**[docs/STATUS.md](docs/STATUS.md)** for binding release pins, monitoring
-thresholds, and standing operating rules.
+| | **Grid game (served today)** | **Game v3 (current research)** |
+|---|---|---|
+| World | 145 × 83 grid, 6 snakes, 4-way turns + boost | circle of radius 600, 24 snakes, 5 turn rates × boost |
+| Agent | **B8**: dueling CNN, 1.64M params, heading-aligned grids + 60 scalar features | PPO actor-critic, heading-aligned 3-scale raster (64², 32², 32² × 13 channels), 1M or 5M params |
+| Training | imitation, then DQN-family RL vs a 50/25/25 scripted / frozen / self mix | from-scratch self-play PPO on a GPU simulator, opponent league |
+| Where it runs | live in the browser on a laptop CPU | Colab A100 / L4 / G4 GPUs |
 
-- **Watch:** plays the **132-session confirmed `exact-stop-l1-os` replay bank**
-  (`snake-dqn-artifacts/watch-replay-bank-live-132-l1os-installed`: `132`
-  `exact-stop-l1-os` 6,000-frame Watch6-v2 sessions from `bank25l1os..bank35l1os`
-  — `36` A100 + `96` G4 sessions, `b8-s3` hero at `L >= 1` with opposite-safe lookahead
-  vs `5× frp3-s12 + v8`, confirmed in `Bank-v2` with `+258.7` hero mass/world and
-  `deaths −56%` at `H = 14,400`, `4/4` blocks won, and qualified on Mac `24 fps`
-  in runs 3+4 consecutively), visibly labelled **"Recorded assisted hero"**
-  (`SNAKE_WATCH_SOURCE=replay`,
-  `SNAKE_WATCH_REPLAY_DIR=.../watch-replay-bank-live-132-l1os-installed`, and
-  `SNAKE_WATCH_REPLAY_CONTROLLER=exact-stop-l1-os`; launched via
-  `tools/ops/watch_server.sh`). Rollback banks (`watch-replay-bank-live-132-l1`
-  with `SNAKE_WATCH_REPLAY_CONTROLLER=exact-stop-l1`, `watch-replay-bank-live-36-l1`
-  with `exact-stop-l1`, or `watch-replay-bank-live-132` with
-  `SNAKE_WATCH_REPLAY_CONTROLLER=exact-stop-l2-prime`) remain on disk. Live bare
-  `b8-s3` is the automatic fallback during cold prefetch or if the bank is unset,
-  empty, or invalid.
-- **Play (and live Watch fallback):** runs **live bare B8 seed 3 (`b8-s3`), served
-  without a veto** (checkpoint SHA prefix `3e649783`). In **Play**, `1` human steers
-  against `N` (default `5`, adjustable `1–11`) AI opponents with **Classic B8** as
-  the default field and an opt-in **"Field: Classic B8 / Mixed"** toggle in the Play
-  panel (`Mixed` = `frp3-s12 + v8` opponents; leaderboard partitioned by field;
-  force Classic with `SNAKE_SERVE_PLAY_ROSTER=all_b8`, `b3789463`). In **live Watch
-  fallback** (`SNAKE_WATCH_SOURCE=live`), the bare `b8-s3` hero faces the
-  `5× frp3-s12 + v8` mixed opponent roster. Its release claim (2026-10-17) is
-  **more mass at equal survival against the previously served agent, with no veto**
-  (not a safety claim; T7 Phase R `STRICT_PASS` + Tier 2 PASS, then T12/T15 serving
-  checks). See the [release record](docs/research/b8_s3_release_2026-10-17.md) and
-  the [mixed-Watch erratum](docs/research/b8_s3_release_erratum_mixed_watch_2026-10-17.md).
+## Watch the served agent
 
-Rollback means restarting the server with an explicit selection (Watch replay is
-automatically bypassed whenever `SNAKE_SERVE_CHECKPOINT` or `SNAKE_SERVE_WATCH_ROSTER`
-departs from mixed-Watch6 `b8-s3`, and `SNAKE_WATCH_SOURCE=live` forces live bare `b8-s3`
-Watch directly):
+<p align="center">
+  <img src="docs/media/watch_realtime.gif" width="860" alt="Recorded Watch session: B8 hero (red) among 6 snakes, with its Q-values per action">
+</p>
+<p align="center"><sub>
+  A recorded game from the released Watch bank. The red hero is B8 with an exact 300-step
+  lookahead that overrides it only when it sees a trap (14 times in this 6,000-move game). The panel shows the
+  network's Q-value for each of the six actions as it decides; green is the action taken.
+</sub></p>
+
+<details>
+<summary><b>Whole 6,000-step game as a 12-second timelapse</b> (hero grows past length 1,200 without dying)</summary>
+<p align="center"><img src="docs/media/watch_timelapse.gif" width="860" alt="Timelapse of a full 6,000-frame Watch game"></p>
+</details>
+
+## Results
+
+**1. A better recipe from scratch beat every attempt to patch a trained network.**
+B8 (pure "stay alive and grow" reward, long discount 0.998, heading-aligned inputs,
+mixed opponents) beat the previously served agent by **+138.7 mass over 5,000
+frames, positive for 5 of 5 training seeds, over 5,760 fresh-world episodes**. More than
+fifteen later attempts to improve B8 by fine-tuning or distillation all failed:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/recipe_vs_patching_dark.png">
+  <img src="docs/media/recipe_vs_patching_light.png" width="760" alt="Bar chart: B8 recipe +139; PPO fine-tune +8; gentler PPO -13; static league -81; distilling search labels -81 to -88">
+</picture>
+
+The reason, found by measuring: the decisions that matter (escaping a pocket of your
+own body) are about **0.1% of moves** with a median value gap of **0.45**, so any
+training signal strong enough to change them also changes thousands of ordinary
+moves. That finding is why the current work trains new networks from scratch.
+
+**2. Search fixes what the network can't see, and the gain is real.** A 300-step
+exact lookahead on top of B8 raised hero mass by **+258.7 per world** and cut deaths
+by **56%** over 14,400-frame games, winning 4 of 4 blocks. It is too slow
+to run live (480 ms per move against a 41.7 ms frame budget), so Watch serves 132
+games recorded on Colab and the browser replays them.
+
+**3. Game v3: from-scratch PPO, then the plateau broke.** The small network stopped
+improving after ~400M steps. Lowering the entropy bonus (0.01 → 0.001 → 0.0003) and
+learning rate (3e-4 → 1e-4 → 3e-5) broke it. On the fixed-opponent test (each policy
+holds 8 of 24 seats against frozen reference networks and scripted bots):
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/v3_anchor_dark.png">
+  <img src="docs/media/v3_anchor_light.png" width="760" alt="Dot plot: plateau 47.4%, g1 49.9%, medium 50.7%, run 3 51.5% share of mass">
+</picture>
+
+At this point the measuring stick is the bottleneck: run 3 and g1 are within each
+other's 95% range on a harder pool, and resolving 1-point gaps needs about 10× the
+worlds. Every number above, including the failures, is recorded with its command and
+data location in [docs/FINDINGS.md](docs/FINDINGS.md).
+
+## How it works
+
+<p align="center"><img src="docs/media/pipeline.svg" width="860" alt="Pipeline: GPU simulator, PPO trainer, evaluation, Colab ops, Mac serving"></p>
+
+**GPU simulator** ([`research/game_v3`](research/game_v3/README.md)). Every rule is
+batched tensor code over `worlds × snakes`, in integer fixed-point so results do not
+depend on floating-point order. A separate plain-NumPy implementation is the oracle:
+CUDA matched CPU **bitwise** over 1,000 ticks × 32 worlds (2,862 deaths) on an A100.
+Alone it runs **218,000 agent-steps/s**; with observations for every snake, 73,000.
+
+**Trainer** ([`research/v3_ppo`](research/v3_ppo/README.md)). PPO where, by default, every
+seat in every world is a learner. Observations are ego-centric and heading-aligned at three
+zoom levels (own body, enemy bodies sized by length, food, corpses, wall, and the last
+two frames of enemy heads), plus 8 scalars and an action mask. Compiled, a 1M-parameter
+network trains at **22k learner-steps/s on an A100** (12.5k for 5M). Runs checkpoint
+and resume bit-for-bit, because Colab sessions are pre-emptible.
+
+**Evaluation.** Self-play scores lie (a policy can look great against itself), so
+every candidate plays against a **fixed pool** of frozen networks and hand-written
+tactic bots (ambusher, wall pincher, corpse vulture...), on paired world seeds with
+bootstrap ranges. A held-out seed bank is never used for tuning. Releases follow a
+pre-registered protocol with pass bars fixed before data.
+
+**Ops.** Training runs on Google Colab through a CLI dispatcher
+([`tools/ops`](tools/ops/README.md)) that validates every manifest, enforces per-GPU
+quotas, refills slots from a queue, and writes create-only evidence
+(`payload → .sha256 → .complete`), so no result can be silently rewritten.
+
+**Web app** ([`web/`](web/README.md)). FastAPI streams server-side games over a
+WebSocket to a React canvas client. In **Play** you steer against 1–11 B8 snakes;
+in **Watch** you see the recorded hero with live panels for its Q-values,
+dueling split, ego raster and decision trace. The browser only draws; game state,
+inference and the leaderboard stay on the server.
+
+## By the numbers
+
+| | |
+|---|---|
+| Project length | June 2026 → today, ~3,900 commits |
+| Tests | 11,500+ test functions (pytest + vitest), CI lint rules in [`tools/repo_lint`](tools/repo_lint) |
+| Best policy's training | 2.37B agent steps (run 3 lineage, A100 + L4) |
+| Simulator speed | 218k agent-steps/s (A100, 256 worlds × 24 snakes) |
+| Serving | 24 fps Watch on a Mac CPU, 0/120 frame overruns in qualification |
+| Recorded lessons | 54 research lineages, every verdict linked to its data ([history](docs/research/history/INDEX.md)) |
+
+## Quick start
+
+```bash
+python3 -m venv venv
+make install            # runtime deps
+make install-dev        # dev deps + pre-commit hooks
+make web                # build the frontend and serve at http://localhost:8000
+```
+
+Render the media in this README yourself:
+
+```bash
+PYTHONPATH=. ./venv/bin/python -m tools.media.render_v3 --checkpoint <light_*.pt> --out v3.gif --follow
+./venv/bin/python -m tools.media.render_watch --replay <session.watch.gz> --out watch.gif
+./venv/bin/python -m tools.media.make_charts --out docs/media
+```
+
+Tests and lint:
+
+```bash
+make test-fast          # pytest, skips slow tests
+make test-web           # frontend vitest
+make lint               # black, isort, flake8
+make test-v3-fast       # game v3 trainer
+```
+
+## What is served (operator notes)
+
+Releases are explicit and need the owner's OK; no command in this repository
+replaces the served checkpoint silently.
+
+- **Watch** plays the 132-session `exact-stop-l1-os` replay bank
+  (`watch-replay-bank-live-132-l1os-installed`, labelled "Recorded assisted hero"),
+  with live bare `b8-s3` as the automatic fallback.
+- **Play** runs live bare `b8-s3` (checkpoint SHA prefix `3e649783`) with
+  "Classic B8" as the default field and an opt-in "Mixed" field
+  (`frp3-s12 + v8` opponents).
+
+Rollback is a server restart with an explicit selection:
 
 ```bash
 SNAKE_WATCH_SOURCE=live ./venv/bin/python web/serve.py                                     # live bare b8-s3 Watch (mixed roster)
 SNAKE_WATCH_SOURCE=live SNAKE_SERVE_WATCH_ROSTER=all_b8 ./venv/bin/python web/serve.py     # all-B8 live Watch roster
 SNAKE_SERVE_PLAY_ROSTER=all_b8 ./venv/bin/python web/serve.py                              # force Classic B8 in Play
 SNAKE_WATCH_SOURCE=live SNAKE_SERVE_CHECKPOINT=frp3-s12 ./venv/bin/python web/serve.py     # frp3-s12 + v8
-SNAKE_WATCH_SOURCE=live SNAKE_SERVE_CHECKPOINT=champion ./venv/bin/python web/serve.py     # champion + v8
 ```
 
-## Campaign status (T34 CLOSED — 2026-11-04 PT)
-
-Campaign **T34 ExIt-B8** is **closed** by its pre-registered closeout audit
-(`t34-sol/argon-closeout-audit/REPORT.md`; `Watch6-L1-V1` `GO_L1_SUPERIOR` confirmed
-and 132-session `exact-stop-l1-os` Watch replay bank `watch-replay-bank-live-132-l1os-installed`
-released 2026-11-06 PT; Play default bare `b8-s3` with opt-in `Field: Classic B8 / Mixed`;
-`open-stop-h32-nb` offline gate `PASS`, search→bare distillation and live search
-closed, Claim A `b8-head-closedloop` `KILL`; see [docs/INDEX.md](docs/INDEX.md) and
-[docs/STATUS.md](docs/STATUS.md)). Start here:
-
-1. [docs/INDEX.md](docs/INDEX.md): project overview, served Watch/Play setup, T34 closeout summary, and commands
-2. [docs/STATUS.md](docs/STATUS.md): one-page current state and standing owner rules (release pins, monitoring and T34 detail are in [docs/STATUS_ARCHIVE.md](docs/STATUS_ARCHIVE.md))
-3. [docs/research/ROADMAP.md](docs/research/ROADMAP.md): T34 closeout summary and archived Round-27 research roadmap (*advice, not decisions*)
-4. [CAMPAIGN_LOG.md](docs/research/final_run_20261019/CAMPAIGN_LOG.md) and
-   [HANDOFF_2026-10-20.md](docs/research/final_run_20261019/HANDOFF_2026-10-20.md): chronological T34 decisions and results
-
-## Quick start
-
-Use the project virtual environment for every Python command.
-
-```bash
-python3 -m venv venv
-make install            # runtime deps (requirements.txt)
-make install-dev        # dev deps + pre-commit hooks
-
-make web                # build the frontend, then serve at http://localhost:8000
-# or, step by step:
-cd web/frontend && npm install && npm run build && cd ../..
-./venv/bin/python web/serve.py
-```
-
-The browser is a pure view. Game state, inference, scoring and the SQLite
-leaderboard all stay on the server. The panels, dev mode (`npm run dev` on :5173)
-and the REST API are in [web/README.md](web/README.md).
-
-## Tests and lint
-
-```bash
-make test               # full pytest suite (2 workers by default; PYTEST_WORKERS=N)
-make test-fast          # skips tests marked slow
-make test-web           # frontend vitest (npm ci && npm test)
-make lint               # black --check, isort --check, flake8 (src, web/backend)
-make format             # isort + black at line length 100
-```
-
-Do not run the suite while a governed study is using the Mac's CPU slots. The
-compute rules are in [AGENTS.md](AGENTS.md) and [docs/STATUS.md](docs/STATUS.md).
-
-<a id="redesign-in-progress"></a>
-## Training and evaluation
-
-- **Legacy Apex DQN (vector61):**
-  `./venv/bin/python src/main.py --headless --episodes 100000`. The vector61 line is
-  frozen for new governed studies (STATUS.md).
-- **Raster PQN:** `src/scripts/train_pqn.py` and the bounded
-  `src/scripts/pqn_correctness_diagnostic.py`.
-- **B8 lineage** (GridBatchSim + ego2s raster, distil then RL) comes from the
-  `research/redesign_m4*` and `research/redesign_t7_phase_r_20261016` packages.
-  Current work is in the `research/t34_*` packages.
-- **Evaluation:** `src/scripts/tournament_eval.py`. Diagnostic runs are
-  `authority: "diagnostic-only"`, and their exit code is never a release
-  decision. Strict promotion is a separate live-only mode
-  (`--strict-promotion-request …`) that runs on the Mac. A passing receipt is
-  evidence only. It does not change the served default.
-
-Before you make a model-selection claim, read the
-[project history and findings](docs/project_history_and_findings.md). It records
-corrected claims, for example that CNNs were never trained in the older trials.
+Release records, rollback banks and monitoring thresholds:
+[docs/STATUS.md](docs/STATUS.md) and
+[docs/STATUS_ARCHIVE.md](docs/STATUS_ARCHIVE.md#current-served-setup-watch--play).
 
 ## Where things are
 
 | What | Where |
 |---|---|
-| Project & experiment map (start here) | [docs/INDEX.md](docs/INDEX.md) |
-| Current status & standing rules | [docs/STATUS.md](docs/STATUS.md) |
-| Research roadmap (Round-27 advice, not decisions) | [docs/research/ROADMAP.md](docs/research/ROADMAP.md) |
-| Documentation status guide | [docs/README.md](docs/README.md) |
-| `docs/` directory layout | [docs/MAP.md](docs/MAP.md) |
-| Cited project notes & glossary | [docs/notes/README.md](docs/notes/README.md) ([docs/notes/GLOSSARY.md](docs/notes/GLOSSARY.md); evaluation glossary: [docs/research/GLOSSARY.md](docs/research/GLOSSARY.md)) |
-| Timeline | [docs/TIMELINE.md](docs/TIMELINE.md) |
-| Research study packages (`research/`) | [research/INDEX.md](research/INDEX.md) |
-| Research narrative records (`docs/research/`) | [docs/research/INDEX.md](docs/research/INDEX.md) |
-| Consolidated lineage history (54 lineages) | [docs/research/history/INDEX.md](docs/research/history/INDEX.md) |
-| Specs | [docs/research/specs/INDEX.md](docs/research/specs/INDEX.md) |
-| Advisor advice | [docs/research/advice/INDEX.md](docs/research/advice/INDEX.md) |
-| Tests map (`tests/`) | [docs/architecture/TESTS_MAP.md](docs/architecture/TESTS_MAP.md) |
-| Web app map (`web/`) | [docs/architecture/WEB_MAP.md](docs/architecture/WEB_MAP.md) |
-| Agent working rules | [AGENTS.md](AGENTS.md) |
-| Algorithm design (Apex DQN) | [docs/ml_algorithm.md](docs/ml_algorithm.md) |
-| Simulator contract | [docs/simd_env_spec.md](docs/simd_env_spec.md) |
+| Current state, what is running | [docs/STATUS.md](docs/STATUS.md) |
+| What was learned, in plain language | [docs/FINDINGS.md](docs/FINDINGS.md) |
+| Project map | [docs/INDEX.md](docs/INDEX.md) |
+| Live code (game v3, its trainer) | [research/INDEX.md](research/INDEX.md) |
+| Research lineage history (54 lineages) | [docs/research/history/INDEX.md](docs/research/history/INDEX.md) |
+| Web app | [web/README.md](web/README.md) |
+| Grid-game algorithm and simulator contract | [docs/ml_algorithm.md](docs/ml_algorithm.md), [docs/simd_env_spec.md](docs/simd_env_spec.md) |
+| Working rules for contributors and agents | [AGENTS.md](AGENTS.md) |
 
 ## License
 
