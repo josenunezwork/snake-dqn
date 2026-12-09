@@ -25,20 +25,41 @@ generations:
 | Training | imitation, then DQN-family RL vs a 50/25/25 scripted / frozen / self mix | from-scratch self-play PPO on a GPU simulator, opponent league |
 | Where it runs | live in the browser on a laptop CPU | Colab A100 / L4 / G4 GPUs |
 
-## Watch the served agent
+## The web app
 
 <p align="center">
-  <img src="docs/media/watch_realtime.gif" width="860" alt="Recorded Watch session: B8 hero (red) among 6 snakes, with its Q-values per action">
+  <img src="docs/media/web/watch_inspector.gif" width="900" alt="The snake-dqn web app in Watch mode: B8 hero (red) at length ~1,000 with the Inspector panel showing live Q-values and the chosen move">
 </p>
 <p align="center"><sub>
-  A recorded game from the released Watch bank. The red hero is B8 with an exact 300-step
-  lookahead that overrides it only when it sees a trap (14 times in this 6,000-move game). The panel shows the
-  network's Q-value for each of the six actions as it decides; green is the action taken.
+  The web app in <b>Watch</b> mode, recorded from the real UI
+  (<a href="docs/media/web/watch_inspector.mp4">full-quality MP4</a>). The red hero is B8
+  around length 1,000, late in a 6,000-frame game. The <b>Inspector</b> shows its Q-value
+  for each of six moves, its confidence and its free-space check every frame.
 </sub></p>
 
+<table>
+  <tr>
+    <td width="50%"><img src="docs/media/web/watch_network.png" alt="Network panel: dueling split of value and advantages, and live activations of inputs, hidden units and Q outputs"></td>
+    <td width="50%"><img src="docs/media/web/play_end.png" alt="Play mode: a human run against five B8 snakes ends; game-over card with score, name entry and leaderboard"></td>
+  </tr>
+  <tr>
+    <td><sub><b>Network</b>: the dueling split V(s) + A(s,a) and live activations of
+    its 60 scalar inputs, 256 hidden units and 6 Q-values
+    (<a href="docs/media/web/watch_network.gif">clip</a>).</sub></td>
+    <td><sub><b>Play</b>: you steer against 1–11 live B8 snakes, then submit to a
+    per-field leaderboard. (Here a scripted test player lasted 7 seconds.)</sub></td>
+  </tr>
+</table>
+
+The server is FastAPI, which streams frames over a WebSocket to a React + canvas client.
+The browser never runs the model.
+
 <details>
-<summary><b>Whole 6,000-step game as a 12-second timelapse</b> (hero grows past length 1,200 without dying)</summary>
-<p align="center"><img src="docs/media/watch_timelapse.gif" width="860" alt="Timelapse of a full 6,000-frame Watch game"></p>
+<summary><b>More: offline renders of the same recorded game</b> (Q-value panel, and the whole 6,000 steps as a 12-second timelapse)</summary>
+<p align="center"><img src="docs/media/watch_realtime.gif" width="860" alt="Recorded Watch session rendered offline: B8 hero with its Q-values per action"></p>
+<p align="center"><sub>The red hero is B8 with an exact 300-step lookahead that overrides it only when it
+sees a trap (14 times in this 6,000-move game). Green is the action taken.</sub></p>
+<p align="center"><img src="docs/media/watch_timelapse.gif" width="860" alt="Timelapse of a full 6,000-frame Watch game; the hero grows past length 1,200 without dying"></p>
 </details>
 
 ## Results
@@ -140,6 +161,7 @@ Render the media in this README yourself:
 PYTHONPATH=. ./venv/bin/python -m tools.media.render_v3 --checkpoint <light_*.pt> --out v3.gif --follow
 ./venv/bin/python -m tools.media.render_watch --replay <session.watch.gz> --out watch.gif
 ./venv/bin/python -m tools.media.make_charts --out docs/media
+./venv/bin/python -m tools.media.capture_web --wait-frame 2500   # needs the web-capture server (.claude/launch.json, port 8018)
 ```
 
 Tests and lint:

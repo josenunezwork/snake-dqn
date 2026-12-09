@@ -41,6 +41,20 @@
         "web/serve.py"
       ],
       "port": 8017
+    },
+    {
+      "name": "web-capture",
+      "runtimeExecutable": "/usr/bin/env",
+      "runtimeArgs": [
+        "PORT=8018",
+        "SNAKE_SCORES_DB=runs/web_capture_scores.db",
+        "SNAKE_WATCH_SOURCE=replay",
+        "SNAKE_WATCH_REPLAY_DIR=/Users/josenunez/Projects/ml/snake-dqn-artifacts/watch-replay-bank-live-132-l1os-installed",
+        "SNAKE_WATCH_REPLAY_CONTROLLER=exact-stop-l1-os",
+        "./venv/bin/python",
+        "web/serve.py"
+      ],
+      "port": 8018
     }
   ]
 }
