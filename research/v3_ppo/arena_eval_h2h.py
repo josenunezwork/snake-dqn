@@ -25,7 +25,7 @@ from research.arena_ppo.runtime import (
     verify_completed_artifact,
 )
 from research.game_v3.config import NUM_TURN_LEVELS, GameV3Config
-from research.game_v3.obs import LearnerIndex, ObservationBatch, allocate_obs_batch, build_obs
+from research.game_v3.obs import ObservationBatch, allocate_obs_batch, build_obs
 from research.game_v3.sim import GameV3Sim
 from research.v3_ppo.arena_eval_common import (
     DEATH_CAUSE_NAMES,
@@ -124,9 +124,8 @@ def evaluate_head_to_head(
 
         unique_h2h_layouts = list(dict.fromkeys(pol.obs_layout for pol in policies))
         single_h2h_obs: ObservationBatch | None = None
-        h2h_layout_groups: list[
-            tuple[LearnerIndex, ObservationBatch, list[tuple[int, torch.Tensor]]]
-        ] = []
+        # Mixed layouts: one all-seat batch per layout, rows picked per policy (as round-robin).
+        h2h_layout_groups: list[tuple[ObservationBatch, list[int]]] = []
         if len(unique_h2h_layouts) == 1:
             single_h2h_obs = allocate_obs_batch(sim, obs_config=unique_h2h_layouts[0].obs_config)
             assert_obs_batch_matches_layout(
@@ -144,23 +143,20 @@ def evaluate_head_to_head(
         else:
             for grp_layout in unique_h2h_layouts:
                 grp_pols = [p_i for p_i in range(p_cnt) if policies[p_i].obs_layout == grp_layout]
-                grp_mask = torch.zeros((e_cnt, n_cnt), dtype=torch.bool, device=dev)
-                for p_i in grp_pols:
-                    grp_mask = grp_mask | (seat_policy == p_i)
-                grp_lidx = LearnerIndex(sim, grp_mask)
-                grp_obs = allocate_obs_batch(sim, grp_lidx, obs_config=grp_layout.obs_config)
+                grp_obs = allocate_obs_batch(sim, obs_config=grp_layout.obs_config)
                 assert_obs_batch_matches_layout(
-                    grp_obs,
+                    ObservationBatch(
+                        raster_s1=grp_obs.raster_s1.flatten(0, 1),
+                        raster_s4=grp_obs.raster_s4.flatten(0, 1),
+                        raster_s16=grp_obs.raster_s16.flatten(0, 1),
+                        scalars=grp_obs.scalars.flatten(0, 1),
+                        action_mask=grp_obs.action_mask.flatten(0, 1),
+                    ),
                     grp_layout,
-                    batch_rows=grp_lidx.count,
+                    batch_rows=e_cnt * n_cnt,
                     context="arena_eval.head_to_head_group",
                 )
-                grp_seat_roles = seat_policy_flat[grp_mask.reshape(-1)]
-                grp_sub = [
-                    (p_i, torch.nonzero(grp_seat_roles == p_i, as_tuple=False).squeeze(1))
-                    for p_i in grp_pols
-                ]
-                h2h_layout_groups.append((grp_lidx, grp_obs, grp_sub))
+                h2h_layout_groups.append((grp_obs, grp_pols))
 
         # Device accumulators (zero host syncs during simulation loop)
         ts_mass_ep = torch.zeros((num_ts_bins, p_cnt), dtype=torch.int64, device=dev)
@@ -221,20 +217,26 @@ def evaluate_head_to_head(
                     )
                     world_actions_flat.index_copy_(0, f_idx, acts_p)
             else:
-                for grp_lidx, grp_obs, grp_sub in h2h_layout_groups:
-                    build_obs(sim, learner_index=grp_lidx, out=grp_obs)
-                    for p_idx, sub_idx in grp_sub:
+                for grp_obs, grp_pols in h2h_layout_groups:
+                    build_obs(sim, out=grp_obs)
+                    g_r1 = grp_obs.raster_s1.flatten(0, 1)
+                    g_r4 = grp_obs.raster_s4.flatten(0, 1)
+                    g_r16 = grp_obs.raster_s16.flatten(0, 1)
+                    g_sc = grp_obs.scalars.flatten(0, 1)
+                    g_am = grp_obs.action_mask.flatten(0, 1)
+                    for p_idx in grp_pols:
+                        f_idx = flat_indices_by_p[p_idx]
                         acts_p = act_policy_chunked(
                             policies[p_idx],
-                            grp_obs.raster_s1.index_select(0, sub_idx),
-                            grp_obs.raster_s4.index_select(0, sub_idx),
-                            grp_obs.raster_s16.index_select(0, sub_idx),
-                            grp_obs.scalars.index_select(0, sub_idx),
-                            grp_obs.action_mask.index_select(0, sub_idx),
+                            g_r1.index_select(0, f_idx),
+                            g_r4.index_select(0, f_idx),
+                            g_r16.index_select(0, f_idx),
+                            g_sc.index_select(0, f_idx),
+                            g_am.index_select(0, f_idx),
                             greedy=greedy,
                             generator=gens[p_idx],
                         )
-                        world_actions_flat.index_copy_(0, flat_indices_by_p[p_idx], acts_p)
+                        world_actions_flat.index_copy_(0, f_idx, acts_p)
 
             world_actions = world_actions_flat.view(e_cnt, n_cnt)
             acted_es = sim.alive & (~sim.truncated_pending)

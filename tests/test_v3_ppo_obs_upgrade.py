@@ -735,3 +735,64 @@ def test_mixed_obs_layout_respawn_reuses_obs_batches_within_same_layout(tmp_path
     assert obs_builds == 2
     assert [g.learner_index for g in league._active_hist_obs_groups] == prev_indices
     assert [g.obs_batch for g in league._active_hist_obs_groups] == prev_batches
+
+
+def test_mixed_layout_head_to_head_through_deaths_and_respawns(tmp_path: Path) -> None:
+    """15ch vs 13ch head-to-head (grouped-layout branch) runs on CPU through deaths and respawns.
+
+    Also checks that the rows each policy acts on equal that seat's own observation, i.e. the
+    per-layout all-seat batch selected by ``flat_indices_by_p`` matches a per-seat LearnerIndex
+    build for both layouts, including dead and freshly respawned seats.
+    """
+    from research.game_v3.obs import LearnerIndex, allocate_obs_batch
+    from research.v3_ppo.arena_eval_match import build_rotated_seat_assignment
+
+    ckpt_15, _ = _make_light_ckpt(
+        tmp_path, name="h2h_mix_15", obs_ttv=True, obs_cor=True, obs_heads=True, seed=303
+    )
+    ckpt_13, _ = _make_light_ckpt(tmp_path, name="h2h_mix_13", obs_ttv=False, seed=404)
+    pol_15 = load_eval_policy(ckpt_15, label="p15", device="cpu")
+    pol_13 = load_eval_policy(ckpt_13, label="p13", device="cpu")
+    assert pol_15.obs_layout != pol_13.obs_layout
+
+    # 1. Row selection == per-seat observation, across deaths and respawns.
+    game_cfg = GameV3Config(arena_radius=75.0, num_snakes=6)
+    num_envs = 4
+    sim = GameV3Sim(game_cfg, num_envs=num_envs, seeds=[11, 12, 13, 14])
+    seat_policy = build_rotated_seat_assignment(num_envs, game_cfg.num_snakes, 2)
+    per_layout = [(p_idx, pol.obs_layout.obs_config) for p_idx, pol in enumerate((pol_15, pol_13))]
+    gen = torch.Generator().manual_seed(5)
+    deaths = respawns = 0
+    for _ in range(120):
+        for p_idx, obs_cfg in per_layout:
+            full = build_obs(sim, obs_config=obs_cfg)
+            f_idx = torch.nonzero(seat_policy.reshape(-1) == p_idx).squeeze(1)
+            lidx = LearnerIndex(sim, seat_policy == p_idx)
+            sub = build_obs(
+                sim, learner_index=lidx, out=allocate_obs_batch(sim, lidx, obs_config=obs_cfg)
+            )
+            for name in ("raster_s1", "raster_s4", "raster_s16", "scalars", "action_mask"):
+                assert torch.equal(
+                    getattr(full, name).flatten(0, 1).index_select(0, f_idx), getattr(sub, name)
+                ), name
+        info = sim.step(torch.randint(0, 10, (num_envs, game_cfg.num_snakes), generator=gen))
+        deaths += int(info.died.sum())
+        respawns += int(info.life_start.sum())
+    assert deaths > 0 and respawns > 0
+
+    # 2. The evaluator itself, with deaths in the window and respawned seats acting again.
+    kwargs = dict(
+        num_envs=num_envs,
+        burnin_ticks=20,
+        window_ticks=200,
+        mass_bin_ticks=40,
+        seed=20261112,
+        bootstrap_samples=20,
+    )
+    res = evaluate_head_to_head([pol_15, pol_13], **kwargs)
+    per_pol = res["per_policy"]
+    assert [p["label"] for p in per_pol] == ["p15", "p13"]
+    assert sum(int(p["deaths"]) for p in per_pol) > 0
+    assert all(int(p["acted_steps"]) > 0 for p in per_pol)
+    res_again = evaluate_head_to_head([pol_15, pol_13], **kwargs)
+    assert res_again["per_policy"] == per_pol
