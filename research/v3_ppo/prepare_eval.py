@@ -105,6 +105,15 @@ _SEARCH_COST_KEYS: frozenset[str] = frozenset(
 )
 
 
+def _search_cost_signature(opts: dict[str, Any], num_envs: int) -> dict[str, Any]:
+    """Options that set the per-tick cost of a search-probe unit; the slice counts by width only,
+    so one canary sizes every equal-width world slice."""
+    sig = {k: v for k, v in opts.items() if k in _SEARCH_COST_KEYS and k != "world_slice"}
+    ws = opts.get("world_slice")
+    sig["slice_worlds"] = int(ws[1]) - int(ws[0]) if ws is not None else int(num_envs)
+    return json.loads(_canonical_options_json(sig))
+
+
 def _search_probe_compute_ms(
     layout: dict[str, Any],
     plain_ms_per_tick: float,
@@ -1227,20 +1236,10 @@ def _resolve_eval_ms_per_tick(
                     "for this opponent list or pass --assume-ms-per-tick."
                 )
         elif eff_eval_mode == "search-probe":
-            want = json.loads(
-                _canonical_options_json(
-                    {
-                        k: v
-                        for k, v in dict(layout["mode_options"]).items()
-                        if k in _SEARCH_COST_KEYS
-                    }
-                )
+            want = _search_cost_signature(dict(layout["mode_options"]), int(layout["eff_envs"]))
+            got = _search_cost_signature(
+                dict(smoke.get("search_options") or {}), int(smoke.get("num_envs_per_pair", 0))
             )
-            got = {
-                k: v
-                for k, v in dict(smoke.get("search_options") or {}).items()
-                if k in _SEARCH_COST_KEYS
-            }
             if want != got or "search_ms_per_tick" not in smoke:
                 raise ValueError(
                     f"Bound canary search smoke options {got!r} do not match packet {want!r}; "

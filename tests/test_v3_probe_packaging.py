@@ -130,3 +130,18 @@ def test_probe_modes_reject_bad_inputs(tmp_path: Path, ckpts: tuple[Path, Path])
             eval_mode_options='{"horizon":8}',
             **common,
         )
+
+
+def test_search_cost_signature_counts_slice_width_only() -> None:
+    from research.v3_ppo.prepare_eval import _search_cost_signature
+
+    a = parse_search_options('{"world_slice":[0,4],"plan_world_chunk":4}')
+    b = parse_search_options('{"world_slice":[4,8],"plan_world_chunk":4}')
+    c = parse_search_options('{"world_slice":[0,8],"plan_world_chunk":4}')
+    full = parse_search_options('{"plan_world_chunk":4}')
+    assert _search_cost_signature(a, 32) == _search_cost_signature(b, 32)
+    assert _search_cost_signature(a, 32) != _search_cost_signature(c, 32)
+    assert _search_cost_signature(full, 8) == _search_cost_signature(c, 32)
+    assert _search_cost_signature(a, 32) != _search_cost_signature(
+        parse_search_options('{"world_slice":[0,4],"plan_world_chunk":4,"horizon":32}'), 32
+    )
