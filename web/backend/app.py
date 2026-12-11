@@ -22,7 +22,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from src.data.score_store import DEFAULT_SCORES_DB, ScoreStore
-from web.backend import metrics
+from web.backend import metrics, v3_replay
 from web.backend.session import (
     MODE_PLAY,
     MODE_TRAIN,
@@ -188,6 +188,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(v3_replay.router)
 
 
 @app.get("/api/health")
