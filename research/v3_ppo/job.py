@@ -65,6 +65,10 @@ from research.v3_ppo.trainer import StopRequestedError, V3PPOTrainer
 V3_PPO_TRAIN_RESULT_SCHEMA = "v3-ppo-train-result/v1"
 LEAGUE_LOG_INTERVAL_UPDATES: int = 25
 
+# Builds the job's trainer as ``factory(cfg, device=..., historical_pool=...)``. ``None`` means
+# :class:`V3PPOTrainer`; ``research.v3_ppo.distill`` passes a factory for its distillation trainer.
+TrainerFactory = Callable[..., V3PPOTrainer]
+
 
 # ---------------------------------------------------------------------------
 # Pure evaluation and checkpoint scheduling helpers
@@ -380,6 +384,7 @@ class _JobRunState:
     allow_recipe_change: bool = False
     historical_pool_paths: tuple[Path, ...] = ()
     staged_pool_meta: dict[str, Any] | None = None
+    trainer_factory: TrainerFactory | None = None
 
     def wall_expired(self) -> bool:
         if self.max_wall_seconds is None:
@@ -483,6 +488,7 @@ def _stage_init_trainer_and_resume(
     out_ckpts: Path,
     allow_recipe_change: bool = False,
     historical_pool_paths: Sequence[Path | str] | None = None,
+    trainer_factory: TrainerFactory | None = None,
 ) -> tuple[V3PPOTrainer, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
     """Construct trainer, load best resume checkpoint if present, or write ``u0000000`` anchor."""
     staged_meta = validate_staged_ledger_resume(input_dir=input_dir, ledger_path=ledger_path)
@@ -493,7 +499,8 @@ def _stage_init_trainer_and_resume(
         staged_pool_meta=staged_pool_meta,
         historical_pool_paths=historical_pool_paths,
     )
-    trainer = V3PPOTrainer(cfg, device=device, historical_pool=init_pool)
+    make_trainer = V3PPOTrainer if trainer_factory is None else trainer_factory
+    trainer = make_trainer(cfg, device=device, historical_pool=init_pool)
     resumed_from: dict[str, Any] | None = None
 
     initial_cand = select_best_resume_candidate(
@@ -587,7 +594,8 @@ def _stage_recover_trainer_in_session(state: _JobRunState, exc: RuntimeError) ->
         staged_pool_meta=state.staged_pool_meta,
         historical_pool_paths=state.historical_pool_paths,
     )
-    state.trainer = V3PPOTrainer(state.cfg, device=rec_dev, historical_pool=init_pool)
+    make_trainer = V3PPOTrainer if state.trainer_factory is None else state.trainer_factory
+    state.trainer = make_trainer(state.cfg, device=rec_dev, historical_pool=init_pool)
     rec_cand = select_best_resume_candidate(
         work_ckpts=state.work_ckpts,
         out_ckpts=state.out_ckpts,
@@ -1135,6 +1143,7 @@ def run_training_job(
     historical_pool: Sequence[Path | str] | None = None,
     log_update_times: bool | None = None,
     step_hook: Callable[[V3PPOTrainer, int], None] | None = None,
+    trainer_factory: TrainerFactory | None = None,
 ) -> dict[str, Any]:
     """Execute training loop with wall-clock eval, LIGHT/FULL checkpoints, and crash recovery.
 
@@ -1177,6 +1186,7 @@ def run_training_job(
         out_ckpts=out_ckpts,
         allow_recipe_change=eff_allow_recipe_change,
         historical_pool_paths=eff_hist_paths,
+        trainer_factory=trainer_factory,
     )
     cfg = trainer.cfg
     cfg_json_path = out / "config.json"
@@ -1217,6 +1227,7 @@ def run_training_job(
         allow_recipe_change=eff_allow_recipe_change,
         historical_pool_paths=eff_hist_paths,
         staged_pool_meta=staged_pool_meta,
+        trainer_factory=trainer_factory,
     )
 
     with SignalStopFlag() as stop_flag:

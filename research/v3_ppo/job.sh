@@ -111,7 +111,8 @@ elif [ "$MODE" = "ruler" ]; then
     --output-dir "$COLAB_CLI_ROOT/output" \
     --device "$SNAKE_DQN_DEVICE" \
     "${RULER_ARGS[@]}"
-elif [ "$MODE" = "train" ]; then
+elif [ "$MODE" = "train" ] || [ "$MODE" = "distill" ]; then
+  TRAIN_MODULE=research.v3_ppo.ppo
   TRAIN_ARGS=(
     --input-dir "$COLAB_INPUT_DIR"
     --ledger "$LEDGER_FILE"
@@ -147,7 +148,14 @@ elif [ "$MODE" = "train" ]; then
   if [ -n "${V3_PPO_MAX_WALL_SECONDS:-}" ]; then
     TRAIN_ARGS+=(--max-wall-seconds "$V3_PPO_MAX_WALL_SECONDS")
   fi
-  exec nice -n 15 python -m research.v3_ppo.ppo \
+  if [ "$MODE" = "distill" ]; then
+    # Teacher and optional student init come from the verified ledger in --input-dir.
+    TRAIN_MODULE=research.v3_ppo.distill
+    if [ -n "${V3_PPO_DISTILL_JSON:-}" ]; then
+      TRAIN_ARGS+=(--distill-json "$V3_PPO_DISTILL_JSON")
+    fi
+  fi
+  exec nice -n 15 python -m "$TRAIN_MODULE" \
     --output-dir "$COLAB_CLI_ROOT/output" \
     --device "$SNAKE_DQN_DEVICE" \
     "${TRAIN_ARGS[@]}"

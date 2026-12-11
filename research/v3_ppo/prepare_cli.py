@@ -428,6 +428,27 @@ def _add_continuation_args(parser: argparse.ArgumentParser) -> None:
         dest="obs_warm_start_adapter",
         action="store_false",
     )
+    parser.add_argument(
+        "--distill-teacher",
+        type=Path,
+        default=None,
+        help="Teacher LIGHT checkpoint for --mode distill (staged with its value head).",
+    )
+    parser.add_argument(
+        "--distill-student-init",
+        type=Path,
+        default=None,
+        help="Optional checkpoint whose weights start the --mode distill student.",
+    )
+    parser.add_argument(
+        "--distill-json",
+        type=str,
+        default=None,
+        help=(
+            "Inline JSON or path for --mode distill: kl_coef, value_coef, value_loss "
+            "(ce|mse|none), ppo_coef, temperature."
+        ),
+    )
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -489,7 +510,7 @@ def options_from_cli_args(
     Returns:
         The packet options.
     """
-    if args.mode in ("ruler", "train", "eval") and args.canary_receipt is None:
+    if args.mode in ("ruler", "train", "eval", "distill") and args.canary_receipt is None:
         if not args.allow_missing_canary_receipt:
             msg = (
                 f"--mode {args.mode} requires --canary-receipt <path/to/receipt.json> "
@@ -605,4 +626,7 @@ def options_from_cli_args(
         obs_s16_corpse_lut_fix=args.obs_s16_corpse_lut_fix,
         obs_enemy_head_visibility=args.obs_enemy_head_visibility,
         obs_warm_start_adapter=args.obs_warm_start_adapter,
+        distill_teacher=args.distill_teacher,
+        distill_student_init=args.distill_student_init,
+        distill_json=args.distill_json,
     )

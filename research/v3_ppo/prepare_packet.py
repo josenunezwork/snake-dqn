@@ -33,6 +33,7 @@ from research.v3_ppo.config import (
     V3_PPO_NAMESPACE,
 )
 from research.v3_ppo.exports import write_create_only_artifact
+from research.v3_ppo.prepare_distill import distill_summary, stage_distill_inputs
 from research.v3_ppo.prepare_options import (
     FAMILY_SCRIPT,
     REQUIREMENTS_RELPATH,
@@ -299,6 +300,8 @@ def _stage_inputs(
         _stage_eval_policy_bundle(capped, pkt_inputs_dir, inputs_list, ledger)
     if ctx.historical_pool_spec is not None:
         _stage_historical_pool_bundle(ctx.historical_pool_spec, pkt_inputs_dir, inputs_list, ledger)
+    if ctx.distill_spec is not None:
+        stage_distill_inputs(ctx.distill_spec, pkt_inputs_dir, inputs_list, ledger)
 
     prior_units: dict[str, tuple[Sequence[Path], str, str]] = {
         "eval_candidates": (ctx.prior.eval_candidate_paths, "candidates", "cand"),
@@ -559,6 +562,16 @@ def _stage_write_manifest(
                     f"at most {fit_k} of the {len(pool_records)} historical pool checkpoints "
                     "would fit."
                 )
+        if ctx.distill_spec is not None:
+            distill_upload_est = _estimate_eval_packet_upload(staged_file_sizes, is_canary=False)
+            if not bool(distill_upload_est["fits_transfer_cap"]):
+                raise ValueError(
+                    f"Refusing distill packet: staged upload is {staged_upload_bytes:,} bytes "
+                    f"across {staged_upload_file_count} files, estimated at "
+                    f"{distill_upload_est['estimated_upload_seconds']:.2f} s, exceeding the "
+                    f"{float(distill_upload_est['transfer_cap_seconds']):.1f} s Colab CLI "
+                    "transfer cap."
+                )
         if opts.mode == "canary" and est_upload_seconds > CANARY_MAX_ESTIMATED_UPLOAD_SECONDS:
             raise ValueError(
                 f"Refusing canary packet: staged upload is {staged_upload_bytes:,} bytes "
@@ -703,6 +716,8 @@ def _stage_write_manifest(
             summary["eval_canary_upload"]["anchor_capacity"] = sized.anchor_capacity
     if sized.anchor_capacity is not None:
         summary["anchor_capacity"] = sized.anchor_capacity
+    if ctx.distill_spec is not None:
+        summary["distill"] = distill_summary(ctx.distill_spec)
     if ctx.historical_pool_spec is not None:
         pool_up = _estimate_eval_packet_upload(
             staged_file_sizes,

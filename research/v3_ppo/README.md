@@ -95,7 +95,35 @@ From-scratch PPO self-play trainer, throughput/VRAM ruler, deterministic M-of-N 
   --commit "$(git rev-parse HEAD)" \
   --canary-receipt /path/to/a100-or-l4-canary/output/receipt.json \
   --packet /tmp/v3_ppo_a100_train_pkt
+
+# L4 distill packet: S student learns online from a frozen M teacher (see distill.py)
+/Users/josenunez/Projects/ml/snake-dqn/venv/bin/python -m research.v3_ppo.prepare \
+  --mode distill \
+  --gpu L4 \
+  --net-size S \
+  --hours 4.0 \
+  --distill-teacher /path/to/teacher/light_uNNNNNNN.pt \
+  --distill-json '{"kl_coef": 1.0, "value_coef": 0.5, "value_loss": "ce", "ppo_coef": 0.0}' \
+  --commit "$(git rev-parse HEAD)" \
+  --canary-receipt /path/to/l4-canary/output/receipt.json \
+  --packet /tmp/v3_ppo_l4_distill_pkt
 ```
+
+## Distillation (`--mode distill`, `research/v3_ppo/distill.py`)
+
+`V3DistillTrainer` subclasses `V3PPOTrainer`: the student acts in the normal rollout (league
+opponents included), and a frozen teacher labels every acting student row with its masked policy
+log-probabilities and value distribution. The update minimises
+`kl_coef * KL(teacher || student) + value_coef * value_distill (+ ppo_coef * PPO loss)`. Teacher and
+student may differ in net size and observation layout (each builds its own obs). The student
+starts from scratch, from `--prior-output-dir` (continuation) or from `--distill-student-init`
+(weights only); its checkpoints are normal `light_u*.pt` files with an extra `distill` provenance
+key. Distill settings live in `--distill-json` / `V3_PPO_DISTILL_JSON`, not in `V3PPOConfig`, so
+train packets and checkpoints are unchanged. `python -m research.v3_ppo.distill agreement
+--teacher T --student S` measures greedy action agreement and mean KL in a fresh arena;
+`python -m research.v3_ppo.distill heldout --teacher T --students A B ...` scores several student
+checkpoints on one fixed teacher-played batch (never trained on) and prints the
+most-common-teacher-action baseline.
 
 ## Configuration Precedence (`ppo` & `ruler`)
 

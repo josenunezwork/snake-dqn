@@ -51,6 +51,11 @@ from research.v3_ppo.prepare_anchor import (
     _compute_anchor_capacity_summary,
     _print_anchor_capacity_stderr,
 )
+from research.v3_ppo.prepare_distill import (
+    check_distill_train_config,
+    distill_env,
+    distill_staged_bytes,
+)
 from research.v3_ppo.prepare_eval import (
     _eval_mode_env,
     _resolve_and_validate_eval_layout,
@@ -238,7 +243,7 @@ def _staged_checkpoint_bytes(ctx: _ValidatedPacketContext) -> int:
     pool_bytes = (
         len(ctx.historical_pool_spec["bundle_bytes"]) if ctx.historical_pool_spec is not None else 0
     )
-    return ckpt_bytes + pool_bytes
+    return ckpt_bytes + pool_bytes + distill_staged_bytes(ctx.distill_spec)
 
 
 def _size_and_validate_canary_runtime_memory(
@@ -880,6 +885,10 @@ def _size_train_mode(
         ),
         historical_pool_obs_layouts=pool_obs_layouts,
     )
+    if ctx.distill_spec is not None:
+        memory_estimate = check_distill_train_config(
+            ctx.distill_spec, cfg_obj, gpu=ctx.gpu_norm, memory_estimate=memory_estimate
+        )
     minibatch_remainder = check_minibatch_divisibility(cfg_obj)
 
     wall_headroom = estimate_train_wall_headroom(
@@ -924,7 +933,7 @@ def _size_train_mode(
         train_extra_env["V3_PPO_LOG_UPDATE_TIMES"] = "1"
 
     return _SizedModePlan(
-        job_id=f"v3-ppo-train-{ctx.gpu_slug}-{opts.attempt}",
+        job_id=f"v3-ppo-{opts.mode}-{ctx.gpu_slug}-{opts.attempt}",
         est_minutes=est_minutes,
         timeout_minutes=timeout_minutes,
         base_sec=base_sec,
@@ -1149,6 +1158,8 @@ def _stage_export_caps(
     if cfg_obj.full_exports == "none":
         staged_cfg_dict.pop("max_periodic_full_exports", None)
     extra_env["V3_PPO_CONFIG_JSON"] = json.dumps(staged_cfg_dict, sort_keys=True)
+    if ctx.distill_spec is not None:
+        extra_env.update(distill_env(ctx.distill_spec))
 
     return _CappedModePlan(
         sized=replace(

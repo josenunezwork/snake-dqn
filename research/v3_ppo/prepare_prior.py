@@ -27,6 +27,7 @@ from research.v3_ppo.resume import resolve_resume_checkpoint
 # prior_kind values each mode accepts when ``--prior-output-dir`` is given.
 _MODE_PRIOR_KINDS: dict[str, tuple[str, ...]] = {
     "train": ("auto", "checkpoint"),
+    "distill": ("auto", "checkpoint"),
     "ruler": ("auto", "ruler_cells"),
     "eval": ("auto", "eval_pairs", "eval_candidates"),
 }
@@ -264,7 +265,7 @@ def _effective_prior_kind(opts: PreparePacketOptions, prior_dir: Path) -> str:
     """
     if opts.prior_kind != "auto":
         return opts.prior_kind
-    if opts.mode == "train":
+    if opts.mode in ("train", "distill"):
         return "checkpoint"
     if opts.mode == "ruler":
         return "ruler_cells"

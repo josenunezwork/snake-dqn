@@ -60,6 +60,7 @@ from research.v3_ppo.prepare_anchor import (
     _print_anchor_capacity_stderr,
 )
 from research.v3_ppo.prepare_cli import build_arg_parser, options_from_cli_args
+from research.v3_ppo.prepare_distill import is_train_like_mode, resolve_distill_spec
 from research.v3_ppo.prepare_eval import (
     _load_and_validate_checkpoint_records,
     _resolve_and_validate_eval_layout,
@@ -210,6 +211,7 @@ _SHIPPED_V3_PPO_NAMES = frozenset(
         "buffer.py",
         "checkpoint_io.py",
         "config.py",
+        "distill.py",
         "eval.py",
         "exports.py",
         "job.py",
@@ -237,6 +239,7 @@ _OPTIONAL_V3_PPO_NAMES = frozenset(
         "arena_eval_policies.py",
         "arena_eval_report.py",
         "arena_eval_stats.py",
+        "distill.py",
         "league.py",
         "scripted_opponents.py",
     }
@@ -461,9 +464,11 @@ def _stage_validate_options(opts: PreparePacketOptions) -> _ValidatedPacketConte
         _parse_nets_csv(opts.ruler_nets)
     if opts.full_exports is not None or opts.max_periodic_full_exports is not None:
         resolve_full_export_settings(opts.full_exports, opts.max_periodic_full_exports)
-    if (opts.recipe_json is not None or opts.recipe_overrides is not None) and opts.mode != "train":
+    if (opts.recipe_json is not None or opts.recipe_overrides is not None) and not (
+        is_train_like_mode(opts.mode)
+    ):
         raise ValueError(f"--recipe-json is only supported in --mode train, got --mode {opts.mode}")
-    if opts.allow_recipe_change and opts.mode != "train":
+    if opts.allow_recipe_change and not is_train_like_mode(opts.mode):
         raise ValueError(
             f"--allow-recipe-change is only supported in --mode train, got --mode {opts.mode}"
         )
@@ -474,7 +479,7 @@ def _stage_validate_options(opts: PreparePacketOptions) -> _ValidatedPacketConte
     if opts.mode == "canary" and opts.canary_receipt is not None:
         raise ValueError("canary mode produces a canary receipt and cannot bind --canary-receipt")
     if (
-        opts.mode in ("ruler", "train", "eval")
+        opts.mode in ("ruler", "train", "eval", "distill")
         and opts.canary_receipt is None
         and not opts.allow_missing_canary_receipt
     ):
@@ -488,6 +493,12 @@ def _stage_validate_options(opts: PreparePacketOptions) -> _ValidatedPacketConte
     )
     source_paths = runtime_source_paths(resolved_commit)
     _check_pinned_eval_sources(opts, resolved_commit, source_paths)
+    if opts.mode == "distill" and "research/v3_ppo/distill.py" not in source_paths:
+        raise ValueError(
+            f"Pinned commit {resolved_commit} is missing research/v3_ppo/distill.py "
+            "required for --mode distill"
+        )
+    distill_spec = resolve_distill_spec(opts)
 
     gpu_slug = gpu_norm.lower()
     raw_out_dir = opts.output_dir
@@ -546,7 +557,7 @@ def _stage_validate_options(opts: PreparePacketOptions) -> _ValidatedPacketConte
         }
     elif opts.canary_receipt is not None:
         canary_block = _build_canary_receipt_binding(opts.canary_receipt, gpu_norm)
-        if opts.mode == "train":
+        if is_train_like_mode(opts.mode):
             canary_eval_metrics = _extract_canary_eval_metrics(opts.canary_receipt)
         elif opts.mode == "eval":
             canary_eval_smoke = _extract_canary_eval_smoke_metrics(opts.canary_receipt)
@@ -563,6 +574,7 @@ def _stage_validate_options(opts: PreparePacketOptions) -> _ValidatedPacketConte
         canary_eval_metrics=canary_eval_metrics,
         canary_eval_smoke=canary_eval_smoke,
         historical_pool_spec=hist_pool_spec,
+        distill_spec=distill_spec,
     )
 
 
@@ -674,8 +686,11 @@ def prepare_v3_ppo_packet(
     obs_s16_corpse_lut_fix: bool | None = None,
     obs_enemy_head_visibility: bool | None = None,
     obs_warm_start_adapter: bool | None = None,
+    distill_teacher: Path | str | None = None,
+    distill_student_init: Path | str | None = None,
+    distill_json: str | None = None,
 ) -> dict[str, Any]:
-    """Prepare a Colab CLI packet for Game V3.1 PPO (`canary`, `ruler`, `train`, or `eval`).
+    """Prepare a Colab CLI packet for Game V3.1 PPO (`canary`, `ruler`, `train`, `eval`, `distill`).
 
     Refuses configurations whose estimated VRAM exceeds the target GPU memory budget (`22 GB` L4,
     `40 GB` A100, `80 GB` H100, `96 GB` G4) OR whose single-world/per-file/total-session checkpoint
@@ -698,6 +713,8 @@ def prepare_v3_ppo_packet(
         canary_receipt=_optional_path(canary_receipt),
         historical_pool=tuple(Path(p) for p in historical_pool),
         log_update_times=bool(log_update_times),
+        distill_teacher=_optional_path(distill_teacher),
+        distill_student_init=_optional_path(distill_student_init),
     )
     return prepare_packet_from_options(PreparePacketOptions(**params))
 

@@ -31,7 +31,7 @@ FAMILY_SCRIPT = "research/v3_ppo/job.sh"
 FAMILY_PACKAGE = "research/v3_ppo"
 REQUIREMENTS_RELPATH = "research/v3_ppo/requirements.txt"
 
-PREPARE_MODES: tuple[str, ...] = ("canary", "ruler", "train", "eval")
+PREPARE_MODES: tuple[str, ...] = ("canary", "ruler", "train", "eval", "distill")
 UNLIMITED_HOURS_TOTAL_UPDATES: int = 1_000_000_000
 EVAL_DEFAULT_SESSION_MINUTES: float = 60.0
 EVAL_TIMING_SAFETY_FACTOR: float = 1.5
@@ -135,6 +135,9 @@ class PreparePacketOptions:
     obs_s16_corpse_lut_fix: bool | None = None
     obs_enemy_head_visibility: bool | None = None
     obs_warm_start_adapter: bool | None = None
+    distill_teacher: Path | None = None
+    distill_student_init: Path | None = None
+    distill_json: str | None = None
 
     @property
     def has_eval_inputs(self) -> bool:
@@ -177,6 +180,7 @@ class _ValidatedPacketContext:
     canary_eval_metrics: dict[str, Any] | None
     canary_eval_smoke: dict[str, Any] | None = None
     historical_pool_spec: dict[str, Any] | None = None
+    distill_spec: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

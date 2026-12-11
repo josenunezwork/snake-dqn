@@ -171,7 +171,7 @@ def _resolve_historical_pool_spec(opts: PreparePacketOptions) -> dict[str, Any] 
     """Validate and losslessly pack ``--historical-pool`` checkpoints into memory."""
     if not opts.historical_pool:
         return None
-    if opts.mode not in ("train", "canary"):
+    if opts.mode not in ("train", "canary", "distill"):
         raise ValueError(
             f"--historical-pool is only supported in --mode train or --mode canary, "
             f"got --mode {opts.mode}"
