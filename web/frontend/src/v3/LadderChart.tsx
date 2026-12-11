@@ -66,7 +66,8 @@ export default function LadderChart({ data }: { data: LadderData }) {
                 +{s.delta.toFixed(2)} pp
               </text>
               <text x={x(0) + 2} y={y + 18} fill="#9c9c9c" fontSize="8.5">
-                {s.test.split(";")[0]}
+                <title>{s.test}</title>
+                {s.test.split(",")[0]}
               </text>
             </g>
           );

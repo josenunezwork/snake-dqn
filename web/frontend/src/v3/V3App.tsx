@@ -72,6 +72,14 @@ export default function V3App({ page }: { page: V3Page }) {
   }, [replayId]);
 
   // Playback clock: advance whole frames at fps x speed, loop at the end.
+  useEffect(() => {
+    const prev = document.title;
+    document.title = `snake-dqn · game v3 · ${PAGES.find((p) => p.id === page)!.label}`;
+    return () => {
+      document.title = prev;
+    };
+  }, [page]);
+
   const acc = useRef(0);
   useEffect(() => {
     if (!player || !playing) return;
@@ -295,7 +303,7 @@ export default function V3App({ page }: { page: V3Page }) {
                   <tr>
                     <th>checkpoint</th>
                     <th>seats</th>
-                    <th title="mean length per seat">len/seat</th>
+                    <th title="mean length per seat">len</th>
                     <th title="share of the live mass in the world">mass</th>
                     <th>kills</th>
                     <th>deaths</th>
@@ -309,7 +317,9 @@ export default function V3App({ page }: { page: V3Page }) {
                           className="v3-swatch sm"
                           style={{ background: GROUP_COLORS[s.group.id] }}
                         />
-                        <span title={s.group.checkpoint ?? "scripted"}>{s.group.label}</span>
+                        <span title={`${s.group.label} · ${s.group.checkpoint ?? "scripted bot"}`}>
+                          {SHORT_LABELS[s.group.id] ?? s.group.label}
+                        </span>
                       </td>
                       <td className="num">{s.seats}</td>
                       <td className="num">{Math.round(s.mass / Math.max(1, s.seats))}</td>
