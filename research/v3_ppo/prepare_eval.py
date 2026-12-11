@@ -141,7 +141,7 @@ def _load_and_validate_checkpoint_records(
             "mid_size": c_layout_obj.mid_size,
             "wide_size": c_layout_obj.wide_size,
             "scales": list(c_layout_obj.scales),
-            "scalar_dim": c_layout_obj.scalar_dim,
+            "scalar_dim": c_layout_obj.base_scalar_dim,
             "num_actions": c_layout_obj.num_actions,
         }
         if cur_game_dict is None:

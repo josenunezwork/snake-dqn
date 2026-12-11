@@ -26,6 +26,9 @@ Specification (v3.1 Rules 10 & 11):
   across NumPy, CPU, MPS, and CUDA):
   ``[log_length, body_radius, boost_allowed, own_boost_state, turn_rate,
   boundary_dist, boundary_ego_dx, boundary_ego_dy]``.
+- Opt-in leader-context scalars (``ObsConfig.leader_context=True``) append 8 ``float32``
+  per-world features after the 8 base scalars (``(..., 16)`` in total); see
+  :func:`_fill_leader_context_scalars`.
 - ``action_mask`` ``(..., 10)`` in ``bool`` over the 10 discrete actions.
 """
 
@@ -96,6 +99,20 @@ DEFAULT_TTV_HORIZON: int = 255
 S16_CORPSE_FOOD_HALF_SAT: float = 64.0
 S16_CORPSE_FOOD_LUT_MAX: int = 16384
 NUM_SCALAR_FEATURES: int = 8
+
+# Opt-in leader-context scalars (appended after 0..7 when ObsConfig.leader_context=True).
+# "Rival" is the heaviest OTHER alive snake in the world (the leader for every non-leader,
+# the runner-up for the leader); ties break to the lowest slot index.
+SCALAR_RANK_FRAC: int = 8  # alive snakes strictly heavier than self / (N - 1); 0 = top
+SCALAR_LEADER_LEN_RATIO: int = 9  # own length / heaviest alive length in the world
+SCALAR_MASS_SHARE: int = 10  # own length / sum of alive snake lengths in the world
+SCALAR_ALIVE_FRAC: int = 11  # alive snakes / N
+SCALAR_RIVAL_BEARING_SIN: int = 12  # ego-frame lateral unit component toward the rival head
+SCALAR_RIVAL_BEARING_COS: int = 13  # ego-frame forward unit component toward the rival head
+SCALAR_RIVAL_DIST: int = 14  # head-to-head distance / arena diameter, clamped to [0, 1]
+SCALAR_IS_LEADER: int = 15  # 1.0 iff self is strictly the heaviest alive snake
+NUM_LEADER_CONTEXT_SCALARS: int = 8
+NUM_SCALAR_FEATURES_WITH_LEADER: int = NUM_SCALAR_FEATURES + NUM_LEADER_CONTEXT_SCALARS
 OBS_LEARNER_CHUNK: int = 1536
 
 
@@ -107,8 +124,13 @@ class ObsConfig:
     ttv_horizon: int = DEFAULT_TTV_HORIZON
     s16_corpse_lut_fix: bool = False
     enemy_head_visibility: bool = False
+    leader_context: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.leader_context, bool):
+            raise TypeError(
+                f"leader_context must be bool, got {type(self.leader_context).__name__}"
+            )
         if not isinstance(self.ttv_channels, bool):
             raise TypeError(f"ttv_channels must be bool, got {type(self.ttv_channels).__name__}")
         if isinstance(self.ttv_horizon, bool) or not isinstance(self.ttv_horizon, int):
@@ -131,6 +153,11 @@ class ObsConfig:
         return NUM_RASTER_CHANNELS_WITH_TTV if self.ttv_channels else NUM_RASTER_CHANNELS
 
     @property
+    def num_scalars(self) -> int:
+        """Total scalar features (8 default, 16 with leader-context scalars)."""
+        return NUM_SCALAR_FEATURES_WITH_LEADER if self.leader_context else NUM_SCALAR_FEATURES
+
+    @property
     def is_default(self) -> bool:
         """Return True iff every option equals the legacy 13-channel default."""
         return (
@@ -138,6 +165,7 @@ class ObsConfig:
             and self.ttv_horizon == DEFAULT_TTV_HORIZON
             and not self.s16_corpse_lut_fix
             and not self.enemy_head_visibility
+            and not self.leader_context
         )
 
 
@@ -476,7 +504,9 @@ def allocate_obs_batch(
         raster_s1=torch.empty((*lead, n_ch, s1_sz, s1_sz), dtype=torch.uint8, device=sim.device),
         raster_s4=torch.empty((*lead, n_ch, s4_sz, s4_sz), dtype=torch.uint8, device=sim.device),
         raster_s16=torch.empty((*lead, n_ch, s16_sz, s16_sz), dtype=torch.uint8, device=sim.device),
-        scalars=torch.empty((*lead, NUM_SCALAR_FEATURES), dtype=torch.float32, device=sim.device),
+        scalars=torch.empty(
+            (*lead, eff_obs_cfg.num_scalars), dtype=torch.float32, device=sim.device
+        ),
         action_mask=torch.empty((*lead, NUM_ACTIONS), dtype=torch.bool, device=sim.device),
         _learner_index=resolved_idx,
         _sim_shape=(sim.E, sim.N),
@@ -1009,6 +1039,73 @@ def _signed_div_q10_torch(num: torch.Tensor, denom: torch.Tensor) -> torch.Tenso
     return torch.where(num >= 0, abs_q, -abs_q)
 
 
+def _fill_leader_context_scalars(
+    sc_flat: torch.Tensor,
+    sim: GameV3Sim,
+    env_idx: torch.Tensor,
+    slot_idx: torch.Tensor,
+    l_alive: torch.Tensor,
+    hx64: torch.Tensor,
+    hy64: torch.Tensor,
+    sin_i: torch.Tensor,
+    cos_i: torch.Tensor,
+) -> None:
+    """Fill the 8 opt-in leader-context scalars ``8..15`` for learner rows (no host sync).
+
+    Mass is snake length (food on the ground is not counted). All eight values are ``0`` for
+    dead rows. The rival (bearing/distance target) is the heaviest other alive snake in the
+    same world, ties to the lowest slot; the bearing uses the same ego convention as the
+    boundary scalars: ``(v . right, v . forward) / |v|``.
+    """
+    n_snakes = int(sim.N)
+    len_es = torch.where(sim.alive, sim.length, torch.zeros_like(sim.length)).to(torch.int64)
+    lead_len = len_es.amax(dim=1)
+    tot_len = len_es.sum(dim=1)
+    alive_cnt = sim.alive.sum(dim=1)
+
+    w_len = len_es[env_idx]  # (M, N)
+    own = w_len.gather(1, slot_idx[:, None]).squeeze(1)
+    n_longer = (w_len > own[:, None]).sum(dim=1)
+    n_ge = (w_len >= own[:, None]).sum(dim=1)
+    others = w_len.scatter(1, slot_idx[:, None], -1)
+    rival_len, rival_idx = others.max(dim=1)
+    # torch.max(dim) tie order is backend-defined; take the lowest slot holding the max.
+    slot_ar = torch.arange(n_snakes, device=w_len.device, dtype=torch.int64)
+    rival_idx = torch.where(others == rival_len[:, None], slot_ar[None, :], n_snakes).amin(dim=1)
+    has_rival = l_alive & (rival_len > 0)
+    rival_idx = torch.where(has_rival, rival_idx, slot_idx.to(torch.int64))
+
+    alive_f = l_alive.to(torch.float32)
+    own_f = own.to(torch.float32)
+    zero_f = torch.zeros_like(own_f)
+    sc_flat[:, SCALAR_RANK_FRAC] = n_longer.to(torch.float32) * (
+        alive_f / float(max(n_snakes - 1, 1))
+    )
+    sc_flat[:, SCALAR_LEADER_LEN_RATIO] = torch.where(
+        l_alive, own_f / lead_len[env_idx].clamp_min(1).to(torch.float32), zero_f
+    )
+    sc_flat[:, SCALAR_MASS_SHARE] = torch.where(
+        l_alive, own_f / tot_len[env_idx].clamp_min(1).to(torch.float32), zero_f
+    )
+    sc_flat[:, SCALAR_ALIVE_FRAC] = alive_cnt[env_idx].to(torch.float32) * (
+        alive_f / float(n_snakes)
+    )
+
+    r_pos = sim.head_pos[env_idx, rival_idx]
+    vx = (r_pos[:, 0].to(torch.int64) - hx64).to(torch.float32)
+    vy = (r_pos[:, 1].to(torch.int64) - hy64).to(torch.float32)
+    dist = torch.sqrt(vx * vx + vy * vy)
+    use_vec = has_rival & (dist > 0)
+    inv = 1.0 / (dist.clamp_min(1.0) * float(TRIG_ONE))
+    s_f = sin_i.to(torch.float32)
+    c_f = cos_i.to(torch.float32)
+    sc_flat[:, SCALAR_RIVAL_BEARING_SIN] = torch.where(use_vec, (vx * s_f - vy * c_f) * inv, zero_f)
+    sc_flat[:, SCALAR_RIVAL_BEARING_COS] = torch.where(use_vec, (vx * c_f + vy * s_f) * inv, zero_f)
+    diam = 2.0 * float(sim.cfg.arena_radius_fp)
+    sc_flat[:, SCALAR_RIVAL_DIST] = torch.where(has_rival, (dist / diam).clamp(0.0, 1.0), zero_f)
+    sc_flat[:, SCALAR_IS_LEADER] = (l_alive & (n_ge == 1)).to(torch.float32)
+
+
 def build_obs(
     sim: GameV3Sim,
     learner_mask: LearnerIndex | torch.Tensor | None = None,
@@ -1078,6 +1175,11 @@ def build_obs(
             raise ValueError(
                 f"out ObservationBatch channel count {out.raster_s1.shape[-3]} != "
                 f"expected {eff_obs_cfg.num_channels}"
+            )
+        if out.scalars.shape[-1] != eff_obs_cfg.num_scalars:
+            raise ValueError(
+                f"out ObservationBatch scalar count {out.scalars.shape[-1]} != "
+                f"expected {eff_obs_cfg.num_scalars}"
             )
         batch = out
 
@@ -1152,7 +1254,7 @@ def build_obs(
         ttv_lut_u8=ttv_lut_u8,
     )
 
-    sc_flat = batch.scalars.view(m_cnt, NUM_SCALAR_FEATURES)
+    sc_flat = batch.scalars.view(m_cnt, eff_obs_cfg.num_scalars)
     am_flat = batch.action_mask.view(m_cnt, NUM_ACTIONS)
     if m_cnt == 0:
         return batch
@@ -1200,6 +1302,10 @@ def build_obs(
     )
     sc_flat[:, SCALAR_BOUNDARY_DX] = dx_q10.to(torch.float32) * INV_FP_ONE_F32
     sc_flat[:, SCALAR_BOUNDARY_DY] = dy_q10.to(torch.float32) * INV_FP_ONE_F32
+    if eff_obs_cfg.leader_context:
+        _fill_leader_context_scalars(
+            sc_flat, sim, env_idx, slot_idx, l_alive, hx64, hy64, sin_i, cos_i
+        )
 
     am_flat[:, :NUM_TURN_LEVELS] = True
     am_flat[:, NUM_TURN_LEVELS:] = boost_ok[:, None]
@@ -1321,6 +1427,32 @@ def _max_enemy_bucket_from_mask_grid_np(
         active_j = (mask_grid & bit_j) != 0
         out = np.where(active_j, np.maximum(out, size_buckets[j]), out)
     return out
+
+
+def _leader_context_ref_row(ref: ReferenceWorld, i: int, row: np.ndarray) -> None:
+    """Plain-Python reference for leader-context scalars ``8..15`` of alive slot ``i``."""
+    n_cnt = int(ref.N)
+    lens = [int(ref.length[j]) if bool(ref.alive[j]) else 0 for j in range(n_cnt)]
+    own = lens[i]
+    row[SCALAR_RANK_FRAC] = sum(1 for v in lens if v > own) / max(n_cnt - 1, 1)
+    row[SCALAR_LEADER_LEN_RATIO] = own / max(max(lens), 1)
+    row[SCALAR_MASS_SHARE] = own / max(sum(lens), 1)
+    row[SCALAR_ALIVE_FRAC] = sum(1 for j in range(n_cnt) if bool(ref.alive[j])) / n_cnt
+    row[SCALAR_IS_LEADER] = 1.0 if sum(1 for v in lens if v >= own) == 1 else 0.0
+    others = [(lens[j], -j) for j in range(n_cnt) if j != i and lens[j] > 0]
+    if not others:
+        return
+    rival = -max(others)[1]
+    vx = float(int(ref.head_pos[rival, 0]) - int(ref.head_pos[i, 0]))
+    vy = float(int(ref.head_pos[rival, 1]) - int(ref.head_pos[i, 1]))
+    dist = math.hypot(vx, vy)
+    row[SCALAR_RIVAL_DIST] = min(max(dist / (2.0 * float(ref.cfg.arena_radius_fp)), 0.0), 1.0)
+    if dist > 0:
+        th_i = int(ref.theta[i])
+        s_f = int(ref.sin_table[th_i]) / TRIG_ONE
+        c_f = int(ref.cos_table[th_i]) / TRIG_ONE
+        row[SCALAR_RIVAL_BEARING_SIN] = (vx * s_f - vy * c_f) / dist
+        row[SCALAR_RIVAL_BEARING_COS] = (vx * c_f + vy * s_f) / dist
 
 
 def build_obs_reference(
@@ -1552,7 +1684,7 @@ def build_obs_reference(
         )
         rasters.append(ras)
 
-    scalars = np.zeros((m_cnt, NUM_SCALAR_FEATURES), dtype=np.float32)
+    scalars = np.zeros((m_cnt, eff_obs_cfg.num_scalars), dtype=np.float32)
     action_mask = np.zeros((m_cnt, NUM_ACTIONS), dtype=bool)
     action_mask[:, :NUM_TURN_LEVELS] = True
 
@@ -1592,6 +1724,8 @@ def build_obs_reference(
         scalars[out_row, SCALAR_BOUNDARY_DIST] = np.float32(wall_dist_q10) * inv_1024
         scalars[out_row, SCALAR_BOUNDARY_DX] = np.float32(dx_q10) * inv_1024
         scalars[out_row, SCALAR_BOUNDARY_DY] = np.float32(dy_q10) * inv_1024
+        if eff_obs_cfg.leader_context:
+            _leader_context_ref_row(ref, i, scalars[out_row])
 
     return ReferenceObservation(
         raster_s1=rasters[0],

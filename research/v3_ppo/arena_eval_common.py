@@ -217,14 +217,14 @@ def validate_compatible_policies(policies: Sequence[LoadedEvalPolicy]) -> GameV3
     ref_geom = (
         ref_layout.raster_sizes,
         ref_layout.scales,
-        ref_layout.scalar_dim,
+        ref_layout.base_scalar_dim,
         ref_layout.num_actions,
     )
     for pol in policies[1:]:
         pol_geom = (
             pol.obs_layout.raster_sizes,
             pol.obs_layout.scales,
-            pol.obs_layout.scalar_dim,
+            pol.obs_layout.base_scalar_dim,
             pol.obs_layout.num_actions,
         )
         if pol_geom != ref_geom:

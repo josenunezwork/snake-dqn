@@ -18,6 +18,7 @@ from research.game_v3.obs import (
     NUM_RASTER_CHANNELS,
     NUM_RASTER_CHANNELS_WITH_TTV,
     NUM_SCALAR_FEATURES,
+    NUM_SCALAR_FEATURES_WITH_LEADER,
     ObsConfig,
 )
 
@@ -218,6 +219,7 @@ class ObsLayout:
     ttv_horizon: int = DEFAULT_TTV_HORIZON
     s16_corpse_lut_fix: bool = False
     enemy_head_visibility: bool = False
+    leader_context: bool = False
 
     @property
     def obs_config(self) -> ObsConfig:
@@ -227,7 +229,14 @@ class ObsLayout:
             ttv_horizon=int(self.ttv_horizon),
             s16_corpse_lut_fix=bool(self.s16_corpse_lut_fix),
             enemy_head_visibility=bool(self.enemy_head_visibility),
+            leader_context=bool(self.leader_context),
         )
+
+    @property
+    def base_scalar_dim(self) -> int:
+        """Scalar count before opt-in leader-context scalars (shared across ``ObsConfig``)."""
+        extra = NUM_SCALAR_FEATURES_WITH_LEADER - NUM_SCALAR_FEATURES
+        return int(self.scalar_dim) - (extra if self.leader_context else 0)
 
     @property
     def raster_sizes(self) -> tuple[int, int, int]:
@@ -241,7 +250,7 @@ class ObsLayout:
             int(self.mid_size),
             int(self.wide_size),
             (int(self.scales[0]), int(self.scales[1]), int(self.scales[2])),
-            int(self.scalar_dim),
+            self.base_scalar_dim,
             int(self.num_actions),
         )
 
@@ -296,6 +305,8 @@ class ObsLayout:
             out["ttv_horizon"] = int(self.ttv_horizon)
             out["s16_corpse_lut_fix"] = bool(self.s16_corpse_lut_fix)
             out["enemy_head_visibility"] = bool(self.enemy_head_visibility)
+            if self.leader_context:
+                out["leader_context"] = True
         return out
 
     @classmethod
@@ -315,16 +326,23 @@ class ObsLayout:
         ttv_h = int(data.get("ttv_horizon", DEFAULT_TTV_HORIZON))
         cor_fix = bool(data.get("s16_corpse_lut_fix", False))
         head_vis = bool(data.get("enemy_head_visibility", False))
+        leader_ctx = bool(data.get("leader_context", False))
         obs_cfg = ObsConfig(
             ttv_channels=ttv_ch,
             ttv_horizon=ttv_h,
             s16_corpse_lut_fix=cor_fix,
             enemy_head_visibility=head_vis,
+            leader_context=leader_ctx,
         )
         if ch != obs_cfg.num_channels:
             raise ValueError(
                 f"obs_layout channels={ch} disagrees with ttv_channels={ttv_ch} "
                 f"(expected {obs_cfg.num_channels})"
+            )
+        if leader_ctx and int(data["scalar_dim"]) != obs_cfg.num_scalars:
+            raise ValueError(
+                f"obs_layout scalar_dim={data['scalar_dim']} disagrees with "
+                f"leader_context=True (expected {obs_cfg.num_scalars})"
             )
         return cls(
             channels=ch,
@@ -338,6 +356,7 @@ class ObsLayout:
             ttv_horizon=ttv_h,
             s16_corpse_lut_fix=cor_fix,
             enemy_head_visibility=head_vis,
+            leader_context=leader_ctx,
         )
 
 
@@ -359,12 +378,13 @@ def obs_layout_from_game_config(
             int(game_cfg.obs_scales[1]),
             int(game_cfg.obs_scales[2]),
         ),
-        scalar_dim=NUM_SCALAR_FEATURES,
+        scalar_dim=obs_config.num_scalars,
         num_actions=int(game_cfg.num_actions),
         ttv_channels=bool(obs_config.ttv_channels),
         ttv_horizon=int(obs_config.ttv_horizon),
         s16_corpse_lut_fix=bool(obs_config.s16_corpse_lut_fix),
         enemy_head_visibility=bool(obs_config.enemy_head_visibility),
+        leader_context=bool(obs_config.leader_context),
     )
 
 
@@ -852,6 +872,7 @@ OBS_RECIPE_OVERRIDE_KEYS: tuple[str, ...] = (
     "obs_s16_corpse_lut_fix",
     "obs_enemy_head_visibility",
     "obs_warm_start_adapter",
+    "obs_leader_context",
 )
 
 _DEFAULT_OBS_FIELD_VALUES: dict[str, Any] = {
@@ -860,6 +881,7 @@ _DEFAULT_OBS_FIELD_VALUES: dict[str, Any] = {
     "obs_s16_corpse_lut_fix": False,
     "obs_enemy_head_visibility": False,
     "obs_warm_start_adapter": False,
+    "obs_leader_context": False,
 }
 
 _CORE_RECIPE_OVERRIDE_KEYS: tuple[str, ...] = (
@@ -887,6 +909,7 @@ RECIPE_OVERRIDE_KEYS: tuple[str, ...] = (
     "reward_death_mode",
     "reward_death_length_coef",
     "reward_death_min_length",
+    "reward_leader_bonus",
     "gamma",
     "gae_lambda",
     "entropy_coef",
@@ -967,6 +990,7 @@ _V3_PPO_FLOAT_FIELDS: tuple[str, ...] = (
     "reward_kill_coef",
     "reward_death_penalty",
     "reward_death_length_coef",
+    "reward_leader_bonus",
     "league_pfsp_power",
     "light_checkpoint_interval_sec",
     "full_checkpoint_interval_sec",
@@ -999,6 +1023,7 @@ _V3_PPO_BOOL_FIELDS: tuple[str, ...] = (
     "obs_s16_corpse_lut_fix",
     "obs_enemy_head_visibility",
     "obs_warm_start_adapter",
+    "obs_leader_context",
 )
 
 
@@ -1044,6 +1069,8 @@ class V3PPOConfig:
     reward_death_mode: RewardDeathMode = "flat"
     reward_death_length_coef: float = 0.0
     reward_death_min_length: float | None = None
+    # +x per surviving tick while the snake is strictly the heaviest alive snake in its world.
+    reward_leader_bonus: float = 0.0
 
     # Opt-in opponent league & staggered world resets (defaults = off / pure self-play;
     # `league_reassign_mode="periodic"` is the recommended zero-sync path for training recipes,
@@ -1109,6 +1136,7 @@ class V3PPOConfig:
     obs_s16_corpse_lut_fix: bool = False
     obs_enemy_head_visibility: bool = False
     obs_warm_start_adapter: bool = False
+    obs_leader_context: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.game_config, GameV3Config):
@@ -1294,6 +1322,7 @@ class V3PPOConfig:
             "reward_kill_coef",
             "reward_death_penalty",
             "reward_death_length_coef",
+            "reward_leader_bonus",
             "league_pfsp_power",
         ):
             val = float(getattr(self, coef_name))
@@ -1518,6 +1547,7 @@ class V3PPOConfig:
             ttv_horizon=int(self.obs_ttv_horizon),
             s16_corpse_lut_fix=bool(self.obs_s16_corpse_lut_fix),
             enemy_head_visibility=bool(self.obs_enemy_head_visibility),
+            leader_context=bool(self.obs_leader_context),
         )
 
     @property
@@ -1666,6 +1696,7 @@ _DEFAULT_OMITTED_V3_PPO_FIELDS: tuple[tuple[str, Any], ...] = (
     ("league_resample_every_updates", 1),
     ("league_historical_per_world", False),
     ("world_reset_age_ticks", 0),
+    ("reward_leader_bonus", 0.0),
 )
 _DEFAULT_OMITTED_FIELD_DEFAULTS: dict[str, Any] = dict(_DEFAULT_OMITTED_V3_PPO_FIELDS)
 
@@ -2097,6 +2128,17 @@ def immutable_config_diff(
             continue
         if allow_num_envs_change and key == "num_envs":
             continue
+        if key == "obs_leader_context":
+            ref_lc = bool(reference.obs_leader_context)
+            cand_lc = bool(candidate.obs_leader_context)
+            if ref_lc != cand_lc and not (
+                allow_recipe_change
+                and (not ref_lc)
+                and cand_lc
+                and bool(candidate.obs_warm_start_adapter)
+            ):
+                diffs[key] = (ref_lc, cand_lc)
+            continue
         if key == "obs_ttv_channels":
             ref_ttv = bool(reference.obs_ttv_channels)
             cand_ttv = bool(candidate.obs_ttv_channels)
@@ -2150,6 +2192,11 @@ def assert_resume_config_compatible(
             hint = (
                 " (set obs_warm_start_adapter=True with --allow-recipe-change to warm-start "
                 "a 13-channel checkpoint into the 15-channel input adapter)"
+            )
+        elif key == "obs_leader_context" and (not ref_val) and cand_val:
+            hint = (
+                " (set obs_warm_start_adapter=True with --allow-recipe-change to warm-start "
+                "an 8-scalar checkpoint into the leader-context scalar adapter)"
             )
         elif key == "num_envs":
             hint = (

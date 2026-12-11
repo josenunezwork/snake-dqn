@@ -136,9 +136,18 @@ def _move_optimizer_state_to_device(optimizer: torch.optim.Optimizer, device: to
 def _adapt_optimizer_state_dict_for_input_adapter(
     raw_model: EgoMultiScaleNet,
     saved_opt_sd: dict[str, Any],
+    new_param_keys: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Remap a 13-channel ``optimizer_state_dict`` onto a warm-started ``>13``-channel model."""
-    adapter_keys = set(EgoMultiScaleNet.input_adapter_parameter_keys())
+    """Remap a saved ``optimizer_state_dict`` onto a model with new zero-init adapters.
+
+    ``new_param_keys`` names the adapter parameters absent from the saved optimizer
+    (default: the three raster input adapters, i.e. a 13-channel to ``>13``-channel warm start).
+    """
+    adapter_keys = set(
+        EgoMultiScaleNet.input_adapter_parameter_keys()
+        if new_param_keys is None
+        else new_param_keys
+    )
     new_named = [(name, p) for name, p in raw_model.named_parameters() if p.requires_grad]
     new_names = [name for name, _ in new_named]
     old_names = [name for name in new_names if name not in adapter_keys]
@@ -265,6 +274,7 @@ class V3PPOTrainer:
         net_cfg = EgoMultiScaleNetConfig.from_size(
             cfg.net_size,
             in_channels=self.obs_layout.channels,
+            scalar_dim=self.obs_layout.scalar_dim,
             use_channels_last=cfg.use_channels_last,
             use_bf16_autocast=cfg.amp,
             fast_preprocess=bool(cfg.fast_learner_ops),
@@ -1303,7 +1313,7 @@ class V3PPOTrainer:
                 geom_match = (
                     saved_layout.raster_sizes == self.obs_layout.raster_sizes
                     and saved_layout.scales == self.obs_layout.scales
-                    and saved_layout.scalar_dim == self.obs_layout.scalar_dim
+                    and saved_layout.base_scalar_dim == self.obs_layout.base_scalar_dim
                     and saved_layout.num_actions == self.obs_layout.num_actions
                 )
                 ch_upgrade_ok = saved_layout.channels == self.obs_layout.channels or (
@@ -1311,9 +1321,15 @@ class V3PPOTrainer:
                     and self.obs_layout.ttv_channels
                     and bool(self.cfg.obs_warm_start_adapter)
                 )
+                sc_upgrade_ok = saved_layout.leader_context == self.obs_layout.leader_context or (
+                    not saved_layout.leader_context
+                    and self.obs_layout.leader_context
+                    and bool(self.cfg.obs_warm_start_adapter)
+                )
                 if not (
                     geom_match
                     and ch_upgrade_ok
+                    and sc_upgrade_ok
                     and (
                         allow_recipe_change or saved_layout.obs_config == self.obs_layout.obs_config
                     )
@@ -1363,9 +1379,16 @@ class V3PPOTrainer:
             ckpt["model_state_dict"],
             allow_input_adapter=bool(self.cfg.obs_warm_start_adapter),
         )
-        if adapt_info["adapted_input_channels"]:
+        if adapt_info["adapted_input_channels"] or adapt_info.get("adapted_scalars", False):
+            new_keys: list[str] = []
+            if adapt_info["adapted_input_channels"]:
+                new_keys.extend(EgoMultiScaleNet.input_adapter_parameter_keys())
+            if adapt_info.get("adapted_scalars", False):
+                new_keys.append(EgoMultiScaleNet.SCALAR_ADAPTER_KEY)
             adapted_opt = _adapt_optimizer_state_dict_for_input_adapter(
-                self.raw_model, ckpt["optimizer_state_dict"]
+                self.raw_model,
+                ckpt["optimizer_state_dict"],
+                new_param_keys=new_keys,
             )
             self.optimizer.load_state_dict(adapted_opt)
         else:
