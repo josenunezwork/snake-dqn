@@ -26,7 +26,7 @@ _DEFAULT_GAME_CONFIG: GameV3Config = GameV3Config()
 V3_PPO_SCHEMA = "v3-ppo-config/v1"
 V3_PPO_NAMESPACE = "v3-ppo-20261111"
 
-NetSize = Literal["S", "M"]
+NetSize = Literal["S", "M", "L"]
 
 
 @dataclass(frozen=True)
@@ -55,6 +55,15 @@ class NetPreset:
     default_minibatch_size: int
     default_actor_chunk_learners: int
     est_light_checkpoint_bytes: int
+    # Normalization grouping (defaults keep `S`/`M` unchanged). `stem_out_groups` sets the
+    # GroupNorm group count after each stem's last conv (``None`` = largest of 16/8/4/2/1);
+    # `trunk_norm_groups > 1` normalizes the trunk in equal-size LayerNorm groups so a narrower
+    # parent's trunk can be copied into group 0 with unchanged statistics (see
+    # ``research.v3_ppo.net.widen_state_dict``).
+    stem_out_groups: int | None = None
+    trunk_norm_groups: int = 1
+    # Parent preset this preset grows from by function-preserving widening (``None`` = none).
+    widen_parent: str | None = None
 
 
 NET_PRESETS: dict[str, NetPreset] = {
@@ -97,6 +106,35 @@ NET_PRESETS: dict[str, NetPreset] = {
         default_minibatch_size=1024,
         default_actor_chunk_learners=3072,
         est_light_checkpoint_bytes=68 * 1024 * 1024,
+    ),
+    # `L` = `M` grown in width and depth: same conv stems up to `stage8_ch`, 2x stem output
+    # channels (group size 6, as in `M`), 2x trunk width in 2 LayerNorm groups of `M`'s 392, and
+    # 6 residual blocks (`M`'s 2 + 4 new). `widen_state_dict` maps an `M` checkpoint onto `L` with
+    # equal policy logits and value at step 0. Activation bytes per row are not measured on CUDA
+    # yet: the stems (most of the activation memory) equal `M`'s, so `M`'s values plus ~15% are
+    # used until an `L4` shake-out measures them.
+    "L": NetPreset(
+        name="L",
+        ruler_order=2,
+        s1_c1=64,
+        s1_c2=96,
+        s32_c1=64,
+        stage8_ch=144,
+        stem_out_ch=192,
+        scalar_embed_dim=128,
+        trunk_dim=784,
+        trunk_blocks=6,
+        head_dim=256,
+        exact_param_count=17_757_465,
+        memory_model_param_count=18_600_000,
+        learner_act_bytes_per_row_bf16=640 * 1024,
+        actor_fwd_act_bytes_per_row_bf16=148 * 1024,
+        default_minibatch_size=1024,
+        default_actor_chunk_learners=3072,
+        est_light_checkpoint_bytes=230 * 1024 * 1024,
+        stem_out_groups=32,
+        trunk_norm_groups=2,
+        widen_parent="M",
     ),
 }
 
@@ -908,12 +946,14 @@ RECIPE_OVERRIDE_KEYS: tuple[str, ...] = (
     "league_resample_every_updates",
     "league_historical_per_world",
     "world_reset_age_ticks",
+    "net_warm_start_widen",
     *OBS_RECIPE_OVERRIDE_KEYS,
 )
 
 RECIPE_CHANGE_HISTORY_KEYS: tuple[str, ...] = (
     *RECIPE_OVERRIDE_KEYS,
     "num_envs",
+    "net_size",
 )
 
 _V3_PPO_INT_FIELDS: tuple[str, ...] = (
@@ -999,6 +1039,7 @@ _V3_PPO_BOOL_FIELDS: tuple[str, ...] = (
     "obs_s16_corpse_lut_fix",
     "obs_enemy_head_visibility",
     "obs_warm_start_adapter",
+    "net_warm_start_widen",
 )
 
 
@@ -1109,6 +1150,10 @@ class V3PPOConfig:
     obs_s16_corpse_lut_fix: bool = False
     obs_enemy_head_visibility: bool = False
     obs_warm_start_adapter: bool = False
+
+    # Opt-in function-preserving warm start of a larger net from its `widen_parent` checkpoint
+    # (e.g. `M` -> `L`; see ``research.v3_ppo.net.widen_state_dict``). Optimizer state restarts.
+    net_warm_start_widen: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.game_config, GameV3Config):
@@ -1666,6 +1711,7 @@ _DEFAULT_OMITTED_V3_PPO_FIELDS: tuple[tuple[str, Any], ...] = (
     ("league_resample_every_updates", 1),
     ("league_historical_per_world", False),
     ("world_reset_age_ticks", 0),
+    ("net_warm_start_widen", False),
 )
 _DEFAULT_OMITTED_FIELD_DEFAULTS: dict[str, Any] = dict(_DEFAULT_OMITTED_V3_PPO_FIELDS)
 
@@ -2007,6 +2053,7 @@ RESUME_MUTABLE_CONFIG_KEYS: frozenset[str] = frozenset(
         "fast_learner_ops",
         "recipe_change_history",
         "obs_warm_start_adapter",
+        "net_warm_start_widen",
     }
 )
 
@@ -2036,6 +2083,8 @@ def build_recipe_change_record(
     diffs = recipe_config_diff(reference, candidate)
     if include_num_envs and int(reference.num_envs) != int(candidate.num_envs):
         diffs["num_envs"] = (int(reference.num_envs), int(candidate.num_envs))
+    if is_net_widen_warm_start(reference, candidate):
+        diffs["net_size"] = (str(reference.net_size), str(candidate.net_size))
     if not diffs:
         return None
     return {
@@ -2080,6 +2129,24 @@ def merge_and_append_recipe_history(
     return replace(current_cfg, recipe_change_history=tuple(merged))
 
 
+def is_net_widen_warm_start(reference: V3PPOConfig, candidate: V3PPOConfig) -> bool:
+    """Return whether ``candidate`` widens ``reference``'s net under ``net_warm_start_widen``.
+
+    Args:
+        reference: Checkpoint config.
+        candidate: Requested config.
+
+    Returns:
+        ``True`` when net sizes differ, ``candidate.net_warm_start_widen`` is set, and the
+        candidate preset's ``widen_parent`` is the reference net size.
+    """
+    return (
+        reference.net_size != candidate.net_size
+        and bool(candidate.net_warm_start_widen)
+        and get_net_preset(candidate.net_size).widen_parent == reference.net_size
+    )
+
+
 def immutable_config_diff(
     reference: V3PPOConfig,
     candidate: V3PPOConfig,
@@ -2096,6 +2163,12 @@ def immutable_config_diff(
         if key in RESUME_MUTABLE_CONFIG_KEYS or key == "schema":
             continue
         if allow_num_envs_change and key == "num_envs":
+            continue
+        if (
+            key == "net_size"
+            and allow_recipe_change
+            and is_net_widen_warm_start(reference, candidate)
+        ):
             continue
         if key == "obs_ttv_channels":
             ref_ttv = bool(reference.obs_ttv_channels)
@@ -2150,6 +2223,11 @@ def assert_resume_config_compatible(
             hint = (
                 " (set obs_warm_start_adapter=True with --allow-recipe-change to warm-start "
                 "a 13-channel checkpoint into the 15-channel input adapter)"
+            )
+        elif key == "net_size" and get_net_preset(str(cand_val)).widen_parent == ref_val:
+            hint = (
+                " (set net_warm_start_widen=True with --allow-recipe-change to grow a "
+                f"{ref_val} checkpoint into {cand_val})"
             )
         elif key == "num_envs":
             hint = (
@@ -2369,14 +2447,10 @@ def estimate_training_memory(
         )
         hist_total_rows = int(cfg.num_envs) * int(cfg.league_historical_slots)
         league_obs_bytes = hist_total_rows * max_hist_obs_bytes
-        max_hist_net: NetSize = (
-            "M"
-            if (
-                any(ns == "M" for ns in pool_sizes)
-                or (int(cfg.league_self_snapshot_every_updates) > 0 and cfg.net_size == "M")
-            )
-            else "S"
-        )
+        hist_net_cands: list[NetSize] = ["S", *pool_sizes]
+        if int(cfg.league_self_snapshot_every_updates) > 0:
+            hist_net_cands.append(cfg.net_size)
+        max_hist_net: NetSize = max(hist_net_cands, key=lambda ns: get_net_preset(ns).ruler_order)
         hist_chunk_rows = min(max(1, hist_total_rows), default_actor_chunk_learners(max_hist_net))
         league_fwd_temp_bytes = estimate_actor_chunk_temp_bytes(
             actor_chunk_rows=hist_chunk_rows,

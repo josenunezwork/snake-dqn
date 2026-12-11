@@ -43,6 +43,7 @@ from research.v3_ppo.config import (
     V3PPOConfig,
     assert_resume_config_compatible,
     build_recipe_change_record,
+    is_net_widen_warm_start,
     merge_and_append_recipe_history,
     obs_layout_from_ppo_config,
     verify_cuda_device_support,
@@ -66,6 +67,7 @@ from research.v3_ppo.net import (
     EgoMultiScaleNet,
     EgoMultiScaleNetConfig,
     symlog_two_hot_loss,
+    widen_state_dict,
 )
 
 WORLD_STAGGER_PHASE_STREAM_ID: int = 7201
@@ -1359,11 +1361,25 @@ class V3PPOTrainer:
                     "Checkpoint learner_mask does not match current trainer learner_mask"
                 )
 
+        widen_net = is_net_widen_warm_start(ckpt_cfg, self.cfg)
+        model_sd = ckpt["model_state_dict"]
+        if widen_net:
+            model_sd = widen_state_dict(
+                model_sd, src_size=ckpt_cfg.net_size, dst_net=self.raw_model
+            )
         adapt_info = self.raw_model.load_checkpoint_state_dict(
-            ckpt["model_state_dict"],
+            model_sd,
             allow_input_adapter=bool(self.cfg.obs_warm_start_adapter),
         )
-        if adapt_info["adapted_input_channels"]:
+        if widen_net:
+            # Function-preserving widening: parent Adam moments do not match the new shapes,
+            # so the optimizer starts fresh (lr/eps/weight decay below still apply).
+            print(
+                f"V3_PPO_NET_WIDEN from={ckpt_cfg.net_size} to={self.cfg.net_size} "
+                f"params={self.raw_model.parameter_count()} optimizer=fresh",
+                flush=True,
+            )
+        elif adapt_info["adapted_input_channels"]:
             adapted_opt = _adapt_optimizer_state_dict_for_input_adapter(
                 self.raw_model, ckpt["optimizer_state_dict"]
             )

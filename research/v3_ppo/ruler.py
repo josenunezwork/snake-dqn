@@ -37,7 +37,6 @@ from research.v3_ppo.checkpoint_io import (
 from research.v3_ppo.config import (
     GPU_DEFAULT_TRAIN_ENVS,
     V3_PPO_NAMESPACE,
-    VALID_NET_SIZES,
     NetSize,
     V3PPOConfig,
     default_actor_chunk_learners,
@@ -70,7 +69,8 @@ V3_PPO_RULER_SCHEMA = "v3-ppo-ruler-result/v1"
 V3_PPO_CANARY_SCHEMA = "v3-ppo-canary-checks/v1"
 
 DEFAULT_RULER_ENVS: tuple[int, ...] = (128, 256, 512)
-DEFAULT_RULER_NETS: tuple[NetSize, ...] = VALID_NET_SIZES
+# `L` is opt-in (``--ruler-nets S,M,L``) so default ruler and canary packets keep their cost.
+DEFAULT_RULER_NETS: tuple[NetSize, ...] = ("S", "M")
 DEFAULT_RULER_LEARNERS: tuple[int, ...] = (24, 8)
 DEFAULT_RULER_ROLLOUT_LEN: int = 32
 DEFAULT_RULER_WARMUP_UPDATES: int = 1
@@ -1190,7 +1190,7 @@ def _canary_stage_ruler_sweep(
         device=resolved_dev,
         input_dir=None,
         envs_list=[max(2, int(canary_envs))],
-        net_sizes=list(VALID_NET_SIZES),
+        net_sizes=list(DEFAULT_RULER_NETS),
         learners_list=[n_snakes, subset_learners],
         arena_radius=float(canary_arena_radius),
         num_snakes=n_snakes,
