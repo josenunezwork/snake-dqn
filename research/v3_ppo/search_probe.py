@@ -26,7 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -49,7 +49,7 @@ from research.v3_ppo.arena_eval_common import (
 from research.v3_ppo.arena_eval_match import _make_action_generator, act_policy_chunked
 from research.v3_ppo.arena_eval_stats import _bootstrap_ratio_and_diff_ci
 from research.v3_ppo.eval import derive_world_seeds, preserve_rng_state
-from research.v3_ppo.trainer import seed_everything
+from research.v3_ppo.trainer import StopRequestedError, seed_everything
 
 V3_SEARCH_PROBE_SCHEMA: str = "v3-ppo-search-probe/v1"
 CANDIDATE_SETS: dict[str, tuple[int, ...]] = {
@@ -273,6 +273,7 @@ def evaluate_search_probe(
     progress_every_sec: float = 60.0,
     search_start_tick: int | None = None,
     world_slice: tuple[int, int] | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Play ``policy`` in every seat; ``search_seats`` seats per world plan during the window.
 
@@ -334,7 +335,11 @@ def evaluate_search_probe(
 
         for tick in range(burnin + window):
             in_window = tick >= burnin
-            if planner is not None and tick >= start and (tick - start) % s_cfg.period == 0:
+            plan_now = planner is not None and tick >= start and (tick - start) % s_cfg.period == 0
+            if should_stop is not None and (plan_now or tick % 16 == 0) and should_stop():
+                raise StopRequestedError(f"Stop requested during search probe at tick {tick}")
+            if plan_now:
+                assert planner is not None
                 hold, g = planner.plan(sim)
                 hold_left = s_cfg.period
                 planned = sim.alive & ~sim.truncated_pending & search_mask
@@ -579,6 +584,217 @@ def compare_to_control(
         "search_share": result["headline"]["search_seat_mass_share"],
         "control_share": control["headline"]["search_seat_mass_share"],
     }
+
+
+SEARCH_OPTION_KEYS: frozenset[str] = frozenset(
+    {
+        "horizon",
+        "period",
+        "candidates",
+        "margin",
+        "rollout_greedy",
+        "plan_world_chunk",
+        "search_start_tick",
+        "world_slice",
+        "with_control",
+        "search_seats",
+    }
+)
+DEFAULT_SEARCH_NUM_ENVS: int = 32
+DEFAULT_SEARCH_BURNIN_TICKS: int = 3000
+DEFAULT_SEARCH_WINDOW_TICKS: int = 2000
+
+
+def parse_search_options(raw: str | Mapping[str, Any] | None) -> dict[str, Any]:
+    """Validate the ``search-probe`` mode options (JSON text or mapping) and fill defaults.
+
+    Keys: ``horizon``, ``period``, ``candidates``, ``margin``, ``rollout_greedy``,
+    ``plan_world_chunk`` (see :class:`SearchConfig`), ``search_start_tick`` (``None`` = burn-in
+    end), ``world_slice`` (``[a, b]`` or ``None``), ``with_control`` (default ``True``) and
+    ``search_seats`` (default 4).
+    """
+    doc: dict[str, Any] = dict(json.loads(raw) if isinstance(raw, str) else (raw or {}))
+    unknown = set(doc) - SEARCH_OPTION_KEYS
+    if unknown:
+        raise ValueError(f"unknown search-probe options: {sorted(unknown)}")
+    base = SearchConfig()
+    cfg = SearchConfig(
+        horizon=int(doc.get("horizon", base.horizon)),
+        period=int(doc.get("period", base.period)),
+        candidates=str(doc.get("candidates", base.candidates)),
+        margin=float(doc.get("margin", base.margin)),
+        rollout_greedy=bool(doc.get("rollout_greedy", base.rollout_greedy)),
+        plan_world_chunk=int(doc.get("plan_world_chunk", base.plan_world_chunk)),
+    )
+    cfg.validate()
+    ws = doc.get("world_slice")
+    if ws is not None:
+        if not (isinstance(ws, Sequence) and len(ws) == 2):
+            raise ValueError(f"world_slice must be [a, b], got {ws!r}")
+        ws = [int(ws[0]), int(ws[1])]
+        if not (0 <= ws[0] < ws[1]):
+            raise ValueError(f"world_slice must satisfy 0 <= a < b, got {ws}")
+    start = doc.get("search_start_tick")
+    if start is not None and int(start) < 0:
+        raise ValueError(f"search_start_tick must be >= 0, got {start}")
+    seats = int(doc.get("search_seats", 4))
+    if seats < 1:
+        raise ValueError(f"search_seats must be >= 1, got {seats}")
+    return {
+        **asdict(cfg),
+        "search_start_tick": None if start is None else int(start),
+        "world_slice": ws,
+        "with_control": bool(doc.get("with_control", True)),
+        "search_seats": seats,
+    }
+
+
+def search_config_from_options(opts: Mapping[str, Any]) -> SearchConfig:
+    """The :class:`SearchConfig` part of parsed search-probe options."""
+    return SearchConfig(
+        horizon=int(opts["horizon"]),
+        period=int(opts["period"]),
+        candidates=str(opts["candidates"]),
+        margin=float(opts["margin"]),
+        rollout_greedy=bool(opts["rollout_greedy"]),
+        plan_world_chunk=int(opts["plan_world_chunk"]),
+    )
+
+
+def slice_worlds(opts: Mapping[str, Any], num_envs: int) -> int:
+    """Worlds actually played (the slice size, or ``num_envs``)."""
+    ws = opts.get("world_slice")
+    if ws is None:
+        return int(num_envs)
+    if int(ws[1]) > int(num_envs):
+        raise ValueError(f"world_slice {ws} exceeds num_envs={num_envs}")
+    return int(ws[1]) - int(ws[0])
+
+
+def estimate_search_world_ticks(
+    opts: Mapping[str, Any], *, num_envs: int, burnin_ticks: int, window_ticks: int
+) -> dict[str, int]:
+    """Main-game and rollout world-ticks one run of these options plays (for sizing)."""
+    e_cnt = slice_worlds(opts, num_envs)
+    total = int(burnin_ticks) + int(window_ticks)
+    start = (
+        int(burnin_ticks)
+        if opts.get("search_start_tick") is None
+        else int(opts["search_start_tick"])
+    )
+    period = int(opts["period"])
+    plans = 0 if start >= total else (total - start + period - 1) // period
+    k = 1 + len(CANDIDATE_SETS[str(opts["candidates"])])
+    chunk = int(opts["plan_world_chunk"]) or e_cnt
+    chunk = min(chunk, e_cnt)
+    branch_worlds = ((e_cnt + chunk - 1) // chunk) * chunk * k
+    main = e_cnt * total * (2 if opts.get("with_control", True) else 1)
+    return {
+        "worlds": e_cnt,
+        "plans": plans,
+        "branches": k,
+        "branch_worlds_per_plan": branch_worlds,
+        "branch_sim_worlds": chunk * k,
+        "main_world_ticks": main,
+        "rollout_world_ticks": plans * int(opts["horizon"]) * branch_worlds,
+    }
+
+
+def run_search_probe_mode(
+    policy: LoadedEvalPolicy,
+    opts: Mapping[str, Any],
+    *,
+    num_envs: int,
+    burnin_ticks: int,
+    window_ticks: int,
+    seed: int,
+    bootstrap_samples: int = DEFAULT_BOOTSTRAP_SAMPLES,
+    should_stop: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Run the search probe (and its paired control) as an ``arena_eval`` mode result."""
+    t0 = time.perf_counter()
+    ws = opts.get("world_slice")
+    common: dict[str, Any] = {
+        "num_envs": int(num_envs),
+        "search_seats": int(opts.get("search_seats", 4)),
+        "burnin_ticks": int(burnin_ticks),
+        "window_ticks": int(window_ticks),
+        "search_cfg": search_config_from_options(opts),
+        "seed": int(seed),
+        "bootstrap_samples": int(bootstrap_samples),
+        "search_start_tick": opts.get("search_start_tick"),
+        "world_slice": None if ws is None else (int(ws[0]), int(ws[1])),
+        "should_stop": should_stop,
+    }
+    out: dict[str, Any] = {
+        "schema": V3_SEARCH_PROBE_SCHEMA,
+        "mode": "search-probe",
+        "code_commit": resolve_code_commit(),
+        "seed": int(seed),
+        "search_options": dict(opts),
+        "search": evaluate_search_probe(policy, search=True, **common),
+    }
+    if opts.get("with_control", True):
+        out["control"] = evaluate_search_probe(policy, search=False, **common)
+        out["paired"] = compare_to_control(out["search"], out["control"], seed=int(seed))
+    wall = time.perf_counter() - t0
+    out["throughput"] = {"wall_seconds": round(wall, 3)}
+    return out
+
+
+def format_search_probe_markdown(result: Mapping[str, Any]) -> str:
+    """Short Markdown summary of a ``search-probe`` mode result."""
+    s = result["search"]
+    cfg = s["config"]
+    lines = [
+        "# Game V3.1 rollout-search probe (`search-probe`)",
+        "",
+        f"- **Commit:** `{result.get('code_commit')}` | **Seed:** `{result.get('seed')}` | "
+        f"**Policy:** `{cfg['policy']}` | **Worlds:** `{cfg['world_slice']}` of "
+        f"`{cfg['num_envs']}` | **Ticks:** `{cfg['burnin_ticks']}` + `{cfg['window_ticks']}` | "
+        f"**Search from tick:** `{cfg['search_start_tick']}`",
+        f"- **Search:** `{json.dumps(cfg['search_cfg'], sort_keys=True)}`",
+        "",
+        "| run | search-seat share | 95% CI | one-sided lo95 | overrides | wall s |",
+        "|---|---|---|---|---|---|",
+    ]
+    for key in ("search", "control"):
+        if key not in result:
+            continue
+        r = result[key]
+        h = r["headline"]
+        lines.append(
+            f"| {key} | {100 * h['search_seat_mass_share']:.2f}% | "
+            f"[{100 * h['search_seat_mass_share_ci95'][0]:.2f}, "
+            f"{100 * h['search_seat_mass_share_ci95'][1]:.2f}] | "
+            f"{100 * h['search_seat_mass_share_one_sided_lo95']:.2f}% | "
+            f"{r['planner']['overrides']}/{r['planner']['decisions']} | "
+            f"{r['cost']['wall_seconds']} |"
+        )
+    if "paired" in result:
+        p = result["paired"]
+        lines += [
+            "",
+            f"- **Paired search - control:** {100 * p['paired_share_diff_mean']:+.2f} pp "
+            f"[{100 * p['paired_share_diff_ci95'][0]:+.2f}, "
+            f"{100 * p['paired_share_diff_ci95'][1]:+.2f}], one-sided lo95 "
+            f"{100 * p['paired_share_diff_one_sided_lo95']:+.2f} pp, "
+            f"{p['worlds_search_better']}/{p['num_worlds']} worlds better",
+        ]
+    lines += ["", "| group | len | deaths/1k | kills/1k |", "|---|---|---|---|"]
+    for g in s["groups"]:
+        lines.append(
+            f"| {g['group']} | {g['time_averaged_length']} | {g['deaths_per_1k_agent_steps']} | "
+            f"{g['kills_per_1k_agent_steps']} |"
+        )
+    c = s["cost"]
+    lines += [
+        "",
+        f"- **Cost:** {c['rollout_world_ticks']} rollout world-ticks at "
+        f"{c['ms_per_rollout_world_tick']} ms; main {c['ms_per_main_world_tick']} ms/world-tick",
+        "",
+    ]
+    return "\n".join(lines)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

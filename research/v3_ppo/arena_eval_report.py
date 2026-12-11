@@ -53,6 +53,14 @@ def format_eval_markdown(result: Mapping[str, Any]) -> str:
         from research.v3_ppo.anchor_eval import format_anchor_markdown
 
         return format_anchor_markdown(result)
+    if mode == "search-probe":
+        from research.v3_ppo.search_probe import format_search_probe_markdown
+
+        return format_search_probe_markdown(result)
+    if mode == "intruder":
+        from research.v3_ppo.intruder_eval import format_intruder_markdown
+
+        return format_intruder_markdown(result)
     cfg = result.get("eval_config", {})
     tp = result.get("throughput", {})
     lines: list[str] = [

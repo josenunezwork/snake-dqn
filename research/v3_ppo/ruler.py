@@ -1696,6 +1696,7 @@ def _canary_stage_eval_smoke(
         timed_candidate_net: str | None = None
         smoke_anchor_pool: str | None = None
         smoke_scripted_opponents: list[str] | None = None
+        search_smoke: dict[str, Any] | None = None
 
         if eval_mode == "round-robin":
             all_pairs = [
@@ -2017,6 +2018,146 @@ def _canary_stage_eval_smoke(
             if bool(eval_res.get("aborted", False)):
                 raise RuntimeError("Canary anchor smoke aborted")
             del anchor_cands, anchor_refs
+        elif eval_mode == "search-probe":
+            from research.v3_ppo.search_probe import (
+                evaluate_search_probe,
+                parse_search_options,
+                search_config_from_options,
+            )
+
+            s_opts = parse_search_options(env_map.get("V3_PPO_EVAL_MODE_OPTIONS_JSON"))
+            s_cfg = search_config_from_options(s_opts)
+            s_slice = s_opts.get("world_slice")
+            s_common: dict[str, Any] = {
+                "num_envs": eff_envs,
+                "search_seats": int(s_opts["search_seats"]),
+                "search_cfg": s_cfg,
+                "seed": seed,
+                "bootstrap_samples": 20,
+                "world_slice": None if s_slice is None else (int(s_slice[0]), int(s_slice[1])),
+                "should_stop": _smoke_should_stop,
+            }
+            timed_worlds = int(eff_envs) if s_slice is None else int(s_slice[1]) - int(s_slice[0])
+            search_ticks = int(s_cfg.period) * 4
+            _ = evaluate_search_probe(
+                loaded_policies[0],
+                search=True,
+                burnin_ticks=0,
+                window_ticks=int(s_cfg.period),
+                search_start_tick=0,
+                **s_common,
+            )
+            synchronize_device(resolved_dev)
+            _reset_peak_memory(resolved_dev)
+            t0 = time.perf_counter()
+            plain_res = evaluate_search_probe(
+                loaded_policies[0],
+                search=False,
+                burnin_ticks=timed_burnin,
+                window_ticks=timed_window,
+                **s_common,
+            )
+            synchronize_device(resolved_dev)
+            timed_wall_sec = max(1.0e-9, time.perf_counter() - t0)
+            t_s = time.perf_counter()
+            search_res = evaluate_search_probe(
+                loaded_policies[0],
+                search=True,
+                burnin_ticks=0,
+                window_ticks=search_ticks,
+                search_start_tick=0,
+                **s_common,
+            )
+            synchronize_device(resolved_dev)
+            search_wall_sec = max(1.0e-9, time.perf_counter() - t_s)
+            eval_res = {
+                "mode": "search-probe",
+                "code_commit": search_res["code_commit"],
+                "seed": int(seed),
+                "search_options": dict(s_opts),
+                "search": search_res,
+                "control": plain_res,
+                "throughput": {"wall_seconds": round(timed_wall_sec + search_wall_sec, 3)},
+            }
+            search_smoke = {
+                "search_smoke_ticks": int(search_ticks),
+                "search_wall_seconds": round(float(search_wall_sec), 6),
+                "search_ms_per_tick": round(1000.0 * float(search_wall_sec) / search_ticks, 4),
+                "rollout_world_ticks": int(search_res["cost"]["rollout_world_ticks"]),
+                "ms_per_rollout_world_tick": float(search_res["cost"]["ms_per_rollout_world_tick"]),
+                "search_options": dict(s_opts),
+            }
+        elif eval_mode == "intruder":
+            from research.v3_ppo.anchor_eval import parse_anchor_scripted_opponents
+            from research.v3_ppo.arena_eval import load_staged_ledger_anchor_inputs
+            from research.v3_ppo.intruder_eval import (
+                DEFAULT_INTRUDER_LEARNER_SLOTS,
+                parse_intruder_options,
+                run_intruder_mode,
+            )
+
+            i_opts = parse_intruder_options(env_map.get("V3_PPO_EVAL_MODE_OPTIONS_JSON"))
+            (
+                i_cands,
+                i_refs,
+                i_scripted,
+                i_ledger_ls,
+                _,
+            ) = load_staged_ledger_anchor_inputs(
+                Path(input_dir),
+                Path(ledger_path),
+                device=resolved_dev,
+                amp=amp_override,
+                use_channels_last=cl_override,
+                fast_learner_ops=fast_override,
+                compile_model=compile_eval,
+            )
+            if env_map.get("V3_PPO_ANCHOR_SCRIPTED"):
+                i_scripted = parse_anchor_scripted_opponents(env_map["V3_PPO_ANCHOR_SCRIPTED"])
+            smoke_scripted_opponents = [str(x) for x in i_scripted]
+            i_slots = (
+                int(learner_slots)
+                if learner_slots is not None
+                else (
+                    int(i_ledger_ls)
+                    if i_ledger_ls is not None
+                    else int(DEFAULT_INTRUDER_LEARNER_SLOTS)
+                )
+            )
+            i_common: dict[str, Any] = {
+                "num_envs": eff_envs,
+                "learner_slots": i_slots,
+                "seed": seed,
+                "should_stop": _smoke_should_stop,
+            }
+            timed_cand = max(i_cands, key=lambda c: int(c.parameter_count))
+            timed_candidate_net = str(timed_cand.net_size)
+            _ = run_intruder_mode(
+                [timed_cand],
+                i_refs,
+                i_scripted,
+                i_opts,
+                burnin_ticks=0,
+                window_ticks=warmup_window,
+                bootstrap_samples=10,
+                **i_common,
+            )
+            synchronize_device(resolved_dev)
+            _reset_peak_memory(resolved_dev)
+            t0 = time.perf_counter()
+            eval_res = run_intruder_mode(
+                [timed_cand],
+                i_refs,
+                i_scripted,
+                i_opts,
+                burnin_ticks=timed_burnin,
+                window_ticks=timed_window,
+                bootstrap_samples=20,
+                **i_common,
+            )
+            synchronize_device(resolved_dev)
+            timed_wall_sec = max(1.0e-9, time.perf_counter() - t0)
+            del i_cands, i_refs
         elif eval_mode == "long-game":
             _ = evaluate_long_game(
                 loaded_policies[0],
@@ -2127,6 +2268,12 @@ def _canary_stage_eval_smoke(
     }
     if timed_candidate_net is not None:
         smoke_out["timed_candidate_net_size"] = timed_candidate_net
+    if search_smoke is not None:
+        smoke_out.update(search_smoke)
+    if eval_mode == "intruder":
+        smoke_out["scripted_opponents"] = (
+            smoke_scripted_opponents if smoke_scripted_opponents is not None else []
+        )
     if eval_mode == "anchor":
         smoke_out["anchor_pool"] = smoke_anchor_pool
         smoke_out["scripted_opponents"] = (

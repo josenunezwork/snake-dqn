@@ -102,6 +102,7 @@ class PreparePacketOptions:
     anchor_reference_temperature: float | None = None
     anchor_headline_metric: str | None = None
     anchor_telemetry: bool = False
+    eval_mode_options: str | None = None
     eval_burnin_ticks: int | None = None
     eval_window_ticks: int | None = None
     eval_mass_bin_ticks: int = DEFAULT_H2H_MASS_BIN_TICKS
@@ -144,9 +145,7 @@ class PreparePacketOptions:
     @property
     def wants_anchor(self) -> bool:
         """Whether the request selects anchor evaluation (explicitly or via ``--candidates``)."""
-        return self.eval_mode == "anchor" or (
-            self.eval_mode is None and bool(self.eval_candidates)
-        )
+        return self.eval_mode == "anchor" or (self.eval_mode is None and bool(self.eval_candidates))
 
 
 @dataclass(frozen=True)

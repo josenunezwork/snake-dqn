@@ -32,6 +32,9 @@ import os
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
+
+import torch
 
 from research.arena_ppo.runtime import SignalStopFlag, ensure_cuda_initialized, normalize_device
 from research.v3_ppo.arena_eval_bundle import (  # noqa: F401
@@ -529,12 +532,174 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--mode-options-json",
+        type=str,
+        default=None,
+        help=(
+            "JSON options for --mode search-probe (horizon, period, candidates, world_slice, "
+            "search_start_tick, with_control, ...) or --mode intruder (seat_counts, "
+            "top1_hold_ticks)."
+        ),
+    )
+    parser.add_argument(
         "--json-out",
         type=Path,
         default=None,
         help="Optional create-only single JSON output file path.",
     )
     return parser
+
+
+def _run_probe_mode(
+    args: argparse.Namespace,
+    *,
+    mode: str,
+    dev: torch.device,
+    eff_compile: bool,
+    ledger_paths: Sequence[Path],
+    eff_seed: int,
+) -> dict[str, Any]:
+    """Run ``--mode search-probe`` (one policy) or ``--mode intruder`` (candidates vs a field).
+
+    Policies come from the staged ledger when one is given (intruder reuses the anchor ledger
+    spec: candidate/reference bundle indices and scripted opponents), else from
+    ``--policies``/``--policy`` or ``--candidates``/``--references``.
+    """
+    load_kw: dict[str, Any] = {
+        "device": dev,
+        "amp": args.amp,
+        "use_channels_last": args.use_channels_last,
+        "fast_learner_ops": args.fast_learner_ops,
+        "compile_model": eff_compile,
+    }
+    started = time.perf_counter()
+    with SignalStopFlag() as stop_flag:
+
+        def _stop() -> bool:
+            if stop_flag.stopped:
+                return True
+            if args.max_wall_seconds is not None:
+                return (time.perf_counter() - started) >= float(args.max_wall_seconds)
+            return False
+
+        if mode == "search-probe":
+            from research.v3_ppo.search_probe import (
+                DEFAULT_SEARCH_BURNIN_TICKS,
+                DEFAULT_SEARCH_NUM_ENVS,
+                DEFAULT_SEARCH_WINDOW_TICKS,
+                parse_search_options,
+                run_search_probe_mode,
+            )
+
+            s_opts = parse_search_options(args.mode_options_json)
+            if args.policy is not None or args.policies is not None:
+                srcs = [args.policy] if args.policy is not None else list(args.policies)
+                if len(srcs) != 1:
+                    raise ValueError(f"search-probe takes exactly 1 policy, got {len(srcs)}")
+                pol = load_eval_policy(Path(srcs[0]).resolve(), label=None, **load_kw)
+                pol = relabel_policies([pol], args.labels)[0]
+            elif len(ledger_paths) == 1:
+                assert args.input_dir is not None and args.ledger is not None
+                pols, _ = load_staged_ledger_policies(
+                    args.input_dir, args.ledger, explicit_labels=args.labels, **load_kw
+                )
+                pol = pols[0]
+            else:
+                raise ValueError("search-probe needs exactly 1 policy (--policy or a ledger)")
+            return run_search_probe_mode(
+                pol,
+                s_opts,
+                num_envs=DEFAULT_SEARCH_NUM_ENVS if args.num_envs is None else int(args.num_envs),
+                burnin_ticks=(
+                    DEFAULT_SEARCH_BURNIN_TICKS
+                    if args.burnin_ticks is None
+                    else int(args.burnin_ticks)
+                ),
+                window_ticks=(
+                    DEFAULT_SEARCH_WINDOW_TICKS
+                    if args.window_ticks is None
+                    else int(args.window_ticks)
+                ),
+                seed=int(eff_seed),
+                bootstrap_samples=int(args.bootstrap_samples),
+                should_stop=_stop,
+            )
+
+        from research.v3_ppo.anchor_eval import parse_anchor_scripted_opponents
+        from research.v3_ppo.intruder_eval import (
+            DEFAULT_INTRUDER_BURNIN_TICKS,
+            DEFAULT_INTRUDER_LEARNER_SLOTS,
+            DEFAULT_INTRUDER_NUM_ENVS,
+            DEFAULT_INTRUDER_WINDOW_TICKS,
+            parse_intruder_options,
+            run_intruder_mode,
+        )
+
+        i_opts = parse_intruder_options(args.mode_options_json)
+        ledger_ls: int | None = None
+        if args.ledger is not None and args.candidates is None and args.references is None:
+            assert args.input_dir is not None
+            cands, refs, scripted, ledger_ls, _ = load_staged_ledger_anchor_inputs(
+                args.input_dir,
+                args.ledger,
+                explicit_candidate_labels=args.labels,
+                explicit_reference_labels=args.reference_labels,
+                **load_kw,
+            )
+            spec = json.loads(Path(args.ledger).read_text(encoding="utf-8")).get("anchor_eval", {})
+            led_counts = spec.get("opponent_seat_counts")
+            if led_counts is not None and [int(c) for c in led_counts] != i_opts["seat_counts"]:
+                raise ValueError(
+                    f"intruder seat_counts {i_opts['seat_counts']} differ from the ledger's "
+                    f"opponent_seat_counts {list(led_counts)}"
+                )
+            if args.anchor_scripted is not None:
+                scripted = parse_anchor_scripted_opponents(args.anchor_scripted)
+        else:
+            if args.candidates is None:
+                raise ValueError("intruder needs --candidates (or a staged anchor-style ledger)")
+            c_paths = discover_eval_checkpoints(args.candidates, min_checkpoints=1)
+            r_paths = (
+                discover_eval_checkpoints(args.references, min_checkpoints=0)
+                if args.references
+                else []
+            )
+            cands = relabel_policies(
+                [load_eval_policy(p, label=None, **load_kw) for p in c_paths], args.labels
+            )
+            refs = relabel_policies(
+                [load_eval_policy(p, label=None, **load_kw) for p in r_paths],
+                args.reference_labels,
+            )
+            if args.anchor_scripted is None:
+                raise ValueError("intruder needs an explicit --anchor-scripted list (or 'none')")
+            scripted = parse_anchor_scripted_opponents(args.anchor_scripted)
+        slots = (
+            int(args.learner_slots)
+            if args.learner_slots is not None
+            else (int(ledger_ls) if ledger_ls is not None else DEFAULT_INTRUDER_LEARNER_SLOTS)
+        )
+        return run_intruder_mode(
+            cands,
+            refs,
+            list(scripted),
+            i_opts,
+            num_envs=DEFAULT_INTRUDER_NUM_ENVS if args.num_envs is None else int(args.num_envs),
+            learner_slots=slots,
+            burnin_ticks=(
+                DEFAULT_INTRUDER_BURNIN_TICKS
+                if args.burnin_ticks is None
+                else int(args.burnin_ticks)
+            ),
+            window_ticks=(
+                DEFAULT_INTRUDER_WINDOW_TICKS
+                if args.window_ticks is None
+                else int(args.window_ticks)
+            ),
+            seed=int(eff_seed),
+            bootstrap_samples=int(args.bootstrap_samples),
+            should_stop=_stop,
+        )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -617,7 +782,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         else bool(parse_env_bool("V3_PPO_COMPILE", os.environ.get("V3_PPO_COMPILE")) or False)
     )
 
-    if mode == "anchor":
+    if args.mode_options_json is not None and mode not in ("search-probe", "intruder"):
+        parser.error("--mode-options-json is only supported in --mode search-probe/intruder")
+
+    if mode in ("search-probe", "intruder"):
+        try:
+            result = _run_probe_mode(
+                args,
+                mode=mode,
+                dev=dev,
+                eff_compile=eff_compile,
+                ledger_paths=ledger_paths,
+                eff_seed=eff_seed,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+    elif mode == "anchor":
         from research.v3_ppo.anchor_eval import (
             DEFAULT_ANCHOR_BURNIN_TICKS,
             DEFAULT_ANCHOR_HEADLINE_METRIC,

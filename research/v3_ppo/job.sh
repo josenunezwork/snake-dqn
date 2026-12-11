@@ -198,6 +198,9 @@ elif [ "$MODE" = "eval" ]; then
   if [ "${V3_PPO_ANCHOR_TELEMETRY:-0}" = "1" ]; then
     EVAL_ARGS+=(--anchor-telemetry)
   fi
+  if [ -n "${V3_PPO_EVAL_MODE_OPTIONS_JSON:-}" ]; then
+    EVAL_ARGS+=(--mode-options-json "$V3_PPO_EVAL_MODE_OPTIONS_JSON")
+  fi
   if [ -n "${V3_PPO_EVAL_WORLD_AGE_BINS:-}" ]; then
     EVAL_ARGS+=(--num-world-age-bins "$V3_PPO_EVAL_WORLD_AGE_BINS")
   fi

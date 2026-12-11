@@ -84,8 +84,71 @@ from research.v3_ppo.prepare_options import (
 )
 from research.v3_ppo.prepare_upload import _est_compressed_policy_bytes, _eval_upload_estimate
 
+_INTRUDER_DEFAULT_LEARNER_SLOTS: int = 4
+
+
+def _parse_mode_options(eval_mode: str, raw: str | None) -> dict[str, Any] | None:
+    """Parsed ``--eval-mode-options`` for search-probe/intruder (``None`` for other modes)."""
+    if eval_mode == "search-probe":
+        from research.v3_ppo.search_probe import parse_search_options
+
+        return parse_search_options(raw)
+    if eval_mode == "intruder":
+        from research.v3_ppo.intruder_eval import parse_intruder_options
+
+        return parse_intruder_options(raw)
+    return None
+
+
+_SEARCH_COST_KEYS: frozenset[str] = frozenset(
+    {"horizon", "period", "candidates", "plan_world_chunk", "world_slice", "search_seats"}
+)
+
+
+def _search_probe_compute_ms(
+    layout: dict[str, Any],
+    plain_ms_per_tick: float,
+    search_ms_per_tick: float | None,
+) -> tuple[float, str]:
+    """Raw compute ms of one search-probe run: plain ticks at the plain rate, searched ticks at
+    the searched rate (measured, or modelled as plain x (1 + rollout world-ticks per searched
+    tick / worlds) when only a plain rate is known)."""
+    from research.v3_ppo.search_probe import estimate_search_world_ticks
+
+    opts = dict(layout["mode_options"])
+    burnin, window = int(layout["eff_burnin"]), int(layout["eff_window"])
+    total = burnin + window
+    start = burnin if opts.get("search_start_tick") is None else int(opts["search_start_tick"])
+    searched = max(0, total - start)
+    plain = total - searched + (total if opts.get("with_control", True) else 0)
+    if search_ms_per_tick is None:
+        wt = estimate_search_world_ticks(
+            opts, num_envs=int(layout["eff_envs"]), burnin_ticks=burnin, window_ticks=window
+        )
+        per_tick = (
+            int(opts["horizon"]) * int(wt["branch_worlds_per_plan"]) / int(opts["period"])
+        ) / max(1, int(wt["worlds"]))
+        search_ms_per_tick = plain_ms_per_tick * (1.0 + per_tick)
+        how = "modelled"
+    else:
+        how = "measured"
+    ms = plain * plain_ms_per_tick + searched * float(search_ms_per_tick)
+    text = (
+        f"{plain} plain ticks * {plain_ms_per_tick:.3f} ms + {searched} searched ticks * "
+        f"{float(search_ms_per_tick):.3f} ms ({how})"
+    )
+    return ms, text
+
+
+def _canonical_options_json(opts: dict[str, Any]) -> str:
+    """Compact, key-sorted JSON for the job env (round-trips through the parsers)."""
+    return json.dumps(opts, sort_keys=True, separators=(",", ":"))
+
+
 # (num_envs, burnin_ticks, window_ticks) defaults per eval sub-mode; other modes use H2H.
 _EVAL_WINDOW_DEFAULTS: dict[str, tuple[int, int, int]] = {
+    "search-probe": (32, 3000, 2000),
+    "intruder": (64, 3000, 6000),
     "anchor": (DEFAULT_ANCHOR_NUM_ENVS, DEFAULT_ANCHOR_BURNIN_TICKS, DEFAULT_ANCHOR_WINDOW_TICKS),
     "long-game": (
         DEFAULT_LONG_GAME_NUM_ENVS,
@@ -437,6 +500,20 @@ def _resolve_eval_policy_specs(
     if eff_eval_mode == "anchor":
         return _resolve_anchor_policy_specs(opts, use_weights_only)
 
+    if eff_eval_mode == "intruder":
+        if opts.anchor_pool is not None:
+            raise ValueError("--eval-mode intruder does not take --anchor-pool")
+        if opts.anchor_scripted is None:
+            raise ValueError("--eval-mode intruder needs an explicit --anchor-scripted list")
+        i_opts = _parse_mode_options("intruder", opts.eval_mode_options)
+        assert i_opts is not None
+        _, specs, game_cfg, raw_bytes, wo, meta = _resolve_anchor_policy_specs(
+            opts, use_weights_only
+        )
+        assert meta is not None
+        meta["opponent_seat_counts"] = list(i_opts["seat_counts"])
+        return "intruder", specs, game_cfg, raw_bytes, wo, meta
+
     if eff_eval_mode == "round-robin":
         sources = opts.eval_round_robin if opts.eval_round_robin else opts.eval_policies
         if not sources:
@@ -444,10 +521,10 @@ def _resolve_eval_policy_specs(
                 "--eval-mode round-robin requires --eval-round-robin or --eval-policies"
             )
         ckpt_paths = discover_round_robin_checkpoints(sources)
-    elif eff_eval_mode == "long-game":
+    elif eff_eval_mode in ("long-game", "search-probe"):
         if len(opts.eval_policies) != 1:
             raise ValueError(
-                f"--eval-mode long-game requires exactly 1 checkpoint via --eval-policies, "
+                f"--eval-mode {eff_eval_mode} requires exactly 1 checkpoint via --eval-policies, "
                 f"got {len(opts.eval_policies)}"
             )
         ckpt_paths = [Path(opts.eval_policies[0]).resolve()]
@@ -677,13 +754,14 @@ def _resolve_and_validate_eval_layout(
     eff_envs = def_envs if req_envs is None else int(req_envs)
     eff_burnin = def_burnin if opts.eval_burnin_ticks is None else int(opts.eval_burnin_ticks)
     eff_window = def_window if opts.eval_window_ticks is None else int(opts.eval_window_ticks)
-    def_learner_slots = DEFAULT_ANCHOR_LEARNER_SLOTS if eff_eval_mode == "anchor" else n_snakes
+    mode_options = _parse_mode_options(eff_eval_mode, opts.eval_mode_options)
+    def_learner_slots = (
+        DEFAULT_ANCHOR_LEARNER_SLOTS
+        if eff_eval_mode == "anchor"
+        else (_INTRUDER_DEFAULT_LEARNER_SLOTS if eff_eval_mode == "intruder" else n_snakes)
+    )
     req_ls = (
-        (
-            opts.anchor_learner_slots
-            if opts.anchor_learner_slots is not None
-            else opts.learner_slots
-        )
+        (opts.anchor_learner_slots if opts.anchor_learner_slots is not None else opts.learner_slots)
         if eff_eval_mode == "anchor"
         else opts.learner_slots
     )
@@ -696,7 +774,7 @@ def _resolve_and_validate_eval_layout(
     if eff_window < 6:
         raise ValueError(f"eval window_ticks must be >= 6, got {eff_window}")
 
-    if eff_eval_mode == "anchor":
+    if eff_eval_mode in ("anchor", "intruder"):
         assert anchor_meta is not None
         if not (1 <= eff_learner_slots <= n_snakes):
             raise ValueError(
@@ -715,6 +793,22 @@ def _resolve_and_validate_eval_layout(
                 num_opponents=len(ref_records) + len(scripted_ops),
                 opp_seats=n_snakes - eff_learner_slots,
             )
+
+    if eff_eval_mode in ("search-probe", "intruder") and opts.eval_greedy:
+        raise ValueError(f"--eval-mode {eff_eval_mode} plays T=1 sampled actions; drop --greedy")
+    if eff_eval_mode == "intruder":
+        assert anchor_meta is not None and mode_options is not None
+        if anchor_meta.get("opponent_seat_counts") is None:
+            raise ValueError("intruder needs seat_counts in --eval-mode-options")
+    if eff_eval_mode == "search-probe":
+        from research.v3_ppo.search_probe import slice_worlds
+
+        assert mode_options is not None
+        slice_worlds(mode_options, eff_envs)
+        if int(mode_options["search_seats"]) >= n_snakes:
+            raise ValueError("search-probe search_seats must leave at least one plain seat")
+        if opts.learner_slots is not None:
+            raise ValueError("search-probe takes search_seats in --eval-mode-options")
 
     if eff_eval_mode == "head-to-head" and eff_envs % len(policy_specs) != 0:
         raise ValueError(
@@ -872,6 +966,65 @@ def _resolve_and_validate_eval_layout(
             anchor_ledger_spec["headline_metric"] = eff_anchor_headline
         if opts.anchor_telemetry:
             anchor_ledger_spec["telemetry"] = True
+    elif eff_eval_mode == "intruder":
+        assert anchor_meta is not None
+        cand_records = anchor_meta["candidate_records"]
+        ref_records = anchor_meta["reference_records"]
+        cand_net_sizes = [rec["net_size"] for rec in cand_records]
+        ref_net_sizes = [rec["net_size"] for rec in ref_records]
+        total_pairs = len(cand_records)
+        remaining_pairs = total_pairs
+        eff_pairs_per_batch = 1
+        num_batches = remaining_pairs
+        batch_worlds = eff_envs
+        mem_est = estimate_eval_memory(
+            game_cfg=eval_game_cfg,
+            net_sizes=net_sizes,
+            eval_mode="intruder",
+            num_envs_per_match=eff_envs,
+            pairs_per_batch=1,
+            learner_slots=eff_learner_slots,
+            num_reference_policies=len(ref_records),
+            num_scripted_opponents=len(anchor_meta["scripted_opponents"]),
+            opponent_seat_counts=anchor_meta.get("opponent_seat_counts"),
+            amp=eff_amp,
+            gpu=ctx.gpu_norm,
+        )
+        _require_fits_vram(mem_est, budget_bytes, ctx.gpu_norm)
+        anchor_ledger_spec = {
+            "candidate_bundle_indices": list(anchor_meta["candidate_bundle_indices"]),
+            "reference_bundle_indices": list(anchor_meta["reference_bundle_indices"]),
+            "candidate_labels": list(anchor_meta["candidate_labels"]),
+            "reference_labels": list(anchor_meta["reference_labels"]),
+            "candidate_sha256s": [str(r["src_sha256"]) for r in cand_records],
+            "reference_sha256s": [str(r["src_sha256"]) for r in ref_records],
+            "scripted_opponents": list(anchor_meta["scripted_opponents"]),
+            "learner_slots": int(eff_learner_slots),
+            "opponent_seat_counts": [int(c) for c in anchor_meta["opponent_seat_counts"]],
+        }
+    elif eff_eval_mode == "search-probe":
+        from research.v3_ppo.search_probe import estimate_search_world_ticks
+
+        assert mode_options is not None
+        wt = estimate_search_world_ticks(
+            mode_options, num_envs=eff_envs, burnin_ticks=eff_burnin, window_ticks=eff_window
+        )
+        total_pairs = 1
+        remaining_pairs = 1
+        eff_pairs_per_batch = 1
+        num_batches = 1
+        batch_worlds = int(wt["worlds"])
+        # Main sim + the branch sim live at once; every seat is a policy row in both.
+        mem_est = estimate_eval_memory(
+            game_cfg=eval_game_cfg,
+            net_sizes=net_sizes,
+            eval_mode="search-probe",
+            num_envs_per_match=int(wt["worlds"]) + int(wt["branch_sim_worlds"]),
+            pairs_per_batch=1,
+            amp=eff_amp,
+            gpu=ctx.gpu_norm,
+        )
+        _require_fits_vram(mem_est, budget_bytes, ctx.gpu_norm)
     else:
         total_pairs = 1
         remaining_pairs = 1
@@ -921,6 +1074,7 @@ def _resolve_and_validate_eval_layout(
         "reference_net_sizes": ref_net_sizes,
         "eff_eval_seed": eff_eval_seed,
         "temperatures_per_checkpoint": len(eff_anchor_temps),
+        "mode_options": mode_options,
     }
 
 
@@ -931,6 +1085,7 @@ def _eval_mode_env(
     eff_learner_slots: int,
     eff_pairs_per_batch: int,
     anchor_ledger_spec: dict[str, Any] | None,
+    mode_options: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     """Job env entries shared by eval packets and eval canaries (seats, opponents, batching).
 
@@ -946,6 +1101,14 @@ def _eval_mode_env(
         ``V3_PPO_ANCHOR_SCRIPTED`` entries that apply.
     """
     env: dict[str, str] = {}
+    if mode_options is not None:
+        env["V3_PPO_EVAL_MODE_OPTIONS_JSON"] = _canonical_options_json(mode_options)
+    if eff_eval_mode == "intruder":
+        assert anchor_ledger_spec is not None
+        env["V3_PPO_EVAL_LEARNER_SLOTS"] = str(int(eff_learner_slots))
+        scripted_i = anchor_ledger_spec["scripted_opponents"]
+        env["V3_PPO_ANCHOR_SCRIPTED"] = ",".join(scripted_i) if scripted_i else "none"
+        return env
     if opts.learner_slots is not None and eff_eval_mode != "anchor":
         env["V3_PPO_EVAL_LEARNER_SLOTS"] = str(int(opts.learner_slots))
     elif eff_eval_mode == "anchor":
@@ -1037,9 +1200,7 @@ def _resolve_eval_ms_per_tick(
             want_pool = normalize_anchor_pool(anchor_ledger_spec.get("anchor_pool"))
             want_scripted = [str(s) for s in anchor_ledger_spec["scripted_opponents"]]
             smoke_pool = (
-                normalize_anchor_pool(smoke.get("anchor_pool"))
-                if "anchor_pool" in smoke
-                else None
+                normalize_anchor_pool(smoke.get("anchor_pool")) if "anchor_pool" in smoke else None
             )
             if smoke_pool != want_pool:
                 raise ValueError(
@@ -1064,6 +1225,27 @@ def _resolve_eval_ms_per_tick(
                     f"Bound canary eval_canary_smoke scripted_opponents={smoke_scripted!r} does "
                     f"not match packet scripted_opponents={want_scripted!r}; re-run eval canary "
                     "for this opponent list or pass --assume-ms-per-tick."
+                )
+        elif eff_eval_mode == "search-probe":
+            want = json.loads(
+                _canonical_options_json(
+                    {
+                        k: v
+                        for k, v in dict(layout["mode_options"]).items()
+                        if k in _SEARCH_COST_KEYS
+                    }
+                )
+            )
+            got = {
+                k: v
+                for k, v in dict(smoke.get("search_options") or {}).items()
+                if k in _SEARCH_COST_KEYS
+            }
+            if want != got or "search_ms_per_tick" not in smoke:
+                raise ValueError(
+                    f"Bound canary search smoke options {got!r} do not match packet {want!r}; "
+                    "re-run the eval canary with the same --eval-mode-options or pass "
+                    "--assume-ms-per-tick."
                 )
         smoke_worlds = int(smoke.get("timed_worlds", 0))
         batch_worlds = int(layout["batch_worlds"])
@@ -1193,15 +1375,31 @@ def _size_eval_mode(
     safety_factor = float(EVAL_TIMING_SAFETY_FACTOR)
     effective_ms_per_tick = base_ms_per_tick * safety_factor
     raw_compute_sec = float(total_sim_ticks) * (base_ms_per_tick / 1000.0)
+    search_cost_text: str | None = None
+    if eff_eval_mode == "search-probe":
+        smoke_search_ms = (
+            float(ctx.canary_eval_smoke["search_ms_per_tick"])
+            if timing_source == "canary_measured" and ctx.canary_eval_smoke is not None
+            else None
+        )
+        search_ms, search_cost_text = _search_probe_compute_ms(
+            layout, base_ms_per_tick, smoke_search_ms
+        )
+        raw_compute_sec = search_ms / 1000.0
     est_compute_sec = raw_compute_sec * safety_factor
 
     upload_allowance_sec = float(stage2_upload_est["estimated_upload_seconds"])
     setup_and_export_sec = EVAL_SESSION_OVERHEAD_SECONDS + upload_allowance_sec
     max_session_sec = session_cap_min * 60.0
     available_compute_sec = max_session_sec - setup_and_export_sec
-    sizing_arithmetic = (
+    compute_text = (
         f"{num_batches} batch(es) * {ticks_per_batch} ticks/batch = {total_sim_ticks} sim ticks; "
-        f"{total_sim_ticks} ticks * {base_ms_per_tick:.3f} ms/tick ({timing_source}) * "
+        f"{total_sim_ticks} ticks * {base_ms_per_tick:.3f} ms/tick ({timing_source})"
+        if search_cost_text is None
+        else f"search-probe: {search_cost_text} ({timing_source})"
+    )
+    sizing_arithmetic = (
+        f"{compute_text} * "
         f"{safety_factor:.2f}x margin = {est_compute_sec:.2f} s ({est_compute_sec / 60.0:.2f} min) "
         f"compute + {setup_and_export_sec:.2f} s ({setup_and_export_sec / 60.0:.2f} min) "
         f"staging/teardown = {(est_compute_sec + setup_and_export_sec) / 60.0:.2f} min vs "
@@ -1262,6 +1460,7 @@ def _size_eval_mode(
             eff_learner_slots=eff_learner_slots,
             eff_pairs_per_batch=eff_pairs_per_batch,
             anchor_ledger_spec=anchor_ledger_spec,
+            mode_options=layout.get("mode_options"),
         ),
     }
     if opts.compile_model is True:
@@ -1325,6 +1524,8 @@ def _size_eval_mode(
             eval_plan["headline_metric"] = str(anchor_ledger_spec["headline_metric"])
         if anchor_ledger_spec.get("telemetry"):
             eval_plan["telemetry"] = True
+    if layout.get("mode_options") is not None:
+        eval_plan["mode_options"] = dict(layout["mode_options"])
     if anchor_capacity is not None:
         eval_plan["anchor_capacity"] = anchor_capacity
     if ctx.canary_eval_smoke is not None:

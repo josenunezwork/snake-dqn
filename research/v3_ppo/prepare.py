@@ -212,6 +212,7 @@ _SHIPPED_V3_PPO_NAMES = frozenset(
         "config.py",
         "eval.py",
         "exports.py",
+        "intruder_eval.py",
         "job.py",
         "job.sh",
         "league.py",
@@ -221,6 +222,7 @@ _SHIPPED_V3_PPO_NAMES = frozenset(
         "resume.py",
         "ruler.py",
         "scripted_opponents.py",
+        "search_probe.py",
         "trainer.py",
     }
 )
@@ -237,8 +239,10 @@ _OPTIONAL_V3_PPO_NAMES = frozenset(
         "arena_eval_policies.py",
         "arena_eval_report.py",
         "arena_eval_stats.py",
+        "intruder_eval.py",
         "league.py",
         "scripted_opponents.py",
+        "search_probe.py",
     }
 )
 
@@ -414,6 +418,20 @@ def _check_pinned_eval_sources(
                 "Cannot combine --greedy with --anchor-temperature(s) / "
                 "--anchor-reference-temperature; use --anchor-temperature 0 instead."
             )
+    probe_modules = {
+        "search-probe": ("search_probe.py", "anchor_eval.py"),
+        "intruder": ("intruder_eval.py", "anchor_eval.py"),
+    }
+    for mod_name in probe_modules.get(str(opts.eval_mode), ()):
+        if f"research/v3_ppo/{mod_name}" not in source_paths:
+            raise ValueError(
+                f"Pinned commit {resolved_commit} is missing research/v3_ppo/{mod_name} "
+                f"required for --eval-mode {opts.eval_mode}"
+            )
+    if opts.eval_mode_options is not None and opts.eval_mode not in probe_modules:
+        raise ValueError(
+            "--eval-mode-options is only supported with --eval-mode search-probe/intruder"
+        )
     if is_anchor_req and "research/v3_ppo/anchor_eval.py" not in source_paths:
         raise ValueError(
             f"Pinned commit {resolved_commit} is missing research/v3_ppo/anchor_eval.py "
@@ -641,6 +659,7 @@ def prepare_v3_ppo_packet(
     anchor_reference_temperature: float | None = None,
     anchor_headline_metric: str | None = None,
     anchor_telemetry: bool = False,
+    eval_mode_options: str | None = None,
     eval_burnin_ticks: int | None = None,
     eval_window_ticks: int | None = None,
     eval_mass_bin_ticks: int = DEFAULT_H2H_MASS_BIN_TICKS,

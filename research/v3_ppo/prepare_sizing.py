@@ -426,7 +426,7 @@ def _size_canary_mode(
         use_weights_only = bool(layout["use_weights_only"])
         eff_eval_mode = str(layout["eff_eval_mode"])
         anchor_ledger_spec = (
-            dict(layout["anchor_ledger_spec"]) if eff_eval_mode == "anchor" else None
+            dict(layout["anchor_ledger_spec"]) if eff_eval_mode in ("anchor", "intruder") else None
         )
         extra_env["V3_PPO_EVAL_MODE"] = eff_eval_mode
         extra_env["V3_PPO_EVAL_NUM_ENVS"] = str(int(layout["eff_envs"]))
@@ -440,9 +440,10 @@ def _size_canary_mode(
                 eff_learner_slots=int(layout["eff_learner_slots"]),
                 eff_pairs_per_batch=int(layout["eff_pairs_per_batch"]),
                 anchor_ledger_spec=anchor_ledger_spec,
+                mode_options=layout.get("mode_options"),
             )
         )
-        if anchor_ledger_spec is not None:
+        if anchor_ledger_spec is not None and eff_eval_mode == "anchor":
             anchor_capacity = _compute_anchor_capacity_summary(
                 gpu_norm=ctx.gpu_norm,
                 candidate_net_sizes=layout["candidate_net_sizes"],

@@ -23,7 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -49,7 +49,7 @@ from research.v3_ppo.arena_eval_match import _make_action_generator, act_policy_
 from research.v3_ppo.config import VALID_OPPONENT_POLICIES
 from research.v3_ppo.eval import derive_world_seeds, preserve_rng_state
 from research.v3_ppo.scripted_opponents import scripted_multi_opponent_actions
-from research.v3_ppo.trainer import seed_everything
+from research.v3_ppo.trainer import StopRequestedError, seed_everything
 
 V3_INTRUDER_EVAL_SCHEMA: str = "v3-ppo-intruder-eval/v1"
 _INTRUDER_WORLD_SEED_STREAM: int = 4100
@@ -80,6 +80,7 @@ def evaluate_intruder(
     seed: int = DEFAULT_EVAL_SEED,
     bootstrap_samples: int = DEFAULT_BOOTSTRAP_SAMPLES,
     deterministic: bool = True,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Play one candidate (role 0) against the field and return the intruder metrics."""
     for name in scripted:
@@ -152,6 +153,8 @@ def evaluate_intruder(
         acts_flat = torch.full((e_cnt * n_cnt,), 2, dtype=torch.long, device=dev)
 
         for tick in range(total):
+            if should_stop is not None and tick % 16 == 0 and should_stop():
+                raise StopRequestedError(f"Stop requested during intruder eval at tick {tick}")
             acts_flat.fill_(2)
             for li, obs, subs in groups:
                 build_obs(sim, learner_index=li, out=obs)
@@ -337,6 +340,116 @@ _HEADLINE_KEYS: tuple[str, ...] = (
     "restricted_mean_ticks_to_top1",
     "restricted_mean_ticks_to_top1_ci95",
 )
+
+
+INTRUDER_OPTION_KEYS: frozenset[str] = frozenset({"seat_counts", "top1_hold_ticks"})
+DEFAULT_INTRUDER_NUM_ENVS: int = 64
+DEFAULT_INTRUDER_BURNIN_TICKS: int = 3000
+DEFAULT_INTRUDER_WINDOW_TICKS: int = 6000
+DEFAULT_INTRUDER_LEARNER_SLOTS: int = 4
+
+
+def parse_intruder_options(raw: str | Mapping[str, Any] | None) -> dict[str, Any]:
+    """Validate ``intruder`` mode options: ``seat_counts`` (list, required) and
+    ``top1_hold_ticks`` (default 50)."""
+    doc: dict[str, Any] = dict(json.loads(raw) if isinstance(raw, str) else (raw or {}))
+    unknown = set(doc) - INTRUDER_OPTION_KEYS
+    if unknown:
+        raise ValueError(f"unknown intruder options: {sorted(unknown)}")
+    counts = doc.get("seat_counts")
+    if not isinstance(counts, Sequence) or isinstance(counts, (str, bytes)) or not counts:
+        raise ValueError("intruder options need seat_counts: one int per reference, then scripted")
+    hold = int(doc.get("top1_hold_ticks", 50))
+    if hold < 1:
+        raise ValueError(f"top1_hold_ticks must be >= 1, got {hold}")
+    return {"seat_counts": [int(c) for c in counts], "top1_hold_ticks": hold}
+
+
+def run_intruder_mode(
+    candidates: Sequence[LoadedEvalPolicy],
+    references: Sequence[LoadedEvalPolicy],
+    scripted: Sequence[str],
+    opts: Mapping[str, Any],
+    *,
+    num_envs: int,
+    learner_slots: int,
+    burnin_ticks: int,
+    window_ticks: int,
+    seed: int,
+    bootstrap_samples: int = DEFAULT_BOOTSTRAP_SAMPLES,
+    should_stop: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Evaluate every candidate against the same field; an ``arena_eval`` mode result."""
+    t0 = time.perf_counter()
+    results = [
+        evaluate_intruder(
+            cand,
+            references,
+            list(scripted),
+            list(opts["seat_counts"]),
+            num_envs=int(num_envs),
+            learner_slots=int(learner_slots),
+            burnin_ticks=int(burnin_ticks),
+            window_ticks=int(window_ticks),
+            top1_hold_ticks=int(opts["top1_hold_ticks"]),
+            seed=int(seed),
+            bootstrap_samples=int(bootstrap_samples),
+            should_stop=should_stop,
+        )
+        for cand in candidates
+    ]
+    return {
+        "schema": V3_INTRUDER_EVAL_SCHEMA,
+        "mode": "intruder",
+        "code_commit": resolve_code_commit(),
+        "seed": int(seed),
+        "intruder_options": dict(opts),
+        "results": results,
+        "throughput": {"wall_seconds": round(time.perf_counter() - t0, 3)},
+    }
+
+
+def format_intruder_markdown(result: Mapping[str, Any]) -> str:
+    """Short Markdown summary of an ``intruder`` mode result (headline row per candidate,
+    then every role of the first candidate's field)."""
+    res = list(result.get("results", []))
+    lines = [
+        "# Game V3.1 intruder evaluation (`intruder`)",
+        "",
+        f"- **Commit:** `{result.get('code_commit')}` | **Seed:** `{result.get('seed')}` | "
+        f"**Options:** `{json.dumps(result.get('intruder_options', {}), sort_keys=True)}`",
+    ]
+    if res:
+        c = res[0]["config"]
+        lines.append(
+            f"- **Worlds:** `{c['num_envs']}` x (`{c['burnin_ticks']}` + `{c['window_ticks']}`) "
+            f"ticks, `{c['learner_slots']}` candidate seats of `{c['num_snakes']}`"
+        )
+    head = (
+        "| role | mass share [95%] | per-seat idx | K/D [95%] | deaths/1k | alive end | "
+        "top-1 share | reach top-1 | mean t top-1 |"
+    )
+    lines += ["", head, "|---|---|---|---|---|---|---|---|---|"]
+
+    def row(label: str, r: Mapping[str, Any]) -> str:
+        return (
+            f"| {label} | {100 * r['mass_share']:.2f}% [{100 * r['mass_share_ci95'][0]:.2f}, "
+            f"{100 * r['mass_share_ci95'][1]:.2f}] | {r['mass_share_per_seat_index']} | "
+            f"{r['kill_death_ratio_smoothed']:.2f} [{r['kill_death_ratio_ci95'][0]:.2f}, "
+            f"{r['kill_death_ratio_ci95'][1]:.2f}] | {r['deaths_per_1k_agent_steps']} | "
+            f"{r['alive_at_end_fraction']} | {r['top1_share_of_window_ticks']} | "
+            f"{r['worlds_reaching_top1']} | {r['restricted_mean_ticks_to_top1']} |"
+        )
+
+    for r in res:
+        lines.append(row(f"**{r['candidate']}**", r["roles"][0]))
+    if res:
+        lines += ["", f"Field as seen by `{res[0]['candidate']}`:", "", head]
+        lines.append("|---|---|---|---|---|---|---|---|---|")
+        for r in res[0]["roles"][1:]:
+            lines.append(row(str(r["opponent_key"]), r))
+    lines.append("")
+    return "\n".join(lines)
 
 
 def _parse_labelled(items: Sequence[str]) -> list[tuple[str, str]]:

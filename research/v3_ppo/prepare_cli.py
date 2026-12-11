@@ -276,6 +276,16 @@ def _add_eval_args(parser: argparse.ArgumentParser) -> None:
         help="Headline metric and sort key for --eval-mode anchor (default: window).",
     )
     parser.add_argument(
+        "--eval-mode-options",
+        type=str,
+        default=None,
+        help=(
+            "JSON options for --eval-mode search-probe (horizon, period, candidates, "
+            "world_slice, search_start_tick, with_control, plan_world_chunk, search_seats) or "
+            "--eval-mode intruder (seat_counts, top1_hold_ticks)."
+        ),
+    )
+    parser.add_argument(
         "--anchor-telemetry",
         action="store_true",
         help=(
@@ -573,6 +583,7 @@ def options_from_cli_args(
         anchor_reference_temperature=args.anchor_reference_temperature,
         anchor_headline_metric=args.anchor_headline_metric,
         anchor_telemetry=bool(args.anchor_telemetry),
+        eval_mode_options=args.eval_mode_options,
         eval_burnin_ticks=args.eval_burnin_ticks,
         eval_window_ticks=args.eval_window_ticks,
         eval_mass_bin_ticks=args.eval_mass_bin_ticks,

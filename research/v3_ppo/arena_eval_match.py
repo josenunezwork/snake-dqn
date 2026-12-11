@@ -58,7 +58,7 @@ def estimate_eval_memory(
     layout = obs_layout_from_game_config(game_cfg)
 
     sim_mem = estimate_sim_memory_bytes(game_cfg, total_worlds)
-    if eval_mode == "anchor":
+    if eval_mode in ("anchor", "intruder"):
         m_cand = max(1, min(n_snakes, int(learner_slots or 8)))
         n_refs = max(0, int(num_reference_policies or 0))
         n_scr = max(0, int(num_scripted_opponents or 0))
@@ -92,9 +92,9 @@ def estimate_eval_memory(
         int(get_net_preset(sz).memory_model_param_count) * 4 for sz in net_sizes
     )
 
-    if eval_mode == "long-game":
+    if eval_mode in ("long-game", "search-probe"):
         max_pol_rows = total_obs_rows
-    elif eval_mode == "anchor":
+    elif eval_mode in ("anchor", "intruder"):
         pass
     elif eval_mode == "head-to-head":
         max_pol_rows = int(math.ceil(total_obs_rows / float(max(1, len(net_sizes)))))

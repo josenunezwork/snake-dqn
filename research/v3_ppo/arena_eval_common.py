@@ -36,7 +36,14 @@ V3_POLICY_ONLY_CHECKPOINT_SCHEMA = V3_WEIGHTS_ONLY_EVAL_BUNDLE_SCHEMA
 V3_EVAL_POLICY_BUNDLE_SCHEMA = "v3-ppo-eval-policy-bundle/v1"
 
 
-EVAL_MODES: tuple[str, ...] = ("head-to-head", "round-robin", "long-game", "anchor")
+EVAL_MODES: tuple[str, ...] = (
+    "head-to-head",
+    "round-robin",
+    "long-game",
+    "anchor",
+    "search-probe",
+    "intruder",
+)
 
 
 EVAL_REQUIRED_EXPORTS: tuple[str, ...] = ("eval_result.json", "summary.md")
