@@ -46,7 +46,11 @@ from research.v3_ppo.arena_eval_common import (
     resolve_code_commit,
     validate_compatible_policies,
 )
-from research.v3_ppo.arena_eval_match import _make_action_generator, act_policy_chunked
+from research.v3_ppo.arena_eval_match import (
+    _batched_policy_logits_and_probs,
+    _make_action_generator,
+    act_policy_chunked,
+)
 from research.v3_ppo.arena_eval_stats import _bootstrap_ratio_and_diff_ci
 from research.v3_ppo.eval import derive_world_seeds, preserve_rng_state
 from research.v3_ppo.trainer import StopRequestedError, seed_everything
@@ -70,6 +74,8 @@ class SearchConfig:
     margin: float = 0.0
     rollout_greedy: bool = True
     plan_world_chunk: int = 0  # 0 = branch all worlds at once
+    rollout_samples: int = 1  # sampled rollouts per candidate (T=1 only); score = their mean
+    death_veto: bool = False  # a candidate with any dying sample may not override the policy
 
     def validate(self) -> None:
         """Raise ``ValueError`` on an unusable configuration."""
@@ -83,6 +89,10 @@ class SearchConfig:
             raise ValueError(f"margin must be >= 0, got {self.margin}")
         if self.plan_world_chunk < 0:
             raise ValueError(f"plan_world_chunk must be >= 0, got {self.plan_world_chunk}")
+        if self.rollout_samples < 1:
+            raise ValueError(f"rollout_samples must be >= 1, got {self.rollout_samples}")
+        if self.rollout_greedy and self.rollout_samples != 1:
+            raise ValueError("rollout_samples > 1 needs rollout_greedy=False (sampled rollouts)")
 
     @property
     def candidate_actions(self) -> tuple[int, ...]:
@@ -158,8 +168,43 @@ def _policy_actions(
     return acts.view(sim.E, sim.N)
 
 
+def _crn_sampled_actions(
+    policy: LoadedEvalPolicy,
+    sim: GameV3Sim,
+    obs: ObservationBatch,
+    uniforms: torch.Tensor,
+) -> torch.Tensor:
+    """All-seat T=1 actions ``(E, N)`` by inverse-CDF sampling with the given ``(E, N)`` uniforms.
+
+    Rows that share a uniform and a policy distribution draw the same action, so branches that
+    share uniforms differ only where their observations (hence distributions) differ.
+    """
+    build_obs(sim, out=obs)
+    _, probs = _batched_policy_logits_and_probs(
+        policy,
+        obs.raster_s1.flatten(0, 1),
+        obs.raster_s4.flatten(0, 1),
+        obs.raster_s16.flatten(0, 1),
+        obs.scalars.flatten(0, 1),
+        obs.action_mask.flatten(0, 1),
+        greedy=False,
+    )
+    assert probs is not None
+    cdf = probs.cumsum(dim=-1)
+    u = uniforms.reshape(-1, 1).to(cdf.dtype) * cdf[:, -1:]
+    acts = (cdf <= u).sum(dim=-1).clamp_max(probs.shape[-1] - 1)
+    return acts.view(sim.E, sim.N)
+
+
 class RolloutPlanner:
-    """Branch-and-rollout planner; owns the branch simulator and its observation buffer."""
+    """Branch-and-rollout planner; owns the branch simulator and its observation buffer.
+
+    Branch worlds are laid out ``(world, candidate, sample)``. Greedy rollouts use one sample.
+    Sampled rollouts (``rollout_greedy=False``) draw every snake's action at T=1 from the policy
+    with common random numbers: sample ``j`` of every candidate of a world uses the same uniforms
+    each tick, so candidates differ only through the candidate action and its consequences. The
+    simulator's own randomness is keyed by world seed and tick, so it is shared by all branches.
+    """
 
     def __init__(
         self,
@@ -174,12 +219,12 @@ class RolloutPlanner:
         self.policy = policy
         self.cfg = cfg
         self.k = cfg.num_branches
+        self.s = cfg.rollout_samples
         self.chunk = cfg.plan_world_chunk if cfg.plan_world_chunk > 0 else src.E
         self.chunk = min(self.chunk, src.E)
         dev = src.device
-        self.branch = GameV3Sim(
-            src.cfg, num_envs=self.chunk * self.k, device=dev, seeds=[0] * (self.chunk * self.k)
-        )
+        n_branch = self.chunk * self.k * self.s
+        self.branch = GameV3Sim(src.cfg, num_envs=n_branch, device=dev, seeds=[0] * n_branch)
         self.obs = allocate_obs_batch(self.branch, obs_config=policy.obs_layout.obs_config)
         self.search_mask = search_mask
         cand = torch.full((self.k,), -1, dtype=torch.long, device=dev)
@@ -215,42 +260,53 @@ class RolloutPlanner:
         return choice, gain
 
     def _plan_chunk(self, sim: GameV3Sim, e0: int, e1: int) -> tuple[torch.Tensor, torch.Tensor]:
-        k, n_cnt, cfg = self.k, sim.N, self.cfg
+        k, ns, n_cnt, cfg = self.k, self.s, sim.N, self.cfg
+        ks = k * ns
         m = e1 - e0
         b = self.branch
         dev = sim.device
-        src_idx = torch.arange(e0, e1, dtype=torch.int64, device=dev).repeat_interleave(k)
+        src_idx = torch.arange(e0, e1, dtype=torch.int64, device=dev).repeat_interleave(ks)
         if m < self.chunk:  # pad the last chunk by repeating its last world
-            pad = torch.full(((self.chunk - m) * k,), e1 - 1, dtype=torch.int64, device=dev)
+            pad = torch.full(((self.chunk - m) * ks,), e1 - 1, dtype=torch.int64, device=dev)
             src_idx = torch.cat([src_idx, pad])
         copy_worlds(sim, b, src_idx)
 
         planning = (sim.alive & ~sim.truncated_pending & self.search_mask)[e0:e1]  # (m, N)
-        seat_rows = planning.repeat_interleave(k, dim=0)  # (m*K, N)
+        seat_rows = planning.repeat_interleave(ks, dim=0)  # (m*K*S, N)
         if m < self.chunk:
             seat_rows = torch.cat(
                 [
                     seat_rows,
-                    torch.zeros(((self.chunk - m) * k, n_cnt), dtype=torch.bool, device=dev),
+                    torch.zeros(((self.chunk - m) * ks, n_cnt), dtype=torch.bool, device=dev),
                 ]
             )
-        cand_rows = self.cand_action.repeat(self.chunk)[:, None].expand(-1, n_cnt)
-        override = torch.where(seat_rows & (cand_rows >= 0), cand_rows, -1)  # (chunk*K, N)
+        cand_rows = (
+            self.cand_action.repeat_interleave(ns).repeat(self.chunk)[:, None].expand(-1, n_cnt)
+        )
+        override = torch.where(seat_rows & (cand_rows >= 0), cand_rows, -1)  # (chunk*K*S, N)
 
         died_any = torch.zeros_like(seat_rows)
         for h in range(cfg.horizon):
-            acts = _policy_actions(
-                self.policy, b, self.obs, greedy=cfg.rollout_greedy, generator=self.gen
-            )
+            if cfg.rollout_greedy:
+                acts = _policy_actions(self.policy, b, self.obs, greedy=True, generator=None)
+            else:
+                u = torch.rand((self.chunk, 1, ns, n_cnt), device=dev, generator=self.gen)
+                u = u.expand(-1, k, -1, -1).reshape(b.E, n_cnt)
+                acts = _crn_sampled_actions(self.policy, b, self.obs, u)
             if h < cfg.period:
                 acts = torch.where(override >= 0, override, acts)
             info = b.step(acts)
             died_any |= info.died
         self.rollout_world_ticks += cfg.horizon * b.E
 
-        score = torch.where(died_any, 0, b.length).to(torch.float32)[: m * k].view(m, k, n_cnt)
+        per = torch.where(died_any, 0, b.length).to(torch.float32)[: m * ks].view(m, k, ns, n_cnt)
+        score = per.mean(dim=2)  # (m, K, N)
         base = score[:, 0, :]
-        best_val, best_k = score[:, 1:, :].max(dim=1)  # first max wins ties
+        cand = score[:, 1:, :]
+        if cfg.death_veto:
+            dead = died_any[: m * ks].view(m, k, ns, n_cnt).any(dim=2)[:, 1:, :]
+            cand = torch.where(dead, torch.full_like(cand, -1.0), cand)
+        best_val, best_k = cand.max(dim=1)  # first max wins ties
         take = planning & (best_val > base + float(cfg.margin))
         choice = torch.where(take, self.cand_action[1:][best_k], -1)
         gain = torch.where(take, best_val - base, torch.zeros_like(base))
@@ -598,6 +654,8 @@ SEARCH_OPTION_KEYS: frozenset[str] = frozenset(
         "world_slice",
         "with_control",
         "search_seats",
+        "rollout_samples",
+        "death_veto",
     }
 )
 DEFAULT_SEARCH_NUM_ENVS: int = 32
@@ -625,6 +683,8 @@ def parse_search_options(raw: str | Mapping[str, Any] | None) -> dict[str, Any]:
         margin=float(doc.get("margin", base.margin)),
         rollout_greedy=bool(doc.get("rollout_greedy", base.rollout_greedy)),
         plan_world_chunk=int(doc.get("plan_world_chunk", base.plan_world_chunk)),
+        rollout_samples=int(doc.get("rollout_samples", base.rollout_samples)),
+        death_veto=bool(doc.get("death_veto", base.death_veto)),
     )
     cfg.validate()
     ws = doc.get("world_slice")
@@ -658,6 +718,8 @@ def search_config_from_options(opts: Mapping[str, Any]) -> SearchConfig:
         margin=float(opts["margin"]),
         rollout_greedy=bool(opts["rollout_greedy"]),
         plan_world_chunk=int(opts["plan_world_chunk"]),
+        rollout_samples=int(opts.get("rollout_samples", 1)),
+        death_veto=bool(opts.get("death_veto", False)),
     )
 
 
@@ -685,16 +747,17 @@ def estimate_search_world_ticks(
     period = int(opts["period"])
     plans = 0 if start >= total else (total - start + period - 1) // period
     k = 1 + len(CANDIDATE_SETS[str(opts["candidates"])])
+    ns = int(opts.get("rollout_samples", 1))
     chunk = int(opts["plan_world_chunk"]) or e_cnt
     chunk = min(chunk, e_cnt)
-    branch_worlds = ((e_cnt + chunk - 1) // chunk) * chunk * k
+    branch_worlds = ((e_cnt + chunk - 1) // chunk) * chunk * k * ns
     main = e_cnt * total * (2 if opts.get("with_control", True) else 1)
     return {
         "worlds": e_cnt,
         "plans": plans,
         "branches": k,
         "branch_worlds_per_plan": branch_worlds,
-        "branch_sim_worlds": chunk * k,
+        "branch_sim_worlds": chunk * k * ns,
         "main_world_ticks": main,
         "rollout_world_ticks": plans * int(opts["horizon"]) * branch_worlds,
     }
@@ -814,6 +877,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--margin", type=float, default=0.0)
     ap.add_argument("--rollout-sampled", action="store_true", help="T=1 rollouts, not greedy")
     ap.add_argument("--plan-world-chunk", type=int, default=0)
+    ap.add_argument("--rollout-samples", type=int, default=1, help="sampled rollouts/candidate")
+    ap.add_argument("--death-veto", action="store_true", help="no override if any sample dies")
     ap.add_argument("--seed", type=int, default=DEFAULT_EVAL_SEED)
     ap.add_argument("--bootstrap-samples", type=int, default=DEFAULT_BOOTSTRAP_SAMPLES)
     ap.add_argument("--with-control", action="store_true", help="also run the no-search control")
@@ -844,6 +909,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             margin=a.margin,
             rollout_greedy=not a.rollout_sampled,
             plan_world_chunk=a.plan_world_chunk,
+            rollout_samples=a.rollout_samples,
+            death_veto=a.death_veto,
         )
         w_slice = tuple(int(x) for x in a.world_slice.split(":")) if a.world_slice else None
         common: dict[str, Any] = {

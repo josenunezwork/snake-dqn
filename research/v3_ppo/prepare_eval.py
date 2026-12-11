@@ -101,7 +101,15 @@ def _parse_mode_options(eval_mode: str, raw: str | None) -> dict[str, Any] | Non
 
 
 _SEARCH_COST_KEYS: frozenset[str] = frozenset(
-    {"horizon", "period", "candidates", "plan_world_chunk", "world_slice", "search_seats"}
+    {
+        "horizon",
+        "period",
+        "candidates",
+        "plan_world_chunk",
+        "world_slice",
+        "search_seats",
+        "rollout_samples",
+    }
 )
 
 

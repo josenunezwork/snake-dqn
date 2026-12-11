@@ -139,3 +139,68 @@ def test_search_start_tick_plans_during_burnin(tiny_policy) -> None:  # type: ig
     late = evaluate_search_probe(tiny_policy, search_cfg=s_cfg, **kw)
     early = evaluate_search_probe(tiny_policy, search_cfg=s_cfg, search_start_tick=0, **kw)
     assert early["cost"]["rollout_world_ticks"] == 2 * late["cost"]["rollout_world_ticks"]
+
+
+def test_sampled_rollout_options_validate() -> None:
+    from research.v3_ppo.search_probe import estimate_search_world_ticks, parse_search_options
+
+    d = parse_search_options(None)
+    assert d["rollout_samples"] == 1 and d["death_veto"] is False and d["rollout_greedy"] is True
+    with pytest.raises(ValueError):
+        parse_search_options('{"rollout_samples":4}')  # greedy rollouts cannot take samples
+    with pytest.raises(ValueError):
+        parse_search_options('{"rollout_greedy":false,"rollout_samples":0}')
+    s4 = parse_search_options('{"rollout_greedy":false,"rollout_samples":4,"death_veto":true}')
+    kw = {"num_envs": 4, "burnin_ticks": 10, "window_ticks": 16}
+    w1 = estimate_search_world_ticks(parse_search_options(None), **kw)
+    w4 = estimate_search_world_ticks(s4, **kw)
+    assert w4["rollout_world_ticks"] == 4 * w1["rollout_world_ticks"]
+    assert w4["branch_sim_worlds"] == 4 * w1["branch_sim_worlds"]
+
+
+def test_crn_sampler_shares_draws(tiny_policy) -> None:  # type: ignore[no-untyped-def]
+    from research.game_v3.obs import allocate_obs_batch
+    from research.v3_ppo.search_probe import _crn_sampled_actions
+
+    cfg = GameV3Config(arena_radius=80.0, num_snakes=6)
+    src = GameV3Sim(cfg, num_envs=1, seeds=[21])
+    for _ in range(5):
+        src.step(torch.zeros((1, 6), dtype=torch.long))
+    sim = GameV3Sim(cfg, num_envs=4, seeds=[0] * 4)
+    copy_worlds(src, sim, torch.zeros(4, dtype=torch.long))
+    obs = allocate_obs_batch(sim, obs_config=tiny_policy.obs_layout.obs_config)
+    gen = torch.Generator().manual_seed(3)
+    u_row = torch.rand((1, 6), generator=gen)
+    acts = _crn_sampled_actions(tiny_policy, sim, obs, u_row.expand(4, -1))
+    assert all(torch.equal(acts[0], acts[i]) for i in range(1, 4))  # same world + same draws
+    assert int(acts.min()) >= 0 and int(acts.max()) < 10
+    # Inverse CDF follows the distribution: many independent draws hit every likely action.
+    big = GameV3Sim(cfg, num_envs=64, seeds=[0] * 64)
+    copy_worlds(src, big, torch.zeros(64, dtype=torch.long))
+    obs_b = allocate_obs_batch(big, obs_config=tiny_policy.obs_layout.obs_config)
+    many = _crn_sampled_actions(tiny_policy, big, obs_b, torch.rand((64, 6), generator=gen))
+    assert len(torch.unique(many[:, 0])) > 1
+
+
+def test_sampled_search_is_deterministic(tiny_policy) -> None:  # type: ignore[no-untyped-def]
+    kw = {"num_envs": 2, "search_seats": 2, "burnin_ticks": 4, "window_ticks": 6, "seed": 7}
+    s_cfg = SearchConfig(
+        horizon=3, period=2, candidates="turns", rollout_greedy=False, rollout_samples=3
+    )
+    a = evaluate_search_probe(tiny_policy, search_cfg=s_cfg, **kw)
+    b = evaluate_search_probe(tiny_policy, search_cfg=s_cfg, **kw)
+    assert a["per_world"] == b["per_world"] and a["planner"] == b["planner"]
+    assert a["cost"]["rollout_world_ticks"] == 3 * 3 * (2 * 6 * 3)  # plans x H x worlds*K*S
+    veto = evaluate_search_probe(
+        tiny_policy,
+        search_cfg=SearchConfig(
+            horizon=3,
+            period=2,
+            candidates="turns",
+            rollout_greedy=False,
+            rollout_samples=3,
+            death_veto=True,
+        ),
+        **kw,
+    )
+    assert veto["planner"]["decisions"] > 0
