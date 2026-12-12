@@ -129,6 +129,7 @@ class PreparePacketOptions:
     measured_packed_bytes_per_world: int | None = None
     measured_checkpoint_bytes: int | None = None
     historical_pool: tuple[Path, ...] = ()
+    historical_pool_trunk_bf16: bool = False  # stage the pool's trunk tensors as bf16 (opt-in)
     log_update_times: bool = False
     attempt: str = "attempt-01"
     allow_unmerged_commit: bool = False

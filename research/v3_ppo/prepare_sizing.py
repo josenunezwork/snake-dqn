@@ -857,6 +857,11 @@ def _size_train_mode(
             raise ValueError(
                 "--historical-pool requires league_historical_slots > 0 in the training recipe"
             )
+        if ctx.historical_pool_spec.get("trunk_bf16") and not bool(cfg_obj.amp):
+            raise ValueError(
+                "--historical-pool-trunk-bf16 needs amp on in the training config (frozen "
+                "opponents must run under CUDA bf16 autocast)"
+            )
         if game_config_dict_without_world_size(
             ctx.historical_pool_spec["game_config"]
         ) != game_config_dict_without_world_size(cfg_obj.game_config):

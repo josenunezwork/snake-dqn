@@ -142,6 +142,7 @@ def _stage_historical_pool_bundle(
         "size_bytes": pool_size,
         "num_policies": len(hist_pool_spec["records"]),
         "weights_only": True,
+        **({"trunk_bf16": True} if hist_pool_spec.get("trunk_bf16") else {}),
     }
     ledger["verified_units"].append(
         {

@@ -267,7 +267,15 @@ def _load_and_validate_checkpoint_records(
 def _resolve_historical_pool_spec(opts: PreparePacketOptions) -> dict[str, Any] | None:
     """Validate and losslessly pack ``--historical-pool`` checkpoints into memory."""
     if not opts.historical_pool:
+        if opts.historical_pool_trunk_bf16:
+            raise ValueError("--historical-pool-trunk-bf16 requires --historical-pool")
         return None
+    pool_trunk_bf16 = bool(opts.historical_pool_trunk_bf16)
+    if pool_trunk_bf16 and not _on_by_default(opts.amp):
+        raise ValueError(
+            "--historical-pool-trunk-bf16 needs amp on: the bf16 trunk equals the float32 "
+            "checkpoint only under CUDA bf16 autocast; drop --no-amp"
+        )
     if opts.mode not in ("train", "canary"):
         raise ValueError(
             f"--historical-pool is only supported in --mode train or --mode canary, "
@@ -287,7 +295,9 @@ def _resolve_historical_pool_spec(opts: PreparePacketOptions) -> dict[str, Any] 
     labels = resolve_unique_labels([Path(rec["src_path"]) for rec in unique_records], None)
     bundle_records = [
         extract_eval_policy_bundle_record(
-            Path(rec.get("input_path") or rec["src_path"]), weights_only=True
+            Path(rec.get("input_path") or rec["src_path"]),
+            weights_only=True,
+            **({"trunk_bf16": True} if pool_trunk_bf16 else {}),
         )
         for rec in unique_records
     ]
@@ -301,6 +311,7 @@ def _resolve_historical_pool_spec(opts: PreparePacketOptions) -> dict[str, Any] 
         "bundle_bytes": bundle_bytes,
         "bundle_summary": bundle_summary,
         "raw_total_bytes": sum(int(rec["raw_size_bytes"]) for rec in unique_records),
+        **({"trunk_bf16": True} if pool_trunk_bf16 else {}),
     }
 
 

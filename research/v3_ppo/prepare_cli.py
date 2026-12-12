@@ -396,6 +396,17 @@ def _add_continuation_args(parser: argparse.ArgumentParser) -> None:
         ),
     )
     parser.add_argument(
+        "--historical-pool-trunk-bf16",
+        dest="historical_pool_trunk_bf16",
+        action="store_true",
+        help=(
+            "Opt-in: stage the historical pool's trunk Conv2d/Linear tensors as bf16 (about half "
+            "the pool bundle), as --eval-trunk-bf16 does for eval bundles. Exact only because "
+            "frozen opponents run under CUDA bf16 autocast in training rollouts (amp on), which "
+            "the loader enforces; refused with amp off."
+        ),
+    )
+    parser.add_argument(
         "--log-update-times",
         action="store_true",
         help="Emit per-update upd_s/collect_s/learn_s timings on V3_PPO_PROGRESS lines.",
@@ -619,6 +630,7 @@ def options_from_cli_args(
         measured_packed_bytes_per_world=args.measured_packed_bytes_per_world,
         measured_checkpoint_bytes=args.measured_checkpoint_bytes,
         historical_pool=tuple(args.historical_pool or ()),
+        historical_pool_trunk_bf16=bool(args.historical_pool_trunk_bf16),
         log_update_times=bool(args.log_update_times),
         attempt=args.attempt,
         allow_unmerged_commit=bool(args.allow_unmerged_commit),
