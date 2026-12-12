@@ -165,6 +165,7 @@ def _instantiate_loaded_eval_policy_from_record(
     net_cfg = EgoMultiScaleNetConfig.from_size(
         ckpt_cfg.net_size,
         in_channels=obs_layout.channels,
+        scalar_dim=obs_layout.scalar_dim,
         use_channels_last=eff_cl,
         use_bf16_autocast=eff_amp,
         fast_preprocess=eff_fast,

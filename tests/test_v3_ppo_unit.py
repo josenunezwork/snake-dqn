@@ -1360,6 +1360,7 @@ def test_recipe_override_allowlist_and_config_type_range_validation(tmp_path: Pa
         "reward_death_mode",
         "reward_death_length_coef",
         "reward_death_min_length",
+        "reward_leader_bonus",
         "gamma",
         "gae_lambda",
         "entropy_coef",
@@ -1387,6 +1388,7 @@ def test_recipe_override_allowlist_and_config_type_range_validation(tmp_path: Pa
         "obs_s16_corpse_lut_fix",
         "obs_enemy_head_visibility",
         "obs_warm_start_adapter",
+        "obs_leader_context",
     )
     assert RECIPE_OVERRIDE_KEYS == expected_allowlist
     assert format_recipe_overrides({}) == "none"

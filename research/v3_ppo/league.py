@@ -34,6 +34,7 @@ import torch
 
 from research.game_v3.obs import (
     NUM_RASTER_CHANNELS_WITH_TTV,
+    NUM_SCALAR_FEATURES,
     LearnerIndex,
     ObsConfig,
     ObservationBatch,
@@ -225,6 +226,7 @@ def _clone_actor_model(
         net_cfg = EgoMultiScaleNetConfig.from_size(
             cfg.net_size,
             in_channels=src_model.cfg.in_channels,
+            scalar_dim=src_model.cfg.scalar_dim,
             use_channels_last=bool(cfg.use_channels_last),
             use_bf16_autocast=(bool(cfg.amp) and device.type == "cuda"),
             fast_preprocess=bool(cfg.fast_learner_ops),
@@ -287,10 +289,17 @@ def _build_frozen_actor_from_cpu_state(
 ) -> EgoMultiScaleNet:
     """Reconstruct a frozen ``EgoMultiScaleNet`` from an ``fp32`` or ``bf16`` actor state dict."""
     in_ch = _infer_actor_in_channels(actor_sd, obs_layout_from_ppo_config(cfg).channels)
+    sc_adap_w = actor_sd.get(EgoMultiScaleNet.SCALAR_ADAPTER_KEY)
+    sc_dim = NUM_SCALAR_FEATURES + (
+        int(sc_adap_w.shape[1])
+        if isinstance(sc_adap_w, torch.Tensor) and sc_adap_w.ndim == 2
+        else 0
+    )
     with preserve_rng_state():
         net_cfg = EgoMultiScaleNetConfig.from_size(
             net_size,
             in_channels=in_ch,
+            scalar_dim=sc_dim,
             use_channels_last=bool(cfg.use_channels_last),
             use_bf16_autocast=(bool(cfg.amp) and device.type == "cuda"),
             fast_preprocess=bool(cfg.fast_learner_ops),

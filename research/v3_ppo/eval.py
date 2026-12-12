@@ -90,6 +90,10 @@ def compute_step_reward(
     strictly the death reward with no positive kill bonus so mutual head-on suicide collisions
     are never subsidized; evaluation telemetry (`eval.py`) counts all ``acted`` kills including
     simultaneous deaths. Non-acting slots (`~acted`) receive exact ``0.0``.
+
+    ``reward_leader_bonus`` (default ``0.0``, skipped entirely when zero) adds ``+x`` on each
+    surviving tick while the seat is strictly the heaviest alive snake in its world
+    (:func:`strict_leader_mask`). Death ticks are unchanged.
     """
     died = acted & info.died
     survived = acted & (~info.died)
@@ -122,7 +126,22 @@ def compute_step_reward(
         death_reward = -(float(cfg.reward_death_penalty) + pot_c * prev_len_f)
     else:
         raise ValueError(f"Unsupported reward_death_mode {death_mode!r}")
+    if float(cfg.reward_leader_bonus) != 0.0:
+        survive_reward = survive_reward + float(cfg.reward_leader_bonus) * strict_leader_mask(
+            info
+        ).to(torch.float32)
     return torch.where(survived, survive_reward, torch.where(died, death_reward, zeros))
+
+
+def strict_leader_mask(info: StepInfo) -> torch.Tensor:
+    """Return ``(E, N)`` bool: alive after the tick and strictly the heaviest alive snake.
+
+    Ties at the top give no leader. Uses post-tick ``info.length`` among ``info.alive`` seats.
+    """
+    len_es = torch.where(info.alive, info.length, torch.zeros_like(info.length))
+    top = len_es.amax(dim=1, keepdim=True)
+    at_top = info.alive & (len_es == top)
+    return at_top & (at_top.sum(dim=1, keepdim=True) == 1)
 
 
 @contextmanager

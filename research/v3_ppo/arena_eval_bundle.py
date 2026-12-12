@@ -174,6 +174,7 @@ def write_weights_only_eval_bundle(src_light_ckpt: Path, dst_path: Path) -> str:
         EgoMultiScaleNetConfig.from_size(
             ckpt_cfg.net_size,
             in_channels=expected_layout.channels,
+            scalar_dim=expected_layout.scalar_dim,
             use_channels_last=bool(ckpt_cfg.use_channels_last),
             use_bf16_autocast=False,
             fast_preprocess=bool(ckpt_cfg.fast_learner_ops),
@@ -550,6 +551,7 @@ def extract_eval_policy_bundle_record(
         EgoMultiScaleNetConfig.from_size(
             ckpt_cfg.net_size,
             in_channels=expected_layout.channels,
+            scalar_dim=expected_layout.scalar_dim,
             use_channels_last=bool(ckpt_cfg.use_channels_last),
             use_bf16_autocast=False,
             fast_preprocess=bool(ckpt_cfg.fast_learner_ops),

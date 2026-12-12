@@ -326,6 +326,7 @@ class EgoMultiScaleNetConfig:
         size: NetSize,
         *,
         in_channels: int = NUM_RASTER_CHANNELS,
+        scalar_dim: int = NUM_SCALAR_FEATURES,
         use_channels_last: bool = True,
         use_bf16_autocast: bool = True,
         fast_preprocess: bool = True,
@@ -335,6 +336,7 @@ class EgoMultiScaleNetConfig:
         return cls(
             size=preset.name,
             in_channels=int(in_channels),
+            scalar_dim=int(scalar_dim),
             s1_c1=preset.s1_c1,
             s1_c2=preset.s1_c2,
             s32_c1=preset.s32_c1,
@@ -432,10 +434,20 @@ class EgoMultiScaleNet(nn.Module):
             out_groups=cfg.stem_out_groups,
         )
 
+        base_scalar_dim = min(int(cfg.scalar_dim), NUM_SCALAR_FEATURES)
+        extra_scalar_dim = int(cfg.scalar_dim) - base_scalar_dim
+        self.base_scalar_dim: int = base_scalar_dim
         self.scalar_stem = nn.Sequential(
-            nn.Linear(cfg.scalar_dim, cfg.scalar_embed_dim),
+            nn.Linear(base_scalar_dim, cfg.scalar_embed_dim),
             nn.LayerNorm(cfg.scalar_embed_dim),
             nn.SiLU(),
+        )
+        # Zero-init adapter for opt-in extra scalars (e.g. leader context), added to the
+        # first scalar Linear before LayerNorm; absent (no parameters) for 8-scalar nets.
+        self.scalar_adapter: nn.Linear | None = (
+            nn.Linear(extra_scalar_dim, cfg.scalar_embed_dim, bias=False)
+            if extra_scalar_dim > 0
+            else None
         )
 
         spatial_flat_dim = 3 * (cfg.stem_out_ch * 4 * 4)
@@ -542,6 +554,15 @@ class EgoMultiScaleNet(nn.Module):
         for stem in (self.stem_s1, self.stem_s4, self.stem_s16):
             if stem.input_adapter is not None:
                 nn.init.zeros_(stem.input_adapter.weight)
+        if self.scalar_adapter is not None:
+            nn.init.zeros_(self.scalar_adapter.weight)
+
+    SCALAR_ADAPTER_KEY: str = "scalar_adapter.weight"
+
+    @property
+    def has_scalar_adapter(self) -> bool:
+        """Return ``True`` when the scalar stem carries an extra-scalar zero-init adapter."""
+        return self.scalar_adapter is not None
 
     @property
     def has_input_adapter(self) -> bool:
@@ -600,6 +621,23 @@ class EgoMultiScaleNet(nn.Module):
         :class:`CheckpointChannelMismatchError` (both ``ValueError`` and ``RuntimeError``).
         """
         target_sd = self.state_dict()
+        sc_key = self.SCALAR_ADAPTER_KEY
+        adapted_scalars = False
+        if self.has_scalar_adapter and sc_key not in state_dict:
+            if not allow_input_adapter:
+                raise CheckpointChannelMismatchError(
+                    f"Cannot load {self.base_scalar_dim}-scalar checkpoint into "
+                    f"{self.cfg.scalar_dim}-scalar EgoMultiScaleNet without explicit "
+                    "scalar-adapter warm-start (pass allow_input_adapter=True / "
+                    "obs_warm_start_adapter=True)."
+                )
+            state_dict = {**state_dict, sc_key: torch.zeros_like(target_sd[sc_key])}
+            adapted_scalars = True
+        elif not self.has_scalar_adapter and sc_key in state_dict:
+            raise CheckpointChannelMismatchError(
+                f"Cannot load checkpoint with extra-scalar adapter into "
+                f"{self.cfg.scalar_dim}-scalar EgoMultiScaleNet."
+            )
         adapter_keys = set(self.input_adapter_parameter_keys())
         src_has_adapter = any(k in state_dict for k in adapter_keys)
 
@@ -639,6 +677,7 @@ class EgoMultiScaleNet(nn.Module):
                 "adapted_input_channels": True,
                 "source_in_channels": src_ch,
                 "target_in_channels": int(self.cfg.in_channels),
+                **self._scalar_adapt_info(adapted_scalars),
             }
 
         if not self.has_input_adapter and src_has_adapter:
@@ -666,6 +705,19 @@ class EgoMultiScaleNet(nn.Module):
             "adapted_input_channels": False,
             "source_in_channels": int(self.cfg.in_channels),
             "target_in_channels": int(self.cfg.in_channels),
+            **self._scalar_adapt_info(adapted_scalars),
+        }
+
+    def _scalar_adapt_info(self, adapted_scalars: bool) -> dict[str, Any]:
+        """Extra ``load_checkpoint_state_dict`` keys, present only on extra-scalar nets."""
+        if not self.has_scalar_adapter:
+            return {}
+        return {
+            "adapted_scalars": bool(adapted_scalars),
+            "source_scalar_dim": (
+                self.base_scalar_dim if adapted_scalars else int(self.cfg.scalar_dim)
+            ),
+            "target_scalar_dim": int(self.cfg.scalar_dim),
         }
 
     def parameter_count(self) -> int:
@@ -840,7 +892,15 @@ class EgoMultiScaleNet(nn.Module):
             .contiguous()
             .flatten(1)
         )
-        fs = self.scalar_stem(scalars.to(dtype=f1.dtype))
+        if self.scalar_adapter is None:
+            fs = self.scalar_stem(scalars.to(dtype=f1.dtype))
+        else:
+            sc = scalars.to(dtype=f1.dtype)
+            base = self.base_scalar_dim
+            h_sc = self.scalar_stem[0](sc[:, :base].contiguous()) + self.scalar_adapter(
+                sc[:, base:].contiguous()
+            )
+            fs = self.scalar_stem[1:](h_sc)
 
         fused = self.fusion(torch.cat((f1, f4, f16, fs), dim=-1))
         return self.apply_recurrent_core(
@@ -1056,6 +1116,7 @@ def build_ego_multiscale_net(
     size: NetSize = "S",
     *,
     in_channels: int = NUM_RASTER_CHANNELS,
+    scalar_dim: int = NUM_SCALAR_FEATURES,
     use_channels_last: bool = True,
     use_bf16_autocast: bool = True,
     fast_preprocess: bool = True,
@@ -1064,6 +1125,7 @@ def build_ego_multiscale_net(
     net_cfg = EgoMultiScaleNetConfig.from_size(
         size,
         in_channels=in_channels,
+        scalar_dim=scalar_dim,
         use_channels_last=use_channels_last,
         use_bf16_autocast=use_bf16_autocast,
         fast_preprocess=fast_preprocess,
