@@ -74,9 +74,15 @@ LADDER: tuple[Rung, ...] = (
     ),
     Rung(
         "r3dqs",
-        "r3dqs: death penalty (best)",
+        "r3dqs: death penalty",
         "r3dqs1t01-034:u13684",
         ARTIFACTS / "v3-ppo-train-l4-r3dqs1t01-034/output/exports/checkpoints/light_u0013684.pt",
+    ),
+    Rung(
+        "mdp1b",
+        "mdp1b: M net + death penalty (best)",
+        "mdp1b1t01-015:u6344",
+        ARTIFACTS / "v3-ppo-train-l4-mdp1b1t01-015/output/exports/checkpoints/light_u0006344.pt",
     ),
 )
 RUNGS = {r.key: r for r in LADDER}
@@ -84,8 +90,16 @@ SCRIPTED_LABELS = {"cut_off": "scripted: cut-off", "head_evader": "scripted: hea
 
 # Seat counts per group, 24 seats in all.
 FIELDS: dict[str, dict[str, int]] = {
-    "selfplay": {"r3dqs": 24},
-    "ladder": {"r3dqs": 6, "run3": 5, "g1": 4, "plateau": 4, "cut_off": 3, "head_evader": 2},
+    "selfplay": {"mdp1b": 24},
+    "ladder": {
+        "mdp1b": 5,
+        "r3dqs": 5,
+        "run3": 4,
+        "g1": 3,
+        "plateau": 3,
+        "cut_off": 2,
+        "head_evader": 2,
+    },
 }
 
 

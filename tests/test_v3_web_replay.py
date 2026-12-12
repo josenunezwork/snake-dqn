@@ -95,7 +95,7 @@ def test_bank_lists_valid_replays_only(tmp_path: Path) -> None:
 def test_ladder_steps_are_paired_and_ordered() -> None:
     lad = v3_replay.ladder()
     keys = [r["key"] for r in lad["rungs"]]
-    assert keys == ["plateau", "g1", "run3", "r3dqs"]
+    assert keys == ["plateau", "g1", "run3", "r3dqs", "mdp1b"]
     for step in lad["steps"]:
         assert step["lo"] < step["delta"] < step["hi"]
         assert step["lo"] > 0  # every rung beat the one below it
@@ -114,4 +114,4 @@ def test_api_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert r.status_code == 200
     assert r.json()["schema"] == "v3-web-replay/1"
     assert client.get("/api/v3/replays/nope").status_code == 404
-    assert client.get("/api/v3/ladder").json()["rungs"][-1]["key"] == "r3dqs"
+    assert client.get("/api/v3/ladder").json()["rungs"][-1]["key"] == "mdp1b"

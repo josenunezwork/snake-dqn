@@ -1,15 +1,17 @@
 // Group colours follow the README chart palette (tools/media/make_charts.py, dark
 // theme): the best policy is blue, the one it replaced orange, scripted bots grey.
 export const GROUP_COLORS: Record<string, string> = {
-  r3dqs: "#338ced",
-  run3: "#e76624",
-  g1: "#a78bfa",
-  plateau: "#34d399",
+  mdp1b: "#338ced",
+  r3dqs: "#e76624",
+  run3: "#a78bfa",
+  g1: "#34d399",
+  plateau: "#f2c14e",
   cut_off: "#9c9c9c",
   head_evader: "#6b6b6b",
 };
 
 export const SHORT_LABELS: Record<string, string> = {
+  mdp1b: "mdp1b",
   r3dqs: "r3dqs",
   run3: "run 3",
   g1: "g1",

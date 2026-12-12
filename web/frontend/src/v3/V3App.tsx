@@ -154,7 +154,7 @@ export default function V3App({ page }: { page: V3Page }) {
         <div className="spacer" />
         <span
           className="pill"
-          title="Live r3dqs inference takes ~47 ms per 24-snake tick on one Mac CPU thread, over the 41.67 ms budget at 24 fps, so these pages play precomputed CPU rollouts."
+          title="Live inference of the featured M net mdp1b takes ~139 ms per 24-snake tick on one Mac CPU thread (r3dqs ~47 ms), over the 41.67 ms budget at 24 fps, so these pages play precomputed CPU rollouts."
         >
           precomputed rollout · 24 snakes · r=600 arena
         </span>
@@ -271,8 +271,8 @@ export default function V3App({ page }: { page: V3Page }) {
             {replay && (
               <p className="v3-dim">
                 {field === "ladder"
-                  ? "r3dqs in a field of older ladder checkpoints and scripted bots; every snake is labelled with its checkpoint."
-                  : "24 copies of r3dqs, the best v3 checkpoint, in self-play."}{" "}
+                  ? "mdp1b and r3dqs in a field of older ladder checkpoints and scripted bots; every snake is labelled with its checkpoint."
+                  : "24 copies of mdp1b, the best v3 checkpoint (a 4.9M-parameter M net with the death-penalty recipe), in self-play."}{" "}
                 Seed {replay.seed}, recorded after {replay.warmup_ticks.toLocaleString()} warm-up
                 ticks, sampled at T={replay.temperature}.
               </p>

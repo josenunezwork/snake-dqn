@@ -1,10 +1,11 @@
 """Game-v3 replay bank and ladder data for the web app's v3 pages.
 
-Live v3 inference does not fit the Mac's 24 fps budget on one thread (r3dqs: about
-47 ms per 24-snake tick against 41.67 ms), so the v3 pages play precomputed CPU
-rollouts written by ``tools/media/record_v3_replay.py``. This module only reads
-those files; it imports no torch or simulator code. The bank directory comes from
-``SNAKE_V3_REPLAY_DIR``; without it the v3 routes report an empty bank.
+Live v3 inference does not fit the Mac's 24 fps budget on one thread (24-snake tick:
+r3dqs about 47 ms, the M net mdp1b about 139 ms, against 41.67 ms), so the v3 pages
+play precomputed CPU rollouts written by ``tools/media/record_v3_replay.py``. This
+module only reads those files; it imports no torch or simulator code. The bank
+directory comes from ``SNAKE_V3_REPLAY_DIR``; without it the v3 routes report an
+empty bank.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ SCHEMA = "v3-web-replay/1"
 SUFFIX = ".json.gz"
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,80}$")
 
-# docs/FINDINGS.md. Rungs: the four checkpoints of the v3 ladder. Steps: the paired
+# docs/FINDINGS.md. Rungs: the five checkpoints of the v3 ladder. Steps: the paired
 # result that promoted each rung over the one below it (different tests, so each
 # step names its own; ranges are 95% paired world-bootstrap).
 _RUNGS = [
@@ -31,6 +32,7 @@ _RUNGS = [
     {"key": "g1", "label": "g1", "run": "g1a-002:u9075"},
     {"key": "run3", "label": "run 3", "run": "schc1t01-039:u12075"},
     {"key": "r3dqs", "label": "r3dqs", "run": "r3dqs1t01-034:u13684"},
+    {"key": "mdp1b", "label": "mdp1b", "run": "mdp1b1t01-015:u6344"},
 ]
 _STEPS = [
     {
@@ -61,11 +63,24 @@ _STEPS = [
         "r3dqs holds 52.57% of the mass",
         "shares": [47.43, 52.57],
     },
+    {
+        "to": "mdp1b",
+        "vs": "r3dqs",
+        "delta": 1.11,
+        "lo": 0.67,
+        "hi": 1.57,
+        "test": "head-to-head 12 v 12, 128 worlds × 6,000 ticks (2026-12-10); "
+        "mdp1b holds 50.56% of the mass, just under the 50.6% bar",
+        "shares": [49.44, 50.56],
+    },
 ]
 _NOTE = (
     "Each step is the paired gain in window share of mass over the rung below, in "
     "percentage points. r3dqs also passed the held-out check against a frozen pool "
-    "(+1.19 pp [+0.54, +1.83] over run 3)."
+    "(+1.19 pp [+0.54, +1.83] over run 3). mdp1b, a 4.9M-parameter M net trained "
+    "with the same death penalty, is featured on Watch v3 by owner decision "
+    "(2026-12-11): it narrowly beats r3dqs head to head and, as an intruder in a "
+    "mixed field, takes the lead twice as fast as r3dqs."
 )
 
 

@@ -43,7 +43,7 @@ export default function LadderChart({ data }: { data: LadderData }) {
         {data.steps.map((s, k) => {
           const y = top + rowH * k + rowH / 2 - 6;
           const best = k === data.steps.length - 1;
-          const col = best ? GROUP_COLORS.r3dqs : "#6b6b6b";
+          const col = best ? GROUP_COLORS[s.to] : "#6b6b6b";
           return (
             <g key={s.to}>
               <text x={left - 8} y={y + 4} fill="#efefef" fontSize="11" textAnchor="end">
