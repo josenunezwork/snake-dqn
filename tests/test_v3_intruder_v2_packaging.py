@@ -182,7 +182,7 @@ def test_v2_job_resumes_staged_units_through_arena_eval(
     res = json.loads((out / "eval_result.json").read_text(encoding="utf-8"))
     assert res["units"] == {"planned": 12, "reused": 4, "computed": 8, "pending": 0}
     assert res["complete"] and (out / "summary.md").is_file()
-    assert len(list((out / "candidates").glob("cand_iv2_*.json.complete"))) == 8
+    assert len(list((out / "candidates").glob("cand_iv2_*.json.complete"))) == 12  # cumulative
     for leg in ("standard", "long", "dense"):
         for key in ("candidates", "paired_vs_baseline"):
             assert res["legs"][leg][key] == json.loads(json.dumps(full["legs"][leg][key]))

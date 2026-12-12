@@ -11,7 +11,8 @@ Opt-in with ``"version": 2`` in the intruder mode options; without it the intrud
 - **Three legs**, ``worlds`` (default 128) worlds each:
   ``standard`` (the v1 game: 3k warm-up + 6k measured ticks), ``long`` (the same game to 30k
   ticks: 3k warm-up + 27k measured), ``dense`` (arena radius 300 instead of 600 with the same
-  24 snakes and seats: four times the snake density and half the food per snake).
+  24 snakes and seats: four times the snake density and a quarter of the food per snake, as ambient
+  food scales with arena area).
   The dense leg shrinks the arena rather than adding snakes because the field, the seat counts
   and the candidate's 4-of-24 seat share stay exactly those of the standard leg, so a dense
   result differs from a standard one only in crowding; 48 snakes would need a second seat
@@ -565,7 +566,11 @@ def run_intruder_v2_mode(
     """Play (or reuse) every planned unit in canonical order and summarize; an ``arena_eval``
     ``intruder`` mode result. Stops cleanly between units on ``should_stop`` or after
     ``opts['unit_limit']`` new units; a unit interrupted mid-play is discarded."""
-    from research.v3_ppo.exports import write_create_only_json
+    from research.v3_ppo.exports import (
+        artifact_or_sidecar_exists,
+        write_create_only_artifact,
+        write_create_only_json,
+    )
 
     validate_intruder_field(scripted, int(opts["top1_hold_ticks"]))
     if not candidates:
@@ -592,15 +597,28 @@ def run_intruder_v2_mode(
     foreign = sorted(set(verified) - set(keys))
     if foreign:
         raise ValueError(f"staged units do not belong to this intruder v2 plan: {foreign}")
+    labels = [c.label for c in candidates]
+    if len(set(labels)) != len(labels):
+        raise ValueError(f"intruder v2 candidate labels must be unique, got {labels}")
     done: dict[str, dict[str, Any]] = {}
+    unit_bytes: dict[str, bytes] = {}
     for uid, path in verified.items():
-        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        raw_bytes = Path(path).read_bytes()
+        payload = json.loads(raw_bytes.decode("utf-8"))
         validate_unit_reuse(uid, payload, keys[uid])
         done[uid] = payload
+        unit_bytes[uid] = raw_bytes
     out_dir = None
     if output_dir is not None:
         out_dir = Path(output_dir) / "candidates"
         out_dir.mkdir(parents=True, exist_ok=True)
+        # Every session's output holds the whole plan done so far: reused units are copied
+        # byte for byte (create-only, with sidecars), so the next session resumes from this
+        # output alone.
+        for uid in sorted(unit_bytes):
+            dst = out_dir / f"{uid}.json"
+            if not artifact_or_sidecar_exists(dst):
+                write_create_only_artifact(dst, unit_bytes[uid])
 
     limit = opts.get("unit_limit")
     t0 = time.perf_counter()
@@ -637,9 +655,6 @@ def run_intruder_v2_mode(
         done[uid] = payload
         computed += 1
 
-    labels = [c.label for c in candidates]
-    if len(set(labels)) != len(labels):
-        raise ValueError(f"intruder v2 candidate labels must be unique, got {labels}")
     summary = summarize_intruder_v2(
         done,
         candidates=[(c.label, c.source_checkpoint_sha256) for c in candidates],

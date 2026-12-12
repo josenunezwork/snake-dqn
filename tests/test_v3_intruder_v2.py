@@ -326,3 +326,59 @@ def test_paired_stats_on_known_data() -> None:
     assert lo < 0.375 < hi and lo > -0.5
     assert _t_quantile_975(5) == pytest.approx(2.5706, abs=5e-3)
     assert _t_quantile_975(127) == pytest.approx(1.9788, abs=1e-3)
+
+
+def _staged(d: Path) -> dict[str, Path]:
+    return {
+        p.stem: p
+        for p in (d / "candidates").glob("cand_iv2_*.json")
+        if Path(f"{p}.complete").is_file() and Path(f"{p}.sha256").is_file()
+    }
+
+
+def test_three_sessions_resume_from_last_output_only(pols, tmp_path: Path) -> None:  # type: ignore
+    """Each session's output holds every unit done so far (reused ones copied byte for byte), so
+    session 3 resumes from session 2's output alone and equals an uninterrupted run."""
+    full = _run(pols, _opts())
+    s1, s2, s3 = (tmp_path / f"s{i}" for i in (1, 2, 3))
+    _run(pols, _opts(unit_limit=4), output_dir=s1)
+    _run(pols, _opts(unit_limit=4), output_dir=s2, verified_units=_staged(s1))
+    got2 = _staged(s2)
+    assert len(got2) == 8 and set(_staged(s1)) <= set(got2)
+    for uid, p in _staged(s1).items():
+        assert got2[uid].read_bytes() == p.read_bytes()
+        assert Path(f"{got2[uid]}.sha256").read_text() == Path(f"{p}.sha256").read_text()
+    last = _run(pols, _opts(), output_dir=s3, verified_units=got2)
+    assert last["units"] == {"planned": 12, "reused": 8, "computed": 4, "pending": 0}
+    assert len(_staged(s3)) == 12
+    assert _strip(last) == _strip(full)
+
+
+def test_duplicate_labels_refused_before_play(pols, tmp_path: Path) -> None:  # type: ignore
+    a, ref, _ = pols
+    with pytest.raises(ValueError, match="unique"):
+        run_intruder_v2_mode(
+            [a, a], [ref], ["cut_off"], _opts(), learner_slots=2, seed=9, output_dir=tmp_path
+        )
+    assert not (tmp_path / "candidates").exists()
+
+
+def test_prior_kind_eval_candidates_only_for_intruder_v2(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from research.v3_ppo.prepare_prior import _effective_prior_kind
+
+    def kind(mode_options: str | None, eval_mode: str = "intruder") -> str:
+        o = SimpleNamespace(
+            prior_kind="auto",
+            mode="eval",
+            wants_anchor=False,
+            eval_mode=eval_mode,
+            eval_mode_options=mode_options,
+        )
+        return _effective_prior_kind(o, tmp_path)  # type: ignore[arg-type]
+
+    assert kind('{"seat_counts":[2,2]}') == "eval_pairs"  # v1 keeps its old path
+    assert kind('{"version":1,"seat_counts":[2,2]}') == "eval_pairs"
+    assert kind(json.dumps(_V2)) == "eval_candidates"
+    assert kind(None, eval_mode="head-to-head") == "eval_pairs"

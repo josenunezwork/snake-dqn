@@ -252,6 +252,15 @@ def _detect_prior_kind(prior_output_dir: Path) -> str:
     )
 
 
+def _is_intruder_v2_request(opts: PreparePacketOptions) -> bool:
+    """Whether the eval request is intruder with ``"version": 2`` mode options."""
+    if opts.eval_mode != "intruder" or opts.eval_mode_options is None:
+        return False
+    from research.v3_ppo.intruder_eval import parse_intruder_options
+
+    return parse_intruder_options(opts.eval_mode_options).get("version") == 2
+
+
 def _effective_prior_kind(opts: PreparePacketOptions, prior_dir: Path) -> str:
     """Resolve ``--prior-kind auto`` to the kind implied by the mode (or by detection).
 
@@ -269,8 +278,8 @@ def _effective_prior_kind(opts: PreparePacketOptions, prior_dir: Path) -> str:
     if opts.mode == "ruler":
         return "ruler_cells"
     if opts.mode == "eval":
-        # Intruder (v2) units are candidates/cand_*.json like anchor candidates.
-        wants_cands = opts.wants_anchor or opts.eval_mode == "intruder"
+        # Intruder v2 units are candidates/cand_*.json like anchor candidates; v1 keeps its path.
+        wants_cands = opts.wants_anchor or _is_intruder_v2_request(opts)
         return "eval_candidates" if wants_cands else "eval_pairs"
     return _detect_prior_kind(prior_dir)
 
