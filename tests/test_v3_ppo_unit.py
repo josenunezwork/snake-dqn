@@ -750,7 +750,7 @@ def test_net_presets_registry_and_unknown_size_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify every registered preset matches built parameter count and unknown sizes fail fast."""
-    assert tuple(NET_PRESETS.keys()) == ("S", "M")
+    assert tuple(NET_PRESETS.keys()) == ("S", "M", "L")
     for name, preset in NET_PRESETS.items():
         assert preset.name == name
         net = build_ego_multiscale_net(preset.name)
@@ -759,7 +759,7 @@ def test_net_presets_registry_and_unknown_size_rejected(
         rel_err = abs(actual_params - preset.memory_model_param_count) / float(actual_params)
         assert rel_err <= 0.10
 
-    for bad_size in ("L", "XL", "s", ""):
+    for bad_size in ("XL", "l", "s", ""):
         with pytest.raises(ValueError, match="Unknown net_size"):
             get_net_preset(bad_size)
         with pytest.raises(ValueError, match="Unknown net_size"):
@@ -768,7 +768,7 @@ def test_net_presets_registry_and_unknown_size_rejected(
             V3PPOConfig(net_size=bad_size)  # type: ignore[arg-type]
 
     with pytest.raises(ValueError, match="Unknown net_size"):
-        _parse_nets_csv("S,L")
+        _parse_nets_csv("S,XL")
 
     for mode in ("canary", "ruler", "train"):
         with pytest.raises(ValueError, match="Unknown net_size"):
@@ -776,7 +776,7 @@ def test_net_presets_registry_and_unknown_size_rejected(
                 tmp_path / f"pkt_{mode}",
                 mode=mode,
                 gpu="L4",
-                net_size="L",  # type: ignore[arg-type]
+                net_size="XL",  # type: ignore[arg-type]
                 output_dir=tmp_path / f"out_{mode}",
                 allow_missing_canary_receipt=True,
                 allow_unmerged_commit=True,
@@ -1381,6 +1381,7 @@ def test_recipe_override_allowlist_and_config_type_range_validation(tmp_path: Pa
         "league_resample_every_updates",
         "league_historical_per_world",
         "world_reset_age_ticks",
+        "net_warm_start_widen",
         "obs_ttv_channels",
         "obs_ttv_horizon",
         "obs_s16_corpse_lut_fix",

@@ -24,6 +24,7 @@ import {
 } from "./lib/presets";
 import { runSummary, copyText } from "./lib/runSummary";
 import { resolveMoveKey } from "./keys";
+import V3App, { type V3Page, v3PageFromHash } from "./v3/V3App";
 
 const IS_MAC =
   typeof navigator !== "undefined" &&
@@ -81,7 +82,19 @@ function compactNum(n: number): string {
   return String(n);
 }
 
+// "#v3" and "#v3-ladder" open the game-v3 pages (precomputed replays); every other
+// hash is the grid-game app below, unchanged.
 export default function App() {
+  const [v3, setV3] = useState<V3Page | null>(() => v3PageFromHash(window.location.hash));
+  useEffect(() => {
+    const onHash = () => setV3(v3PageFromHash(window.location.hash));
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+  return v3 ? <V3App page={v3} /> : <GridApp />;
+}
+
+function GridApp() {
   const { frame, connected, link, history, notice, send } = useGameSocket();
   const [tab, setTab] = useState<Tab>(initialTab);
   const [showHelp, setShowHelp] = useState(false);
@@ -866,6 +879,9 @@ export default function App() {
         {session && (
           <span className="pill">{session.checkpoint ?? "no model"}</span>
         )}
+        <a className="pill pill-btn" href="#v3" title="Game v3: 24-snake PPO self-play and the v3 ladder (precomputed replays)">
+          Game v3 →
+        </a>
         {session?.watch_source === "replay" && session.replay && (
           <span className="pill on" aria-label="Watch replay" title={`Precomputed session · seed ${session.replay.seed} · ${session.replay.frame}/${session.replay.horizon} frames. Inspector follows hero #0. Play stays live.`}>
             {session.replay.label}

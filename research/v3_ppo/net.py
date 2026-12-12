@@ -1,4 +1,4 @@
-"""Ego multi-scale CNN actor-critic (`S` ~1M and `M` ~5M params) for Game V3.1 PPO."""
+"""Ego multi-scale CNN actor-critic (`S` ~1M, `M` ~5M, `L` ~18M params) for Game V3.1 PPO."""
 
 from __future__ import annotations
 
@@ -122,14 +122,48 @@ class ConvResBlock(nn.Module):
         return F.silu(x + out)
 
 
+class GroupedLayerNorm(nn.Module):
+    """LayerNorm applied separately to ``groups`` equal contiguous slices of the last dim.
+
+    Holds one elementwise affine ``weight``/``bias`` over the full ``dim`` (same parameter names
+    and shapes as :class:`torch.nn.LayerNorm`). Group 0 of a widened trunk therefore sees exactly
+    the statistics of the narrower parent's ``LayerNorm``, which makes widening exact.
+    """
+
+    def __init__(self, dim: int, groups: int, eps: float = 1e-5) -> None:
+        super().__init__()
+        if groups < 1 or dim % groups != 0:
+            raise ValueError(f"GroupedLayerNorm dim={dim} is not divisible by groups={groups}")
+        self.dim = int(dim)
+        self.groups = int(groups)
+        self.group_dim = self.dim // self.groups
+        self.eps = float(eps)
+        self.weight = nn.Parameter(torch.ones(self.dim))
+        self.bias = nn.Parameter(torch.zeros(self.dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        lead = x.shape[:-1]
+        h = F.layer_norm(
+            x.reshape(*lead, self.groups, self.group_dim), (self.group_dim,), eps=self.eps
+        )
+        return h.reshape(*lead, self.dim) * self.weight + self.bias
+
+
+def _trunk_norm(dim: int, groups: int) -> nn.Module:
+    """Return plain ``nn.LayerNorm`` for ``groups == 1`` (`S`/`M`), else ``GroupedLayerNorm``."""
+    if int(groups) == 1:
+        return nn.LayerNorm(dim)
+    return GroupedLayerNorm(dim, int(groups))
+
+
 class ResidualMLPBlock(nn.Module):
     """Pre-LayerNorm two-layer residual MLP block."""
 
-    def __init__(self, dim: int) -> None:
+    def __init__(self, dim: int, norm_groups: int = 1) -> None:
         super().__init__()
-        self.norm1 = nn.LayerNorm(dim)
+        self.norm1 = _trunk_norm(dim, norm_groups)
         self.fc1 = nn.Linear(dim, dim)
-        self.norm2 = nn.LayerNorm(dim)
+        self.norm2 = _trunk_norm(dim, norm_groups)
         self.fc2 = nn.Linear(dim, dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -156,6 +190,7 @@ class _ScaleStem64(nn.Module):
         c_out: int,
         *,
         base_in_ch: int = NUM_RASTER_CHANNELS,
+        out_groups: int | None = None,
     ) -> None:
         super().__init__()
         if in_ch < base_in_ch:
@@ -166,6 +201,7 @@ class _ScaleStem64(nn.Module):
             extra_ch = in_ch - base_in_ch
         self.base_in_ch: int = slot_in_ch
         self.extra_in_ch: int = extra_ch
+        out_g = _group_count(c_out) if out_groups is None else int(out_groups)
         self.net = nn.Sequential(
             nn.Conv2d(slot_in_ch, c1, kernel_size=3, stride=2, padding=1, bias=False),  # 64 -> 32
             nn.GroupNorm(_group_count(c1), c1),
@@ -179,7 +215,7 @@ class _ScaleStem64(nn.Module):
             nn.SiLU(),
             ConvResBlock(c3),
             nn.Conv2d(c3, c_out, kernel_size=3, stride=2, padding=1, bias=False),  # 8 -> 4
-            nn.GroupNorm(_group_count(c_out), c_out),
+            nn.GroupNorm(out_g, c_out),
             nn.SiLU(),
         )
         self.input_adapter: nn.Conv2d | None = (
@@ -214,6 +250,7 @@ class _ScaleStem32(nn.Module):
         c_out: int,
         *,
         base_in_ch: int = NUM_RASTER_CHANNELS,
+        out_groups: int | None = None,
     ) -> None:
         super().__init__()
         if in_ch < base_in_ch:
@@ -224,6 +261,7 @@ class _ScaleStem32(nn.Module):
             extra_ch = in_ch - base_in_ch
         self.base_in_ch: int = slot_in_ch
         self.extra_in_ch: int = extra_ch
+        out_g = _group_count(c_out) if out_groups is None else int(out_groups)
         self.net = nn.Sequential(
             nn.Conv2d(slot_in_ch, c1, kernel_size=3, stride=2, padding=1, bias=False),  # 32 -> 16
             nn.GroupNorm(_group_count(c1), c1),
@@ -234,7 +272,7 @@ class _ScaleStem32(nn.Module):
             nn.SiLU(),
             ConvResBlock(c3),
             nn.Conv2d(c3, c_out, kernel_size=3, stride=2, padding=1, bias=False),  # 8 -> 4
-            nn.GroupNorm(_group_count(c_out), c_out),
+            nn.GroupNorm(out_g, c_out),
             nn.SiLU(),
         )
         self.input_adapter: nn.Conv2d | None = (
@@ -258,7 +296,7 @@ class _ScaleStem32(nn.Module):
 
 @dataclass(frozen=True)
 class EgoMultiScaleNetConfig:
-    """Architecture hyperparameters for ``EgoMultiScaleNet`` (`S` ~1.0M, `M` ~5.0M params)."""
+    """Architecture hyperparameters for ``EgoMultiScaleNet`` (`S` ~1.0M, `M` ~4.9M, `L` ~17.8M)."""
 
     size: NetSize = "S"
     in_channels: int = NUM_RASTER_CHANNELS
@@ -279,6 +317,8 @@ class EgoMultiScaleNetConfig:
     use_channels_last: bool = True
     use_bf16_autocast: bool = True
     fast_preprocess: bool = True
+    stem_out_groups: int | None = None
+    trunk_norm_groups: int = 1
 
     @classmethod
     def from_size(
@@ -307,6 +347,8 @@ class EgoMultiScaleNetConfig:
             use_channels_last=use_channels_last,
             use_bf16_autocast=use_bf16_autocast,
             fast_preprocess=fast_preprocess,
+            stem_out_groups=preset.stem_out_groups,
+            trunk_norm_groups=preset.trunk_norm_groups,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -373,18 +415,21 @@ class EgoMultiScaleNet(nn.Module):
             cfg.s1_c2,
             cfg.stage8_ch,
             cfg.stem_out_ch,
+            out_groups=cfg.stem_out_groups,
         )
         self.stem_s4 = _ScaleStem32(
             cfg.in_channels,
             cfg.s32_c1,
             cfg.stage8_ch,
             cfg.stem_out_ch,
+            out_groups=cfg.stem_out_groups,
         )
         self.stem_s16 = _ScaleStem32(
             cfg.in_channels,
             cfg.s32_c1,
             cfg.stage8_ch,
             cfg.stem_out_ch,
+            out_groups=cfg.stem_out_groups,
         )
 
         self.scalar_stem = nn.Sequential(
@@ -397,11 +442,11 @@ class EgoMultiScaleNet(nn.Module):
         fusion_in_dim = spatial_flat_dim + cfg.scalar_embed_dim
         fusion_layers: list[nn.Module] = [
             nn.Linear(fusion_in_dim, cfg.trunk_dim),
-            nn.LayerNorm(cfg.trunk_dim),
+            _trunk_norm(cfg.trunk_dim, cfg.trunk_norm_groups),
             nn.SiLU(),
         ]
         for _ in range(cfg.trunk_blocks):
-            fusion_layers.append(ResidualMLPBlock(cfg.trunk_dim))
+            fusion_layers.append(ResidualMLPBlock(cfg.trunk_dim, cfg.trunk_norm_groups))
         self.fusion = nn.Sequential(*fusion_layers)
 
         # Optional recurrence seam: replace `self.recurrent_core` with a module taking
@@ -1015,7 +1060,7 @@ def build_ego_multiscale_net(
     use_bf16_autocast: bool = True,
     fast_preprocess: bool = True,
 ) -> EgoMultiScaleNet:
-    """Convenience constructor for ``EgoMultiScaleNet`` (`S` or `M`)."""
+    """Convenience constructor for ``EgoMultiScaleNet`` (`S`, `M` or `L`)."""
     net_cfg = EgoMultiScaleNetConfig.from_size(
         size,
         in_channels=in_channels,
@@ -1024,3 +1069,147 @@ def build_ego_multiscale_net(
         fast_preprocess=fast_preprocess,
     )
     return EgoMultiScaleNet(net_cfg)
+
+
+_WIDEN_EQUAL_FIELDS: tuple[str, ...] = (
+    "scalar_dim",
+    "num_actions",
+    "s1_c1",
+    "s1_c2",
+    "s32_c1",
+    "stage8_ch",
+    "scalar_embed_dim",
+    "head_dim",
+    "num_value_bins",
+    "value_symlog_min",
+    "value_symlog_max",
+)
+
+
+def _check_widenable(src_cfg: EgoMultiScaleNetConfig, dst_cfg: EgoMultiScaleNetConfig) -> None:
+    """Raise ``ValueError`` unless ``dst_cfg`` is an exact function-preserving widening target."""
+    for name in _WIDEN_EQUAL_FIELDS:
+        if getattr(src_cfg, name) != getattr(dst_cfg, name):
+            raise ValueError(
+                f"Cannot widen {src_cfg.size} -> {dst_cfg.size}: {name} differs "
+                f"({getattr(src_cfg, name)!r} vs {getattr(dst_cfg, name)!r})"
+            )
+    src_out_g = (
+        _group_count(src_cfg.stem_out_ch)
+        if src_cfg.stem_out_groups is None
+        else int(src_cfg.stem_out_groups)
+    )
+    dst_out_g = (
+        _group_count(dst_cfg.stem_out_ch)
+        if dst_cfg.stem_out_groups is None
+        else int(dst_cfg.stem_out_groups)
+    )
+    if (
+        dst_cfg.stem_out_ch < src_cfg.stem_out_ch
+        or src_cfg.stem_out_ch * dst_out_g != dst_cfg.stem_out_ch * src_out_g
+    ):
+        raise ValueError(
+            f"Cannot widen {src_cfg.size} -> {dst_cfg.size}: stem output GroupNorm group size "
+            f"must match ({src_cfg.stem_out_ch}/{src_out_g} vs {dst_cfg.stem_out_ch}/{dst_out_g})"
+        )
+    if (
+        dst_cfg.trunk_dim < src_cfg.trunk_dim
+        or src_cfg.trunk_dim * dst_cfg.trunk_norm_groups
+        != dst_cfg.trunk_dim * src_cfg.trunk_norm_groups
+    ):
+        raise ValueError(
+            f"Cannot widen {src_cfg.size} -> {dst_cfg.size}: trunk LayerNorm group size must "
+            f"match ({src_cfg.trunk_dim}/{src_cfg.trunk_norm_groups} vs "
+            f"{dst_cfg.trunk_dim}/{dst_cfg.trunk_norm_groups})"
+        )
+    if dst_cfg.trunk_blocks < src_cfg.trunk_blocks:
+        raise ValueError(
+            f"Cannot widen {src_cfg.size} -> {dst_cfg.size}: trunk_blocks "
+            f"{dst_cfg.trunk_blocks} < {src_cfg.trunk_blocks}"
+        )
+
+
+def widen_state_dict(
+    src_state_dict: Mapping[str, torch.Tensor],
+    *,
+    src_size: NetSize,
+    dst_net: EgoMultiScaleNet,
+) -> dict[str, torch.Tensor]:
+    """Grow a smaller-preset checkpoint into ``dst_net`` with identical logits and value.
+
+    ``dst_net``'s current (fresh) weights supply every new unit's incoming weights. Parent
+    weights go into the leading slices; weights from new units into parent units are zeroed
+    (so parent units never read new units); residual blocks beyond the parent's get a zero
+    ``fc2`` and start as identity. Exactness under normalization relies on equal group sizes:
+    stem-output GroupNorm groups and trunk ``GroupedLayerNorm`` groups of ``dst_net`` each match
+    one parent group, so parent channels keep their statistics. Extra-channel input adapters
+    absent from the parent are omitted (``load_checkpoint_state_dict(...,
+    allow_input_adapter=True)`` zero-fills them).
+
+    Args:
+        src_state_dict: Parent ``model_state_dict`` (fp32 or bf16).
+        src_size: Parent net preset (e.g. ``"M"``).
+        dst_net: Freshly initialized larger net (e.g. ``L``).
+
+    Returns:
+        A state dict for ``dst_net.load_checkpoint_state_dict``.
+
+    Raises:
+        ValueError: The presets are not an exact widening pair or keys do not line up.
+    """
+    src_in_ch = int(src_state_dict["stem_s1.net.0.weight"].shape[1])
+    adapter_w = src_state_dict.get("stem_s1.input_adapter.weight")
+    if isinstance(adapter_w, torch.Tensor):
+        src_in_ch += int(adapter_w.shape[1])
+    src_cfg = EgoMultiScaleNetConfig.from_size(src_size, in_channels=src_in_ch)
+    dst_cfg = dst_net.cfg
+    _check_widenable(src_cfg, dst_cfg)
+
+    d_s = int(src_cfg.trunk_dim)
+    seg_s = int(src_cfg.stem_out_ch) * 16
+    seg_d = int(dst_cfg.stem_out_ch) * 16
+    adapter_keys = set(EgoMultiScaleNet.input_adapter_parameter_keys())
+    first_new_block = 3 + int(src_cfg.trunk_blocks)
+    out: dict[str, torch.Tensor] = {}
+    used: set[str] = set()
+    with torch.no_grad():
+        for key, dst_param in dst_net.state_dict().items():
+            dst_t = dst_param.detach().clone()
+            if key in adapter_keys and key not in src_state_dict:
+                continue
+            if key not in src_state_dict:
+                parts = key.split(".")
+                if not (parts[0] == "fusion" and int(parts[1]) >= first_new_block):
+                    raise ValueError(f"Parent checkpoint is missing {key!r}")
+                if parts[2] == "fc2":
+                    dst_t.zero_()
+                out[key] = dst_t
+                continue
+            used.add(key)
+            src_t = src_state_dict[key].detach().to(device=dst_t.device, dtype=dst_t.dtype)
+            if key == "fusion.0.weight":
+                dst_t[:d_s, :] = 0.0
+                for seg in range(3):
+                    dst_t[:d_s, seg * seg_d : seg * seg_d + seg_s] = src_t[
+                        :, seg * seg_s : (seg + 1) * seg_s
+                    ]
+                dst_t[:d_s, 3 * seg_d :] = src_t[:, 3 * seg_s :]
+            elif tuple(src_t.shape) == tuple(dst_t.shape):
+                dst_t.copy_(src_t)
+            elif src_t.ndim == 1:
+                dst_t[: src_t.shape[0]] = src_t
+            elif src_t.ndim == 2:
+                o_s, i_s = int(src_t.shape[0]), int(src_t.shape[1])
+                dst_t[:o_s, :] = 0.0
+                dst_t[:o_s, :i_s] = src_t
+            elif src_t.ndim == 4 and tuple(src_t.shape[1:]) == tuple(dst_t.shape[1:]):
+                dst_t[: src_t.shape[0]] = src_t
+            else:
+                raise ValueError(
+                    f"Cannot widen {key!r} from {tuple(src_t.shape)} to {tuple(dst_t.shape)}"
+                )
+            out[key] = dst_t
+    unused = sorted(set(src_state_dict.keys()) - used)
+    if unused:
+        raise ValueError(f"Parent checkpoint keys not present in {dst_cfg.size}: {unused}")
+    return out

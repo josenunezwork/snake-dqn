@@ -44,6 +44,7 @@ from research.game_v3.rng import rng_u63_np, rng_u63_torch
 from research.game_v3.sim import GameV3Sim, StepInfo
 from research.v3_ppo.config import (
     DEFAULT_OBS_LAYOUT,
+    VALID_NET_SIZES,
     LeaguePoolEviction,
     LeagueReassignMode,
     LeagueSamplingMode,
@@ -1904,9 +1905,10 @@ class LeagueManager:
                         if snap is None:
                             can_rebuild_all = False
                             continue
-                        net_sz: NetSize = (
-                            "M" if str(snap.get("net_size", self.cfg.net_size)) == "M" else "S"
-                        )
+                        snap_net = str(snap.get("net_size", self.cfg.net_size))
+                        net_sz: NetSize = "S"
+                        if snap_net in VALID_NET_SIZES:
+                            net_sz = snap_net  # type: ignore[assignment]
                         model_s = _build_frozen_actor_from_cpu_state(
                             snap["actor_state_dict"],
                             net_size=net_sz,
