@@ -671,6 +671,7 @@ def prepare_v3_ppo_packet(
     assume_ms_per_tick: float | None = None,
     eval_session_minutes: float = EVAL_DEFAULT_SESSION_MINUTES,
     eval_weights_only: str = "true",
+    eval_trunk_bf16: bool = False,
     output_dir: Path | str | None = None,
     prior_output_dir: Path | str | None = None,
     prior_kind: str = "auto",

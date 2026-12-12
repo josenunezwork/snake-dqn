@@ -185,14 +185,17 @@ def _compute_eval_bundle_fitting_policies(
     if not eval_policy_specs:
         return 0, fit_prefix_est, 0, 0
 
-    record_cache: dict[tuple[str, bool], Any] = {}
+    record_cache: dict[tuple[str, bool, bool], Any] = {}
     records: list[Any] = []
     for sp in eval_policy_specs:
         in_p = str(Path(sp.get("input_path") or sp["src_path"]).resolve())
         wo = bool(sp["weights_only"])
-        key = (in_p, wo)
+        t16 = bool(sp.get("trunk_bf16", False))
+        key = (in_p, wo, t16)
         if key not in record_cache:
-            record_cache[key] = extract_eval_policy_bundle_record(Path(in_p), weights_only=wo)
+            record_cache[key] = extract_eval_policy_bundle_record(
+                Path(in_p), weights_only=wo, **({"trunk_bf16": True} if t16 else {})
+            )
         records.append(record_cache[key])
 
     lo, hi = 1, len(records)

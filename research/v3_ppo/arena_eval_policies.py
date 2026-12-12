@@ -23,6 +23,7 @@ from research.v3_ppo.arena_eval_bundle import (
     _is_eval_policy_bundle_file,
     _load_checkpoint_payload,
     _unpack_and_verify_eval_policy_bundle,
+    autocast_bf16_exact_keys,
 )
 from research.v3_ppo.arena_eval_common import (
     V3_EVAL_POLICY_BUNDLE_SCHEMA,
@@ -100,6 +101,30 @@ def resolve_unique_labels(
     return unique
 
 
+def _require_bf16_autocast_exact(
+    model: EgoMultiScaleNet,
+    bf16_keys: Sequence[str],
+    device: torch.device,
+    eff_amp: bool,
+    loaded_path: Path,
+) -> None:
+    """Refuse a ``trunk_bf16`` staged policy unless eval runs it under CUDA bf16 autocast.
+
+    Only there are its outputs those of the float32 checkpoint (see
+    :func:`research.v3_ppo.arena_eval_bundle.autocast_bf16_exact_keys`).
+    """
+    allowed = autocast_bf16_exact_keys(model)
+    stray = [k for k in bf16_keys if k not in allowed]
+    if stray:
+        raise ValueError(f"Eval policy {loaded_path} has bf16 tensors outside the trunk: {stray}")
+    if not (device.type == "cuda" and eff_amp and torch.cuda.is_bf16_supported()):
+        raise ValueError(
+            f"Eval policy {loaded_path} was staged with bf16 trunk weights (trunk_bf16); it "
+            "equals its float32 checkpoint only under CUDA bf16 autocast, got "
+            f"device={device.type} amp={eff_amp}"
+        )
+
+
 def _instantiate_loaded_eval_policy_from_record(
     *,
     pol_rec: Mapping[str, Any],
@@ -172,6 +197,9 @@ def _instantiate_loaded_eval_policy_from_record(
     )
     model = EgoMultiScaleNet(net_cfg).to(device)
     model.validate_obs_layout(obs_layout)
+    bf16_staged = sorted(k for k, v in state_dict.items() if v.dtype == torch.bfloat16)
+    if bf16_staged:
+        _require_bf16_autocast_exact(model, bf16_staged, device, eff_amp, loaded_path)
     if allow_missing_value_head:
         incompat = model.load_state_dict(state_dict, strict=False)
         bad_missing = [k for k in incompat.missing_keys if not k.startswith(_VALUE_HEAD_PREFIX)]

@@ -118,9 +118,23 @@ def evaluate_intruder(
             device=dev,
         )
         role_flat = role.reshape(-1)
-        groups = []  # (LearnerIndex, obs, [(role_id, rows in group, flat seat ids)])
-        for layout in dict.fromkeys(p.obs_layout for p in neural):
+        groups = []  # (LearnerIndex | None, obs, [(role_id, rows in group, flat seat ids)])
+        layouts = list(dict.fromkeys(p.obs_layout for p in neural))
+        for layout in layouts:
             ids = [r for r, p in enumerate(neural) if p.obs_layout == layout]
+            if len(layouts) > 1:
+                # Mixed layouts (e.g. an L or leader-context candidate among standard
+                # references): build each layout for all seats and pick rows by flat seat id,
+                # as round-robin and the head-to-head fix (f74b917a) do. Selected rows equal
+                # the per-subset build; the subset path is kept for a single layout.
+                obs = allocate_obs_batch(sim, obs_config=layout.obs_config)
+                subs = [
+                    (r, flat, flat)
+                    for r in ids
+                    for flat in [torch.nonzero(role_flat == r, as_tuple=False).squeeze(1)]
+                ]
+                groups.append((None, obs, subs))
+                continue
             mask = torch.zeros((e_cnt, n_cnt), dtype=torch.bool, device=dev)
             for r in ids:
                 mask |= role == r
@@ -157,17 +171,37 @@ def evaluate_intruder(
                 raise StopRequestedError(f"Stop requested during intruder eval at tick {tick}")
             acts_flat.fill_(2)
             for li, obs, subs in groups:
-                build_obs(sim, learner_index=li, out=obs)
+                if li is None:
+                    build_obs(sim, out=obs)
+                    o_r1, o_r4, o_r16, o_sc, o_am = (
+                        t.flatten(0, 1)
+                        for t in (
+                            obs.raster_s1,
+                            obs.raster_s4,
+                            obs.raster_s16,
+                            obs.scalars,
+                            obs.action_mask,
+                        )
+                    )
+                else:
+                    build_obs(sim, learner_index=li, out=obs)
+                    o_r1, o_r4, o_r16, o_sc, o_am = (
+                        obs.raster_s1,
+                        obs.raster_s4,
+                        obs.raster_s16,
+                        obs.scalars,
+                        obs.action_mask,
+                    )
                 for r, rows, flat_ids in subs:
                     if int(rows.numel()) == 0:
                         continue
                     a = act_policy_chunked(
                         neural[r],
-                        obs.raster_s1.index_select(0, rows),
-                        obs.raster_s4.index_select(0, rows),
-                        obs.raster_s16.index_select(0, rows),
-                        obs.scalars.index_select(0, rows),
-                        obs.action_mask.index_select(0, rows),
+                        o_r1.index_select(0, rows),
+                        o_r4.index_select(0, rows),
+                        o_r16.index_select(0, rows),
+                        o_sc.index_select(0, rows),
+                        o_am.index_select(0, rows),
                         generator=gens[r],
                     )
                     acts_flat.index_copy_(0, flat_ids, a)

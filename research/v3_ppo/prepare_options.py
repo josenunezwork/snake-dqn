@@ -114,6 +114,7 @@ class PreparePacketOptions:
     assume_ms_per_tick: float | None = None
     eval_session_minutes: float = EVAL_DEFAULT_SESSION_MINUTES
     eval_weights_only: str = "true"  # "true" | "auto" | "false"
+    eval_trunk_bf16: bool = False  # stage autocast-cast trunk tensors as bf16 (opt-in)
     output_dir: Path | None = None
     prior_output_dir: Path | None = None
     prior_kind: str = "auto"

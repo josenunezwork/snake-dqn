@@ -50,6 +50,32 @@ _EVAL_POLICY_BUNDLE_COMPRESSION = "rot1_byteplane_zlib"
 
 _VALUE_HEAD_PREFIX = "value_head."
 
+# Heads run outside autocast (float32) in ``EgoMultiScaleNet.forward``/``act``.
+_FP32_HEAD_PREFIXES: tuple[str, ...] = ("policy_head.", "value_head.")
+
+
+def autocast_bf16_exact_keys(net: EgoMultiScaleNet) -> frozenset[str]:
+    """State-dict keys whose float32 values CUDA bf16 autocast always rounds to bf16.
+
+    These are the ``weight``/``bias`` of every ``Conv2d``/``Linear`` the trunk runs under
+    ``EgoMultiScaleNet._autocast_ctx`` (stems, adapters, scalar stem, fusion and residual
+    MLPs). Autocast casts all of their floating inputs to bf16 before the op, so staging these
+    tensors as bf16 (upcast to float32 on load) gives the same bf16 operands, hence identical
+    outputs, on a CUDA device that runs eval with bf16 autocast. Norm parameters and the
+    float32 policy/value heads are excluded and stay float32.
+    """
+    keys: set[str] = set()
+    for mod_name, mod in net.named_modules():
+        if not isinstance(mod, (torch.nn.Conv2d, torch.nn.Linear)):
+            continue
+        prefix = f"{mod_name}." if mod_name else ""
+        if prefix.startswith(_FP32_HEAD_PREFIXES):
+            continue
+        for p_name, p in mod.named_parameters(recurse=False):
+            if p is not None:
+                keys.add(prefix + p_name)
+    return frozenset(keys)
+
 
 _FORBIDDEN_POLICY_ONLY_KEYS: frozenset[str] = frozenset(
     {
@@ -519,8 +545,16 @@ def extract_eval_policy_bundle_record(
     src_ckpt: Path,
     *,
     weights_only: bool = True,
+    trunk_bf16: bool = False,
 ) -> _PreparedPolicyBundleRecord:
-    """Validate one checkpoint and extract its canonical provenance and lossless byte-planes."""
+    """Validate one checkpoint and extract its canonical provenance and lossless byte-planes.
+
+    ``trunk_bf16`` (opt-in, weights-only bundles only) stores the
+    :func:`autocast_bf16_exact_keys` tensors as bf16, about halving the bundle. Such a policy
+    loads only for CUDA eval with bf16 autocast, where its outputs equal the float32 policy's.
+    """
+    if trunk_bf16 and not weights_only:
+        raise ValueError("trunk_bf16 staging requires a weights-only bundle")
     payload, loaded_sha, loaded_size = _load_checkpoint_payload(src_ckpt)
     raw_cfg = payload["config"]
     if not isinstance(raw_cfg, Mapping):
@@ -571,6 +605,7 @@ def extract_eval_policy_bundle_record(
         )
 
     keep_keys = actor_keys if weights_only else ref_keys
+    bf16_keys = autocast_bf16_exact_keys(ref_net) if trunk_bf16 else frozenset()
     tensor_metas: list[dict[str, Any]] = []
     raw_le_list: list[bytes] = []
     exp_chunks: list[bytes] = []
@@ -584,6 +619,10 @@ def extract_eval_policy_bundle_record(
                 f"model_state_dict[{key!r}] shape {tuple(val.shape)} != "
                 f"expected {tuple(ref_sd[key].shape)}"
             )
+        if key in bf16_keys:
+            if val.dtype != torch.float32:
+                raise ValueError(f"trunk_bf16 expects float32 {key!r}, got {val.dtype}")
+            val = val.to(dtype=torch.bfloat16)
         t_meta, raw_le, exp_b, mant_b = _encode_tensor_for_bundle(key, val)
         tensor_metas.append(t_meta)
         raw_le_list.append(raw_le)
@@ -789,12 +828,19 @@ def write_eval_policy_bundle(
     *,
     weights_only: bool = True,
     compress_level: int = 9,
+    trunk_bf16: bool = False,
 ) -> dict[str, Any]:
-    """Write a deterministic single-file multi-policy eval bundle and return its hash summary."""
+    """Write a deterministic single-file multi-policy eval bundle and return its hash summary.
+
+    ``trunk_bf16`` stages every policy's autocast-cast trunk tensors as bf16 (see
+    :func:`extract_eval_policy_bundle_record`).
+    """
     if not checkpoint_paths:
         raise ValueError("write_eval_policy_bundle requires at least 1 checkpoint path")
     records = [
-        extract_eval_policy_bundle_record(Path(p), weights_only=weights_only)
+        extract_eval_policy_bundle_record(
+            Path(p), weights_only=weights_only, **({"trunk_bf16": True} if trunk_bf16 else {})
+        )
         for p in checkpoint_paths
     ]
     bundle_bytes, summary = pack_eval_policy_bundle_records(records, compress_level=compress_level)

@@ -870,6 +870,11 @@ def _resolve_and_validate_eval_layout(
     budget_bytes = int(GPU_VRAM_BUDGET_BYTES[ctx.gpu_norm])
     net_sizes: list[NetSize] = [sp["net_size"] for sp in policy_specs]
     eff_amp = _on_by_default(opts.amp)
+    if opts.eval_trunk_bf16 and not (eff_amp and use_weights_only):
+        raise ValueError(
+            "--eval-trunk-bf16 needs weights-only staging and amp on (bf16 autocast eval); "
+            "drop --no-amp / --eval-weights-only false"
+        )
     vram_max_ppb: int | None = None
     anchor_ledger_spec: dict[str, Any] | None = None
     cand_net_sizes: list[NetSize] = []
@@ -1551,7 +1556,14 @@ def _size_eval_mode(
         canary_block=ctx.canary_block,
         memory_estimate=memory_estimate,
         eval_plan=eval_plan,
-        eval_policy_specs=tuple({**sp, "weights_only": use_weights_only} for sp in policy_specs),
+        eval_policy_specs=tuple(
+            {
+                **sp,
+                "weights_only": use_weights_only,
+                **({"trunk_bf16": True} if opts.eval_trunk_bf16 else {}),
+            }
+            for sp in policy_specs
+        ),
         anchor_ledger_spec=anchor_ledger_spec,
         anchor_capacity=anchor_capacity,
     )

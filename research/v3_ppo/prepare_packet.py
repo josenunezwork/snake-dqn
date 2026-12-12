@@ -73,10 +73,12 @@ def _stage_eval_policy_bundle(
     dst_bundle = pkt_inputs_dir / EVAL_POLICY_BUNDLE_RELPATH
     src_ckpt_paths = [Path(sp.get("input_path") or sp["src_path"]) for sp in specs]
     bundle_weights_only = all(bool(sp["weights_only"]) for sp in specs)
+    trunk_bf16 = any(bool(sp.get("trunk_bf16", False)) for sp in specs)
     bundle_summary = write_eval_policy_bundle(
         src_ckpt_paths,
         dst_bundle,
         weights_only=bundle_weights_only,
+        **({"trunk_bf16": True} if trunk_bf16 else {}),
     )
     bundle_sha = str(bundle_summary["sha256"])
     bundle_size = int(bundle_summary["size_bytes"])
@@ -90,6 +92,7 @@ def _stage_eval_policy_bundle(
         "size_bytes": bundle_size,
         "num_policies": len(specs),
         "weights_only": bundle_weights_only,
+        **({"trunk_bf16": True} if trunk_bf16 else {}),
     }
     ledger["verified_units"].append(
         {

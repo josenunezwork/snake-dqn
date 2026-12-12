@@ -346,6 +346,16 @@ def _add_eval_args(parser: argparse.ArgumentParser) -> None:
             "true (default), auto, or false."
         ),
     )
+    parser.add_argument(
+        "--eval-trunk-bf16",
+        dest="eval_trunk_bf16",
+        action="store_true",
+        help=(
+            "Opt-in: stage each policy's trunk Conv2d/Linear tensors as bf16 (about half the "
+            "bundle). Exact only under CUDA bf16 autocast eval (amp on), which the loader "
+            "enforces; norms and the policy head stay float32. Needs weights-only staging."
+        ),
+    )
 
 
 def _add_continuation_args(parser: argparse.ArgumentParser) -> None:
@@ -595,6 +605,7 @@ def options_from_cli_args(
         assume_ms_per_tick=args.assume_ms_per_tick,
         eval_session_minutes=args.eval_session_minutes,
         eval_weights_only=args.eval_weights_only,
+        eval_trunk_bf16=bool(args.eval_trunk_bf16),
         output_dir=args.output_dir,
         prior_output_dir=args.prior_output_dir,
         prior_kind=args.prior_kind,

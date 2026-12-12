@@ -145,3 +145,36 @@ def test_search_cost_signature_counts_slice_width_only() -> None:
     assert _search_cost_signature(a, 32) != _search_cost_signature(
         parse_search_options('{"world_slice":[0,4],"plan_world_chunk":4,"horizon":32}'), 32
     )
+
+
+def test_intruder_packet_trunk_bf16_is_opt_in(tmp_path: Path, ckpts: tuple[Path, Path]) -> None:
+    """``eval_trunk_bf16`` stages a smaller bf16-trunk bundle and says so in the ledger; the
+    default packet's ledger and bundle carry no trace of it; amp off is refused."""
+    a, b = ckpts
+    common: dict[str, Any] = dict(
+        commit="HEAD",
+        mode="eval",
+        gpu="L4",
+        eval_mode="intruder",
+        eval_candidates=[a],
+        eval_references=[b],
+        anchor_scripted="cut_off,ambusher",
+        eval_mode_options='{"seat_counts":[10,8,2]}',
+        assume_ms_per_tick=3.0,
+        allow_missing_canary_receipt=True,
+        allow_unmerged_commit=True,
+    )
+
+    def staged(name: str, **kw: Any) -> tuple[dict[str, Any], int]:
+        prepare_v3_ppo_packet(tmp_path / name, output_dir=tmp_path / f"{name}-out", **common, **kw)
+        inputs = tmp_path / name / "inputs"
+        ledger = json.loads((inputs / "verified-ledger.json").read_text(encoding="utf-8"))
+        return ledger, (inputs / "policies_bundle.eval.pt").stat().st_size
+
+    led_def, size_def = staged("def")
+    led_16, size_16 = staged("bf16", eval_trunk_bf16=True)
+    assert "trunk_bf16" not in led_def["eval_policy_bundle"]
+    assert led_16["eval_policy_bundle"]["trunk_bf16"] is True
+    assert size_16 < 0.65 * size_def
+    with pytest.raises(ValueError, match="eval-trunk-bf16"):
+        staged("noamp", eval_trunk_bf16=True, amp=False)
