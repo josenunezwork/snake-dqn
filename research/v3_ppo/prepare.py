@@ -46,6 +46,7 @@ from research.v3_ppo.config import (
     NetSize,
     OpponentPolicy,
     V3PPOConfig,
+    game_config_dict_without_world_size,
     get_net_preset,
     parse_opponent_policies,
     parse_recipe_overrides,
@@ -546,7 +547,8 @@ def _stage_validate_options(opts: PreparePacketOptions) -> _ValidatedPacketConte
                 "required for --historical-pool"
             )
         if prior.staged_base_cfg is not None and (
-            hist_pool_spec["game_config"] != prior.staged_base_cfg.game_config.to_dict()
+            game_config_dict_without_world_size(hist_pool_spec["game_config"])
+            != game_config_dict_without_world_size(prior.staged_base_cfg.game_config)
         ):
             raise ValueError(
                 "Incompatible game_config between --historical-pool checkpoints and "

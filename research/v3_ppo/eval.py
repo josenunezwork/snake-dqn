@@ -94,6 +94,15 @@ def compute_step_reward(
     ``reward_leader_bonus`` (default ``0.0``, skipped entirely when zero) adds ``+x`` on each
     surviving tick while the seat is strictly the heaviest alive snake in its world
     (:func:`strict_leader_mask`). Death ticks are unchanged.
+
+    ``reward_zero_sum_coef`` ``c`` (default ``0.0``, skipped entirely when zero) is applied
+    last, on the shaped rewards ``r`` above of every seat (learner, historical or scripted):
+    each acting seat ``i`` gets ``r_i - c * mean_{j != i} r_j``, the mean taken over the other
+    seats of the same world that acted this tick (alive before it, including those that died
+    on it); with no other acting seat the term is ``0``. With ``c = 1`` the rewards of the
+    acting seats of each world sum to exactly zero (up to float rounding):
+    ``sum_i r_i - sum_i (S - r_i) / (n - 1) = S - (n S - S) / (n - 1) = 0`` with ``S`` the
+    world sum and ``n`` the acting count. Non-acting seats stay ``0.0``.
     """
     died = acted & info.died
     survived = acted & (~info.died)
@@ -130,7 +139,17 @@ def compute_step_reward(
         survive_reward = survive_reward + float(cfg.reward_leader_bonus) * strict_leader_mask(
             info
         ).to(torch.float32)
-    return torch.where(survived, survive_reward, torch.where(died, death_reward, zeros))
+    rew = torch.where(survived, survive_reward, torch.where(died, death_reward, zeros))
+    zs_c = float(cfg.reward_zero_sum_coef)
+    if zs_c != 0.0:
+        acted_f = acted.to(torch.float32)
+        others_n = acted_f.sum(dim=1, keepdim=True) - acted_f
+        others_sum = rew.sum(dim=1, keepdim=True) - rew
+        others_mean = torch.where(
+            others_n > 0.0, others_sum / others_n.clamp_min(1.0), torch.zeros_like(rew)
+        )
+        rew = torch.where(acted, rew - zs_c * others_mean, rew)
+    return rew
 
 
 def strict_leader_mask(info: StepInfo) -> torch.Tensor:

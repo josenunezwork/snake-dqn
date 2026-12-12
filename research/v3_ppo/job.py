@@ -27,6 +27,7 @@ from research.v3_ppo.checkpoint_io import (
 )
 from research.v3_ppo.config import (
     DEFAULT_CHECKPOINT_SHARD_BYTES,
+    GAME_RECIPE_OVERRIDE_KEYS,
     GPU_MAX_TOTAL_EXPORT_BYTES,
     NONE_MODE_MAX_TOTAL_EXPORT_BYTES,
     TRAINER_CHECKPOINT_RESERVE_SECONDS,
@@ -36,6 +37,7 @@ from research.v3_ppo.config import (
     VALID_OPPONENT_POLICIES,
     FullExportMode,
     V3PPOConfig,
+    apply_recipe_overrides_to_config_dict,
     assert_resume_config_compatible,
     estimate_light_checkpoint_bytes,
     estimate_training_memory,
@@ -1684,7 +1686,26 @@ def resolve_effective_train_config(
     if arg_recipe_json is not None:
         merged_recipe.update(parse_recipe_overrides(arg_recipe_json, source_label="--recipe-json"))
     if merged_recipe:
-        cfg_dict.update(merged_recipe)
+        cli_game_fields: dict[str, Any] = {}
+        if args.arena_radius is not None:
+            cli_game_fields["arena_radius"] = float(args.arena_radius)
+        if args.num_snakes is not None:
+            cli_game_fields["num_snakes"] = int(args.num_snakes)
+        for recipe_key, game_field in GAME_RECIPE_OVERRIDE_KEYS.items():
+            if (
+                forbid_recipe_scalar_conflict
+                and recipe_key in merged_recipe
+                and game_field in cli_game_fields
+                and merged_recipe[recipe_key] != cli_game_fields[game_field]
+            ):
+                raise ValueError(
+                    f"Conflicting explicit override for {recipe_key!r}: CLI flag="
+                    f"{cli_game_fields[game_field]!r} vs recipe override="
+                    f"{merged_recipe[recipe_key]!r}"
+                )
+        apply_recipe_overrides_to_config_dict(
+            cfg_dict, merged_recipe, skip_game_fields=frozenset(cli_game_fields)
+        )
 
     cli_scalar_overrides: tuple[tuple[str, str, Callable[[Any], Any]], ...] = (
         ("num_envs", "num_envs", int),

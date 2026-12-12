@@ -39,6 +39,7 @@ from research.v3_ppo.config import (
     estimate_training_memory,
     format_minibatch_remainder_warning,
     format_recipe_overrides,
+    game_config_dict_without_world_size,
     get_net_preset,
     merge_and_append_recipe_history,
     obs_layout_from_ppo_config,
@@ -799,6 +800,7 @@ def _size_train_mode(
             cfg_obj,
             allow_recipe_change=bool(opts.allow_recipe_change),
             allow_num_envs_change=prior_is_light,
+            allow_world_size_change=prior_is_light,
             context="Continuation checkpoint config mismatch",
             reference_label="ckpt",
             candidate_label="requested",
@@ -854,7 +856,9 @@ def _size_train_mode(
             raise ValueError(
                 "--historical-pool requires league_historical_slots > 0 in the training recipe"
             )
-        if ctx.historical_pool_spec["game_config"] != cfg_obj.game_config.to_dict():
+        if game_config_dict_without_world_size(
+            ctx.historical_pool_spec["game_config"]
+        ) != game_config_dict_without_world_size(cfg_obj.game_config):
             raise ValueError(
                 "Incompatible game_config between --historical-pool checkpoints and training config"
             )

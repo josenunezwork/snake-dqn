@@ -1296,6 +1296,7 @@ class V3PPOTrainer:
         restore_rng: bool,
         allow_recipe_change: bool = False,
         allow_num_envs_change: bool = False,
+        allow_world_size_change: bool = False,
         require_matching_learner_mask: bool = True,
     ) -> dict[str, Any] | None:
         ckpt_cfg = V3PPOConfig.from_dict(ckpt["config"])
@@ -1304,6 +1305,7 @@ class V3PPOTrainer:
             self.cfg,
             allow_recipe_change=allow_recipe_change,
             allow_num_envs_change=allow_num_envs_change,
+            allow_world_size_change=allow_world_size_change,
             context="Checkpoint config mismatch",
             reference_label="ckpt",
             candidate_label="current",
@@ -1574,6 +1576,7 @@ class V3PPOTrainer:
                 restore_rng=restore_rng,
                 allow_recipe_change=allow_recipe_change,
                 allow_num_envs_change=True,
+                allow_world_size_change=True,
                 require_matching_learner_mask=(not allow_recipe_change),
             )
             fresh_seeds = derive_world_seeds(

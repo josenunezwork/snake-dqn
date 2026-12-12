@@ -938,6 +938,16 @@ _CORE_RECIPE_OVERRIDE_KEYS: tuple[str, ...] = (
     "clip_ratio",
 )
 
+# Recipe keys that override a ``GameV3Config`` field (world size) rather than a
+# ``V3PPOConfig`` field. ``V3PPOConfig`` exposes each as a read-only property of the same
+# name, and :func:`apply_recipe_overrides_to_config_dict` routes them into ``game_config``.
+# Neither changes the observation layout (rasters are ego-centred; the scalars that use the
+# radius or the snake count are normalised by them).
+GAME_RECIPE_OVERRIDE_KEYS: dict[str, str] = {
+    "game_arena_radius": "arena_radius",
+    "game_num_snakes": "num_snakes",
+}
+
 RECIPE_OVERRIDE_KEYS: tuple[str, ...] = (
     "reward_alive_length_coef",
     "reward_alive_const",
@@ -948,6 +958,7 @@ RECIPE_OVERRIDE_KEYS: tuple[str, ...] = (
     "reward_death_length_coef",
     "reward_death_min_length",
     "reward_leader_bonus",
+    "reward_zero_sum_coef",
     "gamma",
     "gae_lambda",
     "entropy_coef",
@@ -971,6 +982,7 @@ RECIPE_OVERRIDE_KEYS: tuple[str, ...] = (
     "world_reset_age_ticks",
     "net_warm_start_widen",
     *OBS_RECIPE_OVERRIDE_KEYS,
+    *GAME_RECIPE_OVERRIDE_KEYS,
 )
 
 RECIPE_CHANGE_HISTORY_KEYS: tuple[str, ...] = (
@@ -1031,6 +1043,7 @@ _V3_PPO_FLOAT_FIELDS: tuple[str, ...] = (
     "reward_death_penalty",
     "reward_death_length_coef",
     "reward_leader_bonus",
+    "reward_zero_sum_coef",
     "league_pfsp_power",
     "light_checkpoint_interval_sec",
     "full_checkpoint_interval_sec",
@@ -1112,6 +1125,9 @@ class V3PPOConfig:
     reward_death_min_length: float | None = None
     # +x per surviving tick while the snake is strictly the heaviest alive snake in its world.
     reward_leader_bonus: float = 0.0
+    # Zero-sum term: each seat's step reward becomes ``r_i - c * mean_{j != i} r_j`` over the
+    # other seats of its world that acted this tick (see ``eval.compute_step_reward``).
+    reward_zero_sum_coef: float = 0.0
 
     # Opt-in opponent league & staggered world resets (defaults = off / pure self-play;
     # `league_reassign_mode="periodic"` is the recommended zero-sync path for training recipes,
@@ -1368,6 +1384,7 @@ class V3PPOConfig:
             "reward_death_penalty",
             "reward_death_length_coef",
             "reward_leader_bonus",
+            "reward_zero_sum_coef",
             "league_pfsp_power",
         ):
             val = float(getattr(self, coef_name))
@@ -1375,6 +1392,8 @@ class V3PPOConfig:
                 raise ValueError(f"{coef_name} must be finite, got {val}")
         if float(self.entropy_coef) < 0.0:
             raise ValueError(f"entropy_coef must be >= 0, got {self.entropy_coef}")
+        if float(self.reward_zero_sum_coef) < 0.0:
+            raise ValueError(f"reward_zero_sum_coef must be >= 0, got {self.reward_zero_sum_coef}")
         if float(self.reward_death_penalty) < 0.0:
             raise ValueError(
                 "reward_death_penalty must be >= 0 (subtracted as -reward_death_penalty on death); "
@@ -1601,6 +1620,16 @@ class V3PPOConfig:
         return int(self.game_config.num_snakes)
 
     @property
+    def game_arena_radius(self) -> float:
+        """Arena radius of ``game_config`` (recipe key ``game_arena_radius``)."""
+        return float(self.game_config.arena_radius)
+
+    @property
+    def game_num_snakes(self) -> int:
+        """Snakes per world of ``game_config`` (recipe key ``game_num_snakes``)."""
+        return int(self.game_config.num_snakes)
+
+    @property
     def league_enabled(self) -> bool:
         """Whether mixed-seat opponent league training is enabled."""
         return (int(self.league_historical_slots) + int(self.league_scripted_slots)) > 0
@@ -1743,6 +1772,7 @@ _DEFAULT_OMITTED_V3_PPO_FIELDS: tuple[tuple[str, Any], ...] = (
     ("world_reset_age_ticks", 0),
     ("net_warm_start_widen", False),
     ("reward_leader_bonus", 0.0),
+    ("reward_zero_sum_coef", 0.0),
 )
 _DEFAULT_OMITTED_FIELD_DEFAULTS: dict[str, Any] = dict(_DEFAULT_OMITTED_V3_PPO_FIELDS)
 
@@ -1815,13 +1845,79 @@ def parse_recipe_overrides(
                     allow_empty=True,
                 )
             )
+        if key in GAME_RECIPE_OVERRIDE_KEYS:
+            _validate_recipe_field_value(key, val, context=f"{source_label} {key}")
         out_parsed[key] = val
     return out_parsed
+
+
+def validate_game_recipe_value(key: str, value: Any) -> GameV3Config:
+    """Validate one ``GAME_RECIPE_OVERRIDE_KEYS`` value on a default ``GameV3Config``.
+
+    Args:
+        key: ``game_arena_radius`` or ``game_num_snakes``.
+        value: Requested value (a number for the radius, an int for the snake count).
+
+    Returns:
+        The default ``GameV3Config`` with that one field replaced.
+
+    Raises:
+        ConfigTypeError: Wrong value type (bools are refused).
+        ValueError: Value outside the ``GameV3Config`` range (radius in ``(0, 2000]``,
+            snakes in ``[6, 64]``).
+    """
+    game_field = GAME_RECIPE_OVERRIDE_KEYS[key]
+    if key == "game_num_snakes":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ConfigTypeError(f"{key} must be an int, got {value!r}")
+    elif isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigTypeError(f"{key} must be a number, got {value!r}")
+    elif not math.isfinite(float(value)):
+        raise ValueError(f"{key} must be finite, got {value!r}")
+    cast = int(value) if key == "game_num_snakes" else float(value)
+    return replace(_DEFAULT_GAME_CONFIG, **{game_field: cast})
+
+
+def apply_recipe_overrides_to_config_dict(
+    cfg_dict: dict[str, Any],
+    recipe: Mapping[str, Any],
+    *,
+    skip_game_fields: frozenset[str] = frozenset(),
+) -> None:
+    """Apply parsed recipe overrides to a ``V3PPOConfig.to_dict()``-style dict in place.
+
+    ``GAME_RECIPE_OVERRIDE_KEYS`` go into ``cfg_dict["game_config"]``; every other key is a
+    top-level ``V3PPOConfig`` field.
+
+    Args:
+        cfg_dict: Mutable config dict holding a ``game_config`` mapping.
+        recipe: Output of :func:`parse_recipe_overrides`.
+        skip_game_fields: ``GameV3Config`` field names a higher-precedence source already set.
+    """
+    for key, val in recipe.items():
+        game_field = GAME_RECIPE_OVERRIDE_KEYS.get(key)
+        if game_field is None:
+            cfg_dict[key] = val
+        elif game_field not in skip_game_fields:
+            gc = dict(cfg_dict["game_config"])
+            gc[game_field] = int(val) if key == "game_num_snakes" else float(val)
+            cfg_dict["game_config"] = gc
+
+
+def game_config_dict_without_world_size(game_cfg: GameV3Config | Mapping[str, Any]) -> dict:
+    """Return the ``GameV3Config`` dict minus the recipe-overridable world-size fields."""
+    raw = game_cfg.to_dict() if isinstance(game_cfg, GameV3Config) else dict(game_cfg)
+    for game_field in GAME_RECIPE_OVERRIDE_KEYS.values():
+        raw.pop(game_field, None)
+    return raw
 
 
 def _validate_recipe_field_value(field_name: str, value: Any, *, context: str) -> None:
     """Validate a single allow-listed recipe field value against ``V3PPOConfig`` invariants."""
     try:
+        if field_name in GAME_RECIPE_OVERRIDE_KEYS:
+            validate_game_recipe_value(field_name, value)
+            return
         V3PPOConfig(**{field_name: value})
     except ConfigTypeError as exc:
         raise ConfigTypeError(f"Invalid {context}: {exc}") from exc
@@ -1889,6 +1985,10 @@ def extract_recipe_dict(cfg: V3PPOConfig) -> dict[str, Any]:
             continue
         if key in _DEFAULT_OBS_FIELD_VALUES and val == _DEFAULT_OBS_FIELD_VALUES[key]:
             continue
+        if key in GAME_RECIPE_OVERRIDE_KEYS:
+            # World size is recorded in ``game_config``; listing it here too would change the
+            # recipe dicts (and eval-bundle hashes) of existing non-default-world checkpoints.
+            continue
         out[key] = _json_recipe_field_value(val)
     return out
 
@@ -1902,6 +2002,9 @@ def recipe_overrides_from_default(
     ref = reference if reference is not None else V3PPOConfig(net_size=cfg.net_size)
     out: dict[str, Any] = {}
     for key in RECIPE_OVERRIDE_KEYS:
+        if key in GAME_RECIPE_OVERRIDE_KEYS:
+            # Reported through ``game_config`` (see ``extract_recipe_dict``).
+            continue
         if key == "minibatch_size":
             if int(cfg.resolved_minibatch_size) != int(ref.resolved_minibatch_size):
                 out[key] = int(cfg.resolved_minibatch_size)
@@ -2184,8 +2287,14 @@ def immutable_config_diff(
     *,
     allow_recipe_change: bool = False,
     allow_num_envs_change: bool = False,
+    allow_world_size_change: bool = False,
 ) -> dict[str, tuple[Any, Any]]:
-    """Return ``{key: (reference_val, candidate_val)}`` for mismatched resume-immutable keys."""
+    """Return ``{key: (reference_val, candidate_val)}`` for mismatched resume-immutable keys.
+
+    ``game_config`` may differ in the ``GAME_RECIPE_OVERRIDE_KEYS`` world-size fields only when
+    both ``allow_recipe_change`` and ``allow_world_size_change`` (a LIGHT continuation, which
+    builds fresh worlds) are set.
+    """
     ref_dict = reference.to_dict()
     cand_dict = candidate.to_dict()
     allowed_recipe = set(RECIPE_OVERRIDE_KEYS) if allow_recipe_change else set()
@@ -2227,6 +2336,12 @@ def immutable_config_diff(
             continue
         if key in allowed_recipe:
             continue
+        if key == "game_config" and allow_recipe_change and allow_world_size_change:
+            if game_config_dict_without_world_size(
+                reference.game_config
+            ) != game_config_dict_without_world_size(candidate.game_config):
+                diffs[key] = (ref_dict[key], cand_dict[key])
+            continue
         ref_val = (
             ref_dict[key]
             if key in ref_dict
@@ -2248,6 +2363,7 @@ def assert_resume_config_compatible(
     *,
     allow_recipe_change: bool = False,
     allow_num_envs_change: bool = False,
+    allow_world_size_change: bool = False,
     context: str = "Checkpoint config mismatch",
     reference_label: str = "ckpt",
     candidate_label: str = "current",
@@ -2258,6 +2374,7 @@ def assert_resume_config_compatible(
         candidate,
         allow_recipe_change=allow_recipe_change,
         allow_num_envs_change=allow_num_envs_change,
+        allow_world_size_change=allow_world_size_change,
     )
     if diffs:
         key, (ref_val, cand_val) = next(iter(diffs.items()))
@@ -2280,6 +2397,14 @@ def assert_resume_config_compatible(
             hint = (
                 " (changing num_envs on continuation requires a LIGHT checkpoint, "
                 "not a simulator FULL checkpoint)"
+            )
+        elif key == "game_config" and game_config_dict_without_world_size(
+            reference.game_config
+        ) == game_config_dict_without_world_size(candidate.game_config):
+            hint = (
+                " (game_arena_radius / game_num_snakes may change on a continuation only with "
+                "--allow-recipe-change and a LIGHT checkpoint, which builds fresh worlds; a "
+                "simulator FULL checkpoint keeps its world size)"
             )
         elif not allow_recipe_change and key in RECIPE_OVERRIDE_KEYS:
             hint = (
