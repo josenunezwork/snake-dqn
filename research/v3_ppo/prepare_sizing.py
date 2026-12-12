@@ -465,7 +465,14 @@ def _size_canary_mode(
             )
             _print_anchor_capacity_stderr(anchor_capacity)
         required_exports = [*CANARY_REQUIRED_EXPORTS, *EVAL_REQUIRED_EXPORTS]
-        eval_policy_specs = tuple({**sp, "weights_only": use_weights_only} for sp in policy_specs)
+        eval_policy_specs = tuple(
+            {
+                **sp,
+                "weights_only": use_weights_only,
+                **({"trunk_bf16": True} if opts.eval_trunk_bf16 else {}),
+            }
+            for sp in policy_specs
+        )
         memory_estimate = dict(layout["memory_estimate"])
 
     return _SizedModePlan(

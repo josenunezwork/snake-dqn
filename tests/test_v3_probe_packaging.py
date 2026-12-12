@@ -176,5 +176,10 @@ def test_intruder_packet_trunk_bf16_is_opt_in(tmp_path: Path, ckpts: tuple[Path,
     assert "trunk_bf16" not in led_def["eval_policy_bundle"]
     assert led_16["eval_policy_bundle"]["trunk_bf16"] is True
     assert size_16 < 0.65 * size_def
+    # The canary stages the same bundle the eval will (its smoke loads it under bf16 autocast).
+    common["mode"] = "canary"
+    led_can, size_can = staged("can16", eval_trunk_bf16=True)
+    assert led_can["eval_policy_bundle"]["trunk_bf16"] is True and size_can == size_16
+    common["mode"] = "eval"
     with pytest.raises(ValueError, match="eval-trunk-bf16"):
         staged("noamp", eval_trunk_bf16=True, amp=False)
