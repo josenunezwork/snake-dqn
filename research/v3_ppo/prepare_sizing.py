@@ -46,6 +46,7 @@ from research.v3_ppo.config import (
     validate_checkpoint_export_caps,
     validate_memory_budget,
     validate_train_wall_headroom,
+    world_size_overrides,
 )
 from research.v3_ppo.job import resolve_effective_train_config
 from research.v3_ppo.prepare_anchor import (
@@ -1039,6 +1040,9 @@ def _print_train_sizing_report(
         file=sys.stderr,
         flush=True,
     )
+    world_ov = world_size_overrides(cfg_obj)
+    if world_ov:
+        print(f"recipe world: {format_recipe_overrides(world_ov)}", file=sys.stderr, flush=True)
     print(
         f"V3_PPO_HEADROOM {json.dumps(wall_headroom, sort_keys=True)}",
         file=sys.stderr,

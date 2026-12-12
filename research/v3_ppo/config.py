@@ -2016,6 +2016,20 @@ def recipe_overrides_from_default(
     return out
 
 
+def world_size_overrides(cfg: V3PPOConfig) -> dict[str, Any]:
+    """Return ``GAME_RECIPE_OVERRIDE_KEYS`` whose value differs from the default world.
+
+    Used only for log/summary lines, which print nothing extra when this is empty; the recipe
+    dicts leave world size out (see :func:`extract_recipe_dict`).
+    """
+    out: dict[str, Any] = {}
+    for key, game_field in GAME_RECIPE_OVERRIDE_KEYS.items():
+        val = getattr(cfg, key)
+        if val != getattr(_DEFAULT_GAME_CONFIG, game_field):
+            out[key] = val
+    return out
+
+
 def format_recipe_overrides(overrides: Mapping[str, Any] | None) -> str:
     """Format recipe overrides for summary/log output (`'none'` when empty)."""
     if not overrides:

@@ -47,6 +47,7 @@ from research.v3_ppo.config import (
     parse_recipe_overrides,
     recipe_overrides_from_default,
     resolve_full_export_settings,
+    world_size_overrides,
 )
 from research.v3_ppo.exports import (
     RotatingCreateOnlyJSONLWriter,
@@ -1232,9 +1233,11 @@ def run_training_job(
         try:
             active_recipe = extract_recipe_dict(cfg)
             recipe_ov_str = format_recipe_overrides(recipe_overrides_from_default(cfg))
+            world_ov = world_size_overrides(cfg)
+            world_suffix = f" world={json.dumps(world_ov, sort_keys=True)}" if world_ov else ""
             print(
                 f"V3_PPO_RECIPE overrides={json.dumps(recipe_ov_str)} "
-                f"recipe={json.dumps(active_recipe, sort_keys=True)}",
+                f"recipe={json.dumps(active_recipe, sort_keys=True)}{world_suffix}",
                 flush=True,
             )
             phase_stamp(

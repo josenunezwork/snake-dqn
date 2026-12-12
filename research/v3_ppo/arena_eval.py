@@ -388,7 +388,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--arena-radius",
         type=float,
         default=None,
-        help="Optional arena radius override in anchor mode for quick local evaluations.",
+        help=(
+            "Eval-world arena radius (anchor, head-to-head, round-robin, long-game). Unset: the "
+            "checkpoints' own world, which must then be identical. Set (alone or with "
+            "--num-snakes): checkpoints may differ in world size only."
+        ),
+    )
+    parser.add_argument(
+        "--num-snakes",
+        type=int,
+        default=None,
+        help=(
+            "Eval-world snakes per world (anchor, head-to-head, round-robin, long-game); same "
+            "rules as --arena-radius."
+        ),
     )
     parser.add_argument(
         "--opponent-policy",
@@ -784,6 +797,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.mode_options_json is not None and mode not in ("search-probe", "intruder"):
         parser.error("--mode-options-json is only supported in --mode search-probe/intruder")
+    if mode in ("search-probe", "intruder") and (
+        args.arena_radius is not None or args.num_snakes is not None
+    ):
+        parser.error(
+            "--arena-radius/--num-snakes are not supported in --mode search-probe/intruder"
+        )
 
     if mode in ("search-probe", "intruder"):
         try:
@@ -1083,6 +1102,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seed=eff_anchor_seed,
                 bootstrap_samples=int(args.bootstrap_samples),
                 arena_radius=args.arena_radius,
+                num_snakes=args.num_snakes,
                 output_dir=args.output_dir,
                 verified_candidate_paths=verified_candidates,
                 max_wall_seconds=args.max_wall_seconds,
@@ -1202,6 +1222,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     seed=eff_seed,
                     bootstrap_samples=int(args.bootstrap_samples),
                     should_stop=_coop_stop,
+                    arena_radius=args.arena_radius,
+                    num_snakes=args.num_snakes,
                 )
             elif mode == "round-robin":
                 result = evaluate_round_robin(
@@ -1228,6 +1250,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     verified_pair_paths=verified_pairs,
                     max_wall_seconds=args.max_wall_seconds,
                     should_stop=lambda: stop_flag.stopped,
+                    arena_radius=args.arena_radius,
+                    num_snakes=args.num_snakes,
                 )
             else:
                 l_edges = _parse_positive_int_csv(args.life_age_edges, "--life-age-edges")
@@ -1255,6 +1279,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     greedy=bool(args.greedy),
                     seed=eff_seed,
                     should_stop=_coop_stop,
+                    arena_radius=args.arena_radius,
+                    num_snakes=args.num_snakes,
                 )
 
     md_text = format_eval_markdown(result)

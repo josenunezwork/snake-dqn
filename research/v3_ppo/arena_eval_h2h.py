@@ -39,6 +39,7 @@ from research.v3_ppo.arena_eval_common import (
     V3_ARENA_EVAL_PAIR_SCHEMA,
     V3_ARENA_EVAL_SCHEMA,
     LoadedEvalPolicy,
+    eval_world_record,
     resolve_code_commit,
     validate_compatible_policies,
 )
@@ -74,8 +75,15 @@ def evaluate_head_to_head(
     bootstrap_samples: int = DEFAULT_BOOTSTRAP_SAMPLES,
     deterministic: bool = True,
     should_stop: Callable[[], bool] | None = None,
+    arena_radius: float | None = None,
+    num_snakes: int | None = None,
 ) -> dict[str, Any]:
-    """Run a 2-to-6 policy head-to-head match with rotated spawn seats across ``num_envs``."""
+    """Run a 2-to-6 policy head-to-head match with rotated spawn seats across ``num_envs``.
+
+    ``arena_radius`` / ``num_snakes`` (default ``None``: the policies' own, identical world)
+    choose the eval world explicitly; policies may then differ in world size only
+    (:func:`validate_compatible_policies`).
+    """
     p_cnt = len(policies)
     if not (2 <= p_cnt <= 6):
         raise ValueError(f"Head-to-head requires 2 to 6 policies, got {p_cnt}")
@@ -88,7 +96,9 @@ def evaluate_head_to_head(
     if mass_bin_ticks < 1:
         raise ValueError(f"mass_bin_ticks must be >= 1, got {mass_bin_ticks}")
 
-    game_cfg = validate_compatible_policies(policies)
+    game_cfg = validate_compatible_policies(
+        policies, arena_radius=arena_radius, num_snakes=num_snakes
+    )
     dev = next(policies[0].model.parameters()).device
     for pol in policies:
         pol.model.eval()
@@ -345,6 +355,7 @@ def evaluate_head_to_head(
         bootstrap_samples=int(bootstrap_samples),
         deterministic=bool(deterministic),
         wall_seconds=wall_seconds,
+        eval_world=eval_world_record(arena_radius, num_snakes),
         seats_per_world_np=seats_per_world_np,
         ts_mass_np=ts_mass_np,
         ts_ticks=ts_ticks,
@@ -386,8 +397,13 @@ def _finalize_head_to_head_result(
     win_shed_np: np.ndarray,
     world_kill_mat_np: np.ndarray,
     death_causes_np: np.ndarray,
+    eval_world: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build the canonical ``head-to-head`` JSON payload from per-world numpy accumulators."""
+    """Build the canonical ``head-to-head`` JSON payload from per-world numpy accumulators.
+
+    ``eval_world`` (an explicitly chosen world size) is recorded in ``eval_config`` only when
+    set, so default payloads are unchanged.
+    """
     p_cnt = len(policies)
     e_cnt = int(num_envs)
     n_cnt = int(game_cfg.num_snakes)
@@ -591,6 +607,7 @@ def _finalize_head_to_head_result(
             "deterministic": bool(deterministic),
             "device": str(dev),
             "seat_rotation": "(slot + world_idx) % num_policies",
+            **({"eval_world": dict(eval_world)} if eval_world is not None else {}),
         },
         "policies": [pol.provenance_dict(policy_index=i) for i, pol in enumerate(policies)],
         "per_policy": per_policy_summary,
@@ -625,6 +642,8 @@ def _evaluate_pairs_batched(
     bootstrap_samples: int,
     deterministic: bool,
     should_stop: Callable[[], bool] | None = None,
+    arena_radius: float | None = None,
+    num_snakes: int | None = None,
 ) -> tuple[list[dict[str, Any]], float]:
     """Run ``len(batch_pairs)`` 2-policy matches simultaneously in one batched ``GameV3Sim``.
 
@@ -648,7 +667,9 @@ def _evaluate_pairs_batched(
     if mass_bin_ticks < 1:
         raise ValueError(f"mass_bin_ticks must be >= 1, got {mass_bin_ticks}")
 
-    game_cfg = validate_compatible_policies(policies)
+    game_cfg = validate_compatible_policies(
+        policies, arena_radius=arena_radius, num_snakes=num_snakes
+    )
     dev = next(policies[0].model.parameters()).device
     for pol in policies:
         pol.model.eval()
@@ -907,6 +928,7 @@ def _evaluate_pairs_batched(
                 bootstrap_samples=int(bootstrap_samples),
                 deterministic=bool(deterministic),
                 wall_seconds=per_pair_wall,
+                eval_world=eval_world_record(arena_radius, num_snakes),
                 seats_per_world_np=seats_per_world_single_np,
                 ts_mass_np=ts_mass_bp_np[b_idx],
                 ts_ticks=ts_ticks,
@@ -943,8 +965,13 @@ def evaluate_round_robin(
     verified_pair_paths: Mapping[str, Path] | None = None,
     max_wall_seconds: float | None = None,
     should_stop: Callable[[], bool] | None = None,
+    arena_radius: float | None = None,
+    num_snakes: int | None = None,
 ) -> dict[str, Any]:
     """Play every unordered pair of ``policies`` (batched in one simulator by default).
+
+    ``arena_radius`` / ``num_snakes`` choose the eval world as in :func:`evaluate_head_to_head`;
+    a chosen world is part of the pair reuse key.
 
     Ranks policies primarily by mean pairwise mass share (with synchronous paired world-bootstrap
     95% CIs) and reports regularized Bradley-Terry Elo on per-world wins as a secondary column.
@@ -959,7 +986,10 @@ def evaluate_round_robin(
         )
     if max_pairs_per_batch is not None and int(max_pairs_per_batch) < 1:
         raise ValueError(f"max_pairs_per_batch must be >= 1, got {max_pairs_per_batch}")
-    game_cfg = validate_compatible_policies(policies)
+    game_cfg = validate_compatible_policies(
+        policies, arena_radius=arena_radius, num_snakes=num_snakes
+    )
+    eval_world = eval_world_record(arena_radius, num_snakes)
     dev = next(policies[0].model.parameters()).device
     labels = [p.label for p in policies]
 
@@ -984,6 +1014,7 @@ def evaluate_round_robin(
             seed=int(seed),
             policy_a_sha256=policies[i].source_checkpoint_sha256,
             policy_b_sha256=policies[j].source_checkpoint_sha256,
+            eval_world=eval_world,
         )
         loaded_unit: dict[str, Any] | None = None
         if verified_pair_paths and unit_id in verified_pair_paths:
@@ -1036,6 +1067,7 @@ def evaluate_round_robin(
                         seed=int(seed),
                         policy_a_sha256=policies[i].source_checkpoint_sha256,
                         policy_b_sha256=policies[j].source_checkpoint_sha256,
+                        eval_world=eval_world,
                     ),
                     "policies": h2h_payload["policies"],
                     "match": h2h_payload,
@@ -1116,6 +1148,8 @@ def evaluate_round_robin(
                     bootstrap_samples=bootstrap_samples,
                     deterministic=deterministic,
                     should_stop=_coop_stop,
+                    arena_radius=arena_radius,
+                    num_snakes=num_snakes,
                 )
                 batches_executed += 1
                 sim_compute_wall_sec += batch_wall
@@ -1153,6 +1187,8 @@ def evaluate_round_robin(
                     bootstrap_samples=bootstrap_samples,
                     deterministic=deterministic,
                     should_stop=_coop_stop,
+                    arena_radius=arena_radius,
+                    num_snakes=num_snakes,
                 )
                 batches_executed += 1
                 sim_compute_wall_sec += float(h2h_item["throughput"]["wall_seconds"])
@@ -1341,6 +1377,7 @@ def evaluate_round_robin(
             "batched_pairs": bool(batched),
             "pairs_per_batch": int(eff_pairs_per_batch),
             "device": str(dev),
+            **({"eval_world": dict(eval_world)} if eval_world is not None else {}),
         },
         "policies": [pol.provenance_dict(policy_index=i) for i, pol in enumerate(policies)],
         "standings": standings,

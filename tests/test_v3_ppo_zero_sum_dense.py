@@ -11,6 +11,17 @@ import torch
 
 from research.game_v3.config import GameV3Config
 from research.game_v3.sim import StepInfo
+from research.v3_ppo.arena_eval import (
+    evaluate_head_to_head,
+    evaluate_round_robin,
+    load_eval_policy,
+)
+from research.v3_ppo.arena_eval_common import (
+    eval_world_game_config,
+    eval_world_record,
+    validate_compatible_policies,
+)
+from research.v3_ppo.arena_eval_match import build_pair_reuse_key
 from research.v3_ppo.config import (
     ConfigTypeError,
     V3PPOConfig,
@@ -18,10 +29,12 @@ from research.v3_ppo.config import (
     build_recipe_change_record,
     extract_recipe_dict,
     parse_recipe_overrides,
+    world_size_overrides,
 )
 from research.v3_ppo.eval import compute_step_reward
 from research.v3_ppo.ppo import build_arg_parser as ppo_arg_parser
 from research.v3_ppo.ppo import resolve_effective_train_config
+from research.v3_ppo.prepare_eval import _load_and_validate_checkpoint_records
 from research.v3_ppo.trainer import V3PPOTrainer
 
 _GAME = GameV3Config(arena_radius=90.0, num_snakes=6)
@@ -336,3 +349,119 @@ def test_trainer_warm_start_into_other_world_size(tmp_path: Path) -> None:
     assert tr_l.league is not None and len(tr_l.league.pool) == 1
     tr_l.train_step()
     assert tr_l.updates_completed == 1
+
+
+def test_world_size_shows_in_logs_only_when_not_default() -> None:
+    """Log/summary helper is empty for the default world (so default lines are unchanged)."""
+    assert world_size_overrides(V3PPOConfig()) == {}
+    assert world_size_overrides(_cfg()) == {"game_arena_radius": 90.0, "game_num_snakes": 6}
+
+
+# ----------------------------------------------------------------------------- golden rewards
+
+
+def test_default_rewards_match_pre_change_golden() -> None:
+    """Rewards at default settings equal values computed by e1e06176's compute_step_reward."""
+    info, acted = _hand_info()
+    golden_default = torch.tensor(
+        [
+            [0.21199999749660492, 1.0299999713897705, -1.0, 0.0, 0.015000000596046448],
+            [0.24000000953674316, 0.010000000707805157, 0.0, 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+    golden_no_death_kill1 = torch.tensor(
+        [
+            [0.21199999749660492, 1.5299999713897705, -0.0, 0.0, 0.015000000596046448],
+            [0.24000000953674316, 0.010000000707805157, 0.0, 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+    assert torch.equal(compute_step_reward(info, acted, _cfg()), golden_default)
+    assert torch.equal(
+        compute_step_reward(info, acted, _cfg(reward_zero_sum_coef=0.0)), golden_default
+    )
+    assert torch.equal(
+        compute_step_reward(info, acted, _cfg(reward_kill_coef=1.0, reward_death_penalty=0.0)),
+        golden_no_death_kill1,
+    )
+
+
+# ----------------------------------------------------------------------------- eval world
+
+
+def _two_world_checkpoints(tmp_path: Path) -> tuple[Path, Path]:
+    std = V3PPOTrainer(_cfg(seed=31), device="cpu")
+    std.train_step()
+    std_p = tmp_path / "std" / "light_u0000001.pt"
+    std.save_light_checkpoint(std_p)
+    dense_cfg = _cfg(seed=32, game_config=replace(_GAME, arena_radius=75.0, num_snakes=8))
+    dense = V3PPOTrainer(dense_cfg, device="cpu")
+    dense.train_step()
+    dense_p = tmp_path / "dense" / "light_u0000001.pt"
+    dense.save_light_checkpoint(dense_p)
+    return std_p, dense_p
+
+
+def test_eval_across_world_sizes_only_in_a_chosen_world(tmp_path: Path) -> None:
+    """Dense vs standard checkpoints: refused by default, played in an explicit eval world."""
+    std_p, dense_p = _two_world_checkpoints(tmp_path)
+    std = load_eval_policy(std_p, label="std", device="cpu")
+    dense = load_eval_policy(dense_p, label="dense", device="cpu")
+    common: dict = dict(num_envs=2, burnin_ticks=2, window_ticks=6, seed=7, bootstrap_samples=20)
+
+    with pytest.raises(ValueError, match="game_config differs from 'std'"):
+        evaluate_head_to_head([std, dense], mass_bin_ticks=4, **common)
+    with pytest.raises(ValueError, match="game_config differs"):
+        validate_compatible_policies([std, dense])
+    # Both world-size fields differ: choosing only the radius is not enough.
+    with pytest.raises(ValueError, match=r"differ in game_config.num_snakes \[6, 8\]"):
+        validate_compatible_policies([std, dense], arena_radius=90.0)
+
+    h2h = evaluate_head_to_head(
+        [dense, std], mass_bin_ticks=4, arena_radius=90.0, num_snakes=6, **common
+    )
+    ec = h2h["eval_config"]
+    assert ec["num_snakes"] == 6 and ec["arena_radius"] == 90.0
+    assert ec["eval_world"] == {"arena_radius": 90.0, "num_snakes": 6}
+    assert len(h2h["per_policy"]) == 2
+    rr = evaluate_round_robin(
+        [dense, std], mass_bin_ticks=4, batched=True, arena_radius=75.0, num_snakes=8, **common
+    )
+    assert rr["eval_config"]["eval_world"] == {"arena_radius": 75.0, "num_snakes": 8}
+
+    # Default results and reuse keys carry no eval_world key.
+    h2h_def = evaluate_head_to_head([std, std], mass_bin_ticks=4, **common)
+    assert "eval_world" not in h2h_def["eval_config"]
+    key = build_pair_reuse_key(
+        num_envs=2,
+        burnin_ticks=0,
+        window_ticks=1,
+        greedy=False,
+        seed=1,
+        policy_a_sha256="a",
+        policy_b_sha256="b",
+    )
+    assert "eval_world" not in key
+
+    # Any other game field still has to match, eval world or not.
+    other = V3PPOTrainer(_cfg(seed=33, game_config=replace(_GAME, respawn_delay=10)), device="cpu")
+    other_p = tmp_path / "other" / "light_u0000001.pt"
+    other.save_light_checkpoint(other_p)
+    other_pol = load_eval_policy(other_p, label="other", device="cpu")
+    with pytest.raises(ValueError, match="game_config differs"):
+        validate_compatible_policies([std, other_pol], arena_radius=90.0, num_snakes=6)
+
+
+def test_eval_packet_records_ignore_world_size_only_when_chosen(tmp_path: Path) -> None:
+    """``prepare --mode eval`` record check: strict by default, world-size-free when chosen."""
+    std_p, dense_p = _two_world_checkpoints(tmp_path)
+    with pytest.raises(ValueError, match="Incompatible game_config/obs_layout"):
+        _load_and_validate_checkpoint_records([std_p, dense_p])
+    recs, game_dict, _ = _load_and_validate_checkpoint_records(
+        [std_p, dense_p], ignore_world_size=True
+    )
+    assert game_dict is not None and game_dict["num_snakes"] == 6 and len(recs) == 2
+    gc = eval_world_game_config([r["game_config"] for r in recs], arena_radius=300.0, num_snakes=24)
+    assert (gc.arena_radius, gc.num_snakes, gc.max_life_ticks) == (300.0, 24, 0)
+    assert eval_world_record(None, None) is None
