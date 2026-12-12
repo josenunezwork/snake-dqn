@@ -637,9 +637,10 @@ def _run_probe_mode(
 
         i_opts = parse_intruder_options(args.mode_options_json)
         ledger_ls: int | None = None
+        verified_units: dict[str, Path] = {}
         if args.ledger is not None and args.candidates is None and args.references is None:
             assert args.input_dir is not None
-            cands, refs, scripted, ledger_ls, _ = load_staged_ledger_anchor_inputs(
+            cands, refs, scripted, ledger_ls, verified_units = load_staged_ledger_anchor_inputs(
                 args.input_dir,
                 args.ledger,
                 explicit_candidate_labels=args.labels,
@@ -679,6 +680,30 @@ def _run_probe_mode(
             if args.learner_slots is not None
             else (int(ledger_ls) if ledger_ls is not None else DEFAULT_INTRUDER_LEARNER_SLOTS)
         )
+        if i_opts.get("version") == 2:
+            from research.v3_ppo.intruder_v2 import run_intruder_v2_mode
+
+            # v2 options own worlds and ticks; the packet's num-envs (one world block) and
+            # standard-leg ticks must agree with them when passed.
+            for flag, val, want in (
+                ("--num-envs", args.num_envs, i_opts["world_block"]),
+                ("--burnin-ticks", args.burnin_ticks, i_opts["burnin_ticks"]),
+                ("--window-ticks", args.window_ticks, i_opts["window_ticks"]),
+            ):
+                if val is not None and int(val) != int(want):
+                    raise ValueError(f"intruder v2: {flag} {val} differs from options ({want})")
+            return run_intruder_v2_mode(
+                cands,
+                refs,
+                list(scripted),
+                i_opts,
+                learner_slots=slots,
+                seed=int(eff_seed),
+                bootstrap_samples=int(args.bootstrap_samples),
+                output_dir=args.output_dir,
+                verified_units=verified_units,
+                should_stop=_stop,
+            )
         return run_intruder_mode(
             cands,
             refs,

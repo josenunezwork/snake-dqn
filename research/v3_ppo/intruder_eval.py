@@ -31,6 +31,7 @@ import numpy as np
 import torch
 
 from research.arena_ppo.runtime import configure_determinism, synchronize_device
+from research.game_v3.config import GameV3Config
 from research.game_v3.obs import LearnerIndex, allocate_obs_batch, build_obs
 from research.game_v3.sim import GameV3Sim
 from research.v3_ppo.anchor_eval import (
@@ -66,50 +67,60 @@ def top1_role(length: torch.Tensor, alive: torch.Tensor, role: torch.Tensor) -> 
 
 
 @torch.no_grad()
-def evaluate_intruder(
+def play_intruder_worlds(
     candidate: LoadedEvalPolicy,
     references: Sequence[LoadedEvalPolicy],
     scripted: Sequence[str],
     opponent_seat_counts: Sequence[int],
     *,
-    num_envs: int = 64,
-    learner_slots: int = 4,
-    burnin_ticks: int = 3000,
-    window_ticks: int = 6000,
-    top1_hold_ticks: int = 50,
-    seed: int = DEFAULT_EVAL_SEED,
-    bootstrap_samples: int = DEFAULT_BOOTSTRAP_SAMPLES,
+    num_envs: int,
+    learner_slots: int,
+    burnin_ticks: int,
+    window_ticks: int,
+    top1_hold_ticks: int,
+    seed: int,
     deterministic: bool = True,
     should_stop: Callable[[], bool] | None = None,
+    world_range: tuple[int, int] | None = None,
+    game_cfg_override: GameV3Config | None = None,
+    world_seed_stream: int = _INTRUDER_WORLD_SEED_STREAM,
+    gen_salt: int = 0,
 ) -> dict[str, Any]:
-    """Play one candidate (role 0) against the field and return the intruder metrics."""
-    for name in scripted:
-        if name not in VALID_OPPONENT_POLICIES:
-            raise ValueError(f"unknown scripted opponent {name!r}")
-    if len(set(scripted)) != len(scripted):
-        raise ValueError("scripted opponents must be distinct (use seat counts for more seats)")
-    if top1_hold_ticks < 1:
-        raise ValueError("top1_hold_ticks must be >= 1")
+    """Play the intruder field and return raw per-world ``(E, R)`` counters (numpy).
+
+    World seeds and the seat assignment are built for all ``num_envs`` worlds and then cut to
+    ``world_range=(a, b)`` (default: all), so a world's seed and seats do not depend on how the
+    worlds are split into blocks. ``game_cfg_override`` replaces the policies' game config (for
+    a dense or other leg); ``gen_salt`` is XOR-ed into every action-generator seed (0 keeps the
+    v1 streams).
+    """
     neural = [candidate, *references]
     game_cfg = validate_compatible_policies(neural)
+    if game_cfg_override is not None:
+        game_cfg = game_cfg_override
     dev = next(candidate.model.parameters()).device
     for p in neural:
         p.model.eval()
-    e_cnt, burnin, window = int(num_envs), int(burnin_ticks), int(window_ticks)
+    e_total, burnin, window = int(num_envs), int(burnin_ticks), int(window_ticks)
+    w0, w1 = (0, e_total) if world_range is None else (int(world_range[0]), int(world_range[1]))
+    if not (0 <= w0 < w1 <= e_total):
+        raise ValueError(f"world_range must satisfy 0 <= a < b <= {e_total}, got {world_range}")
+    e_cnt = w1 - w0
     n_refs = len(references)
     n_roles = 1 + n_refs + len(scripted)
     total = burnin + window
+    salt = int(gen_salt)
     t0 = time.perf_counter()
 
     with preserve_rng_state():
         if dev.type == "cpu" and deterministic:
             configure_determinism(True)
         seed_everything(int(seed))
-        seeds = derive_world_seeds(int(seed), e_cnt, stream_id=_INTRUDER_WORLD_SEED_STREAM)
+        seeds = derive_world_seeds(int(seed), e_total, stream_id=int(world_seed_stream))[w0:w1]
         sim = GameV3Sim(game_cfg, num_envs=e_cnt, device=dev, seeds=seeds)
         n_cnt = sim.N
         role = build_anchor_seat_assignment(
-            e_cnt,
+            e_total,
             n_cnt,
             int(learner_slots),
             n_roles - 1,
@@ -117,6 +128,8 @@ def evaluate_intruder(
             opponent_seat_counts=list(opponent_seat_counts),
             device=dev,
         )
+        if (w0, w1) != (0, e_total):
+            role = role[w0:w1].contiguous()
         role_flat = role.reshape(-1)
         groups = []  # (LearnerIndex | None, obs, [(role_id, rows in group, flat seat ids)])
         layouts = list(dict.fromkeys(p.obs_layout for p in neural))
@@ -152,9 +165,9 @@ def evaluate_intruder(
             groups.append((li, obs, subs))
         scripted_masks = {name: role == (1 + n_refs + i) for i, name in enumerate(scripted)}
         gens = [
-            _make_action_generator(dev, int(seed) ^ _INTRUDER_CAND_GEN_SALT),
+            _make_action_generator(dev, (int(seed) ^ _INTRUDER_CAND_GEN_SALT) ^ salt),
             *[
-                _make_action_generator(dev, int(seed) ^ (0x9E37_79B9 * (r + 101)))
+                _make_action_generator(dev, (int(seed) ^ (0x9E37_79B9 * (r + 101))) ^ salt)
                 for r in range(n_refs)
             ],
         ]
@@ -236,6 +249,61 @@ def evaluate_intruder(
         wall = time.perf_counter() - t0
 
     seats = torch.stack([(role == r).sum(dim=1) for r in range(n_roles)], dim=1).cpu().numpy()
+    return {
+        "game_cfg": game_cfg,
+        "device": dev,
+        "num_snakes": int(n_cnt),
+        "seats": seats,
+        "steps": steps.cpu().numpy(),
+        "mass": mass.cpu().numpy(),
+        "deaths": deaths.cpu().numpy(),
+        "kills": kills.cpu().numpy(),
+        "top1_ticks": top1_ticks.cpu().numpy(),
+        "first_top1": first_top1.cpu().numpy(),
+        "alive_end": alive_end.cpu().numpy(),
+        "wall": wall,
+    }
+
+
+@torch.no_grad()
+def evaluate_intruder(
+    candidate: LoadedEvalPolicy,
+    references: Sequence[LoadedEvalPolicy],
+    scripted: Sequence[str],
+    opponent_seat_counts: Sequence[int],
+    *,
+    num_envs: int = 64,
+    learner_slots: int = 4,
+    burnin_ticks: int = 3000,
+    window_ticks: int = 6000,
+    top1_hold_ticks: int = 50,
+    seed: int = DEFAULT_EVAL_SEED,
+    bootstrap_samples: int = DEFAULT_BOOTSTRAP_SAMPLES,
+    deterministic: bool = True,
+    should_stop: Callable[[], bool] | None = None,
+    game_cfg_override: GameV3Config | None = None,
+) -> dict[str, Any]:
+    """Play one candidate (role 0) against the field and return the intruder metrics.
+
+    ``game_cfg_override`` (default ``None``: the policies' own game) plays another arena, e.g.
+    the intruder-v2 dense leg's smaller radius; the canary uses it to time that leg.
+    """
+    validate_intruder_field(scripted, top1_hold_ticks)
+    raw = play_intruder_worlds(
+        candidate,
+        references,
+        scripted,
+        opponent_seat_counts,
+        num_envs=int(num_envs),
+        learner_slots=int(learner_slots),
+        burnin_ticks=int(burnin_ticks),
+        window_ticks=int(window_ticks),
+        top1_hold_ticks=int(top1_hold_ticks),
+        seed=int(seed),
+        deterministic=deterministic,
+        should_stop=should_stop,
+        game_cfg_override=game_cfg_override,
+    )
     desc = [
         {"role_id": 0, "opponent_key": f"candidate:{candidate.label}", "kind": "candidate"},
         *_build_opponent_descriptors(references, list(scripted)),  # type: ignore[arg-type]
@@ -243,31 +311,42 @@ def evaluate_intruder(
     return summarize_intruder(
         desc=desc,
         candidate=candidate,
-        seats=seats,
-        steps=steps.cpu().numpy(),
-        mass=mass.cpu().numpy(),
-        deaths=deaths.cpu().numpy(),
-        kills=kills.cpu().numpy(),
-        top1_ticks=top1_ticks.cpu().numpy(),
-        first_top1=first_top1.cpu().numpy(),
-        alive_end=alive_end.cpu().numpy(),
+        seats=raw["seats"],
+        steps=raw["steps"],
+        mass=raw["mass"],
+        deaths=raw["deaths"],
+        kills=raw["kills"],
+        top1_ticks=raw["top1_ticks"],
+        first_top1=raw["first_top1"],
+        alive_end=raw["alive_end"],
         cfg={
-            "num_envs": e_cnt,
-            "num_snakes": n_cnt,
-            "arena_radius": float(game_cfg.arena_radius),
+            "num_envs": int(num_envs),
+            "num_snakes": raw["num_snakes"],
+            "arena_radius": float(raw["game_cfg"].arena_radius),
             "learner_slots": int(learner_slots),
             "opponent_seat_counts": [int(c) for c in opponent_seat_counts],
-            "burnin_ticks": burnin,
-            "window_ticks": window,
+            "burnin_ticks": int(burnin_ticks),
+            "window_ticks": int(window_ticks),
             "top1_hold_ticks": int(top1_hold_ticks),
             "temperature": 1.0,
             "bootstrap_samples": int(bootstrap_samples),
-            "device": str(dev),
+            "device": str(raw["device"]),
             "world_seed_stream": _INTRUDER_WORLD_SEED_STREAM,
         },
         seed=int(seed),
-        wall=wall,
+        wall=raw["wall"],
     )
+
+
+def validate_intruder_field(scripted: Sequence[str], top1_hold_ticks: int) -> None:
+    """Refuse unknown or repeated scripted opponents and a hold below one tick."""
+    for name in scripted:
+        if name not in VALID_OPPONENT_POLICIES:
+            raise ValueError(f"unknown scripted opponent {name!r}")
+    if len(set(scripted)) != len(scripted):
+        raise ValueError("scripted opponents must be distinct (use seat counts for more seats)")
+    if top1_hold_ticks < 1:
+        raise ValueError("top1_hold_ticks must be >= 1")
 
 
 def summarize_intruder(
@@ -387,6 +466,12 @@ def parse_intruder_options(raw: str | Mapping[str, Any] | None) -> dict[str, Any
     """Validate ``intruder`` mode options: ``seat_counts`` (list, required) and
     ``top1_hold_ticks`` (default 50)."""
     doc: dict[str, Any] = dict(json.loads(raw) if isinstance(raw, str) else (raw or {}))
+    if "version" in doc and int(doc["version"]) != 1:
+        # Opt-in v2 (seat-paired, three legs, resumable units); see ``intruder_v2``.
+        from research.v3_ppo.intruder_v2 import parse_intruder_v2_options
+
+        return parse_intruder_v2_options(doc)
+    doc.pop("version", None)
     unknown = set(doc) - INTRUDER_OPTION_KEYS
     if unknown:
         raise ValueError(f"unknown intruder options: {sorted(unknown)}")
@@ -446,6 +531,10 @@ def run_intruder_mode(
 def format_intruder_markdown(result: Mapping[str, Any]) -> str:
     """Short Markdown summary of an ``intruder`` mode result (headline row per candidate,
     then every role of the first candidate's field)."""
+    if result.get("intruder_version") == 2:
+        from research.v3_ppo.intruder_v2 import format_intruder_v2_markdown
+
+        return format_intruder_v2_markdown(result)
     res = list(result.get("results", []))
     lines = [
         "# Game V3.1 intruder evaluation (`intruder`)",
