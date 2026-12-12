@@ -396,6 +396,19 @@ def _add_continuation_args(parser: argparse.ArgumentParser) -> None:
         ),
     )
     parser.add_argument(
+        "--prior-weights-only",
+        dest="prior_weights_only",
+        action="store_true",
+        help=(
+            "Opt-in warm start (canary/train, LIGHT --prior-output-dir checkpoint; train also "
+            "needs --allow-recipe-change): stage only the prior's network weights (float32) with "
+            "a fresh optimizer, update counter 0 and no league/world-reset state. Recorded in "
+            "recipe_change_history, the ledger and the V3_PPO_RECIPE log line. Refused for a "
+            "FULL prior and for a prior that already descends from a weights-only warm start "
+            "(later sessions resume their own LIGHT checkpoints without this flag)."
+        ),
+    )
+    parser.add_argument(
         "--historical-pool-trunk-bf16",
         dest="historical_pool_trunk_bf16",
         action="store_true",
@@ -631,6 +644,7 @@ def options_from_cli_args(
         measured_checkpoint_bytes=args.measured_checkpoint_bytes,
         historical_pool=tuple(args.historical_pool or ()),
         historical_pool_trunk_bf16=bool(args.historical_pool_trunk_bf16),
+        prior_weights_only=bool(args.prior_weights_only),
         log_update_times=bool(args.log_update_times),
         attempt=args.attempt,
         allow_unmerged_commit=bool(args.allow_unmerged_commit),

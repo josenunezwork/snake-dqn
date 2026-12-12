@@ -1278,7 +1278,7 @@ class V3PPOConfig:
                     f"recipe_change_history[{idx_h}] must be a mapping, got {type(entry)!r}"
                 )
             extra_entry_keys = sorted(
-                str(k) for k in entry.keys() if k not in {"update", "changed_fields"}
+                str(k) for k in entry.keys() if k not in {"update", "changed_fields", "prior"}
             )
             if extra_entry_keys:
                 raise ValueError(
@@ -1289,8 +1289,13 @@ class V3PPOConfig:
                 raise ValueError(
                     f"recipe_change_history[{idx_h}].update must be an int >= 0, got {upd!r}"
                 )
-            ch_fields = entry.get("changed_fields")
-            if not isinstance(ch_fields, Mapping) or not ch_fields:
+            prior_mark = (
+                validate_weights_only_prior_marker(entry["prior"], context=f"[{idx_h}]")
+                if "prior" in entry
+                else None
+            )
+            ch_fields = entry.get("changed_fields", {} if prior_mark is not None else None)
+            if not isinstance(ch_fields, Mapping) or (not ch_fields and prior_mark is None):
                 raise ValueError(
                     f"recipe_change_history[{idx_h}].changed_fields must be a non-empty mapping"
                 )
@@ -1323,7 +1328,10 @@ class V3PPOConfig:
                         f"old and new values ({old_val!r})"
                     )
                 norm_ch[str(ch_k)] = {"old": old_val, "new": new_val}
-            norm_history.append({"update": int(upd), "changed_fields": norm_ch})
+            norm_entry: dict[str, Any] = {"update": int(upd), "changed_fields": norm_ch}
+            if prior_mark is not None:
+                norm_entry["prior"] = prior_mark
+            norm_history.append(norm_entry)
         object.__setattr__(self, "recipe_change_history", tuple(norm_history))
 
         if int(self.game_config.max_life_ticks) != 0:
@@ -2016,6 +2024,38 @@ def recipe_overrides_from_default(
     return out
 
 
+WEIGHTS_ONLY_PRIOR_KIND = "weights_only"
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def validate_weights_only_prior_marker(raw: Any, *, context: str = "") -> dict[str, Any]:
+    """Validate a ``recipe_change_history`` ``prior`` marker (``--prior-weights-only``).
+
+    The marker is ``{"kind": "weights_only", "sha256": <source checkpoint sha256>,
+    "updates_completed": <source update count>}``: the run was warm-started from those weights
+    with a fresh optimizer and update counter 0.
+    """
+    where = f"recipe_change_history{context}.prior"
+    if not isinstance(raw, Mapping) or set(raw.keys()) != {"kind", "sha256", "updates_completed"}:
+        raise ValueError(f"{where} must map exactly kind, sha256, updates_completed")
+    if raw["kind"] != WEIGHTS_ONLY_PRIOR_KIND:
+        raise ValueError(f"{where}.kind must be {WEIGHTS_ONLY_PRIOR_KIND!r}, got {raw['kind']!r}")
+    if not isinstance(raw["sha256"], str) or not _SHA256_HEX_RE.fullmatch(raw["sha256"]):
+        raise ValueError(f"{where}.sha256 must be a lowercase sha256 hex digest")
+    upd = raw["updates_completed"]
+    if isinstance(upd, bool) or not isinstance(upd, int) or upd < 0:
+        raise ValueError(f"{where}.updates_completed must be an int >= 0, got {upd!r}")
+    return {"kind": WEIGHTS_ONLY_PRIOR_KIND, "sha256": raw["sha256"], "updates_completed": upd}
+
+
+def weights_only_prior_marker(cfg: V3PPOConfig) -> dict[str, Any] | None:
+    """Return the last ``--prior-weights-only`` marker in ``cfg.recipe_change_history``."""
+    for entry in reversed(cfg.recipe_change_history):
+        if "prior" in entry:
+            return dict(entry["prior"])
+    return None
+
+
 def world_size_overrides(cfg: V3PPOConfig) -> dict[str, Any]:
     """Return ``GAME_RECIPE_OVERRIDE_KEYS`` whose value differs from the default world.
 
@@ -2257,9 +2297,11 @@ def merge_and_append_recipe_history(
             "update": int(item["update"]),
             "changed_fields": {
                 k: {"old": v["old"], "new": v["new"]}
-                for k, v in sorted(item["changed_fields"].items())
+                for k, v in sorted(item.get("changed_fields", {}).items())
             },
         }
+        if "prior" in item:
+            norm_item["prior"] = dict(item["prior"])
         if norm_item not in merged:
             merged.append(norm_item)
     if new_record is not None:

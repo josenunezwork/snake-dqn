@@ -47,6 +47,7 @@ from research.v3_ppo.config import (
     parse_recipe_overrides,
     recipe_overrides_from_default,
     resolve_full_export_settings,
+    weights_only_prior_marker,
     world_size_overrides,
 )
 from research.v3_ppo.exports import (
@@ -1124,6 +1125,23 @@ def _stage_finalize_training_job(
     )
 
 
+def recipe_log_suffix(cfg: V3PPOConfig, start_update: int) -> str:
+    """Return the ``V3_PPO_RECIPE`` suffix: non-default world, weights-only warm start at 0.
+
+    Empty for the default world without a ``--prior-weights-only`` marker, so default lines are
+    unchanged; the ``prior=weights_only`` part shows only in the warm-starting session.
+    """
+    world_ov = world_size_overrides(cfg)
+    suffix = f" world={json.dumps(world_ov, sort_keys=True)}" if world_ov else ""
+    wo_prior = weights_only_prior_marker(cfg)
+    if wo_prior is not None and int(start_update) == 0:
+        suffix += (
+            f" prior=weights_only sha={wo_prior['sha256']} "
+            f"from_update={wo_prior['updates_completed']}"
+        )
+    return suffix
+
+
 def run_training_job(
     *,
     cfg: V3PPOConfig,
@@ -1233,11 +1251,10 @@ def run_training_job(
         try:
             active_recipe = extract_recipe_dict(cfg)
             recipe_ov_str = format_recipe_overrides(recipe_overrides_from_default(cfg))
-            world_ov = world_size_overrides(cfg)
-            world_suffix = f" world={json.dumps(world_ov, sort_keys=True)}" if world_ov else ""
+            recipe_suffix = recipe_log_suffix(cfg, int(state.trainer.updates_completed))
             print(
                 f"V3_PPO_RECIPE overrides={json.dumps(recipe_ov_str)} "
-                f"recipe={json.dumps(active_recipe, sort_keys=True)}{world_suffix}",
+                f"recipe={json.dumps(active_recipe, sort_keys=True)}{recipe_suffix}",
                 flush=True,
             )
             phase_stamp(

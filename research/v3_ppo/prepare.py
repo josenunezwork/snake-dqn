@@ -689,6 +689,7 @@ def prepare_v3_ppo_packet(
     measured_checkpoint_bytes: int | None = None,
     historical_pool: Sequence[Path | str] = (),
     historical_pool_trunk_bf16: bool = False,
+    prior_weights_only: bool = False,
     log_update_times: bool = False,
     attempt: str = "attempt-01",
     allow_unmerged_commit: bool = False,

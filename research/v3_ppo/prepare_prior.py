@@ -7,9 +7,11 @@ cells, round-robin eval pairs, anchor candidates) and the measured metrics read 
 
 from __future__ import annotations
 
+import io
 import json
 import math
 from collections.abc import Callable, Iterator, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -18,8 +20,10 @@ import torch
 from research.arena_ppo.runtime import sha256_file, verify_completed_artifact
 from research.v3_ppo.config import (
     V3_PPO_NAMESPACE,
+    WEIGHTS_ONLY_PRIOR_KIND,
     V3PPOConfig,
     validate_recorded_hardware_for_gpu,
+    weights_only_prior_marker,
 )
 from research.v3_ppo.prepare_options import PRIOR_KINDS, PreparePacketOptions, _PriorSpec
 from research.v3_ppo.resume import resolve_resume_checkpoint
@@ -273,6 +277,85 @@ def _effective_prior_kind(opts: PreparePacketOptions, prior_dir: Path) -> str:
     return _detect_prior_kind(prior_dir)
 
 
+WEIGHTS_ONLY_PRIOR_NAME = "light_u0000000_weights_only.pt"
+# LIGHT keys a weights-only warm start drops (fresh league, world-reset and scaler state).
+_WEIGHTS_ONLY_DROPPED_KEYS = frozenset(
+    {"league_state", "league_self_snapshots", "world_reset_state"}
+)
+
+
+def build_weights_only_prior(chosen: Mapping[str, Any]) -> tuple[bytes, dict[str, Any]]:
+    """Derive a fresh-start LIGHT checkpoint holding only the prior's network weights.
+
+    Keeps ``model_state_dict`` (float32, unchanged), ``config``, ``obs_layout``, ``learner_mask``
+    and RNG state. The optimizer has no state (Adam moments and step counts start fresh; param
+    groups are kept so the load path is unchanged), counters are 0, episode accumulators are 0,
+    there is no grad-scaler, league or world-reset state, and ``recipe_change_history`` gains a
+    ``prior`` marker ``{"kind": "weights_only", "sha256", "updates_completed"}`` at update 0.
+
+    Args:
+        chosen: ``resolve_resume_checkpoint`` record of a LIGHT prior.
+
+    Returns:
+        ``(payload_bytes, source)`` where ``source`` is the marker dict plus ``relpath``.
+
+    Raises:
+        ValueError: FULL prior, or a prior that already descends from a weights-only warm start.
+    """
+    if chosen.get("kind") != "light":
+        raise ValueError(
+            "--prior-weights-only needs a LIGHT prior checkpoint, but the newest verified prior "
+            f"is {chosen.get('kind')!r} ({Path(chosen['path']).name})"
+        )
+    src = Path(chosen["path"])
+    ckpt = torch.load(src, map_location="cpu", weights_only=False)
+    src_cfg = V3PPOConfig.from_dict(ckpt["config"])
+    if weights_only_prior_marker(src_cfg) is not None:
+        raise ValueError(
+            f"--prior-weights-only refused: {src.name} already descends from a weights-only warm "
+            "start (resume chaining). Later sessions resume their own LIGHT checkpoints; drop "
+            "--prior-weights-only"
+        )
+    marker = {
+        "kind": WEIGHTS_ONLY_PRIOR_KIND,
+        "sha256": str(chosen["sha256"]),
+        "updates_completed": int(ckpt["counters"]["updates_completed"]),
+    }
+    new_cfg = replace(
+        src_cfg,
+        recipe_change_history=(
+            *src_cfg.recipe_change_history,
+            {"update": 0, "changed_fields": {}, "prior": marker},
+        ),
+    )
+    opt_sd = ckpt["optimizer_state_dict"]
+    payload: dict[str, Any] = {k: v for k, v in ckpt.items() if k not in _WEIGHTS_ONLY_DROPPED_KEYS}
+    payload.update(
+        restart_generation=0,
+        config=new_cfg.to_dict(),
+        optimizer_state_dict={
+            "state": {},
+            "param_groups": [dict(g) for g in opt_sd["param_groups"]],
+        },
+        grad_scaler_state_dict=None,
+        counters={
+            "updates_completed": 0,
+            "world_steps_collected": 0,
+            "agent_steps_collected": 0,
+            "learner_steps_collected": 0,
+            "episodes_completed": 0,
+            "obs_builds_executed": 0,
+            "last_rollout_mean_ep_return": 0.0,
+        },
+        episode_return_acc=torch.zeros_like(ckpt["episode_return_acc"]),
+        last_eval_metrics=None,
+        recipe_change_history=[dict(r) for r in new_cfg.recipe_change_history],
+    )
+    buf = io.BytesIO()
+    torch.save(payload, buf)
+    return buf.getvalue(), {**marker, "relpath": src.name}
+
+
 def _resolve_prior_spec(opts: PreparePacketOptions) -> _PriorSpec:
     """Resolve and verify ``prior_output_dir`` artifacts before staging or sizing.
 
@@ -286,6 +369,15 @@ def _resolve_prior_spec(opts: PreparePacketOptions) -> _PriorSpec:
         ValueError: Unsupported or mode-incompatible ``prior_kind``.
         FileNotFoundError: Missing directory or no verified artifacts of the requested kind.
     """
+    if opts.prior_weights_only:
+        if opts.mode not in ("canary", "train"):
+            raise ValueError(
+                f"--prior-weights-only is only supported in --mode canary/train, got {opts.mode}"
+            )
+        if opts.prior_output_dir is None:
+            raise ValueError("--prior-weights-only requires --prior-output-dir")
+        if opts.mode == "train" and not opts.allow_recipe_change:
+            raise ValueError("--prior-weights-only in --mode train requires --allow-recipe-change")
     if opts.prior_output_dir is None:
         return _PriorSpec(kind="none")
 
@@ -303,6 +395,11 @@ def _resolve_prior_spec(opts: PreparePacketOptions) -> _PriorSpec:
     eff_prior_kind = _effective_prior_kind(opts, prior_dir)
     if eff_prior_kind in _PRIOR_UNIT_KINDS:
         finder, missing_msg, spec_field = _PRIOR_UNIT_KINDS[eff_prior_kind]
+        if opts.prior_weights_only:
+            raise ValueError(
+                "--prior-weights-only requires a checkpoint prior, "
+                f"got prior kind {eff_prior_kind!r}"
+            )
         found_units = finder(prior_dir)
         if not found_units:
             raise FileNotFoundError(f"{missing_msg} {prior_dir}")
@@ -327,6 +424,29 @@ def _resolve_prior_spec(opts: PreparePacketOptions) -> _PriorSpec:
     )
     if chosen is None:
         raise FileNotFoundError(f"No verified V3 PPO checkpoint found under {prior_dir}")
+    if opts.prior_weights_only:
+        wo_bytes, wo_source = build_weights_only_prior(chosen)
+        wo_payload = torch.load(io.BytesIO(wo_bytes), map_location="cpu", weights_only=False)
+        chosen = {
+            **chosen,
+            "path": prior_dir / WEIGHTS_ONLY_PRIOR_NAME,
+            "files": [prior_dir / WEIGHTS_ONLY_PRIOR_NAME],
+            "sha256": None,
+            "size_bytes": len(wo_bytes),
+            "updates_completed": 0,
+            "world_steps_collected": 0,
+            "agent_steps_collected": 0,
+            "restart_generation": 0,
+            "config": wo_payload["config"],
+        }
+        return _PriorSpec(
+            kind="checkpoint",
+            prior_dir=prior_dir,
+            chosen_checkpoint=chosen,
+            staged_base_cfg=V3PPOConfig.from_dict(wo_payload["config"]),
+            weights_only_bytes=wo_bytes,
+            weights_only_source=wo_source,
+        )
     staged_base_cfg = (
         V3PPOConfig.from_dict(chosen["config"]) if isinstance(chosen.get("config"), dict) else None
     )
