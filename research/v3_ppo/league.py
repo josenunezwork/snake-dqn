@@ -54,6 +54,7 @@ from research.v3_ppo.config import (
     OpponentPolicy,
     V3PPOConfig,
     default_actor_chunk_learners,
+    game_config_dict_without_world_size,
     obs_layout_from_game_config,
     obs_layout_from_ppo_config,
 )
@@ -378,10 +379,12 @@ def load_historical_pool_members(
                 )
             )
 
-    expected_game_dict = cfg.game_config.to_dict()
+    # World size (arena radius, snakes per world) may differ: it does not change the
+    # observation layout, which is checked separately below.
+    expected_game_dict = game_config_dict_without_world_size(cfg.game_config)
     members: list[HistoricalPoolMember] = []
     for idx, pol in enumerate(loaded_policies):
-        pol_game_dict = pol.ckpt_config.game_config.to_dict()
+        pol_game_dict = game_config_dict_without_world_size(pol.ckpt_config.game_config)
         if pol_game_dict != expected_game_dict:
             raise ValueError(
                 f"Historical pool policy {pol.label!r} ({pol.source_checkpoint_path}) "

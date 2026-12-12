@@ -39,12 +39,14 @@ from research.v3_ppo.config import (
     estimate_training_memory,
     format_minibatch_remainder_warning,
     format_recipe_overrides,
+    game_config_dict_without_world_size,
     get_net_preset,
     merge_and_append_recipe_history,
     obs_layout_from_ppo_config,
     validate_checkpoint_export_caps,
     validate_memory_budget,
     validate_train_wall_headroom,
+    world_size_overrides,
 )
 from research.v3_ppo.job import resolve_effective_train_config
 from research.v3_ppo.prepare_anchor import (
@@ -799,6 +801,7 @@ def _size_train_mode(
             cfg_obj,
             allow_recipe_change=bool(opts.allow_recipe_change),
             allow_num_envs_change=prior_is_light,
+            allow_world_size_change=prior_is_light,
             context="Continuation checkpoint config mismatch",
             reference_label="ckpt",
             candidate_label="requested",
@@ -854,7 +857,14 @@ def _size_train_mode(
             raise ValueError(
                 "--historical-pool requires league_historical_slots > 0 in the training recipe"
             )
-        if ctx.historical_pool_spec["game_config"] != cfg_obj.game_config.to_dict():
+        if ctx.historical_pool_spec.get("trunk_bf16") and not bool(cfg_obj.amp):
+            raise ValueError(
+                "--historical-pool-trunk-bf16 needs amp on in the training config (frozen "
+                "opponents must run under CUDA bf16 autocast)"
+            )
+        if game_config_dict_without_world_size(
+            ctx.historical_pool_spec["game_config"]
+        ) != game_config_dict_without_world_size(cfg_obj.game_config):
             raise ValueError(
                 "Incompatible game_config between --historical-pool checkpoints and training config"
             )
@@ -1035,6 +1045,9 @@ def _print_train_sizing_report(
         file=sys.stderr,
         flush=True,
     )
+    world_ov = world_size_overrides(cfg_obj)
+    if world_ov:
+        print(f"recipe world: {format_recipe_overrides(world_ov)}", file=sys.stderr, flush=True)
     print(
         f"V3_PPO_HEADROOM {json.dumps(wall_headroom, sort_keys=True)}",
         file=sys.stderr,

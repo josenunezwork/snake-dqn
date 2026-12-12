@@ -118,6 +118,7 @@ class PreparePacketOptions:
     output_dir: Path | None = None
     prior_output_dir: Path | None = None
     prior_kind: str = "auto"
+    prior_weights_only: bool = False  # stage only the prior's weights; fresh optimizer (opt-in)
     canary_receipt: Path | None = None
     allow_missing_canary_receipt: bool = False
     ppo_config: V3PPOConfig | None = None
@@ -129,6 +130,7 @@ class PreparePacketOptions:
     measured_packed_bytes_per_world: int | None = None
     measured_checkpoint_bytes: int | None = None
     historical_pool: tuple[Path, ...] = ()
+    historical_pool_trunk_bf16: bool = False  # stage the pool's trunk tensors as bf16 (opt-in)
     log_update_times: bool = False
     attempt: str = "attempt-01"
     allow_unmerged_commit: bool = False
@@ -160,6 +162,9 @@ class _PriorSpec:
     ruler_cell_paths: tuple[Path, ...] = ()
     eval_pair_paths: tuple[Path, ...] = ()
     eval_candidate_paths: tuple[Path, ...] = ()
+    # ``--prior-weights-only``: derived LIGHT bytes staged instead of the prior file.
+    weights_only_bytes: bytes | None = None
+    weights_only_source: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

@@ -60,11 +60,13 @@ from research.v3_ppo.arena_eval import (
     select_pairs_per_batch,
     validate_pair_unit_reuse,
 )
+from research.v3_ppo.arena_eval_common import eval_world_game_config, eval_world_record
 from research.v3_ppo.config import (
     GPU_VRAM_BUDGET_BYTES,
     NetSize,
     ObsLayout,
     V3PPOConfig,
+    game_config_dict_without_world_size,
     obs_layout_from_ppo_config,
 )
 from research.v3_ppo.prepare_anchor import (
@@ -255,12 +257,18 @@ _H2H_WINDOW_DEFAULTS: tuple[int, int, int] = (
 )
 
 
+def _eval_world_chosen(opts: PreparePacketOptions) -> bool:
+    """Whether ``--arena-radius``/``--num-snakes`` choose the eval world explicitly."""
+    return opts.arena_radius is not None or opts.num_snakes is not None
+
+
 def _load_and_validate_checkpoint_records(
     ckpt_paths: Sequence[Path],
     *,
     ref_game_dict: dict[str, Any] | None = None,
     ref_layout_dict: dict[str, Any] | None = None,
     ref_first_path: Path | None = None,
+    ignore_world_size: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, dict[str, Any] | None]:
     """Load and verify checkpoint records on Mac while checking game/obs compatibility.
 
@@ -269,6 +277,8 @@ def _load_and_validate_checkpoint_records(
         ref_game_dict: ``game_config`` all checkpoints must match (``None``: take the first).
         ref_layout_dict: Observation layout all checkpoints must match.
         ref_first_path: Path named in mismatch errors as the reference.
+        ignore_world_size: Compare ``game_config`` without ``arena_radius``/``num_snakes``
+            (an explicitly chosen eval world, or a historical pool).
 
     Returns:
         ``(records, game_dict, layout_dict)`` where each record holds input/source path,
@@ -303,7 +313,14 @@ def _load_and_validate_checkpoint_records(
             cur_game_dict = g_dict
             cur_layout_dict = geom_key
             first_p = c_path
-        elif g_dict != cur_game_dict or geom_key != cur_layout_dict:
+        elif (
+            (
+                game_config_dict_without_world_size(g_dict)
+                != game_config_dict_without_world_size(cur_game_dict)
+            )
+            if ignore_world_size
+            else g_dict != cur_game_dict
+        ) or geom_key != cur_layout_dict:
             raise ValueError(f"Incompatible game_config/obs_layout in {c_path} vs {first_p}")
         orig_path = str(payload.get("source_checkpoint_path") or c_path)
         orig_sha = str(payload.get("source_checkpoint_sha256") or c_sha)
@@ -325,14 +342,24 @@ def _load_and_validate_checkpoint_records(
 def _resolve_historical_pool_spec(opts: PreparePacketOptions) -> dict[str, Any] | None:
     """Validate and losslessly pack ``--historical-pool`` checkpoints into memory."""
     if not opts.historical_pool:
+        if opts.historical_pool_trunk_bf16:
+            raise ValueError("--historical-pool-trunk-bf16 requires --historical-pool")
         return None
+    pool_trunk_bf16 = bool(opts.historical_pool_trunk_bf16)
+    if pool_trunk_bf16 and not _on_by_default(opts.amp):
+        raise ValueError(
+            "--historical-pool-trunk-bf16 needs amp on: the bf16 trunk equals the float32 "
+            "checkpoint only under CUDA bf16 autocast; drop --no-amp"
+        )
     if opts.mode not in ("train", "canary"):
         raise ValueError(
             f"--historical-pool is only supported in --mode train or --mode canary, "
             f"got --mode {opts.mode}"
         )
     ckpt_paths = discover_eval_checkpoints(opts.historical_pool, min_checkpoints=1)
-    loaded_records, ref_game_dict, _ = _load_and_validate_checkpoint_records(ckpt_paths)
+    loaded_records, ref_game_dict, _ = _load_and_validate_checkpoint_records(
+        ckpt_paths, ignore_world_size=True
+    )
     seen_sha: set[str] = set()
     unique_records: list[dict[str, Any]] = []
     for rec in loaded_records:
@@ -343,7 +370,9 @@ def _resolve_historical_pool_spec(opts: PreparePacketOptions) -> dict[str, Any] 
     labels = resolve_unique_labels([Path(rec["src_path"]) for rec in unique_records], None)
     bundle_records = [
         extract_eval_policy_bundle_record(
-            Path(rec.get("input_path") or rec["src_path"]), weights_only=True
+            Path(rec.get("input_path") or rec["src_path"]),
+            weights_only=True,
+            **({"trunk_bf16": True} if pool_trunk_bf16 else {}),
         )
         for rec in unique_records
     ]
@@ -357,6 +386,7 @@ def _resolve_historical_pool_spec(opts: PreparePacketOptions) -> dict[str, Any] 
         "bundle_bytes": bundle_bytes,
         "bundle_summary": bundle_summary,
         "raw_total_bytes": sum(int(rec["raw_size_bytes"]) for rec in unique_records),
+        **({"trunk_bf16": True} if pool_trunk_bf16 else {}),
     }
 
 
@@ -458,12 +488,16 @@ def _resolve_anchor_policy_specs(
     if norm_pool is None and opts.eval_reference_labels is not None and ref_paths:
         resolve_unique_labels(ref_paths, opts.eval_reference_labels)
 
-    cand_records, ref_game_dict, ref_layout_dict = _load_and_validate_checkpoint_records(cand_paths)
+    world_chosen = _eval_world_chosen(opts)
+    cand_records, ref_game_dict, ref_layout_dict = _load_and_validate_checkpoint_records(
+        cand_paths, ignore_world_size=world_chosen
+    )
     all_ref_records, ref_game_dict, ref_layout_dict = _load_and_validate_checkpoint_records(
         ref_paths,
         ref_game_dict=ref_game_dict,
         ref_layout_dict=ref_layout_dict,
         ref_first_path=cand_paths[0],
+        ignore_world_size=world_chosen,
     )
     opponent_seat_counts: list[int] | None = None
     if norm_pool is not None:
@@ -526,7 +560,15 @@ def _resolve_anchor_policy_specs(
     raw_total_bytes = sum(int(rec["raw_size_bytes"]) for rec in unique_records)
     policy_specs = _policy_specs_from_records(unique_records, bundle_labels)
     assert ref_game_dict is not None
-    eval_game_cfg = GameV3Config.from_dict({**ref_game_dict, "max_life_ticks": 0})
+    eval_game_cfg = (
+        eval_world_game_config(
+            [rec["game_config"] for rec in [*cand_records, *ref_records]],
+            arena_radius=opts.arena_radius,
+            num_snakes=opts.num_snakes,
+        )
+        if world_chosen
+        else GameV3Config.from_dict({**ref_game_dict, "max_life_ticks": 0})
+    )
     anchor_meta = {
         "candidate_records": cand_records,
         "reference_records": ref_records,
@@ -589,6 +631,11 @@ def _resolve_eval_policy_specs(
 
     use_weights_only = opts.eval_weights_only != "false"
 
+    if _eval_world_chosen(opts) and eff_eval_mode in ("intruder", "search-probe"):
+        raise ValueError(
+            f"--arena-radius/--num-snakes (eval world) are not supported in --eval-mode "
+            f"{eff_eval_mode}"
+        )
     if eff_eval_mode == "anchor":
         return _resolve_anchor_policy_specs(opts, use_weights_only)
 
@@ -631,7 +678,10 @@ def _resolve_eval_policy_specs(
     if opts.eval_labels is not None:
         resolve_unique_labels(ckpt_paths, opts.eval_labels)
 
-    loaded_records, ref_game_dict, _ = _load_and_validate_checkpoint_records(ckpt_paths)
+    world_chosen = _eval_world_chosen(opts)
+    loaded_records, ref_game_dict, _ = _load_and_validate_checkpoint_records(
+        ckpt_paths, ignore_world_size=world_chosen
+    )
     raw_total_bytes = sum(int(rec["raw_size_bytes"]) for rec in loaded_records)
     labels = resolve_unique_labels(
         [Path(rec["src_path"]) for rec in loaded_records],
@@ -640,7 +690,15 @@ def _resolve_eval_policy_specs(
     policy_specs = _policy_specs_from_records(loaded_records, labels)
 
     assert ref_game_dict is not None
-    eval_game_cfg = GameV3Config.from_dict({**ref_game_dict, "max_life_ticks": 0})
+    eval_game_cfg = (
+        eval_world_game_config(
+            [rec["game_config"] for rec in loaded_records],
+            arena_radius=opts.arena_radius,
+            num_snakes=opts.num_snakes,
+        )
+        if world_chosen
+        else GameV3Config.from_dict({**ref_game_dict, "max_life_ticks": 0})
+    )
     return eff_eval_mode, policy_specs, eval_game_cfg, raw_total_bytes, use_weights_only, None
 
 
@@ -708,6 +766,7 @@ def _validate_prior_eval_pairs(
             seed=eff_eval_seed,
             policy_a_sha256=str(policy_specs[idx_a]["src_sha256"]),
             policy_b_sha256=str(policy_specs[idx_b]["src_sha256"]),
+            eval_world=eval_world_record(opts.arena_radius, opts.num_snakes),
         )
         parsed_pair = json.loads(pair_json.read_text(encoding="utf-8"))
         validate_pair_unit_reuse(uid, parsed_pair, expected_rk)
@@ -1687,6 +1746,10 @@ def _size_eval_mode(
             ),
         ),
     }
+    if opts.arena_radius is not None:
+        extra_env["V3_PPO_EVAL_ARENA_RADIUS"] = repr(float(opts.arena_radius))
+    if opts.num_snakes is not None:
+        extra_env["V3_PPO_EVAL_NUM_SNAKES"] = str(int(opts.num_snakes))
     if opts.compile_model is True:
         extra_env["V3_PPO_COMPILE"] = "1"
     elif opts.compile_model is False:

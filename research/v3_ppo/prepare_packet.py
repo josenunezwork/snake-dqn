@@ -38,6 +38,7 @@ from research.v3_ppo.prepare_options import (
     REQUIREMENTS_RELPATH,
     PreparePacketOptions,
     _CappedModePlan,
+    _PriorSpec,
     _StagedInputs,
     _ValidatedPacketContext,
 )
@@ -142,6 +143,7 @@ def _stage_historical_pool_bundle(
         "size_bytes": pool_size,
         "num_policies": len(hist_pool_spec["records"]),
         "weights_only": True,
+        **({"trunk_bf16": True} if hist_pool_spec.get("trunk_bf16") else {}),
     }
     ledger["verified_units"].append(
         {
@@ -260,6 +262,36 @@ def _stage_prior_checkpoint(
     )
 
 
+def _stage_weights_only_prior(
+    prior: _PriorSpec,
+    pkt_inputs_dir: Path,
+    inputs_list: list[dict[str, str]],
+    ledger: dict[str, Any],
+) -> None:
+    """Write the ``--prior-weights-only`` LIGHT bytes and set ``resume_checkpoint``."""
+    assert prior.weights_only_bytes is not None and prior.weights_only_source is not None
+    rel = Path(prior.chosen_checkpoint["path"]).name  # type: ignore[index]
+    dst = pkt_inputs_dir / rel
+    sha = write_create_only_artifact(dst, prior.weights_only_bytes)
+    size = int(dst.stat().st_size)
+    inputs_list.append({"path": str(dst), "dest": rel, "sha256": sha})
+    src = prior.weights_only_source
+    ledger["resume_checkpoint"] = {
+        "relpath": rel,
+        "checkpoint_kind": "light",
+        "sha256": sha,
+        "size_bytes": size,
+        "prior_weights_only": {
+            "source_relpath": str(src["relpath"]),
+            "source_sha256": str(src["sha256"]),
+            "source_updates_completed": int(src["updates_completed"]),
+        },
+    }
+    ledger["verified_units"].append(
+        {"unit_id": f"staged:{Path(rel).stem}", "relpath": rel, "sha256": sha, "size_bytes": size}
+    )
+
+
 def _stage_inputs(
     ctx: _ValidatedPacketContext,
     capped: _CappedModePlan,
@@ -320,7 +352,12 @@ def _stage_inputs(
         )
     elif ctx.prior.kind == "checkpoint":
         assert ctx.prior.chosen_checkpoint is not None
-        _stage_prior_checkpoint(ctx.prior.chosen_checkpoint, pkt_inputs_dir, inputs_list, ledger)
+        if ctx.prior.weights_only_bytes is not None:
+            _stage_weights_only_prior(ctx.prior, pkt_inputs_dir, inputs_list, ledger)
+        else:
+            _stage_prior_checkpoint(
+                ctx.prior.chosen_checkpoint, pkt_inputs_dir, inputs_list, ledger
+            )
 
     ledger_path = pkt_inputs_dir / VERIFIED_LEDGER_NAME
     ledger_bytes = (json.dumps(ledger, indent=2, sort_keys=True) + "\n").encode("utf-8")

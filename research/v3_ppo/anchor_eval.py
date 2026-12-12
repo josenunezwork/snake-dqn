@@ -791,8 +791,12 @@ def evaluate_single_anchor_candidate(
     deterministic: bool = True,
     arena_radius: float | None = None,
     should_stop: Callable[[], bool] | None = None,
+    num_snakes: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate one candidate policy against the fixed reference + scripted pool.
+
+    ``arena_radius`` / ``num_snakes`` (default ``None``) set the eval world explicitly; the
+    candidate and references may then differ in world size only.
 
     Resets all RNG state and world/generator seeds strictly from ``seed`` inside
     :func:`preserve_rng_state` so the result for ``candidate`` is bit-identical on CPU regardless
@@ -836,11 +840,11 @@ def evaluate_single_anchor_candidate(
 
     scripted_tuple = parse_anchor_scripted_opponents(scripted_opponents)
     all_neural: list[LoadedEvalPolicy] = [candidate, *references]
-    game_cfg: GameV3Config = validate_compatible_policies(all_neural)
-    if arena_radius is not None:
-        if float(arena_radius) <= 0.0:
-            raise ValueError(f"arena_radius must be > 0, got {arena_radius}")
-        game_cfg = replace(game_cfg, arena_radius=float(arena_radius))
+    if arena_radius is not None and float(arena_radius) <= 0.0:
+        raise ValueError(f"arena_radius must be > 0, got {arena_radius}")
+    game_cfg: GameV3Config = validate_compatible_policies(
+        all_neural, arena_radius=arena_radius, num_snakes=num_snakes
+    )
     n_cnt = int(game_cfg.num_snakes)
     num_refs = len(references)
     num_scripted = len(scripted_tuple)
@@ -1880,6 +1884,7 @@ def evaluate_anchor(
     bootstrap_samples: int = DEFAULT_BOOTSTRAP_SAMPLES,
     deterministic: bool = True,
     arena_radius: float | None = None,
+    num_snakes: int | None = None,
     output_dir: Path | str | None = None,
     verified_candidate_paths: Mapping[str, Path] | None = None,
     max_wall_seconds: float | None = None,
@@ -1965,11 +1970,11 @@ def evaluate_anchor(
             seen_cand_shas.add(c_sha)
             dedup_candidates.append(cand)
 
-    game_cfg = validate_compatible_policies([*dedup_candidates, *eff_references])
-    if arena_radius is not None:
-        if float(arena_radius) <= 0.0:
-            raise ValueError(f"arena_radius must be > 0, got {arena_radius}")
-        game_cfg = replace(game_cfg, arena_radius=float(arena_radius))
+    if arena_radius is not None and float(arena_radius) <= 0.0:
+        raise ValueError(f"arena_radius must be > 0, got {arena_radius}")
+    game_cfg = validate_compatible_policies(
+        [*dedup_candidates, *eff_references], arena_radius=arena_radius, num_snakes=num_snakes
+    )
     n_cnt = int(game_cfg.num_snakes)
     e_cnt = int(num_envs)
     m_cand = int(learner_slots)
@@ -2115,6 +2120,7 @@ def evaluate_anchor(
                 bootstrap_samples=bootstrap_samples,
                 deterministic=deterministic,
                 arena_radius=float(game_cfg.arena_radius),
+                num_snakes=(None if num_snakes is None else n_cnt),
                 should_stop=_cand_stop,
             )
         except StopRequestedError:

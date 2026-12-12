@@ -9,13 +9,19 @@ from __future__ import annotations
 
 import os
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from research.game_v3.config import GameV3Config
-from research.v3_ppo.config import NetSize, ObsLayout, V3PPOConfig
+from research.v3_ppo.config import (
+    GAME_RECIPE_OVERRIDE_KEYS,
+    NetSize,
+    ObsLayout,
+    V3PPOConfig,
+    game_config_dict_without_world_size,
+)
 from research.v3_ppo.net import EgoMultiScaleNet
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -214,13 +220,85 @@ def resolve_code_commit() -> str:
     return "unknown"
 
 
-def validate_compatible_policies(policies: Sequence[LoadedEvalPolicy]) -> GameV3Config:
-    """Verify all loaded policies share identical GameV3Config and compatible obs geometry."""
+def eval_world_game_config(
+    game_dicts: Sequence[Mapping[str, Any]],
+    *,
+    arena_radius: float | None = None,
+    num_snakes: int | None = None,
+) -> GameV3Config:
+    """Build the eval ``GameV3Config`` for an explicitly chosen world size.
+
+    ``game_dicts`` must already agree on every field except the world size (``arena_radius``,
+    ``num_snakes``). A world-size field on which they disagree must be chosen explicitly.
+
+    Args:
+        game_dicts: ``GameV3Config`` dicts of the policies (or checkpoints), first is the base.
+        arena_radius: Eval arena radius, or ``None`` to keep the shared checkpoint value.
+        num_snakes: Snakes per eval world, or ``None`` to keep the shared checkpoint value.
+
+    Returns:
+        The base config with the chosen world size and ``max_life_ticks = 0``.
+
+    Raises:
+        ValueError: A world-size field differs between policies and was not chosen, or a chosen
+            value is out of range.
+    """
+    if not game_dicts:
+        raise ValueError("At least one game_config is required")
+    chosen = {"arena_radius": arena_radius, "num_snakes": num_snakes}
+    for game_field in GAME_RECIPE_OVERRIDE_KEYS.values():
+        seen = sorted({d[game_field] for d in game_dicts})
+        if chosen[game_field] is None and len(seen) > 1:
+            raise ValueError(
+                f"Policies differ in game_config.{game_field} {seen}; choose the eval world "
+                f"explicitly (arena_radius / num_snakes, CLI --arena-radius / --num-snakes)"
+            )
+    out = {**dict(game_dicts[0]), "max_life_ticks": 0}
+    if arena_radius is not None:
+        if isinstance(arena_radius, bool) or float(arena_radius) <= 0.0:
+            raise ValueError(f"arena_radius must be > 0, got {arena_radius}")
+        out["arena_radius"] = float(arena_radius)
+    if num_snakes is not None:
+        if isinstance(num_snakes, bool) or int(num_snakes) != num_snakes:
+            raise ValueError(f"num_snakes must be an int, got {num_snakes!r}")
+        out["num_snakes"] = int(num_snakes)
+    return GameV3Config.from_dict(out)
+
+
+def eval_world_record(
+    arena_radius: float | None, num_snakes: int | None
+) -> dict[str, float | int] | None:
+    """Return the explicitly chosen eval world for reports and reuse keys (``None`` if unset)."""
+    if arena_radius is None and num_snakes is None:
+        return None
+    rec: dict[str, float | int] = {}
+    if arena_radius is not None:
+        rec["arena_radius"] = float(arena_radius)
+    if num_snakes is not None:
+        rec["num_snakes"] = int(num_snakes)
+    return rec
+
+
+def validate_compatible_policies(
+    policies: Sequence[LoadedEvalPolicy],
+    *,
+    arena_radius: float | None = None,
+    num_snakes: int | None = None,
+) -> GameV3Config:
+    """Verify all loaded policies share identical GameV3Config and compatible obs geometry.
+
+    With ``arena_radius`` and/or ``num_snakes`` given, the policies may differ in world size
+    (``arena_radius``, ``num_snakes``) only: every other game field and the obs geometry must
+    still match, and the returned config plays in the chosen world
+    (:func:`eval_world_game_config`). With both ``None`` the check is strict, as before.
+    """
     if not policies:
         raise ValueError("At least one policy is required")
+    world_chosen = arena_radius is not None or num_snakes is not None
     ref_game = policies[0].ckpt_config.game_config
     ref_layout = policies[0].obs_layout
     ref_dict = ref_game.to_dict()
+    ref_cmp = game_config_dict_without_world_size(ref_dict) if world_chosen else ref_dict
     ref_geom = (
         ref_layout.raster_sizes,
         ref_layout.scales,
@@ -240,9 +318,16 @@ def validate_compatible_policies(policies: Sequence[LoadedEvalPolicy]) -> GameV3
                 f"{policies[0].label!r} obs_layout {ref_layout.to_dict()}"
             )
         cur_dict = pol.ckpt_config.game_config.to_dict()
-        if cur_dict != ref_dict:
+        cur_cmp = game_config_dict_without_world_size(cur_dict) if world_chosen else cur_dict
+        if cur_cmp != ref_cmp:
             raise ValueError(
                 f"Policy {pol.label!r} game_config differs from {policies[0].label!r}: "
                 f"{cur_dict} vs {ref_dict}"
             )
+    if world_chosen:
+        return eval_world_game_config(
+            [p.ckpt_config.game_config.to_dict() for p in policies],
+            arena_radius=arena_radius,
+            num_snakes=num_snakes,
+        )
     return GameV3Config.from_dict({**ref_dict, "max_life_ticks": 0})

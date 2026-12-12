@@ -27,6 +27,7 @@ from research.v3_ppo.checkpoint_io import (
 )
 from research.v3_ppo.config import (
     DEFAULT_CHECKPOINT_SHARD_BYTES,
+    GAME_RECIPE_OVERRIDE_KEYS,
     GPU_MAX_TOTAL_EXPORT_BYTES,
     NONE_MODE_MAX_TOTAL_EXPORT_BYTES,
     TRAINER_CHECKPOINT_RESERVE_SECONDS,
@@ -36,6 +37,7 @@ from research.v3_ppo.config import (
     VALID_OPPONENT_POLICIES,
     FullExportMode,
     V3PPOConfig,
+    apply_recipe_overrides_to_config_dict,
     assert_resume_config_compatible,
     estimate_light_checkpoint_bytes,
     estimate_training_memory,
@@ -45,6 +47,8 @@ from research.v3_ppo.config import (
     parse_recipe_overrides,
     recipe_overrides_from_default,
     resolve_full_export_settings,
+    weights_only_prior_marker,
+    world_size_overrides,
 )
 from research.v3_ppo.exports import (
     RotatingCreateOnlyJSONLWriter,
@@ -1121,6 +1125,23 @@ def _stage_finalize_training_job(
     )
 
 
+def recipe_log_suffix(cfg: V3PPOConfig, start_update: int) -> str:
+    """Return the ``V3_PPO_RECIPE`` suffix: non-default world, weights-only warm start at 0.
+
+    Empty for the default world without a ``--prior-weights-only`` marker, so default lines are
+    unchanged; the ``prior=weights_only`` part shows only in the warm-starting session.
+    """
+    world_ov = world_size_overrides(cfg)
+    suffix = f" world={json.dumps(world_ov, sort_keys=True)}" if world_ov else ""
+    wo_prior = weights_only_prior_marker(cfg)
+    if wo_prior is not None and int(start_update) == 0:
+        suffix += (
+            f" prior=weights_only sha={wo_prior['sha256']} "
+            f"from_update={wo_prior['updates_completed']}"
+        )
+    return suffix
+
+
 def run_training_job(
     *,
     cfg: V3PPOConfig,
@@ -1230,9 +1251,10 @@ def run_training_job(
         try:
             active_recipe = extract_recipe_dict(cfg)
             recipe_ov_str = format_recipe_overrides(recipe_overrides_from_default(cfg))
+            recipe_suffix = recipe_log_suffix(cfg, int(state.trainer.updates_completed))
             print(
                 f"V3_PPO_RECIPE overrides={json.dumps(recipe_ov_str)} "
-                f"recipe={json.dumps(active_recipe, sort_keys=True)}",
+                f"recipe={json.dumps(active_recipe, sort_keys=True)}{recipe_suffix}",
                 flush=True,
             )
             phase_stamp(
@@ -1684,7 +1706,26 @@ def resolve_effective_train_config(
     if arg_recipe_json is not None:
         merged_recipe.update(parse_recipe_overrides(arg_recipe_json, source_label="--recipe-json"))
     if merged_recipe:
-        cfg_dict.update(merged_recipe)
+        cli_game_fields: dict[str, Any] = {}
+        if args.arena_radius is not None:
+            cli_game_fields["arena_radius"] = float(args.arena_radius)
+        if args.num_snakes is not None:
+            cli_game_fields["num_snakes"] = int(args.num_snakes)
+        for recipe_key, game_field in GAME_RECIPE_OVERRIDE_KEYS.items():
+            if (
+                forbid_recipe_scalar_conflict
+                and recipe_key in merged_recipe
+                and game_field in cli_game_fields
+                and merged_recipe[recipe_key] != cli_game_fields[game_field]
+            ):
+                raise ValueError(
+                    f"Conflicting explicit override for {recipe_key!r}: CLI flag="
+                    f"{cli_game_fields[game_field]!r} vs recipe override="
+                    f"{merged_recipe[recipe_key]!r}"
+                )
+        apply_recipe_overrides_to_config_dict(
+            cfg_dict, merged_recipe, skip_game_fields=frozenset(cli_game_fields)
+        )
 
     cli_scalar_overrides: tuple[tuple[str, str, Callable[[Any], Any]], ...] = (
         ("num_envs", "num_envs", int),

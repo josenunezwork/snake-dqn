@@ -207,6 +207,12 @@ elif [ "$MODE" = "eval" ]; then
   if [ -n "${V3_PPO_EVAL_SEED:-}" ]; then
     EVAL_ARGS+=(--seed "$V3_PPO_EVAL_SEED")
   fi
+  if [ -n "${V3_PPO_EVAL_ARENA_RADIUS:-}" ]; then
+    EVAL_ARGS+=(--arena-radius "$V3_PPO_EVAL_ARENA_RADIUS")
+  fi
+  if [ -n "${V3_PPO_EVAL_NUM_SNAKES:-}" ]; then
+    EVAL_ARGS+=(--num-snakes "$V3_PPO_EVAL_NUM_SNAKES")
+  fi
   if [ "${V3_PPO_EVAL_GREEDY:-0}" = "1" ]; then
     EVAL_ARGS+=(--greedy)
   fi

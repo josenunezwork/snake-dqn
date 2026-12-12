@@ -234,9 +234,14 @@ def build_pair_reuse_key(
     seed: int,
     policy_a_sha256: str,
     policy_b_sha256: str,
+    eval_world: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build the complete reuse key governing round-robin pair artifact skipping."""
-    return {
+    """Build the complete reuse key governing round-robin pair artifact skipping.
+
+    ``eval_world`` (an explicitly chosen eval world size) is added only when set, so default
+    keys keep their exact field set.
+    """
+    out: dict[str, Any] = {
         "num_envs": int(num_envs),
         "burnin_ticks": int(burnin_ticks),
         "window_ticks": int(window_ticks),
@@ -245,6 +250,9 @@ def build_pair_reuse_key(
         "policy_a_sha256": str(policy_a_sha256),
         "policy_b_sha256": str(policy_b_sha256),
     }
+    if eval_world is not None:
+        out["eval_world"] = dict(eval_world)
+    return out
 
 
 def extract_pair_reuse_key(unit_payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -266,6 +274,7 @@ def extract_pair_reuse_key(unit_payload: Mapping[str, Any]) -> dict[str, Any]:
             seed=int(rk["seed"]),
             policy_a_sha256=str(rk["policy_a_sha256"]),
             policy_b_sha256=str(rk["policy_b_sha256"]),
+            eval_world=rk.get("eval_world"),
         )
 
     match_obj = unit_payload.get("match")
@@ -292,6 +301,7 @@ def extract_pair_reuse_key(unit_payload: Mapping[str, Any]) -> dict[str, Any]:
         seed=int(unit_payload["seed"]),
         policy_a_sha256=str(pols[0]["checkpoint_sha256"]),
         policy_b_sha256=str(pols[1]["checkpoint_sha256"]),
+        eval_world=ecfg.get("eval_world"),
     )
 
 
@@ -304,7 +314,7 @@ def validate_pair_unit_reuse(
     actual = extract_pair_reuse_key(unit_payload)
     mismatches = {
         k: (actual.get(k), expected_key.get(k))
-        for k in PAIR_REUSE_KEY_FIELDS
+        for k in (*PAIR_REUSE_KEY_FIELDS, "eval_world")
         if actual.get(k) != expected_key.get(k)
     }
     if mismatches:

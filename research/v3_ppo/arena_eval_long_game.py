@@ -33,6 +33,7 @@ from research.v3_ppo.arena_eval_common import (
     TURN_LEVEL_NAMES,
     V3_ARENA_EVAL_SCHEMA,
     LoadedEvalPolicy,
+    eval_world_record,
     resolve_code_commit,
     validate_compatible_policies,
 )
@@ -115,8 +116,14 @@ def evaluate_long_game(
     seed: int = DEFAULT_EVAL_SEED,
     deterministic: bool = True,
     should_stop: Callable[[], bool] | None = None,
+    arena_radius: float | None = None,
+    num_snakes: int | None = None,
 ) -> dict[str, Any]:
-    """Evaluate a single policy over a mature long-game horizon binned by world age and life age."""
+    """Evaluate a single policy over a mature long-game horizon binned by world age and life age.
+
+    ``arena_radius`` / ``num_snakes`` (default ``None``: the checkpoint's world) set the eval
+    world explicitly.
+    """
     if num_envs < 1:
         raise ValueError(f"num_envs must be >= 1, got {num_envs}")
     if burnin_ticks < 0:
@@ -142,7 +149,9 @@ def evaluate_long_game(
             f"victim_length_edges must be strictly increasing positive ints, got {v_edges}"
         )
 
-    game_cfg = validate_compatible_policies([policy])
+    game_cfg = validate_compatible_policies(
+        [policy], arena_radius=arena_radius, num_snakes=num_snakes
+    )
     n_snakes = int(game_cfg.num_snakes)
     k_slots = n_snakes if learner_slots is None else int(learner_slots)
     if not (1 <= k_slots <= n_snakes):
@@ -556,6 +565,11 @@ def evaluate_long_game(
             "learner_slots": k_slots,
             "opponent_policy": None if all_learners else opponent_policy,
             "arena_radius": float(game_cfg.arena_radius),
+            **(
+                {"eval_world": eval_world_record(arena_radius, num_snakes)}
+                if arena_radius is not None or num_snakes is not None
+                else {}
+            ),
             "start_length": start_len,
             "burnin_ticks": int(burnin_ticks),
             "window_ticks": int(window_ticks),
