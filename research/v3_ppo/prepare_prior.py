@@ -269,7 +269,9 @@ def _effective_prior_kind(opts: PreparePacketOptions, prior_dir: Path) -> str:
     if opts.mode == "ruler":
         return "ruler_cells"
     if opts.mode == "eval":
-        return "eval_candidates" if opts.wants_anchor else "eval_pairs"
+        # Intruder (v2) units are candidates/cand_*.json like anchor candidates.
+        wants_cands = opts.wants_anchor or opts.eval_mode == "intruder"
+        return "eval_candidates" if wants_cands else "eval_pairs"
     return _detect_prior_kind(prior_dir)
 
 

@@ -213,6 +213,7 @@ _SHIPPED_V3_PPO_NAMES = frozenset(
         "eval.py",
         "exports.py",
         "intruder_eval.py",
+        "intruder_v2.py",
         "job.py",
         "job.sh",
         "league.py",
@@ -240,6 +241,7 @@ _OPTIONAL_V3_PPO_NAMES = frozenset(
         "arena_eval_report.py",
         "arena_eval_stats.py",
         "intruder_eval.py",
+        "intruder_v2.py",
         "league.py",
         "scripted_opponents.py",
         "search_probe.py",
@@ -422,7 +424,13 @@ def _check_pinned_eval_sources(
         "search-probe": ("search_probe.py", "anchor_eval.py"),
         "intruder": ("intruder_eval.py", "anchor_eval.py"),
     }
-    for mod_name in probe_modules.get(str(opts.eval_mode), ()):
+    wanted_modules = list(probe_modules.get(str(opts.eval_mode), ()))
+    if opts.eval_mode == "intruder" and opts.eval_mode_options is not None:
+        from research.v3_ppo.intruder_eval import parse_intruder_options
+
+        if parse_intruder_options(opts.eval_mode_options).get("version") == 2:
+            wanted_modules.append("intruder_v2.py")
+    for mod_name in wanted_modules:
         if f"research/v3_ppo/{mod_name}" not in source_paths:
             raise ValueError(
                 f"Pinned commit {resolved_commit} is missing research/v3_ppo/{mod_name} "

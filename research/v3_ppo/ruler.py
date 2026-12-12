@@ -2157,6 +2157,40 @@ def _canary_stage_eval_smoke(
             )
             synchronize_device(resolved_dev)
             timed_wall_sec = max(1.0e-9, time.perf_counter() - t0)
+            if i_opts.get("version") == 2 and "dense" in i_opts["legs"]:
+                # Intruder v2 also times its dense leg (smaller arena, same field and seats).
+                from research.v3_ppo.arena_eval_common import validate_compatible_policies
+                from research.v3_ppo.intruder_eval import evaluate_intruder
+                from research.v3_ppo.intruder_v2 import leg_game_config, leg_spec
+
+                d_cfg = leg_game_config(
+                    validate_compatible_policies([timed_cand, *i_refs]),
+                    leg_spec(i_opts, "dense"),
+                )
+                t_d = time.perf_counter()
+                _ = evaluate_intruder(
+                    timed_cand,
+                    i_refs,
+                    i_scripted,
+                    i_opts["seat_counts"],
+                    num_envs=eff_envs,
+                    learner_slots=i_slots,
+                    burnin_ticks=timed_burnin,
+                    window_ticks=timed_window,
+                    top1_hold_ticks=int(i_opts["top1_hold_ticks"]),
+                    seed=seed,
+                    bootstrap_samples=20,
+                    should_stop=_smoke_should_stop,
+                    game_cfg_override=d_cfg,
+                )
+                synchronize_device(resolved_dev)
+                dense_wall = max(1.0e-9, time.perf_counter() - t_d)
+                search_smoke = {
+                    "intruder_v2_dense_ms_per_tick": round(
+                        1000.0 * dense_wall / float(timed_burnin + timed_window), 4
+                    ),
+                    "intruder_v2_dense_arena_radius": float(d_cfg.arena_radius),
+                }
             del i_cands, i_refs
         elif eval_mode == "long-game":
             _ = evaluate_long_game(

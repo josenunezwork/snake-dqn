@@ -162,6 +162,81 @@ def _canonical_options_json(opts: dict[str, Any]) -> str:
     return json.dumps(opts, sort_keys=True, separators=(",", ":"))
 
 
+def _is_intruder_v2(eval_mode: str, mode_options: dict[str, Any] | None) -> bool:
+    """Whether the eval is the opt-in intruder v2 (``"version": 2`` in the mode options)."""
+    return eval_mode == "intruder" and mode_options is not None and mode_options.get("version") == 2
+
+
+def _intruder_v2_plan(
+    anchor_meta: dict[str, Any], mode_options: dict[str, Any]
+) -> list[tuple[str, tuple[int, int], int]]:
+    """Canonical ``(leg, block, candidate index)`` units of an intruder v2 packet."""
+    from research.v3_ppo.intruder_v2 import plan_units
+
+    shas = [str(r["src_sha256"]) for r in anchor_meta["candidate_records"]]
+    return plan_units(shas, mode_options)
+
+
+def _intruder_v2_pending_units(
+    ctx: _ValidatedPacketContext,
+    anchor_meta: dict[str, Any],
+    mode_options: dict[str, Any],
+) -> list[tuple[str, tuple[int, int], int]]:
+    """Planned units not covered by verified prior ``candidates/cand_iv2_*.json`` units."""
+    from research.v3_ppo.intruder_v2 import unit_id
+
+    done = {p.stem for p in ctx.prior.eval_candidate_paths}
+    shas = [str(r["src_sha256"]) for r in anchor_meta["candidate_records"]]
+    return [
+        (leg, blk, c)
+        for leg, blk, c in _intruder_v2_plan(anchor_meta, mode_options)
+        if unit_id(leg, shas[c], blk) not in done
+    ]
+
+
+def _validate_prior_intruder_v2_units(
+    ctx: _ValidatedPacketContext,
+    *,
+    anchor_meta: dict[str, Any],
+    mode_options: dict[str, Any],
+    eval_game_cfg: GameV3Config,
+    eff_learner_slots: int,
+    eff_eval_seed: int,
+) -> None:
+    """Check reused intruder v2 units belong to this plan and match its reuse keys."""
+    from research.v3_ppo.intruder_v2 import unit_id, unit_reuse_key, validate_unit_reuse
+
+    shas = [str(r["src_sha256"]) for r in anchor_meta["candidate_records"]]
+    ref_shas = [str(r["src_sha256"]) for r in anchor_meta["reference_records"]]
+    keys = {
+        unit_id(leg, shas[c], blk): unit_reuse_key(
+            opts=mode_options,
+            leg=leg,
+            block=blk,
+            base_game_cfg=eval_game_cfg,
+            learner_slots=eff_learner_slots,
+            seed=eff_eval_seed,
+            candidate_sha256=shas[c],
+            reference_sha256s=ref_shas,
+            scripted=anchor_meta["scripted_opponents"],
+        )
+        for leg, blk, c in _intruder_v2_plan(anchor_meta, mode_options)
+    }
+    for unit_json in ctx.prior.eval_candidate_paths:
+        uid = unit_json.stem
+        if uid not in keys:
+            raise ValueError(
+                f"Prior unit {unit_json} ({uid!r}) does not belong to this intruder v2 plan "
+                f"({len(keys)} units)"
+            )
+        validate_unit_reuse(uid, json.loads(unit_json.read_text(encoding="utf-8")), keys[uid])
+
+
+# Intruder v2: a unit (one world block of one leg for one candidate) is the resume unit, so it
+# must fit the loss bound for an interruption (AGENTS.md: at most about 45 minutes).
+INTRUDER_V2_MAX_UNIT_MINUTES: float = 45.0
+
+
 # (num_envs, burnin_ticks, window_ticks) defaults per eval sub-mode; other modes use H2H.
 _EVAL_WINDOW_DEFAULTS: dict[str, tuple[int, int, int]] = {
     "search-probe": (32, 3000, 2000),
@@ -783,6 +858,20 @@ def _resolve_and_validate_eval_layout(
         else opts.learner_slots
     )
     eff_learner_slots = def_learner_slots if req_ls is None else int(req_ls)
+    is_v2 = _is_intruder_v2(eff_eval_mode, mode_options)
+    if is_v2:
+        assert mode_options is not None
+        # v2 options own the worlds and ticks; a session plays one world block at a time.
+        for flag, req, want in (
+            ("--num-envs", opts.num_envs, mode_options["world_block"]),
+            ("--eval-burnin-ticks", opts.eval_burnin_ticks, mode_options["burnin_ticks"]),
+            ("--eval-window-ticks", opts.eval_window_ticks, mode_options["window_ticks"]),
+        ):
+            if req is not None and int(req) != int(want):
+                raise ValueError(f"intruder v2: {flag} {req} differs from the options ({want})")
+        eff_envs = int(mode_options["world_block"])
+        eff_burnin = int(mode_options["burnin_ticks"])
+        eff_window = int(mode_options["window_ticks"])
 
     if eff_envs < 1:
         raise ValueError(f"eval num_envs must be >= 1, got {eff_envs}")
@@ -850,7 +939,17 @@ def _resolve_and_validate_eval_layout(
             eff_eval_seed=eff_eval_seed,
         )
 
-    if ctx.prior.kind == "eval_candidates":
+    if ctx.prior.kind == "eval_candidates" and is_v2:
+        assert anchor_meta is not None and mode_options is not None
+        _validate_prior_intruder_v2_units(
+            ctx,
+            anchor_meta=anchor_meta,
+            mode_options=mode_options,
+            eval_game_cfg=eval_game_cfg,
+            eff_learner_slots=eff_learner_slots,
+            eff_eval_seed=eff_eval_seed,
+        )
+    elif ctx.prior.kind == "eval_candidates":
         _validate_prior_eval_candidates(
             opts,
             ctx,
@@ -996,6 +1095,11 @@ def _resolve_and_validate_eval_layout(
         ref_net_sizes = [rec["net_size"] for rec in ref_records]
         total_pairs = len(cand_records)
         remaining_pairs = total_pairs
+        if is_v2:
+            assert mode_options is not None
+            v2_pending = _intruder_v2_pending_units(ctx, anchor_meta, mode_options)
+            total_pairs = len(_intruder_v2_plan(anchor_meta, mode_options))
+            remaining_pairs = len(v2_pending)
         eff_pairs_per_batch = 1
         num_batches = remaining_pairs
         batch_worlds = eff_envs
@@ -1097,6 +1201,11 @@ def _resolve_and_validate_eval_layout(
         "eff_eval_seed": eff_eval_seed,
         "temperatures_per_checkpoint": len(eff_anchor_temps),
         "mode_options": mode_options,
+        "intruder_v2_pending_legs": (
+            [leg for leg, _, _ in _intruder_v2_pending_units(ctx, anchor_meta, mode_options)]
+            if is_v2 and anchor_meta is not None and mode_options is not None
+            else None
+        ),
     }
 
 
@@ -1165,6 +1274,87 @@ def _eval_mode_env(
         if anchor_ledger_spec.get("telemetry"):
             env["V3_PPO_ANCHOR_TELEMETRY"] = "1"
     return env
+
+
+def _size_intruder_v2_session(
+    layout: dict[str, Any],
+    ctx: _ValidatedPacketContext,
+    *,
+    base_ms_per_tick: float,
+    timing_source: str,
+    safety_factor: float,
+    available_sec: float,
+) -> dict[str, Any]:
+    """Size an intruder v2 session: per-leg ms/tick, the unit bound and the units that fit.
+
+    The standard and long legs play the standard game at the measured (or assumed) rate; the
+    dense leg uses the canary's dense rate when it measured one. Units run in canonical order,
+    so the session plays the longest prefix of pending units that fits; the rest resume in a
+    follow-up packet from the verified units (``--prior-output-dir``).
+
+    Raises:
+        ValueError: A unit's estimate exceeds the 45-minute resume bound, or none fits.
+    """
+    from research.v3_ppo.intruder_v2 import leg_ticks
+
+    m_opts = dict(layout["mode_options"])
+    smoke = ctx.canary_eval_smoke if timing_source == "canary_measured" else None
+    dense_ms = None if smoke is None else smoke.get("intruder_v2_dense_ms_per_tick")
+    ms_by_leg = {
+        "standard": float(base_ms_per_tick),
+        "long": float(base_ms_per_tick),
+        "dense": float(dense_ms) if dense_ms is not None else float(base_ms_per_tick),
+    }
+    pending = list(layout["intruder_v2_pending_legs"])
+    unit_ticks = [leg_ticks(m_opts, leg) for leg in pending]
+    unit_sec = [t * ms_by_leg[leg] / 1000.0 for t, leg in zip(unit_ticks, pending)]
+    unit_min_by_leg = {
+        leg: round(leg_ticks(m_opts, leg) * ms_by_leg[leg] * safety_factor / 60000.0, 2)
+        for leg in m_opts["legs"]
+    }
+    worst = max(unit_min_by_leg.values())
+    if worst > INTRUDER_V2_MAX_UNIT_MINUTES:
+        raise ValueError(
+            f"intruder v2 units take up to {worst:.1f} min (with the {safety_factor:.2f}x "
+            f"margin; per leg {unit_min_by_leg}) > {INTRUDER_V2_MAX_UNIT_MINUTES:.0f} min resume "
+            "bound; use a faster GPU (G4) or a smaller world_block"
+        )
+    fit, used = 0, 0.0
+    for sec in unit_sec:
+        if (used + sec) * safety_factor > available_sec:
+            break
+        used += sec
+        fit += 1
+    if pending and fit == 0:
+        raise ValueError(
+            f"no intruder v2 unit fits the session ({available_sec / 60.0:.1f} min available); "
+            "raise --eval-session-minutes"
+        )
+    blocks_per_leg = int(m_opts["worlds"]) // int(m_opts["world_block"])
+    total_unit_sec = sum(unit_sec)
+    per_session = max(1e-9, available_sec / safety_factor)
+    return {
+        "units_planned": int(layout["total_pairs"]),
+        "units_pending": len(pending),
+        "units_this_session": fit,
+        "units_after_this_session": len(pending) - fit,
+        "sessions_needed_estimate": int(math.ceil(total_unit_sec / per_session)) if pending else 0,
+        "ms_per_tick_by_leg": {k: round(v, 4) for k, v in ms_by_leg.items()},
+        "dense_rate_source": "canary_measured" if dense_ms is not None else "standard_rate",
+        "unit_minutes_by_leg_with_margin": unit_min_by_leg,
+        "gpu_hours_per_candidate_by_leg": {
+            leg: float(f"{blocks_per_leg * leg_ticks(m_opts, leg) * ms_by_leg[leg] / 3.6e6:.4g}")
+            for leg in m_opts["legs"]
+        },
+        "session_raw_compute_seconds": round(used, 2),
+        "session_sim_ticks": int(sum(unit_ticks[:fit])),
+        "max_unit_ticks": int(max(unit_ticks)) if unit_ticks else 0,
+        "sizing_text": (
+            f"{fit} of {len(pending)} pending units this session "
+            f"({sum(unit_ticks[:fit])} sim ticks of {int(m_opts['world_block'])} worlds; "
+            f"ms/tick by leg {ms_by_leg})"
+        ),
+    }
 
 
 def _resolve_eval_ms_per_tick(
@@ -1398,6 +1588,22 @@ def _size_eval_mode(
             layout, base_ms_per_tick, smoke_search_ms
         )
         raw_compute_sec = search_ms / 1000.0
+    v2_info: dict[str, Any] | None = None
+    if layout.get("intruder_v2_pending_legs") is not None:
+        v2_info = _size_intruder_v2_session(
+            layout,
+            ctx,
+            base_ms_per_tick=base_ms_per_tick,
+            timing_source=timing_source,
+            safety_factor=safety_factor,
+            available_sec=session_cap_min * 60.0
+            - EVAL_SESSION_OVERHEAD_SECONDS
+            - float(stage2_upload_est["estimated_upload_seconds"]),
+        )
+        raw_compute_sec = float(v2_info["session_raw_compute_seconds"])
+        num_batches = int(v2_info["units_this_session"])
+        total_sim_ticks = int(v2_info["session_sim_ticks"])
+        ticks_per_batch = int(v2_info["max_unit_ticks"])
     est_compute_sec = raw_compute_sec * safety_factor
 
     upload_allowance_sec = float(stage2_upload_est["estimated_upload_seconds"])
@@ -1410,6 +1616,8 @@ def _size_eval_mode(
         if search_cost_text is None
         else f"search-probe: {search_cost_text} ({timing_source})"
     )
+    if v2_info is not None:
+        compute_text = f"intruder v2: {v2_info['sizing_text']} ({timing_source})"
     sizing_arithmetic = (
         f"{compute_text} * "
         f"{safety_factor:.2f}x margin = {est_compute_sec:.2f} s ({est_compute_sec / 60.0:.2f} min) "
@@ -1472,7 +1680,11 @@ def _size_eval_mode(
             eff_learner_slots=eff_learner_slots,
             eff_pairs_per_batch=eff_pairs_per_batch,
             anchor_ledger_spec=anchor_ledger_spec,
-            mode_options=layout.get("mode_options"),
+            mode_options=(
+                layout.get("mode_options")
+                if v2_info is None
+                else {**layout["mode_options"], "unit_limit": int(v2_info["units_this_session"])}
+            ),
         ),
     }
     if opts.compile_model is True:
@@ -1540,6 +1752,8 @@ def _size_eval_mode(
         eval_plan["mode_options"] = dict(layout["mode_options"])
     if anchor_capacity is not None:
         eval_plan["anchor_capacity"] = anchor_capacity
+    if v2_info is not None:
+        eval_plan["intruder_v2"] = v2_info
     if ctx.canary_eval_smoke is not None:
         eval_plan["canary_eval_smoke"] = dict(ctx.canary_eval_smoke)
 
