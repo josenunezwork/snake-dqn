@@ -1,9 +1,9 @@
 """Game-v3 replay bank and ladder data for the web app's v3 pages.
 
 Live v3 inference does not fit the Mac's 24 fps budget on one thread (24-snake tick:
-r3dqs about 47 ms, the M net mdp1b about 139 ms, against 41.67 ms), so the v3 pages
-play precomputed CPU rollouts written by ``tools/media/record_v3_replay.py``. This
-module only reads those files; it imports no torch or simulator code. The bank
+r3dqs about 47 ms, an M net like mdp1b/mfx2a about 139 ms, against 41.67 ms), so the
+v3 pages play precomputed CPU rollouts written by ``tools/media/record_v3_replay.py``.
+This module only reads those files; it imports no torch or simulator code. The bank
 directory comes from ``SNAKE_V3_REPLAY_DIR``; without it the v3 routes report an
 empty bank.
 """
@@ -24,15 +24,16 @@ SCHEMA = "v3-web-replay/1"
 SUFFIX = ".json.gz"
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,80}$")
 
-# docs/FINDINGS.md. Rungs: the five checkpoints of the v3 ladder. Steps: the paired
-# result that promoted each rung over the one below it (different tests, so each
-# step names its own; ranges are 95% paired world-bootstrap).
+# docs/FINDINGS.md. Rungs: the six checkpoints of the v3 ladder. Steps: the paired
+# result that promoted each rung (different tests and units, so each step names its
+# own; ranges are 95% paired world-bootstrap).
 _RUNGS = [
     {"key": "plateau", "label": "plateau", "run": "rwac5-a-005:u7868"},
     {"key": "g1", "label": "g1", "run": "g1a-002:u9075"},
     {"key": "run3", "label": "run 3", "run": "schc1t01-039:u12075"},
     {"key": "r3dqs", "label": "r3dqs", "run": "r3dqs1t01-034:u13684"},
     {"key": "mdp1b", "label": "mdp1b", "run": "mdp1b1t01-015:u6344"},
+    {"key": "mfx2a", "label": "mfx2a", "run": "mfx2a1t03-005:u7434"},
 ]
 _STEPS = [
     {
@@ -41,6 +42,7 @@ _STEPS = [
         "delta": 2.45,
         "lo": 1.10,
         "hi": 3.66,
+        "unit": "pp",
         "test": "fixed-opponent test v2, 48 worlds × 6,000 ticks (2026-12-06)",
         "shares": [47.42, 49.87],
     },
@@ -50,6 +52,7 @@ _STEPS = [
         "delta": 1.63,
         "lo": 0.52,
         "hi": 2.76,
+        "unit": "pp",
         "test": "fixed-opponent test v2, 48 worlds × 6,000 ticks (2026-12-06)",
         "shares": [49.87, 51.49],
     },
@@ -59,6 +62,7 @@ _STEPS = [
         "delta": 5.15,
         "lo": 4.37,
         "hi": 5.93,
+        "unit": "pp",
         "test": "head-to-head 12 v 12, 128 worlds × 6,000 ticks (2026-12-08); "
         "r3dqs holds 52.57% of the mass",
         "shares": [47.43, 52.57],
@@ -69,18 +73,34 @@ _STEPS = [
         "delta": 1.11,
         "lo": 0.67,
         "hi": 1.57,
+        "unit": "pp",
         "test": "head-to-head 12 v 12, 128 worlds × 6,000 ticks (2026-12-10); "
         "mdp1b holds 50.56% of the mass, just under the 50.6% bar",
         "shares": [49.44, 50.56],
     },
+    {
+        "to": "mfx2a",
+        "vs": "r3dqs",
+        "delta": 0.182,
+        "lo": 0.126,
+        "hi": 0.237,
+        "unit": "share/seat",
+        "test": "intruder v2 long leg, seat-paired, 128 worlds × 27,000 ticks "
+        "(2026-12-13); share per seat mfx2a 1.965 vs r3dqs 1.782 vs mdp1b 1.717; "
+        "dense leg (r=300) +0.150 [+0.077, +0.218]",
+        "shares": [1.782, 1.965],
+    },
 ]
 _NOTE = (
-    "Each step is the paired gain in window share of mass over the rung below, in "
-    "percentage points. r3dqs also passed the held-out check against a frozen pool "
-    "(+1.19 pp [+0.54, +1.83] over run 3). mdp1b, a 4.9M-parameter M net trained "
-    "with the same death penalty, is featured on Watch v3 by owner decision "
-    "(2026-12-11): it narrowly beats r3dqs head to head and, as an intruder in a "
-    "mixed field, takes the lead twice as fast as r3dqs."
+    "The first four steps show paired gains in window share of mass (percentage "
+    "points); r3dqs also passed the held-out check against a frozen pool (+1.19 pp "
+    "[+0.54, +1.83] over run 3), and the 4.9M-parameter M net mdp1b narrowly beat "
+    "r3dqs head to head (+1.11 pp). mfx2a — mdp1b trained further in a mixed field "
+    "of frozen r3dqs/run 3 S nets and scripted bots — is featured on Watch v3 by "
+    "owner decision (2026-12-13) after topping the seat-paired intruder v2 test in "
+    "share of mass per seat (1.965 vs r3dqs 1.782 and mdp1b 1.717 on the 27,000-tick "
+    "long leg, +0.182 [+0.126, +0.237] over r3dqs; dense r=300 leg +0.150 [+0.077, "
+    "+0.218]), plotted on its own share/seat axis."
 )
 
 
