@@ -236,3 +236,128 @@ def test_v2_sizing_uses_the_canary_dense_rate() -> None:
     assert got["ms_per_tick_by_leg"] == {"standard": 3.0, "long": 3.0, "dense": 9.0}
     assert got["session_raw_compute_seconds"] == pytest.approx((8 * 3.0 + 8 * 9.0) / 1000, abs=0.01)
     assert got["dense_rate_source"] == "canary_measured" and got["units_this_session"] == 2
+
+
+def test_v2_arena_radius_override_prepare_reuse_and_canary_smoke(tmp_path: Path) -> None:
+    """Mixed 425/600 checkpoints stage only with --arena-radius and reuse r=600 prior units."""
+    import torch
+
+    from research.v3_ppo.arena_eval import main as arena_main
+    from research.v3_ppo.ruler import _canary_stage_eval_smoke
+
+    c600, _ = _make_tiny_light_checkpoint(
+        tmp_path / "c600", name="c600", num_snakes=24, arena_radius=600.0, seed=401
+    )
+    r600, _ = _make_tiny_light_checkpoint(
+        tmp_path / "r600", name="r600", num_snakes=24, arena_radius=600.0, seed=402
+    )
+    c425, _ = _make_tiny_light_checkpoint(
+        tmp_path / "c425", name="c425", num_snakes=24, arena_radius=425.0, seed=403
+    )
+    v2_opts = {**_OPTS, "dense_arena_radius": 300.0}
+
+    def prep(name: str, cands: list[Path], labels: list[str], **kw: Any) -> dict[str, Any]:
+        base_kw: dict[str, Any] = dict(
+            commit="HEAD",
+            mode="eval",
+            gpu="L4",
+            eval_mode="intruder",
+            eval_candidates=cands,
+            eval_labels=labels,
+            eval_references=[r600],
+            anchor_scripted="cut_off,ambusher",
+            eval_mode_options=json.dumps(v2_opts),
+            assume_ms_per_tick=3.0,
+            allow_missing_canary_receipt=True,
+            output_dir=None if kw.get("mode") == "canary" else tmp_path / f"{name}-out",
+            allow_unmerged_commit=True,
+        )
+        base_kw.update(kw)
+        return prepare_v3_ppo_packet(tmp_path / name, **base_kw)
+
+    # Default packet without --arena-radius has no V3_PPO_EVAL_ARENA_RADIUS and refuses 425 vs 600.
+    plain_sum = prep("plain600", [c600], ["cand_600"])
+    assert "V3_PPO_EVAL_ARENA_RADIUS" not in _env(plain_sum)
+    with pytest.raises(ValueError, match="Incompatible game_config/obs_layout"):
+        prep("mixed_no_ov", [c600, c425], ["cand_600", "cand_425"])
+    with pytest.raises(ValueError, match="--num-snakes"):
+        prep(
+            "bad_snakes", [c600, c425], ["cand_600", "cand_425"], arena_radius=600.0, num_snakes=24
+        )
+
+    # Earlier r=600 run without --arena-radius produces 6 verified units for cand_600.
+    prior = tmp_path / "prior_r600"
+    run_intruder_v2_mode(
+        [load_eval_policy(c600, label="cand_600")],
+        [load_eval_policy(r600, label="r600")],
+        ["cut_off", "ambusher"],
+        parse_intruder_options(v2_opts),
+        learner_slots=4,
+        seed=DEFAULT_EVAL_SEED,
+        bootstrap_samples=10,
+        output_dir=prior,
+    )
+
+    # Resuming with cand_425 added and arena_radius=600.0 reuses all 6 r=600 units!
+    res_sum = prep(
+        "mixed_resume",
+        [c600, c425],
+        ["cand_600", "cand_425"],
+        arena_radius=600.0,
+        prior_output_dir=prior,
+    )
+    env = _env(res_sum)
+    assert env["V3_PPO_EVAL_ARENA_RADIUS"] == "600.0"
+    v2p = res_sum["eval_plan"]["intruder_v2"]
+    assert (v2p["units_planned"], v2p["units_pending"], v2p["units_this_session"]) == (12, 6, 6)
+
+    inputs = tmp_path / "mixed_resume" / "inputs"
+    out = tmp_path / "mixed_run_out"
+    argv = [
+        "--input-dir", str(inputs),
+        "--ledger", str(inputs / "verified-ledger.json"),
+        "--mode", env["V3_PPO_EVAL_MODE"],
+        "--num-envs", env["V3_PPO_EVAL_NUM_ENVS"],
+        "--burnin-ticks", env["V3_PPO_EVAL_BURNIN_TICKS"],
+        "--window-ticks", env["V3_PPO_EVAL_WINDOW_TICKS"],
+        "--learner-slots", env["V3_PPO_EVAL_LEARNER_SLOTS"],
+        "--anchor-scripted", env["V3_PPO_ANCHOR_SCRIPTED"],
+        "--mode-options-json", env["V3_PPO_EVAL_MODE_OPTIONS_JSON"],
+        "--seed", env["V3_PPO_EVAL_SEED"],
+        "--arena-radius", env["V3_PPO_EVAL_ARENA_RADIUS"],
+        "--bootstrap-samples", "10",
+        "--device", "cpu",
+        "--output-dir", str(out),
+    ]  # fmt: skip
+    with pytest.raises(SystemExit):
+        arena_main([*argv, "--num-snakes", "24"])
+    assert arena_main(argv) == 0
+    doc = json.loads((out / "eval_result.json").read_text(encoding="utf-8"))
+    assert doc["units"] == {"planned": 12, "reused": 6, "computed": 6, "pending": 0}
+    assert doc["intruder_options"]["arena_radius"] == 600.0
+    assert doc["eval_world"] == {"arena_radius": 600.0}
+    assert doc["legs"]["standard"]["spec"]["arena_radius"] == 600.0
+    assert doc["legs"]["dense"]["spec"]["arena_radius"] == 300.0
+    assert {c["label"]: c["training_arena_radius"] for c in doc["candidates"]} == {
+        "cand_600": 600.0,
+        "cand_425": 425.0,
+    }
+
+    # Eval canary packet with mixed 425/600 checkpoints and arena_radius=600.0 runs smoke cleanly.
+    can_sum = prep(
+        "mixed_can", [c600, c425], ["cand_600", "cand_425"], mode="canary", arena_radius=600.0
+    )
+    can_env = _env(can_sum)
+    assert can_env["V3_PPO_EVAL_ARENA_RADIUS"] == "600.0"
+    smoke_out = tmp_path / "mixed_can_smoke"
+    smoke_out.mkdir()
+    smoke = _canary_stage_eval_smoke(
+        out=smoke_out,
+        input_dir=tmp_path / "mixed_can" / "inputs",
+        ledger_path=tmp_path / "mixed_can" / "inputs" / "verified-ledger.json",
+        resolved_dev=torch.device("cpu"),
+        seed=DEFAULT_EVAL_SEED,
+        canary_eval_env={**can_env, "V3_PPO_CANARY_EVAL_TICKS": "8"},
+    )
+    assert smoke is not None and smoke["smoke_mode"] == "intruder"
+    assert smoke["intruder_v2_dense_arena_radius"] == 300.0

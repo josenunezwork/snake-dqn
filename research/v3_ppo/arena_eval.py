@@ -389,8 +389,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help=(
-            "Eval-world arena radius (anchor, head-to-head, round-robin, long-game). Unset: the "
-            "checkpoints' own world, which must then be identical. Set (alone or with "
+            "Eval-world arena radius (anchor, intruder, head-to-head, round-robin, long-game). "
+            "Unset: the checkpoints' own world, which must then be identical. Set (alone or with "
             "--num-snakes): checkpoints may differ in world size only."
         ),
     )
@@ -716,6 +716,7 @@ def _run_probe_mode(
                 output_dir=args.output_dir,
                 verified_units=verified_units,
                 should_stop=_stop,
+                arena_radius=args.arena_radius,
             )
         return run_intruder_mode(
             cands,
@@ -737,6 +738,7 @@ def _run_probe_mode(
             seed=int(eff_seed),
             bootstrap_samples=int(args.bootstrap_samples),
             should_stop=_stop,
+            arena_radius=args.arena_radius,
         )
 
 
@@ -822,12 +824,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.mode_options_json is not None and mode not in ("search-probe", "intruder"):
         parser.error("--mode-options-json is only supported in --mode search-probe/intruder")
-    if mode in ("search-probe", "intruder") and (
-        args.arena_radius is not None or args.num_snakes is not None
-    ):
-        parser.error(
-            "--arena-radius/--num-snakes are not supported in --mode search-probe/intruder"
-        )
+    if mode == "search-probe" and (args.arena_radius is not None or args.num_snakes is not None):
+        parser.error("--arena-radius/--num-snakes are not supported in --mode search-probe")
+    if mode == "intruder" and args.num_snakes is not None:
+        parser.error("--num-snakes is not supported in --mode intruder")
 
     if mode in ("search-probe", "intruder"):
         try:

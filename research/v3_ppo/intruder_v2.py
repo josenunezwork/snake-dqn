@@ -49,6 +49,7 @@ from research.v3_ppo.anchor_eval import _bootstrap_world_ratio_ci, _build_oppone
 from research.v3_ppo.arena_eval_common import (
     DEFAULT_BOOTSTRAP_SAMPLES,
     LoadedEvalPolicy,
+    eval_world_record,
     resolve_code_commit,
     validate_compatible_policies,
 )
@@ -258,10 +259,11 @@ def play_unit(
     reuse_key: Mapping[str, Any],
     deterministic: bool = True,
     should_stop: Callable[[], bool] | None = None,
+    arena_radius: float | None = None,
 ) -> dict[str, Any]:
     """Play one unit and return its create-only payload (raw per-world counters, all roles)."""
     spec = leg_spec(opts, leg)
-    base = validate_compatible_policies([candidate, *references])
+    base = validate_compatible_policies([candidate, *references], arena_radius=arena_radius)
     raw = play_intruder_worlds(
         candidate,
         references,
@@ -279,6 +281,7 @@ def play_unit(
         game_cfg_override=leg_game_config(base, spec),
         world_seed_stream=int(spec["world_seed_stream"]),
         gen_salt=unit_gen_salt(leg, int(block[0])),
+        arena_radius=arena_radius,
     )
     ticks = int(spec["burnin_ticks"]) + int(spec["window_ticks"])
     return {
@@ -471,6 +474,8 @@ def summarize_intruder_v2(
     opts: Mapping[str, Any],
     seed: int,
     bootstrap_samples: int = DEFAULT_BOOTSTRAP_SAMPLES,
+    arena_radius: float | None = None,
+    candidate_training_radii: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     """Per-leg candidate rows and paired deltas from completed units (``unit_id -> payload``).
 
@@ -487,6 +492,11 @@ def summarize_intruder_v2(
     legs: dict[str, Any] = {}
     for leg in opts["legs"]:
         spec = leg_spec(opts, leg)
+        out_spec = (
+            {**spec, "arena_radius": float(arena_radius)}
+            if arena_radius is not None and spec["arena_radius"] is None
+            else spec
+        )
         rows, raws, field_rows = [], {}, None
         for label, sha in candidates:
             have = [units.get(unit_id(leg, sha, blk)) for blk in blocks]
@@ -497,6 +507,8 @@ def summarize_intruder_v2(
                 "blocks_done": len(done),
                 "blocks_total": len(blocks),
             }
+            if candidate_training_radii is not None and label in candidate_training_radii:
+                entry["training_arena_radius"] = float(candidate_training_radii[label])
             if len(done) == len(blocks):
                 raw = _stack_raw(done)
                 raws[label] = raw
@@ -537,7 +549,7 @@ def summarize_intruder_v2(
                     }
                 )
         legs[leg] = {
-            "spec": spec,
+            "spec": out_spec,
             "complete": all(lb in raws for lb in labels),
             "candidates": rows,
             "paired_vs_baseline": paired,
@@ -562,6 +574,7 @@ def run_intruder_v2_mode(
     verified_units: Mapping[str, Path] | None = None,
     should_stop: Callable[[], bool] | None = None,
     deterministic: bool = True,
+    arena_radius: float | None = None,
 ) -> dict[str, Any]:
     """Play (or reuse) every planned unit in canonical order and summarize; an ``arena_eval``
     ``intruder`` mode result. Stops cleanly between units on ``should_stop`` or after
@@ -575,7 +588,7 @@ def run_intruder_v2_mode(
     validate_intruder_field(scripted, int(opts["top1_hold_ticks"]))
     if not candidates:
         raise ValueError("intruder v2 needs at least one candidate")
-    base_cfg = validate_compatible_policies([*candidates, *references])
+    base_cfg = validate_compatible_policies([*candidates, *references], arena_radius=arena_radius)
     ref_shas = [r.source_checkpoint_sha256 for r in references]
     shas = [c.source_checkpoint_sha256 for c in candidates]
     plan = plan_units(shas, opts)
@@ -646,6 +659,7 @@ def run_intruder_v2_mode(
                 reuse_key=keys[uid],
                 deterministic=deterministic,
                 should_stop=should_stop,
+                arena_radius=arena_radius,
             )
         except StopRequestedError:
             stopped_by = "stop_requested"
@@ -655,6 +669,11 @@ def run_intruder_v2_mode(
         done[uid] = payload
         computed += 1
 
+    cand_training_radii = (
+        {c.label: float(c.ckpt_config.game_arena_radius) for c in candidates}
+        if arena_radius is not None
+        else None
+    )
     summary = summarize_intruder_v2(
         done,
         candidates=[(c.label, c.source_checkpoint_sha256) for c in candidates],
@@ -663,6 +682,8 @@ def run_intruder_v2_mode(
         opts=opts,
         seed=seed,
         bootstrap_samples=bootstrap_samples,
+        arena_radius=arena_radius,
+        candidate_training_radii=cand_training_radii,
     )
     unit_walls = {
         leg: [float(u["wall_seconds"]) for u in done.values() if u["leg"] == leg]
@@ -672,17 +693,34 @@ def run_intruder_v2_mode(
         leg: sum(int(u["world_ticks"]) for u in done.values() if u["leg"] == leg)
         for leg in opts["legs"]
     }
+    out_opts = (
+        {**opts, "arena_radius": float(arena_radius)} if arena_radius is not None else dict(opts)
+    )
     return {
         "schema": V3_INTRUDER_V2_SCHEMA,
         "mode": "intruder",
         "intruder_version": 2,
         "code_commit": resolve_code_commit(),
         "seed": int(seed),
-        "intruder_options": dict(opts),
+        "intruder_options": out_opts,
+        **(
+            {"eval_world": eval_world_record(arena_radius, None)}
+            if arena_radius is not None
+            else {}
+        ),
         "learner_slots": int(learner_slots),
         "num_snakes": int(base_cfg.num_snakes),
         "candidates": [
-            {"label": c.label, "sha256": c.source_checkpoint_sha256, "net_size": str(c.net_size)}
+            {
+                "label": c.label,
+                "sha256": c.source_checkpoint_sha256,
+                "net_size": str(c.net_size),
+                **(
+                    {"training_arena_radius": float(c.ckpt_config.game_arena_radius)}
+                    if arena_radius is not None
+                    else {}
+                ),
+            }
             for c in candidates
         ],
         "references": [r.label for r in references],
@@ -723,6 +761,16 @@ def format_intruder_v2_markdown(result: Mapping[str, Any]) -> str:
         f"{u.get('computed')} computed, {u.get('pending')} pending"
         + ("" if result.get("complete") else f" (**incomplete**: {result.get('stopped_by')})"),
     ]
+    if o.get("arena_radius") is not None:
+        cand_radii = ", ".join(
+            f"`{c['label']}` (`r={c['training_arena_radius']:g}`)"
+            for c in result.get("candidates", [])
+            if isinstance(c, Mapping) and c.get("training_arena_radius") is not None
+        )
+        lines.append(
+            f"- **Arena radius override:** `{float(o['arena_radius']):g}`"
+            + (f" (candidate training radii: {cand_radii})" if cand_radii else "")
+        )
     head = (
         "| candidate | share [95%] | share/seat [95%] | kills/1k | deaths/1k | K/D [95%] | "
         "top-1 share | reach top-1 | blocks |"

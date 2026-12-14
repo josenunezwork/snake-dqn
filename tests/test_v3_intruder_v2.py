@@ -382,3 +382,144 @@ def test_prior_kind_eval_candidates_only_for_intruder_v2(tmp_path: Path) -> None
     assert kind('{"version":1,"seat_counts":[2,2]}') == "eval_pairs"
     assert kind(json.dumps(_V2)) == "eval_candidates"
     assert kind(None, eval_mode="head-to-head") == "eval_pairs"
+
+
+def test_arena_radius_override_reuse_key_validation_and_result_json(tmp_path: Path) -> None:
+    """R=600 keeps r=600 unit reuse keys identical; r=425 passes only when --arena-radius is set."""
+    from dataclasses import replace
+
+    import torch
+
+    from research.v3_ppo.arena_eval_common import validate_compatible_policies
+    from research.v3_ppo.config import V3PPOConfig
+
+    p600, _ = _make_tiny_light_checkpoint(
+        tmp_path, name="c600", seed=11, num_snakes=6, arena_radius=600.0
+    )
+    r600, _ = _make_tiny_light_checkpoint(
+        tmp_path, name="r600", seed=12, num_snakes=6, arena_radius=600.0
+    )
+    p425, _ = _make_tiny_light_checkpoint(
+        tmp_path, name="c425", seed=13, num_snakes=6, arena_radius=425.0
+    )
+    cand_600 = load_eval_policy(p600, label="cand_600")
+    ref_600 = load_eval_policy(r600, label="ref_600")
+    cand_425 = load_eval_policy(p425, label="cand_425")
+    opts = parse_intruder_options(
+        {
+            **_V2,
+            "worlds": 2,
+            "world_block": 1,
+            "burnin_ticks": 2,
+            "window_ticks": 4,
+            "long_total_ticks": 8,
+            "dense_arena_radius": 300.0,
+        }
+    )
+
+    # 1. Mixed 425 / 600 fails without override, passes with arena_radius=600.0.
+    with pytest.raises(ValueError, match="game_config differs"):
+        validate_compatible_policies([cand_600, cand_425, ref_600])
+    with pytest.raises(ValueError, match="game_config differs"):
+        run_intruder_v2_mode(
+            [cand_600, cand_425], [ref_600], ["cut_off"], opts, learner_slots=2, seed=9
+        )
+    overridden_base = validate_compatible_policies(
+        [cand_600, cand_425, ref_600], arena_radius=600.0
+    )
+    assert overridden_base.arena_radius == 600.0 and overridden_base.num_snakes == 6
+
+    # Non-radius differences (num_snakes, other game_config fields, obs_layout) still fail.
+    p_snakes8, _ = _make_tiny_light_checkpoint(
+        tmp_path, name="s8", seed=14, num_snakes=8, arena_radius=425.0
+    )
+    cand_s8 = load_eval_policy(p_snakes8, label="cand_s8")
+    with pytest.raises(ValueError, match=r"differ in game_config\.num_snakes"):
+        validate_compatible_policies([cand_600, cand_s8], arena_radius=600.0)
+
+    bad_payload = torch.load(p425, map_location="cpu", weights_only=False)
+    bad_cfg = V3PPOConfig.from_dict(bad_payload["config"])
+    bad_payload["config"] = replace(
+        bad_cfg, game_config=replace(bad_cfg.game_config, respawn_delay=10)
+    ).to_dict()
+    p_bad_game = tmp_path / "bad_game.pt"
+    torch.save(bad_payload, p_bad_game)
+    cand_bad_game = load_eval_policy(p_bad_game, label="bad_game")
+    with pytest.raises(ValueError, match="game_config differs"):
+        validate_compatible_policies([cand_600, cand_bad_game], arena_radius=600.0)
+
+    # 2. When R equals existing base radius (600), unit_reuse_key is byte-identical across all legs.
+    plain_base = validate_compatible_policies([cand_600, ref_600])
+    for leg in ("standard", "long", "dense"):
+        rk_plain = unit_reuse_key(
+            opts=opts,
+            leg=leg,
+            block=(0, 1),
+            base_game_cfg=plain_base,
+            learner_slots=2,
+            seed=9,
+            candidate_sha256=cand_600.source_checkpoint_sha256,
+            reference_sha256s=[ref_600.source_checkpoint_sha256],
+            scripted=["cut_off"],
+        )
+        rk_override = unit_reuse_key(
+            opts=opts,
+            leg=leg,
+            block=(0, 1),
+            base_game_cfg=overridden_base,
+            learner_slots=2,
+            seed=9,
+            candidate_sha256=cand_600.source_checkpoint_sha256,
+            reference_sha256s=[ref_600.source_checkpoint_sha256],
+            scripted=["cut_off"],
+        )
+        assert rk_override == rk_plain
+        want_r = 300.0 if leg == "dense" else 600.0
+        assert rk_override["game_config"]["arena_radius"] == want_r
+
+    # 3. Prior r=600 units computed without --arena-radius are reused when --arena-radius 600 adds
+    #    a 425-trained candidate, and result JSON records override + training radii honestly.
+    prior_dir = tmp_path / "prior600"
+    res_plain = run_intruder_v2_mode(
+        [cand_600],
+        [ref_600],
+        ["cut_off"],
+        opts,
+        learner_slots=2,
+        seed=9,
+        bootstrap_samples=10,
+        output_dir=prior_dir,
+    )
+    assert "eval_world" not in res_plain
+    assert "arena_radius" not in res_plain["intruder_options"]
+    assert res_plain["legs"]["standard"]["spec"]["arena_radius"] is None
+    assert "training_arena_radius" not in res_plain["candidates"][0]
+
+    res_ov = run_intruder_v2_mode(
+        [cand_600, cand_425],
+        [ref_600],
+        ["cut_off"],
+        opts,
+        learner_slots=2,
+        seed=9,
+        bootstrap_samples=10,
+        verified_units=_staged(prior_dir),
+        arena_radius=600.0,
+    )
+    assert res_ov["units"] == {"planned": 12, "reused": 6, "computed": 6, "pending": 0}
+    assert res_ov["intruder_options"]["arena_radius"] == 600.0
+    assert res_ov["eval_world"] == {"arena_radius": 600.0}
+    assert res_ov["legs"]["standard"]["spec"]["arena_radius"] == 600.0
+    assert res_ov["legs"]["long"]["spec"]["arena_radius"] == 600.0
+    assert res_ov["legs"]["dense"]["spec"]["arena_radius"] == 300.0
+    assert {c["label"]: c["training_arena_radius"] for c in res_ov["candidates"]} == {
+        "cand_600": 600.0,
+        "cand_425": 425.0,
+    }
+    for leg in ("standard", "long", "dense"):
+        leg_radii = {
+            c["label"]: c["training_arena_radius"] for c in res_ov["legs"][leg]["candidates"]
+        }
+        assert leg_radii == {"cand_600": 600.0, "cand_425": 425.0}
+    md = format_intruder_v2_markdown(res_ov)
+    assert "Arena radius override:" in md and "r=425" in md and "arena radius 300" in md

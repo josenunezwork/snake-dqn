@@ -631,11 +631,13 @@ def _resolve_eval_policy_specs(
 
     use_weights_only = opts.eval_weights_only != "false"
 
-    if _eval_world_chosen(opts) and eff_eval_mode in ("intruder", "search-probe"):
+    if _eval_world_chosen(opts) and eff_eval_mode == "search-probe":
         raise ValueError(
-            f"--arena-radius/--num-snakes (eval world) are not supported in --eval-mode "
-            f"{eff_eval_mode}"
+            "--arena-radius/--num-snakes (eval world) are not supported in --eval-mode "
+            "search-probe"
         )
+    if opts.num_snakes is not None and eff_eval_mode == "intruder":
+        raise ValueError("--num-snakes (eval world) is not supported in --eval-mode intruder")
     if eff_eval_mode == "anchor":
         return _resolve_anchor_policy_specs(opts, use_weights_only)
 
