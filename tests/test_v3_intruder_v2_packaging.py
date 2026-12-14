@@ -265,6 +265,7 @@ def test_v2_arena_radius_override_prepare_reuse_and_canary_smoke(tmp_path: Path)
             eval_candidates=cands,
             eval_labels=labels,
             eval_references=[r600],
+            eval_reference_labels=["r600"],
             anchor_scripted="cut_off,ambusher",
             eval_mode_options=json.dumps(v2_opts),
             assume_ms_per_tick=3.0,
@@ -298,11 +299,12 @@ def test_v2_arena_radius_override_prepare_reuse_and_canary_smoke(tmp_path: Path)
         output_dir=prior,
     )
 
-    # Resuming with cand_425 added and arena_radius=600.0 reuses all 6 r=600 units!
+    # Resuming with cand_425 FIRST and arena_radius=600.0 must derive base_game_cfg from the
+    # override (not candidate 0's r=425) and reuse all 6 r=600 units (standard, long, dense).
     res_sum = prep(
         "mixed_resume",
-        [c600, c425],
-        ["cand_600", "cand_425"],
+        [c425, c600],
+        ["cand_425", "cand_600"],
         arena_radius=600.0,
         prior_output_dir=prior,
     )
@@ -310,6 +312,41 @@ def test_v2_arena_radius_override_prepare_reuse_and_canary_smoke(tmp_path: Path)
     assert env["V3_PPO_EVAL_ARENA_RADIUS"] == "600.0"
     v2p = res_sum["eval_plan"]["intruder_v2"]
     assert (v2p["units_planned"], v2p["units_pending"], v2p["units_this_session"]) == (12, 6, 6)
+    res_ledger = json.loads(
+        (tmp_path / "mixed_resume" / "inputs" / "verified-ledger.json").read_text(encoding="utf-8")
+    )
+    staged_ids = [
+        u["unit_id"] for u in res_ledger["verified_units"] if u["unit_id"] != "policy_bundle"
+    ]
+    assert len(staged_ids) == 6
+    for leg in ("standard", "long", "dense"):
+        assert sum(u.startswith(f"cand:cand_iv2_{leg}_") for u in staged_ids) == 2
+
+    # Negative reuse check: [c600] with --arena-radius 500 must NOT reuse standard/long r=600 units
+    # (preflight refuses prior_r600's standard/long reuse keys), whereas r=300 dense units DO reuse
+    # leaving standard + long (4 of 6 units) pending.
+    with pytest.raises(ValueError, match="reuse key"):
+        prep("neg_r500_full", [c600], ["cand_600"], arena_radius=500.0, prior_output_dir=prior)
+    prior_dense = tmp_path / "prior_r600_dense"
+    run_intruder_v2_mode(
+        [load_eval_policy(c600, label="cand_600")],
+        [load_eval_policy(r600, label="r600")],
+        ["cut_off", "ambusher"],
+        parse_intruder_options({**v2_opts, "legs": ["dense"]}),
+        learner_slots=4,
+        seed=DEFAULT_EVAL_SEED,
+        bootstrap_samples=10,
+        output_dir=prior_dense,
+    )
+    neg_dense_sum = prep(
+        "neg_r500_dense", [c600], ["cand_600"], arena_radius=500.0, prior_output_dir=prior_dense
+    )
+    neg_v2p = neg_dense_sum["eval_plan"]["intruder_v2"]
+    assert (neg_v2p["units_planned"], neg_v2p["units_pending"], neg_v2p["units_this_session"]) == (
+        6,
+        4,
+        4,
+    )
 
     inputs = tmp_path / "mixed_resume" / "inputs"
     out = tmp_path / "mixed_run_out"
@@ -334,18 +371,20 @@ def test_v2_arena_radius_override_prepare_reuse_and_canary_smoke(tmp_path: Path)
     assert arena_main(argv) == 0
     doc = json.loads((out / "eval_result.json").read_text(encoding="utf-8"))
     assert doc["units"] == {"planned": 12, "reused": 6, "computed": 6, "pending": 0}
-    assert doc["intruder_options"]["arena_radius"] == 600.0
+    assert "arena_radius" not in doc["intruder_options"]
+    assert parse_intruder_options(doc["intruder_options"]) == doc["intruder_options"]
     assert doc["eval_world"] == {"arena_radius": 600.0}
     assert doc["legs"]["standard"]["spec"]["arena_radius"] == 600.0
     assert doc["legs"]["dense"]["spec"]["arena_radius"] == 300.0
     assert {c["label"]: c["training_arena_radius"] for c in doc["candidates"]} == {
-        "cand_600": 600.0,
         "cand_425": 425.0,
+        "cand_600": 600.0,
     }
+    assert doc["reference_training_arena_radii"] == {"r600": 600.0}
 
-    # Eval canary packet with mixed 425/600 checkpoints and arena_radius=600.0 runs smoke cleanly.
+    # Eval canary packet with cand_425 FIRST (exercising timed_cand = cand_425 against r600).
     can_sum = prep(
-        "mixed_can", [c600, c425], ["cand_600", "cand_425"], mode="canary", arena_radius=600.0
+        "mixed_can", [c425, c600], ["cand_425", "cand_600"], mode="canary", arena_radius=600.0
     )
     can_env = _env(can_sum)
     assert can_env["V3_PPO_EVAL_ARENA_RADIUS"] == "600.0"
@@ -361,3 +400,9 @@ def test_v2_arena_radius_override_prepare_reuse_and_canary_smoke(tmp_path: Path)
     )
     assert smoke is not None and smoke["smoke_mode"] == "intruder"
     assert smoke["intruder_v2_dense_arena_radius"] == 300.0
+    smoke_doc = json.loads((smoke_out / "eval_result.json").read_text(encoding="utf-8"))
+    assert [r["candidate"] for r in smoke_doc["results"]] == ["cand_425"]
+    assert smoke_doc["candidate_training_arena_radii"] == {"cand_425": 425.0}
+    assert smoke_doc["reference_training_arena_radii"] == {"r600": 600.0}
+    assert "arena_radius" not in smoke_doc["intruder_options"]
+    assert parse_intruder_options(smoke_doc["intruder_options"]) == smoke_doc["intruder_options"]

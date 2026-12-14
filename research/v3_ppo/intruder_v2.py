@@ -693,16 +693,13 @@ def run_intruder_v2_mode(
         leg: sum(int(u["world_ticks"]) for u in done.values() if u["leg"] == leg)
         for leg in opts["legs"]
     }
-    out_opts = (
-        {**opts, "arena_radius": float(arena_radius)} if arena_radius is not None else dict(opts)
-    )
     return {
         "schema": V3_INTRUDER_V2_SCHEMA,
         "mode": "intruder",
         "intruder_version": 2,
         "code_commit": resolve_code_commit(),
         "seed": int(seed),
-        "intruder_options": out_opts,
+        "intruder_options": dict(opts),
         **(
             {"eval_world": eval_world_record(arena_radius, None)}
             if arena_radius is not None
@@ -724,6 +721,15 @@ def run_intruder_v2_mode(
             for c in candidates
         ],
         "references": [r.label for r in references],
+        **(
+            {
+                "reference_training_arena_radii": {
+                    r.label: float(r.ckpt_config.game_arena_radius) for r in references
+                }
+            }
+            if arena_radius is not None
+            else {}
+        ),
         "scripted_opponents": [str(s) for s in scripted],
         "units": {
             "planned": len(plan),
@@ -761,15 +767,29 @@ def format_intruder_v2_markdown(result: Mapping[str, Any]) -> str:
         f"{u.get('computed')} computed, {u.get('pending')} pending"
         + ("" if result.get("complete") else f" (**incomplete**: {result.get('stopped_by')})"),
     ]
-    if o.get("arena_radius") is not None:
+    ew = result.get("eval_world")
+    ov_r = ew.get("arena_radius") if isinstance(ew, Mapping) else None
+    if ov_r is None:
+        ov_r = o.get("arena_radius")
+    if ov_r is not None:
         cand_radii = ", ".join(
             f"`{c['label']}` (`r={c['training_arena_radius']:g}`)"
             for c in result.get("candidates", [])
             if isinstance(c, Mapping) and c.get("training_arena_radius") is not None
         )
+        ref_map = result.get("reference_training_arena_radii")
+        ref_radii = (
+            ", ".join(f"`{k}` (`r={float(v):g}`)" for k, v in ref_map.items())
+            if isinstance(ref_map, Mapping) and ref_map
+            else ""
+        )
+        radii_notes = [
+            *(f"candidate training radii: {cand_radii}" for _ in (0,) if cand_radii),
+            *(f"reference training radii: {ref_radii}" for _ in (0,) if ref_radii),
+        ]
         lines.append(
-            f"- **Arena radius override:** `{float(o['arena_radius']):g}`"
-            + (f" (candidate training radii: {cand_radii})" if cand_radii else "")
+            f"- **Arena radius override:** `{float(ov_r):g}`"
+            + (f" ({'; '.join(radii_notes)})" if radii_notes else "")
         )
     head = (
         "| candidate | share [95%] | share/seat [95%] | kills/1k | deaths/1k | K/D [95%] | "

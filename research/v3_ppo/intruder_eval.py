@@ -329,6 +329,9 @@ def evaluate_intruder(
     if arena_radius is not None and game_cfg_override is None:
         cfg["eval_world"] = eval_world_record(arena_radius, None)
         cfg["candidate_training_arena_radius"] = float(candidate.ckpt_config.game_arena_radius)
+        cfg["reference_training_arena_radii"] = {
+            r.label: float(r.ckpt_config.game_arena_radius) for r in references
+        }
     return summarize_intruder(
         desc=desc,
         candidate=candidate,
@@ -529,15 +532,12 @@ def run_intruder_mode(
         )
         for cand in candidates
     ]
-    out_opts = (
-        {**opts, "arena_radius": float(arena_radius)} if arena_radius is not None else dict(opts)
-    )
     out: dict[str, Any] = {
         "schema": V3_INTRUDER_EVAL_SCHEMA,
         "mode": "intruder",
         "code_commit": resolve_code_commit(),
         "seed": int(seed),
-        "intruder_options": out_opts,
+        "intruder_options": dict(opts),
         "results": results,
         "throughput": {"wall_seconds": round(time.perf_counter() - t0, 3)},
     }
@@ -545,6 +545,9 @@ def run_intruder_mode(
         out["eval_world"] = eval_world_record(arena_radius, None)
         out["candidate_training_arena_radii"] = {
             c.label: float(c.ckpt_config.game_arena_radius) for c in candidates
+        }
+        out["reference_training_arena_radii"] = {
+            r.label: float(r.ckpt_config.game_arena_radius) for r in references
         }
     return out
 
@@ -569,6 +572,9 @@ def format_intruder_markdown(result: Mapping[str, Any]) -> str:
             f"- **Worlds:** `{c['num_envs']}` x (`{c['burnin_ticks']}` + `{c['window_ticks']}`) "
             f"ticks, `{c['learner_slots']}` candidate seats of `{c['num_snakes']}`"
         )
+    ew = result.get("eval_world")
+    if isinstance(ew, Mapping) and ew.get("arena_radius") is not None:
+        lines.append(f"- **Arena radius override:** `{float(ew['arena_radius']):g}`")
     head = (
         "| role | mass share [95%] | per-seat idx | K/D [95%] | deaths/1k | alive end | "
         "top-1 share | reach top-1 | mean t top-1 |"

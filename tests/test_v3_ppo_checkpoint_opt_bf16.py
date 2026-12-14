@@ -63,6 +63,7 @@ def test_default_off_config_and_checkpoint_identical_to_before(tmp_path: Path) -
     on_cfg = V3PPOConfig(net_size="M", checkpoint_optimizer_bf16=True)
     assert on_cfg.to_dict()["checkpoint_optimizer_bf16"] is True
     assert extract_recipe_dict(on_cfg)["checkpoint_optimizer_bf16"] is True
+    assert "checkpoint_optimizer_bf16" not in extract_eval_policy_config_dict(on_cfg)
     assert recipe_overrides_from_default(on_cfg) == {"checkpoint_optimizer_bf16": True}
     m_preset = get_net_preset("M")
     assert (
@@ -111,9 +112,32 @@ def test_bf16_optimizer_round_trip_save_and_load_within_bf16_tolerance(tmp_path:
     tr.train_step()
 
     orig_params = {k: v.detach().cpu().clone() for k, v in tr.raw_model.state_dict().items()}
-    orig_opt = tr.optimizer.state_dict()
+    orig_opt_raw = tr.optimizer.state_dict()
+    orig_opt = {
+        "param_groups": orig_opt_raw["param_groups"],
+        "state": {
+            pid: {
+                k: (v.detach().cpu().clone() if isinstance(v, torch.Tensor) else v)
+                for k, v in st.items()
+            }
+            for pid, st in orig_opt_raw["state"].items()
+        },
+    }
     ckpt_path = tmp_path / "checkpoints" / "light_u0000001.pt"
     tr.save_light_checkpoint(ckpt_path)
+
+    # Saving must never mutate or cast live optimizer moments in place.
+    assert len(tr.optimizer.state) > 0
+    for live_st in tr.optimizer.state.values():
+        assert live_st["exp_avg"].dtype == torch.float32
+        assert live_st["exp_avg_sq"].dtype == torch.float32
+    post_save_opt = tr.optimizer.state_dict()
+    assert set(post_save_opt["state"]) == set(orig_opt["state"])
+    for pid, live_st in post_save_opt["state"].items():
+        orig_st = orig_opt["state"][pid]
+        for mk in ("exp_avg", "exp_avg_sq"):
+            assert live_st[mk].dtype == torch.float32
+            assert torch.equal(live_st[mk].cpu(), orig_st[mk])
 
     raw_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     assert all(v.dtype == torch.float32 for v in raw_ckpt["model_state_dict"].values())

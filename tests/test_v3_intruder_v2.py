@@ -492,6 +492,7 @@ def test_arena_radius_override_reuse_key_validation_and_result_json(tmp_path: Pa
     )
     assert "eval_world" not in res_plain
     assert "arena_radius" not in res_plain["intruder_options"]
+    assert "reference_training_arena_radii" not in res_plain
     assert res_plain["legs"]["standard"]["spec"]["arena_radius"] is None
     assert "training_arena_radius" not in res_plain["candidates"][0]
 
@@ -507,7 +508,8 @@ def test_arena_radius_override_reuse_key_validation_and_result_json(tmp_path: Pa
         arena_radius=600.0,
     )
     assert res_ov["units"] == {"planned": 12, "reused": 6, "computed": 6, "pending": 0}
-    assert res_ov["intruder_options"]["arena_radius"] == 600.0
+    assert "arena_radius" not in res_ov["intruder_options"]
+    assert parse_intruder_options(res_ov["intruder_options"]) == opts
     assert res_ov["eval_world"] == {"arena_radius": 600.0}
     assert res_ov["legs"]["standard"]["spec"]["arena_radius"] == 600.0
     assert res_ov["legs"]["long"]["spec"]["arena_radius"] == 600.0
@@ -516,6 +518,7 @@ def test_arena_radius_override_reuse_key_validation_and_result_json(tmp_path: Pa
         "cand_600": 600.0,
         "cand_425": 425.0,
     }
+    assert res_ov["reference_training_arena_radii"] == {"ref_600": 600.0}
     for leg in ("standard", "long", "dense"):
         leg_radii = {
             c["label"]: c["training_arena_radius"] for c in res_ov["legs"][leg]["candidates"]
@@ -523,3 +526,26 @@ def test_arena_radius_override_reuse_key_validation_and_result_json(tmp_path: Pa
         assert leg_radii == {"cand_600": 600.0, "cand_425": 425.0}
     md = format_intruder_v2_markdown(res_ov)
     assert "Arena radius override:" in md and "r=425" in md and "arena radius 300" in md
+
+    # v1 intruder mode also keeps intruder_options round-trippable and records mixed ref radii.
+    from research.v3_ppo.intruder_eval import run_intruder_mode
+
+    v1_opts = parse_intruder_options({"seat_counts": [1, 1, 2], "top1_hold_ticks": 5})
+    v1_res = run_intruder_mode(
+        [cand_600],
+        [ref_600, cand_425],
+        ["cut_off"],
+        v1_opts,
+        num_envs=1,
+        learner_slots=2,
+        burnin_ticks=2,
+        window_ticks=4,
+        seed=9,
+        bootstrap_samples=10,
+        arena_radius=600.0,
+    )
+    assert "arena_radius" not in v1_res["intruder_options"]
+    assert parse_intruder_options(v1_res["intruder_options"]) == v1_opts
+    assert v1_res["eval_world"] == {"arena_radius": 600.0}
+    assert v1_res["candidate_training_arena_radii"] == {"cand_600": 600.0}
+    assert v1_res["reference_training_arena_radii"] == {"ref_600": 600.0, "cand_425": 425.0}

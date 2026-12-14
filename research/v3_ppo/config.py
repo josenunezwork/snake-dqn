@@ -1961,6 +1961,9 @@ EVAL_POLICY_CONFIG_KEYS: tuple[str, ...] = (
 )
 
 
+_EVAL_OMITTED_OPT_IN_FIELDS: frozenset[str] = frozenset({"checkpoint_optimizer_bf16"})
+
+
 def extract_eval_policy_config_dict(cfg: V3PPOConfig) -> dict[str, Any]:
     """Return the evaluator-minimal ``V3PPOConfig`` subset for policy-only checkpoints and reports.
 
@@ -1978,6 +1981,8 @@ def extract_eval_policy_config_dict(cfg: V3PPOConfig) -> dict[str, Any]:
     for key in EVAL_POLICY_CONFIG_KEYS:
         out[key] = _json_recipe_field_value(getattr(cfg, key))
     for opt_key, default_val in _DEFAULT_OMITTED_V3_PPO_FIELDS:
+        if opt_key in _EVAL_OMITTED_OPT_IN_FIELDS:
+            continue
         val = getattr(cfg, opt_key)
         if val != default_val:
             out[opt_key] = _json_recipe_field_value(val)
