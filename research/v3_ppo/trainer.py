@@ -99,6 +99,59 @@ def _to_cpu_tree(obj: Any) -> Any:
     return obj
 
 
+_ADAM_MOMENT_KEYS: frozenset[str] = frozenset({"exp_avg", "exp_avg_sq"})
+
+
+def _serialize_optimizer_state_dict(
+    opt_sd: dict[str, Any],
+    *,
+    moments_bf16: bool,
+) -> dict[str, Any]:
+    """Copy ``optimizer.state_dict()`` to CPU, optionally casting AdamW moments to ``bfloat16``."""
+    cpu_sd: dict[str, Any] = _to_cpu_tree(opt_sd)
+    if not moments_bf16:
+        return cpu_sd
+    raw_state = cpu_sd.get("state")
+    if isinstance(raw_state, dict):
+        for st in raw_state.values():
+            if not isinstance(st, dict):
+                continue
+            for mk in _ADAM_MOMENT_KEYS:
+                mv = st.get(mk)
+                if isinstance(mv, torch.Tensor) and mv.is_floating_point():
+                    st[mk] = mv.to(dtype=torch.bfloat16)
+    return cpu_sd
+
+
+def _upcast_optimizer_moments_to_fp32(opt_sd: dict[str, Any]) -> dict[str, Any]:
+    """Upcast ``bfloat16`` AdamW ``exp_avg`` / ``exp_avg_sq`` tensors to ``float32`` on load."""
+    raw_state = opt_sd.get("state")
+    if not isinstance(raw_state, dict):
+        return opt_sd
+    needs_cast = any(
+        isinstance(st, dict)
+        and any(
+            isinstance(st.get(mk), torch.Tensor) and st[mk].dtype == torch.bfloat16
+            for mk in _ADAM_MOMENT_KEYS
+        )
+        for st in raw_state.values()
+    )
+    if not needs_cast:
+        return opt_sd
+    new_state: dict[Any, Any] = {}
+    for pid, st in raw_state.items():
+        if not isinstance(st, dict):
+            new_state[pid] = st
+            continue
+        st_copy = dict(st)
+        for mk in _ADAM_MOMENT_KEYS:
+            mv = st_copy.get(mk)
+            if isinstance(mv, torch.Tensor) and mv.dtype == torch.bfloat16:
+                st_copy[mk] = mv.to(dtype=torch.float32)
+        new_state[pid] = st_copy
+    return {**opt_sd, "state": new_state}
+
+
 def _build_adamw_optimizer(
     params: Any,
     *,
@@ -1095,7 +1148,10 @@ class V3PPOTrainer:
             "config": self.cfg.to_dict(),
             "obs_layout": self.obs_layout.to_dict(),
             "model_state_dict": _to_cpu_tree(self.raw_model.state_dict()),
-            "optimizer_state_dict": _to_cpu_tree(self.optimizer.state_dict()),
+            "optimizer_state_dict": _serialize_optimizer_state_dict(
+                self.optimizer.state_dict(),
+                moments_bf16=bool(self.cfg.checkpoint_optimizer_bf16),
+            ),
             "grad_scaler_state_dict": (
                 _to_cpu_tree(self.scaler.state_dict()) if self.scaler.is_enabled() else None
             ),
@@ -1389,6 +1445,7 @@ class V3PPOTrainer:
             model_sd,
             allow_input_adapter=bool(self.cfg.obs_warm_start_adapter),
         )
+        opt_sd = _upcast_optimizer_moments_to_fp32(ckpt["optimizer_state_dict"])
         if widen_net:
             # Function-preserving widening: parent Adam moments do not match the new shapes,
             # so the optimizer starts fresh (lr/eps/weight decay below still apply).
@@ -1405,12 +1462,12 @@ class V3PPOTrainer:
                 new_keys.append(EgoMultiScaleNet.SCALAR_ADAPTER_KEY)
             adapted_opt = _adapt_optimizer_state_dict_for_input_adapter(
                 self.raw_model,
-                ckpt["optimizer_state_dict"],
+                opt_sd,
                 new_param_keys=new_keys,
             )
             self.optimizer.load_state_dict(adapted_opt)
         else:
-            self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+            self.optimizer.load_state_dict(opt_sd)
         _move_optimizer_state_to_device(self.optimizer, self.device)
         for group in self.optimizer.param_groups:
             group["lr"] = float(self.cfg.lr)
