@@ -13,7 +13,11 @@ import torch
 from research.game_v3.config import GameV3Config
 from research.game_v3.sim import GameV3Sim
 from tools.media.record_v3_replay import (
+    FIELDS,
+    LADDER,
     POS_SCALE,
+    RUNGS,
+    SCRIPTED_LABELS,
     FieldActor,
     FrameEncoder,
     body_points,
@@ -95,10 +99,33 @@ def test_bank_lists_valid_replays_only(tmp_path: Path) -> None:
 def test_ladder_steps_are_paired_and_ordered() -> None:
     lad = v3_replay.ladder()
     keys = [r["key"] for r in lad["rungs"]]
-    assert keys == ["plateau", "g1", "run3", "r3dqs", "mdp1b"]
+    assert keys == ["plateau", "g1", "run3", "r3dqs", "mdp1b", "mfx2a"]
     for step in lad["steps"]:
         assert step["lo"] < step["delta"] < step["hi"]
-        assert step["lo"] > 0  # every rung beat the one below it
+        assert step["lo"] > 0  # every rung beat its comparator
+        assert step["unit"] in {"pp", "share/seat"}
+    assert [s["unit"] for s in lad["steps"][:-1]] == ["pp"] * 4
+    assert lad["steps"][-1]["to"] == "mfx2a"
+    assert lad["steps"][-1]["unit"] == "share/seat"
+
+
+def test_recorder_rungs_and_fields() -> None:
+    assert [r.key for r in LADDER] == ["plateau", "g1", "run3", "r3dqs", "mdp1b", "mfx2a"]
+    assert [r.key for r in LADDER if "(best)" in r.label] == ["mfx2a"]
+    assert FIELDS["selfplay"] == {"mfx2a": 24}
+    assert FIELDS["ladder"] == {
+        "mfx2a": 5,
+        "mdp1b": 4,
+        "r3dqs": 4,
+        "run3": 3,
+        "g1": 3,
+        "plateau": 1,
+        "cut_off": 2,
+        "head_evader": 2,
+    }
+    for field in FIELDS.values():
+        assert sum(field.values()) == 24
+        assert set(field) <= set(RUNGS) | set(SCRIPTED_LABELS)
 
 
 def test_api_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -114,4 +141,4 @@ def test_api_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert r.status_code == 200
     assert r.json()["schema"] == "v3-web-replay/1"
     assert client.get("/api/v3/replays/nope").status_code == 404
-    assert client.get("/api/v3/ladder").json()["rungs"][-1]["key"] == "mdp1b"
+    assert client.get("/api/v3/ladder").json()["rungs"][-1]["key"] == "mfx2a"
