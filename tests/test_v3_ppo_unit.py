@@ -1384,6 +1384,7 @@ def test_recipe_override_allowlist_and_config_type_range_validation(tmp_path: Pa
         "league_historical_per_world",
         "world_reset_age_ticks",
         "net_warm_start_widen",
+        "checkpoint_optimizer_bf16",
         "obs_ttv_channels",
         "obs_ttv_horizon",
         "obs_s16_corpse_lut_fix",

@@ -981,6 +981,7 @@ RECIPE_OVERRIDE_KEYS: tuple[str, ...] = (
     "league_historical_per_world",
     "world_reset_age_ticks",
     "net_warm_start_widen",
+    "checkpoint_optimizer_bf16",
     *OBS_RECIPE_OVERRIDE_KEYS,
     *GAME_RECIPE_OVERRIDE_KEYS,
 )
@@ -1077,6 +1078,7 @@ _V3_PPO_BOOL_FIELDS: tuple[str, ...] = (
     "obs_enemy_head_visibility",
     "obs_warm_start_adapter",
     "net_warm_start_widen",
+    "checkpoint_optimizer_bf16",
     "obs_leader_context",
 )
 
@@ -1198,6 +1200,9 @@ class V3PPOConfig:
     # Opt-in function-preserving warm start of a larger net from its `widen_parent` checkpoint
     # (e.g. `M` -> `L`; see ``research.v3_ppo.net.widen_state_dict``). Optimizer state restarts.
     net_warm_start_widen: bool = False
+    # Opt-in bfloat16 AdamW `exp_avg` / `exp_avg_sq` storage in LIGHT checkpoints (upcast to
+    # float32 on load; model weights and step counters stay unchanged).
+    checkpoint_optimizer_bf16: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.game_config, GameV3Config):
@@ -1779,6 +1784,7 @@ _DEFAULT_OMITTED_V3_PPO_FIELDS: tuple[tuple[str, Any], ...] = (
     ("league_historical_per_world", False),
     ("world_reset_age_ticks", 0),
     ("net_warm_start_widen", False),
+    ("checkpoint_optimizer_bf16", False),
     ("reward_leader_bonus", 0.0),
     ("reward_zero_sum_coef", 0.0),
 )
@@ -1955,6 +1961,9 @@ EVAL_POLICY_CONFIG_KEYS: tuple[str, ...] = (
 )
 
 
+_EVAL_OMITTED_OPT_IN_FIELDS: frozenset[str] = frozenset({"checkpoint_optimizer_bf16"})
+
+
 def extract_eval_policy_config_dict(cfg: V3PPOConfig) -> dict[str, Any]:
     """Return the evaluator-minimal ``V3PPOConfig`` subset for policy-only checkpoints and reports.
 
@@ -1972,6 +1981,8 @@ def extract_eval_policy_config_dict(cfg: V3PPOConfig) -> dict[str, Any]:
     for key in EVAL_POLICY_CONFIG_KEYS:
         out[key] = _json_recipe_field_value(getattr(cfg, key))
     for opt_key, default_val in _DEFAULT_OMITTED_V3_PPO_FIELDS:
+        if opt_key in _EVAL_OMITTED_OPT_IN_FIELDS:
+            continue
         val = getattr(cfg, opt_key)
         if val != default_val:
             out[opt_key] = _json_recipe_field_value(val)
@@ -2821,6 +2832,8 @@ def estimate_light_checkpoint_bytes(cfg: V3PPOConfig) -> int:
     """Return budgeted LIGHT checkpoint bytes, including compact bf16 self-snapshots if enabled."""
     preset = get_net_preset(cfg.net_size)
     est_bytes = int(preset.est_light_checkpoint_bytes)
+    if bool(cfg.checkpoint_optimizer_bf16):
+        est_bytes -= int(preset.exact_param_count) * 4
     if int(cfg.league_historical_slots) > 0 and int(cfg.league_self_snapshot_every_updates) > 0:
         snap_bf16_bytes = int(math.ceil(preset.memory_model_param_count * 2 * 1.05))
         est_bytes += int(cfg.league_max_pool_size) * snap_bf16_bytes

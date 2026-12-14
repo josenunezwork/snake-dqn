@@ -43,6 +43,7 @@ from research.v3_ppo.arena_eval_common import (
     DEFAULT_BOOTSTRAP_SAMPLES,
     DEFAULT_EVAL_SEED,
     LoadedEvalPolicy,
+    eval_world_record,
     resolve_code_commit,
     validate_compatible_policies,
 )
@@ -85,6 +86,7 @@ def play_intruder_worlds(
     game_cfg_override: GameV3Config | None = None,
     world_seed_stream: int = _INTRUDER_WORLD_SEED_STREAM,
     gen_salt: int = 0,
+    arena_radius: float | None = None,
 ) -> dict[str, Any]:
     """Play the intruder field and return raw per-world ``(E, R)`` counters (numpy).
 
@@ -95,7 +97,7 @@ def play_intruder_worlds(
     v1 streams).
     """
     neural = [candidate, *references]
-    game_cfg = validate_compatible_policies(neural)
+    game_cfg = validate_compatible_policies(neural, arena_radius=arena_radius)
     if game_cfg_override is not None:
         game_cfg = game_cfg_override
     dev = next(candidate.model.parameters()).device
@@ -282,6 +284,7 @@ def evaluate_intruder(
     deterministic: bool = True,
     should_stop: Callable[[], bool] | None = None,
     game_cfg_override: GameV3Config | None = None,
+    arena_radius: float | None = None,
 ) -> dict[str, Any]:
     """Play one candidate (role 0) against the field and return the intruder metrics.
 
@@ -303,11 +306,32 @@ def evaluate_intruder(
         deterministic=deterministic,
         should_stop=should_stop,
         game_cfg_override=game_cfg_override,
+        arena_radius=arena_radius,
     )
     desc = [
         {"role_id": 0, "opponent_key": f"candidate:{candidate.label}", "kind": "candidate"},
         *_build_opponent_descriptors(references, list(scripted)),  # type: ignore[arg-type]
     ]
+    cfg: dict[str, Any] = {
+        "num_envs": int(num_envs),
+        "num_snakes": raw["num_snakes"],
+        "arena_radius": float(raw["game_cfg"].arena_radius),
+        "learner_slots": int(learner_slots),
+        "opponent_seat_counts": [int(c) for c in opponent_seat_counts],
+        "burnin_ticks": int(burnin_ticks),
+        "window_ticks": int(window_ticks),
+        "top1_hold_ticks": int(top1_hold_ticks),
+        "temperature": 1.0,
+        "bootstrap_samples": int(bootstrap_samples),
+        "device": str(raw["device"]),
+        "world_seed_stream": _INTRUDER_WORLD_SEED_STREAM,
+    }
+    if arena_radius is not None and game_cfg_override is None:
+        cfg["eval_world"] = eval_world_record(arena_radius, None)
+        cfg["candidate_training_arena_radius"] = float(candidate.ckpt_config.game_arena_radius)
+        cfg["reference_training_arena_radii"] = {
+            r.label: float(r.ckpt_config.game_arena_radius) for r in references
+        }
     return summarize_intruder(
         desc=desc,
         candidate=candidate,
@@ -319,20 +343,7 @@ def evaluate_intruder(
         top1_ticks=raw["top1_ticks"],
         first_top1=raw["first_top1"],
         alive_end=raw["alive_end"],
-        cfg={
-            "num_envs": int(num_envs),
-            "num_snakes": raw["num_snakes"],
-            "arena_radius": float(raw["game_cfg"].arena_radius),
-            "learner_slots": int(learner_slots),
-            "opponent_seat_counts": [int(c) for c in opponent_seat_counts],
-            "burnin_ticks": int(burnin_ticks),
-            "window_ticks": int(window_ticks),
-            "top1_hold_ticks": int(top1_hold_ticks),
-            "temperature": 1.0,
-            "bootstrap_samples": int(bootstrap_samples),
-            "device": str(raw["device"]),
-            "world_seed_stream": _INTRUDER_WORLD_SEED_STREAM,
-        },
+        cfg=cfg,
         seed=int(seed),
         wall=raw["wall"],
     )
@@ -497,8 +508,11 @@ def run_intruder_mode(
     seed: int,
     bootstrap_samples: int = DEFAULT_BOOTSTRAP_SAMPLES,
     should_stop: Callable[[], bool] | None = None,
+    arena_radius: float | None = None,
 ) -> dict[str, Any]:
     """Evaluate every candidate against the same field; an ``arena_eval`` mode result."""
+    if candidates:
+        validate_compatible_policies([*candidates, *references], arena_radius=arena_radius)
     t0 = time.perf_counter()
     results = [
         evaluate_intruder(
@@ -514,10 +528,11 @@ def run_intruder_mode(
             seed=int(seed),
             bootstrap_samples=int(bootstrap_samples),
             should_stop=should_stop,
+            arena_radius=arena_radius,
         )
         for cand in candidates
     ]
-    return {
+    out: dict[str, Any] = {
         "schema": V3_INTRUDER_EVAL_SCHEMA,
         "mode": "intruder",
         "code_commit": resolve_code_commit(),
@@ -526,6 +541,15 @@ def run_intruder_mode(
         "results": results,
         "throughput": {"wall_seconds": round(time.perf_counter() - t0, 3)},
     }
+    if arena_radius is not None:
+        out["eval_world"] = eval_world_record(arena_radius, None)
+        out["candidate_training_arena_radii"] = {
+            c.label: float(c.ckpt_config.game_arena_radius) for c in candidates
+        }
+        out["reference_training_arena_radii"] = {
+            r.label: float(r.ckpt_config.game_arena_radius) for r in references
+        }
+    return out
 
 
 def format_intruder_markdown(result: Mapping[str, Any]) -> str:
@@ -548,6 +572,9 @@ def format_intruder_markdown(result: Mapping[str, Any]) -> str:
             f"- **Worlds:** `{c['num_envs']}` x (`{c['burnin_ticks']}` + `{c['window_ticks']}`) "
             f"ticks, `{c['learner_slots']}` candidate seats of `{c['num_snakes']}`"
         )
+    ew = result.get("eval_world")
+    if isinstance(ew, Mapping) and ew.get("arena_radius") is not None:
+        lines.append(f"- **Arena radius override:** `{float(ew['arena_radius']):g}`")
     head = (
         "| role | mass share [95%] | per-seat idx | K/D [95%] | deaths/1k | alive end | "
         "top-1 share | reach top-1 | mean t top-1 |"
@@ -602,6 +629,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--top1-hold-ticks", type=int, default=50)
     ap.add_argument("--seed", type=int, default=DEFAULT_EVAL_SEED)
     ap.add_argument("--bootstrap-samples", type=int, default=DEFAULT_BOOTSTRAP_SAMPLES)
+    ap.add_argument("--arena-radius", type=float, default=None)
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     path = Path(a.out)
@@ -610,11 +638,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     refs = [
         load_eval_policy(p, device=a.device, label=lb) for lb, p in _parse_labelled(a.reference)
     ]
+    cands = [
+        load_eval_policy(p, device=a.device, label=lb) for lb, p in _parse_labelled(a.candidate)
+    ]
+    if cands:
+        validate_compatible_policies([*cands, *refs], arena_radius=a.arena_radius)
     scripted = [s for s in a.scripted.split(",") if s]
     counts = [int(c) for c in a.seat_counts.split(",") if c]
     results = []
-    for lb, p in _parse_labelled(a.candidate):
-        cand = load_eval_policy(p, device=a.device, label=lb)
+    for cand in cands:
+        lb = cand.label
         res = evaluate_intruder(
             cand,
             refs,
@@ -627,6 +660,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             top1_hold_ticks=a.top1_hold_ticks,
             seed=a.seed,
             bootstrap_samples=a.bootstrap_samples,
+            arena_radius=a.arena_radius,
         )
         results.append(res)
         print(json.dumps({"candidate": lb, **res["headline"]}), flush=True)

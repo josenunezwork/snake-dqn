@@ -445,6 +445,10 @@ def _size_canary_mode(
                 mode_options=layout.get("mode_options"),
             )
         )
+        if opts.arena_radius is not None:
+            extra_env["V3_PPO_EVAL_ARENA_RADIUS"] = repr(float(opts.arena_radius))
+        if opts.num_snakes is not None:
+            extra_env["V3_PPO_EVAL_NUM_SNAKES"] = str(int(opts.num_snakes))
         if anchor_ledger_spec is not None and eff_eval_mode == "anchor":
             anchor_capacity = _compute_anchor_capacity_summary(
                 gpu_norm=ctx.gpu_norm,

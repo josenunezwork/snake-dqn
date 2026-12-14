@@ -1646,6 +1646,14 @@ def _canary_stage_eval_smoke(
         else None
     )
     opponent_policy = str(env_map.get("V3_PPO_EVAL_OPPONENT_POLICY") or "food_seeking")
+    eval_arena_radius = (
+        float(env_map["V3_PPO_EVAL_ARENA_RADIUS"])
+        if env_map.get("V3_PPO_EVAL_ARENA_RADIUS")
+        else None
+    )
+    eval_num_snakes = (
+        int(env_map["V3_PPO_EVAL_NUM_SNAKES"]) if env_map.get("V3_PPO_EVAL_NUM_SNAKES") else None
+    )
 
     if (
         canary_eval_cfg_override is not None
@@ -1679,7 +1687,11 @@ def _canary_stage_eval_smoke(
         fast_learner_ops=fast_override,
         compile_model=compile_eval,
     )
-    eval_game_cfg = validate_compatible_policies(loaded_policies)
+    eval_game_cfg = validate_compatible_policies(
+        loaded_policies,
+        arena_radius=eval_arena_radius,
+        num_snakes=eval_num_snakes,
+    )
 
     with SignalStopFlag() as smoke_stop_flag:
 
@@ -2129,6 +2141,7 @@ def _canary_stage_eval_smoke(
                 "learner_slots": i_slots,
                 "seed": seed,
                 "should_stop": _smoke_should_stop,
+                "arena_radius": eval_arena_radius,
             }
             timed_cand = max(i_cands, key=lambda c: int(c.parameter_count))
             timed_candidate_net = str(timed_cand.net_size)
@@ -2164,7 +2177,9 @@ def _canary_stage_eval_smoke(
                 from research.v3_ppo.intruder_v2 import leg_game_config, leg_spec
 
                 d_cfg = leg_game_config(
-                    validate_compatible_policies([timed_cand, *i_refs]),
+                    validate_compatible_policies(
+                        [timed_cand, *i_refs], arena_radius=eval_arena_radius
+                    ),
                     leg_spec(i_opts, "dense"),
                 )
                 t_d = time.perf_counter()
@@ -2182,6 +2197,7 @@ def _canary_stage_eval_smoke(
                     bootstrap_samples=20,
                     should_stop=_smoke_should_stop,
                     game_cfg_override=d_cfg,
+                    arena_radius=eval_arena_radius,
                 )
                 synchronize_device(resolved_dev)
                 dense_wall = max(1.0e-9, time.perf_counter() - t_d)
