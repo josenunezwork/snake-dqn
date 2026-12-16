@@ -534,12 +534,19 @@ def _stage_validate_options(opts: PreparePacketOptions) -> _ValidatedPacketConte
             / f"v3-ppo-{opts.mode}-{gpu_slug}-{opts.attempt}"
             / "output"
         )
-    out_path = Path(raw_out_dir).resolve()
-    if out_path.exists():
+    raw_out_path = Path(raw_out_dir)
+    out_path = raw_out_path.resolve()
+    if (
+        raw_out_path.exists()
+        or raw_out_path.is_symlink()
+        or out_path.exists()
+        or out_path.is_symlink()
+    ):
         raise FileExistsError(f"output_dir must be a fresh non-existent directory: {out_path}")
 
-    pkt_dir = Path(opts.packet_dir).resolve()
-    if pkt_dir.exists():
+    raw_pkt_dir = Path(opts.packet_dir)
+    pkt_dir = raw_pkt_dir.resolve()
+    if raw_pkt_dir.exists() or raw_pkt_dir.is_symlink() or pkt_dir.exists() or pkt_dir.is_symlink():
         raise FileExistsError(f"packet_dir must be a fresh non-existent directory: {pkt_dir}")
 
     prior = _resolve_prior_spec(opts)

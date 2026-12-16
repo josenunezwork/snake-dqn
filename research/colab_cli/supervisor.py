@@ -84,6 +84,22 @@ def write_once(path: Path, value: Any) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def write_once_text(path: Path, text: str) -> None:
+    """Create a durable UTF-8 log or text artifact without replacing an earlier file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        "w", dir=path.parent, prefix=".log-", encoding="utf-8", delete=False
+    ) as handle:
+        temporary = Path(handle.name)
+        try:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.link(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 @contextlib.contextmanager
 def locked(path: Path, blocking: bool = True) -> Iterator[None]:
     """Cross-process account or lane lock; never unlink lock inodes."""
@@ -173,9 +189,13 @@ def check_retained_handoff_canary(
     if canary.is_canary(manifest):
         raise canary.CanaryError("retained canary handoff target cannot itself be a probe canary")
     request = manifest.get("canary")
-    if not isinstance(request, dict) or request.get("retained_handoff") is not True:
+    if (
+        not isinstance(request, dict)
+        or set(request) != {"receipt", "retained_handoff"}
+        or request.get("retained_handoff") is not True
+    ):
         raise canary.CanaryError(
-            "retained canary handoff requires canary.retained_handoff=true on target manifest"
+            "retained canary handoff requires exact canary={receipt, retained_handoff=true}"
         )
     binding = request.get("receipt")
     if not isinstance(binding, dict) or not re.fullmatch(
@@ -266,7 +286,10 @@ def validate_handoff_spec(raw: dict[str, Any]) -> dict[str, Any]:
     if raw_log is not None:
         if not isinstance(raw_log, str) or not Path(raw_log).is_absolute():
             raise Refused("handoff prepare_log_path must be an absolute path when set")
-        prepare_log_path = str(Path(raw_log))
+        log_path = Path(raw_log)
+        if log_path.exists() or log_path.is_symlink():
+            raise Refused(f"handoff prepare_log_path already exists: {log_path}")
+        prepare_log_path = str(log_path)
     raw_ops_manifest = raw.get("ops_manifest_target")
     ops_manifest_target: str | None = None
     if raw_ops_manifest is not None:
@@ -276,14 +299,10 @@ def validate_handoff_spec(raw: dict[str, Any]) -> dict[str, Any]:
         if ops_path.exists() or ops_path.is_symlink():
             raise Refused(f"handoff ops_manifest_target already exists: {ops_path}")
         ops_manifest_target = str(ops_path)
-    prepare_timeout = positive(
-        raw.get("prepare_timeout_seconds", 300.0), "prepare_timeout_seconds"
-    )
+    prepare_timeout = positive(raw.get("prepare_timeout_seconds", 300.0), "prepare_timeout_seconds")
     if prepare_timeout > 600.0:
         raise Refused("handoff prepare_timeout_seconds must be <= 600")
-    max_job_timeout = positive(
-        raw.get("max_job_timeout_minutes", 720.0), "max_job_timeout_minutes"
-    )
+    max_job_timeout = positive(raw.get("max_job_timeout_minutes", 720.0), "max_job_timeout_minutes")
     if max_job_timeout > 1440.0:
         raise Refused("handoff max_job_timeout_minutes must be <= 1440")
     return {
@@ -300,6 +319,103 @@ def validate_handoff_spec(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_HANDOFF_A1_AUTHORITY_SHA256 = "1c87898be554d8e66788da6f0a09ee7b842a514e530c1d0e1c624bcf58c3962c"
+_HANDOFF_P1_FINALISATION_RULING = "fe0584595cca6f6fcb28071692e52e4fe8460f3ab90fc29429c027203ff9ebfc"
+_HANDOFF_P1_ATTEMPT2_RULING = "55b13197d9d92f8eeb1c895180f01993ca11908f51c74a60d9a67065a0550d13"
+
+
+def _handoff_a1_acceptance_limit(manifest: dict[str, Any], exemption: dict[str, Any]) -> bool:
+    """Recognize the source-bound A1 ruler's authorized two-hour envelope."""
+    budget = manifest.get("budget")
+    unit_cap = budget.get("unit_cap") if isinstance(budget, dict) else None
+    if unit_cap not in (None, 20):
+        budget_warning("A1_LEGACY_UNIT_THRESHOLD", unit_cap=unit_cap)
+    env = manifest.get("env")
+    req = manifest.get("requirements")
+    a1 = manifest.get("a1")
+    return (
+        exemption.get("kind") == "acceptance"
+        and exemption.get("authority_sha256") == _HANDOFF_A1_AUTHORITY_SHA256
+        and manifest.get("script") == "research/gpu_sim_spike/colab.sh"
+        and isinstance(env, dict)
+        and env.get("GPU_SIM_SPIKE_ENTRYPOINT") == "a1-ruler"
+        and isinstance(req, dict)
+        and req.get("gpu") == "A100"
+        and req.get("allowed_gpus") == ["A100"]
+        and isinstance(a1, dict)
+        and a1.get("shapes") == [6, 256, 1024]
+        and a1.get("mixes") == ["scripted", "frozen", "mixed"]
+        and a1.get("repeats") == 3
+        and a1.get("ticks_per_repeat") == 8
+    )
+
+
+def _require_handoff_resume_policy(manifest: dict[str, Any]) -> None:
+    """Enforce exact parity with ``tools/ops/dispatch.py::require_resume_policy``."""
+    if "resume" in manifest and "resume_exemption" in manifest:
+        raise Refused("declare resume or resume_exemption, never both")
+    if "resume_exemption" in manifest:
+        exemption = manifest["resume_exemption"]
+        if not isinstance(exemption, dict) or exemption.get("kind") not in (
+            "short-canary",
+            "acceptance",
+        ):
+            raise Refused("resume_exemption.kind must be short-canary or acceptance")
+        reason = exemption.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise Refused("resume_exemption.reason must be nonempty")
+        timeout = manifest.get("timeout_minutes")
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise Refused("resume exemption requires a finite positive timeout_minutes")
+        limit = 40 if exemption["kind"] == "short-canary" else 60
+        if _handoff_a1_acceptance_limit(manifest, exemption):
+            limit = 120
+        if timeout > limit:
+            raise Refused(
+                f"{exemption['kind']} resume exemption requires timeout_minutes <= {limit}"
+            )
+        return
+    resume = manifest.get("resume")
+    if not isinstance(resume, dict):
+        raise Refused("manifest requires a resume block (or declared resume_exemption)")
+    for field in ("unit_kind", "ledger_path"):
+        if not isinstance(resume.get(field), str) or not resume[field].strip():
+            raise Refused(f"resume.{field} must be nonempty")
+    if resume.get("skip_verified") is not True:
+        raise Refused("resume.skip_verified must be true")
+    retries = resume.get("max_outcome_blind_retries")
+    env = manifest.get("env")
+    phase = env.get("BL_P1_MODE") if isinstance(env, dict) else None
+    ruled = manifest.get("p1_finalisation_ruling_sha256") == _HANDOFF_P1_FINALISATION_RULING
+    maximum = {"y3-source": 1, "y3-replacement": 1, "qual-1m": 0}.get(phase)
+    raw_attempt2 = manifest.get("p1_attempt2")
+    attempt2 = raw_attempt2 if isinstance(raw_attempt2, dict) else {}
+    if (
+        ruled
+        and phase == "y3-source"
+        and attempt2.get("ruling_sha256") == _HANDOFF_P1_ATTEMPT2_RULING
+    ):
+        if (
+            type(retries) is not int
+            or retries != 2
+            or attempt2.get("canary_attempts") != 1
+            or attempt2.get("repair_attempts") != 1
+            or attempt2.get("canary_retries") != 0
+            or attempt2.get("further_repair_retries") != 0
+        ):
+            raise Refused("P1 attempt-2 requires wrapper maximum 2 and no further research retries")
+    elif ruled and maximum is not None:
+        if type(retries) is not int or retries != maximum:
+            raise Refused(f"resume.max_outcome_blind_retries must be the ruled integer {maximum}")
+    elif type(retries) is not int or retries != 2:
+        raise Refused("resume.max_outcome_blind_retries must be the integer 2")
+
+
 def _require_handoff_job_policy(manifest: dict[str, Any]) -> None:
     """Enforce dispatch-equivalent resume and admission policies on a handed-off job."""
     if manifest.get("scientific_admission") is False:
@@ -314,40 +430,15 @@ def _require_handoff_job_policy(manifest: dict[str, Any]) -> None:
     for key in forbidden_keys:
         if key in manifest:
             raise Refused(f"canary handoff forbids special admission block {key!r}")
-    if "prefer" in manifest.get("requirements", {}):
+    req = manifest.get("requirements")
+    if not isinstance(req, dict):
+        raise Refused("manifest requirements must be a map")
+    if "prefer" in req:
         raise Refused("canary handoff target cannot declare requirements.prefer")
-    if not isinstance(manifest.get("budget", {}).get("other_assignments", {}), dict):
+    budget = manifest.get("budget")
+    if not isinstance(budget, dict) or not isinstance(budget.get("other_assignments", {}), dict):
         raise Refused("budget.other_assignments must be a map")
-    if "resume" in manifest and "resume_exemption" in manifest:
-        raise Refused("declare resume or resume_exemption, never both")
-    if "resume_exemption" in manifest:
-        exemption = manifest["resume_exemption"]
-        if not isinstance(exemption, dict) or exemption.get("kind") not in (
-            "short-canary",
-            "acceptance",
-        ):
-            raise Refused("resume_exemption.kind must be short-canary or acceptance")
-        reason = exemption.get("reason")
-        if not isinstance(reason, str) or not reason.strip():
-            raise Refused("resume_exemption.reason must be nonempty")
-        timeout = positive(manifest.get("timeout_minutes"), "timeout_minutes")
-        limit = 40.0 if exemption["kind"] == "short-canary" else 60.0
-        if timeout > limit:
-            raise Refused(
-                f"{exemption['kind']} resume exemption requires timeout_minutes <= {int(limit)}"
-            )
-        return
-    resume = manifest.get("resume")
-    if not isinstance(resume, dict):
-        raise Refused("manifest requires a resume block (or declared resume_exemption)")
-    for field in ("unit_kind", "ledger_path"):
-        if not isinstance(resume.get(field), str) or not resume[field].strip():
-            raise Refused(f"resume.{field} must be nonempty")
-    if resume.get("skip_verified") is not True:
-        raise Refused("resume.skip_verified must be true")
-    retries = resume.get("max_outcome_blind_retries")
-    if type(retries) is not int or retries != 2:
-        raise Refused("resume.max_outcome_blind_retries must be the integer 2")
+    _require_handoff_resume_policy(manifest)
 
 
 def validate(
@@ -1749,7 +1840,8 @@ class Broker:
                 started + m["timeout_minutes"] * 60 - 45, (retained or {}).get("deadline", math.inf)
             )
             cli.priced_deadline = None  # Legacy unit thresholds never bound operations.
-            endpoint = None
+            reusing = bool(retained and retained.get("endpoint"))
+            endpoint = retained["endpoint"] if reusing else None
             usage_before = None
             accounting = None
             error = None
@@ -1781,9 +1873,7 @@ class Broker:
                     )
                     before, hw_before = cli.sessions(include_hardware=True)
                     usage_before = cli.usage()
-                    reusing = bool(retained and retained.get("endpoint"))
                     if reusing:
-                        endpoint = retained["endpoint"]
                         if before.get(endpoint) != session:
                             raise Refused("retained assignment vanished; no replacement allocation")
                     if (
@@ -1828,7 +1918,11 @@ class Broker:
                             for r in reservations
                         ]
                     )
-                    reserved_cap = (retained or {}).get("unit_cap", m["budget"].get("unit_cap"))
+                    reserved_cap = (
+                        retained["unit_cap"]
+                        if retained is not None and retained.get("unit_cap") is not None
+                        else m["budget"].get("unit_cap")
+                    )
                     if usage_before["balance"] <= 0:
                         budget_warning("BALANCE_DEPLETED", balance=usage_before["balance"])
                     if usage_before["balance"] <= (reserved_cap or 0) + committed + reserve:
@@ -1911,6 +2005,18 @@ class Broker:
                                 "observed_rate_units_per_hour": None,
                             },
                         )
+                    else:
+                        record = json.loads(active.read_text())
+                        record["unit_cap"] = reserved_cap
+                        record["reserve_units"] = m["budget"].get("reserve_units", 0)
+                        record["rate_units_per_hour"] = m["budget"]["rate_units_per_hour"]
+                        record["priced_rate_units_per_hour"] = m["budget"]["rate_units_per_hour"]
+                        replacement = active.with_name(f".reuse-{uuid.uuid4().hex}.json")
+                        try:
+                            write_once(replacement, record)
+                            os.replace(replacement, active)
+                        finally:
+                            replacement.unlink(missing_ok=True)
                     terminal, exports = self.execute(
                         cli, m, generation, output, started, usage_before, retained, admission_lock
                     )
@@ -2005,6 +2111,23 @@ class Broker:
                             retained["released"] = cleanup is None
                             retained["release_cleanup_error"] = cleanup
                             retained["usage_after"] = usage_after
+                    if keep:
+                        retained.update(
+                            cli=cli,
+                            endpoint=endpoint,
+                            active=active,
+                            intent=intent,
+                            observed_rate_units_per_hour=accounting.observed_rate_units_per_hour,
+                            informational_rate_units_per_hour=accounting.effective_rate,
+                        )
+                        retained.setdefault("completed", []).append(
+                            ("/content/snake-cli/" + generation, generation)
+                        )
+                        retained.setdefault("outputs", []).append(str(output))
+                        if m.get("backup_dir"):
+                            retained.setdefault("backups", []).append(
+                                (output, m["backup_dir"], job, generation)
+                            )
                     if not keep and not cleanup and m.get("backup_dir"):
                         try:
                             self.backup(output, m["backup_dir"], job, generation)
@@ -2057,23 +2180,6 @@ class Broker:
                                     error=error, status="INCOMPLETE", failure_class="SUPERVISOR"
                                 )
                     write_once(output / "receipt.json", receipt)
-                    if keep:
-                        retained.update(
-                            cli=cli,
-                            endpoint=endpoint,
-                            active=active,
-                            intent=intent,
-                            observed_rate_units_per_hour=accounting.observed_rate_units_per_hour,
-                            informational_rate_units_per_hour=accounting.effective_rate,
-                        )
-                        retained.setdefault("completed", []).append(
-                            ("/content/snake-cli/" + generation, generation)
-                        )
-                        retained.setdefault("outputs", []).append(str(output))
-                        if m.get("backup_dir"):
-                            retained.setdefault("backups", []).append(
-                                (output, m["backup_dir"], job, generation)
-                            )
                 if error or cleanup:
                     raise Refused(
                         f"INCOMPLETE: {error or cleanup}; receipt: {output / 'receipt.json'}"
@@ -2893,6 +2999,7 @@ class Broker:
             start_new_session=True,
         )
         timed_out = False
+        stdout = ""
         try:
             stdout, _ = proc.communicate(timeout=float(spec["prepare_timeout_seconds"]))
         except subprocess.TimeoutExpired:
@@ -2901,12 +3008,30 @@ class Broker:
                 os.killpg(proc.pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
-            stdout, _ = proc.communicate()
+            try:
+                stdout, _ = proc.communicate(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+            if proc.stdout is not None:
+                proc.stdout.close()
+            raise
         log_target = spec.get("prepare_log_path")
         if log_target is not None:
-            log_path = Path(log_target)
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            log_path.write_text(stdout or "", encoding="utf-8")
+            write_once_text(Path(log_target), stdout or "")
         if timed_out:
             raise Refused(
                 f"handoff prepare timed out after {spec['prepare_timeout_seconds']}s: "
@@ -2952,6 +3077,10 @@ class Broker:
             phase = "prepare"
             cli: CLI = retained["cli"]
             old_root, old_gen = retained["completed"][-1]
+            cli.deadline = min(
+                time.monotonic() + float(spec["prepare_timeout_seconds"]) + 60.0,
+                retained["deadline"],
+            )
             # Keep the canary root's Contents lease renewed while Mac-side prepare runs.
             cli.start_lease(old_root, old_gen, m1["lease_seconds"])
             try:
@@ -2974,12 +3103,31 @@ class Broker:
                     ]
                     if blocked:
                         raise Refused(f"{dispatch_txt} has BLOCK/HOLD instructions: {blocked}")
-                m2_raw = json.loads(job_manifest_file.read_text(encoding="utf-8"))
+                m2_original_bytes = job_manifest_file.read_bytes()
+                m2_raw = json.loads(m2_original_bytes)
                 if not isinstance(m2_raw, dict):
                     raise Refused("handoff job manifest must be a JSON object")
                 if is_canary(m2_raw):
                     raise Refused("handoff target manifest cannot be a probe canary")
+                from tools.ops.packet_supersession import require_current_packet
+
+                try:
+                    require_current_packet(
+                        m2_raw,
+                        job_manifest_file,
+                        root=Path(__file__).resolve().parents[2],
+                        original_bytes=m2_original_bytes,
+                    )
+                except ValueError as exc:
+                    raise Refused(str(exc)) from exc
                 _require_handoff_job_policy(m2_raw)
+                if str(m2_raw.get("script", "")).startswith("research/watch6_search_efficacy/"):
+                    from research.watch6_search_efficacy.admission import admit as _admit_watch6
+
+                    try:
+                        _admit_watch6(m2_raw)
+                    except Exception as exc:
+                        raise Refused(str(exc)) from exc
                 if m2_raw.get("job_id") == m1["job_id"]:
                     raise Refused("handoff job_id must differ from canary job_id")
                 if m2_raw.get("commit") != m1["commit"]:
@@ -3000,6 +3148,11 @@ class Broker:
                         f"handoff job timeout_minutes ({m2_timeout}) exceeds "
                         f"max_job_timeout_minutes ({spec['max_job_timeout_minutes']})"
                     )
+                m2_deadline = time.monotonic() + m2_timeout * 60.0 - 45.0
+                retained["deadline"] = min(retained["deadline"], m2_deadline)
+                if retained["deadline"] <= time.monotonic():
+                    raise Refused("retained session deadline exhausted before handoff job start")
+                cli.deadline = retained["deadline"]
                 # Reconcile live peers directly from ACCOUNT_ROOT/active-*.json under broker.lock.
                 m2_raw = json.loads(json.dumps(m2_raw))
                 m2_raw.setdefault("budget", {})["other_assignments"] = {}
@@ -3111,33 +3264,37 @@ class Broker:
                         terminal_failure_class = can_rcpt_data.get("failure_class")
                     except (OSError, ValueError):
                         pass
-                write_once(
-                    canary_output / "handoff-result.json",
-                    {
-                        "schema": CANARY_HANDOFF_RESULT_SCHEMA,
-                        "phase": phase,
-                        "canary_job_id": m1["job_id"],
-                        "canary_output_dir": str(canary_output),
-                        "canary_passed": canary_passed,
-                        "canary_receipt": (
-                            str(canary_rcpt_file) if canary_rcpt_file.is_file() else None
-                        ),
-                        "canary_released_receipt": (
-                            str(released_receipt_path)
-                            if released_receipt_path is not None
-                            else None
-                        ),
-                        "job_name": spec["job_name"],
-                        "job_id": m2_job_id,
-                        "job_started": job_started,
-                        "job_output_dir": str(job_output),
-                        "job_receipt": str(job_rcpt_file) if job_rcpt_file.is_file() else None,
-                        "job_status": job_status,
-                        "failure_class": terminal_failure_class,
-                        "stop_verified": stop_is_verified,
-                        "error": redact(repr(failure)) if failure else release_error,
-                    },
-                )
+                try:
+                    write_once(
+                        canary_output / "handoff-result.json",
+                        {
+                            "schema": CANARY_HANDOFF_RESULT_SCHEMA,
+                            "phase": phase,
+                            "canary_job_id": m1["job_id"],
+                            "canary_output_dir": str(canary_output),
+                            "canary_passed": canary_passed,
+                            "canary_receipt": (
+                                str(canary_rcpt_file) if canary_rcpt_file.is_file() else None
+                            ),
+                            "canary_released_receipt": (
+                                str(released_receipt_path)
+                                if released_receipt_path is not None
+                                else None
+                            ),
+                            "job_name": spec["job_name"],
+                            "job_id": m2_job_id,
+                            "job_started": job_started,
+                            "job_output_dir": str(job_output),
+                            "job_receipt": str(job_rcpt_file) if job_rcpt_file.is_file() else None,
+                            "job_status": job_status,
+                            "failure_class": terminal_failure_class,
+                            "stop_verified": stop_is_verified,
+                            "error": redact(repr(failure)) if failure else release_error,
+                        },
+                    )
+                except BaseException as exc:
+                    if failure is None:
+                        release_error = release_error or redact(repr(exc))
             if release_error and failure is None:
                 raise Refused(release_error)
 

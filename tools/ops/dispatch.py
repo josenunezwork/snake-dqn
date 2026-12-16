@@ -2258,8 +2258,10 @@ def corroborated_released_other_endpoints(
                         except (OSError, ValueError):
                             return False
                         if (
-                            release_doc.get("stop_verified") is not True
+                            not isinstance(release_doc, dict)
+                            or release_doc.get("stop_verified") is not True
                             or release_doc.get("error") is not None
+                            or release_doc.get("endpoint") != owner_receipt.get("endpoint")
                         ):
                             return False
     return True
@@ -2485,7 +2487,8 @@ def membership_evidence(
                     release_path = output / "session-release.json"
                     release_doc = read_json(release_path)
                     if (
-                        release_doc.get("stop_verified") is True
+                        isinstance(release_doc, dict)
+                        and release_doc.get("stop_verified") is True
                         and release_doc.get("error") is None
                         and release_doc.get("endpoint") == endpoint
                     ):

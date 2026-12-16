@@ -416,425 +416,449 @@ def prepare_arena_ppo_packet(
         if canary_receipt is None and not validate_options_only:
             raise ValueError("--retained-canary-handoff requires --canary-receipt")
     source_paths = runtime_source_paths(resolved_commit)
-    pkt = Path(packet_dir).resolve()
-    if pkt.exists():
+    raw_pkt = Path(packet_dir)
+    pkt = raw_pkt.resolve()
+    if raw_pkt.exists() or raw_pkt.is_symlink() or pkt.exists() or pkt.is_symlink():
         raise FileExistsError(f"Refusing to overwrite existing packet directory: {pkt}")
     temp_pkt_ctx = None
     if validate_options_only:
         import tempfile
 
         temp_pkt_ctx = tempfile.TemporaryDirectory(prefix="arena-ppo-validate-")
-        work_pkt = Path(temp_pkt_ctx.name) / "packet"
-        work_pkt.mkdir(parents=True, exist_ok=False)
-    else:
-        pkt.mkdir(parents=True, exist_ok=False)
-        work_pkt = pkt
+    try:
+        if validate_options_only:
+            assert temp_pkt_ctx is not None
+            work_pkt = Path(temp_pkt_ctx.name) / "packet"
+            work_pkt.mkdir(parents=True, exist_ok=False)
+        else:
+            pkt.mkdir(parents=True, exist_ok=False)
+            work_pkt = pkt
 
-    gpu_slug = gpu_norm.lower()
-    if output_dir is None:
-        output_dir = (
-            ROOT.parent
-            / "snake-dqn-artifacts"
-            / "big-lever"
-            / "exp"
-            / "argon-20261026"
-            / f"arena-ppo-{mode}-{gpu_slug}-{attempt}"
-            / "output"
-        )
-    out_path = Path(output_dir).resolve()
-    if out_path.exists():
-        raise FileExistsError(f"output_dir must be a fresh non-existent directory: {out_path}")
+        gpu_slug = gpu_norm.lower()
+        if output_dir is None:
+            output_dir = (
+                ROOT.parent
+                / "snake-dqn-artifacts"
+                / "big-lever"
+                / "exp"
+                / "argon-20261026"
+                / f"arena-ppo-{mode}-{gpu_slug}-{attempt}"
+                / "output"
+            )
+        raw_out_path = Path(output_dir)
+        out_path = raw_out_path.resolve()
+        if (
+            raw_out_path.exists()
+            or raw_out_path.is_symlink()
+            or out_path.exists()
+            or out_path.is_symlink()
+        ):
+            raise FileExistsError(f"output_dir must be a fresh non-existent directory: {out_path}")
 
-    # Identical initial verified-ledger.json across `canary`, `ruler`, and `train` attempt-01
-    # so `colab_canary.check` validates matching input count, destinations, and SHA-256 digests.
-    pkt_inputs_dir = work_pkt / "inputs"
-    pkt_inputs_dir.mkdir(parents=True, exist_ok=True)
-    ledger: dict[str, Any] = {
-        "schema": "arena-ppo-verified-ledger/v1",
-        "namespace": ARENA_PPO_NAMESPACE,
-        "unit_kind": "checkpoint",
-        "skip_verified": True,
-        "verified_units": [],
-    }
-    inputs_list: list[dict[str, str]] = []
-    if prior_output_dir is not None:
-        if prior_kind not in ("auto", "checkpoint", "ruler_cells"):
-            raise ValueError(f"Unsupported prior_kind={prior_kind!r}")
-        if mode == "train" and prior_kind == "ruler_cells":
-            raise ValueError("mode='train' requires prior_kind in {'auto', 'checkpoint'}")
-        if mode == "ruler" and prior_kind == "checkpoint":
-            raise ValueError("mode='ruler' requires prior_kind in {'auto', 'ruler_cells'}")
+        # Identical initial verified-ledger.json across `canary`, `ruler`, and `train` attempt-01
+        # so `colab_canary.check` validates matching input count, destinations, and SHA-256 digests.
+        pkt_inputs_dir = work_pkt / "inputs"
+        pkt_inputs_dir.mkdir(parents=True, exist_ok=True)
+        ledger: dict[str, Any] = {
+            "schema": "arena-ppo-verified-ledger/v1",
+            "namespace": ARENA_PPO_NAMESPACE,
+            "unit_kind": "checkpoint",
+            "skip_verified": True,
+            "verified_units": [],
+        }
+        inputs_list: list[dict[str, str]] = []
+        if prior_output_dir is not None:
+            if prior_kind not in ("auto", "checkpoint", "ruler_cells"):
+                raise ValueError(f"Unsupported prior_kind={prior_kind!r}")
+            if mode == "train" and prior_kind == "ruler_cells":
+                raise ValueError("mode='train' requires prior_kind in {'auto', 'checkpoint'}")
+            if mode == "ruler" and prior_kind == "checkpoint":
+                raise ValueError("mode='ruler' requires prior_kind in {'auto', 'ruler_cells'}")
 
-        eff_prior_kind = prior_kind
-        if eff_prior_kind == "auto":
-            if mode == "train":
-                eff_prior_kind = "checkpoint"
-            elif mode == "ruler":
-                eff_prior_kind = "ruler_cells"
+            eff_prior_kind = prior_kind
+            if eff_prior_kind == "auto":
+                if mode == "train":
+                    eff_prior_kind = "checkpoint"
+                elif mode == "ruler":
+                    eff_prior_kind = "ruler_cells"
+                else:
+                    eff_prior_kind = _detect_prior_kind(Path(prior_output_dir))
+            if eff_prior_kind == "ruler_cells":
+                _stage_prior_ruler_cells(
+                    Path(prior_output_dir), pkt_inputs_dir, inputs_list, ledger
+                )
+            elif eff_prior_kind == "checkpoint":
+                _stage_prior_checkpoint(Path(prior_output_dir), pkt_inputs_dir, inputs_list, ledger)
             else:
-                eff_prior_kind = _detect_prior_kind(Path(prior_output_dir))
-        if eff_prior_kind == "ruler_cells":
-            _stage_prior_ruler_cells(Path(prior_output_dir), pkt_inputs_dir, inputs_list, ledger)
-        elif eff_prior_kind == "checkpoint":
-            _stage_prior_checkpoint(Path(prior_output_dir), pkt_inputs_dir, inputs_list, ledger)
-        else:
-            raise ValueError(f"Unsupported prior_kind={prior_kind!r}")
+                raise ValueError(f"Unsupported prior_kind={prior_kind!r}")
 
-    ledger_path = pkt_inputs_dir / "verified-ledger.json"
-    ledger_bytes = (json.dumps(ledger, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    ledger_sha = write_create_only_artifact(ledger_path, ledger_bytes)
-    _write_json_create_only(work_pkt / "verified-ledger.json", ledger)
-    inputs_list.append(
-        {
-            "path": str(ledger_path),
-            "dest": "verified-ledger.json",
-            "sha256": ledger_sha,
-        }
-    )
-
-    rate_uph = GPU_FORECAST_RATES_UPH[gpu_norm]
-    extra_env: dict[str, str] = {}
-    canary_block: dict[str, Any] | None = None
-    training_plan: dict[str, Any] | None = None
-
-    if mode == "canary":
-        if canary_receipt is not None:
-            raise ValueError(
-                "canary mode produces a canary receipt and cannot bind --canary-receipt"
-            )
-        est_minutes = CANARY_BASE_MINUTES
-        timeout_minutes = CANARY_TIMEOUT_MINUTES
-        base_sec = est_minutes * 60.0
-        eff_sec = timeout_minutes * 60.0
-        extra_env["ARENA_PPO_MAX_WALL_SECONDS"] = str(int(CANARY_WALL_GUARD_SECONDS))
-        extra_env["SNAKE_COLAB_CANARY"] = "1"
-        extra_env["SNAKE_COLAB_CANARY_PACKAGE"] = FAMILY_PACKAGE
-        job_id = f"arena-ppo-canary-{gpu_slug}-{attempt}"
-        required_exports = list(CANARY_REQUIRED_EXPORTS)
-        max_export_bytes = 256 * 1024 * 1024
-        resume_fields: dict[str, Any] = {
-            "resume_exemption": {
-                "kind": "short-canary",
-                "reason": (
-                    f"Stage 1 Arena PPO {gpu_norm} family canary probe (15 min base / 30 min "
-                    "timeout): real indexed parity + tiny 3-arch ruler + tiny 2-update "
-                    "train/checkpoint/resume"
-                ),
+        ledger_path = pkt_inputs_dir / "verified-ledger.json"
+        ledger_bytes = (json.dumps(ledger, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        ledger_sha = write_create_only_artifact(ledger_path, ledger_bytes)
+        _write_json_create_only(work_pkt / "verified-ledger.json", ledger)
+        inputs_list.append(
+            {
+                "path": str(ledger_path),
+                "dest": "verified-ledger.json",
+                "sha256": ledger_sha,
             }
-        }
-        canary_block = {
-            "schema": "colab-family-canary/v1",
-            "mode": "probe",
-            "family": FAMILY_SCRIPT,
-        }
-    elif mode == "ruler":
-        if ruler_base_minutes is not None:
-            if not math.isfinite(ruler_base_minutes) or float(ruler_base_minutes) < 3.0:
+        )
+
+        rate_uph = GPU_FORECAST_RATES_UPH[gpu_norm]
+        extra_env: dict[str, str] = {}
+        canary_block: dict[str, Any] | None = None
+        training_plan: dict[str, Any] | None = None
+
+        if mode == "canary":
+            if canary_receipt is not None:
                 raise ValueError(
-                    f"--ruler-base-minutes must be >= 3.0 and <= 30.0, got {ruler_base_minutes}"
+                    "canary mode produces a canary receipt and cannot bind --canary-receipt"
                 )
-            if float(ruler_base_minutes) > 30.0:
-                raise ValueError(
-                    f"--ruler-base-minutes must be <= 30.0 (2x <= 60m acceptance cap), "
-                    f"got {ruler_base_minutes}"
-                )
-            est_minutes = round(float(ruler_base_minutes), 2)
-            timeout_minutes = round(2.0 * est_minutes, 2)
-            headroom_min = min(8.0, max(2.0, 0.2 * timeout_minutes))
-            wall_guard_sec = int(max(60.0, (timeout_minutes - headroom_min) * 60.0))
-        else:
-            est_minutes = RULER_BASE_MINUTES
-            timeout_minutes = RULER_TIMEOUT_MINUTES
-            wall_guard_sec = int(RULER_WALL_GUARD_SECONDS)
-        base_sec = est_minutes * 60.0
-        eff_sec = timeout_minutes * 60.0
-        extra_env["ARENA_PPO_MAX_WALL_SECONDS"] = str(wall_guard_sec)
-        if net_arch is not None:
-            parsed_archs = _parse_archs_csv(net_arch)
-            extra_env["ARENA_PPO_RULER_ARCHS"] = ",".join(parsed_archs)
-        if ruler_envs is not None:
-            parsed_envs = _parse_envs_csv(ruler_envs)
-            extra_env["ARENA_PPO_RULER_ENVS"] = ",".join(str(v) for v in parsed_envs)
-        if ruler_nets is not None:
-            parsed_nets = _parse_nets_csv(ruler_nets)
-            extra_env["ARENA_PPO_RULER_NETS"] = ",".join(parsed_nets)
-        if no_one_epoch_cell:
-            extra_env["ARENA_PPO_NO_ONE_EPOCH_CELL"] = "1"
-        if no_best_compile:
-            extra_env["ARENA_PPO_NO_BEST_COMPILE"] = "1"
-        if no_larger_minibatch:
-            extra_env["ARENA_PPO_NO_LARGER_MINIBATCH"] = "1"
-        eff_ruler_amp = True if amp is None else bool(amp)
-        extra_env["ARENA_PPO_AMP"] = "1" if eff_ruler_amp else "0"
-        if include_fp32:
-            extra_env["ARENA_PPO_INCLUDE_FP32"] = "1"
-        if compile_model:
-            extra_env["ARENA_PPO_COMPILE"] = "1"
-        job_id = f"arena-ppo-ruler-{gpu_slug}-{attempt}"
-        required_exports = list(RULER_REQUIRED_EXPORTS)
-        max_export_bytes = 128 * 1024 * 1024
-        resume_fields = {
-            "resume_exemption": {
-                "kind": "acceptance",
-                "reason": (
-                    f"Stage 1 Arena PPO {gpu_norm} throughput & VRAM science ruler (60m runaway "
-                    "guard; per-cell create-only JSONs + signal-safe partial ruler_result.json)"
-                ),
+            est_minutes = CANARY_BASE_MINUTES
+            timeout_minutes = CANARY_TIMEOUT_MINUTES
+            base_sec = est_minutes * 60.0
+            eff_sec = timeout_minutes * 60.0
+            extra_env["ARENA_PPO_MAX_WALL_SECONDS"] = str(int(CANARY_WALL_GUARD_SECONDS))
+            extra_env["SNAKE_COLAB_CANARY"] = "1"
+            extra_env["SNAKE_COLAB_CANARY_PACKAGE"] = FAMILY_PACKAGE
+            job_id = f"arena-ppo-canary-{gpu_slug}-{attempt}"
+            required_exports = list(CANARY_REQUIRED_EXPORTS)
+            max_export_bytes = 256 * 1024 * 1024
+            resume_fields: dict[str, Any] = {
+                "resume_exemption": {
+                    "kind": "short-canary",
+                    "reason": (
+                        f"Stage 1 Arena PPO {gpu_norm} family canary probe (15 min base / 30 min "
+                        "timeout): real indexed parity + tiny 3-arch ruler + tiny 2-update "
+                        "train/checkpoint/resume"
+                    ),
+                }
             }
-        }
-        if canary_receipt is not None:
-            canary_block = _build_canary_receipt_binding(canary_receipt, gpu_norm)
-            if retained_canary_handoff:
-                canary_block = {**canary_block, "retained_handoff": True}
-    else:
-        if not math.isfinite(hours) or hours <= 0:
-            raise ValueError(f"--hours must be finite and positive, got {hours}")
-        timeout_minutes = round(float(hours) * 60.0, 2)
-        if timeout_minutes < 6.0:
-            raise ValueError(f"--hours results in timeout_minutes={timeout_minutes} < 6.0 min")
-        est_minutes = round(timeout_minutes / 2.0, 2)
-        base_sec = est_minutes * 60.0
-        eff_sec = timeout_minutes * 60.0
-        headroom_sec = min(480.0, max(60.0, eff_sec * 0.08))
-        max_wall_sec_int = int(max(30.0, eff_sec - headroom_sec))
-        extra_env["ARENA_PPO_MAX_WALL_SECONDS"] = str(max_wall_sec_int)
-        extra_env["ARENA_PPO_HOURS"] = str(float(hours))
-        resolved_train_arch: NetArch | None = None
-        if net_arch is not None:
-            arch_norm = net_arch.strip().lower()
-            if arch_norm not in VALID_NET_ARCHS:
-                raise ValueError(
-                    f"train --net-arch must be one of {VALID_NET_ARCHS}, got {net_arch!r}"
+            canary_block = {
+                "schema": "colab-family-canary/v1",
+                "mode": "probe",
+                "family": FAMILY_SCRIPT,
+            }
+        elif mode == "ruler":
+            if ruler_base_minutes is not None:
+                if not math.isfinite(ruler_base_minutes) or float(ruler_base_minutes) < 3.0:
+                    raise ValueError(
+                        f"--ruler-base-minutes must be >= 3.0 and <= 30.0, got {ruler_base_minutes}"
+                    )
+                if float(ruler_base_minutes) > 30.0:
+                    raise ValueError(
+                        f"--ruler-base-minutes must be <= 30.0 (2x <= 60m acceptance cap), "
+                        f"got {ruler_base_minutes}"
+                    )
+                est_minutes = round(float(ruler_base_minutes), 2)
+                timeout_minutes = round(2.0 * est_minutes, 2)
+                headroom_min = min(8.0, max(2.0, 0.2 * timeout_minutes))
+                wall_guard_sec = int(max(60.0, (timeout_minutes - headroom_min) * 60.0))
+            else:
+                est_minutes = RULER_BASE_MINUTES
+                timeout_minutes = RULER_TIMEOUT_MINUTES
+                wall_guard_sec = int(RULER_WALL_GUARD_SECONDS)
+            base_sec = est_minutes * 60.0
+            eff_sec = timeout_minutes * 60.0
+            extra_env["ARENA_PPO_MAX_WALL_SECONDS"] = str(wall_guard_sec)
+            if net_arch is not None:
+                parsed_archs = _parse_archs_csv(net_arch)
+                extra_env["ARENA_PPO_RULER_ARCHS"] = ",".join(parsed_archs)
+            if ruler_envs is not None:
+                parsed_envs = _parse_envs_csv(ruler_envs)
+                extra_env["ARENA_PPO_RULER_ENVS"] = ",".join(str(v) for v in parsed_envs)
+            if ruler_nets is not None:
+                parsed_nets = _parse_nets_csv(ruler_nets)
+                extra_env["ARENA_PPO_RULER_NETS"] = ",".join(parsed_nets)
+            if no_one_epoch_cell:
+                extra_env["ARENA_PPO_NO_ONE_EPOCH_CELL"] = "1"
+            if no_best_compile:
+                extra_env["ARENA_PPO_NO_BEST_COMPILE"] = "1"
+            if no_larger_minibatch:
+                extra_env["ARENA_PPO_NO_LARGER_MINIBATCH"] = "1"
+            eff_ruler_amp = True if amp is None else bool(amp)
+            extra_env["ARENA_PPO_AMP"] = "1" if eff_ruler_amp else "0"
+            if include_fp32:
+                extra_env["ARENA_PPO_INCLUDE_FP32"] = "1"
+            if compile_model:
+                extra_env["ARENA_PPO_COMPILE"] = "1"
+            job_id = f"arena-ppo-ruler-{gpu_slug}-{attempt}"
+            required_exports = list(RULER_REQUIRED_EXPORTS)
+            max_export_bytes = 128 * 1024 * 1024
+            resume_fields = {
+                "resume_exemption": {
+                    "kind": "acceptance",
+                    "reason": (
+                        f"Stage 1 Arena PPO {gpu_norm} throughput & VRAM science ruler "
+                        "(60m runaway guard; per-cell create-only JSONs + signal-safe partial "
+                        "ruler_result.json)"
+                    ),
+                }
+            }
+            if canary_receipt is not None:
+                canary_block = _build_canary_receipt_binding(canary_receipt, gpu_norm)
+                if retained_canary_handoff:
+                    canary_block = {**canary_block, "retained_handoff": True}
+        else:
+            if not math.isfinite(hours) or hours <= 0:
+                raise ValueError(f"--hours must be finite and positive, got {hours}")
+            timeout_minutes = round(float(hours) * 60.0, 2)
+            if timeout_minutes < 6.0:
+                raise ValueError(f"--hours results in timeout_minutes={timeout_minutes} < 6.0 min")
+            est_minutes = round(timeout_minutes / 2.0, 2)
+            base_sec = est_minutes * 60.0
+            eff_sec = timeout_minutes * 60.0
+            headroom_sec = min(480.0, max(60.0, eff_sec * 0.08))
+            max_wall_sec_int = int(max(30.0, eff_sec - headroom_sec))
+            extra_env["ARENA_PPO_MAX_WALL_SECONDS"] = str(max_wall_sec_int)
+            extra_env["ARENA_PPO_HOURS"] = str(float(hours))
+            resolved_train_arch: NetArch | None = None
+            if net_arch is not None:
+                arch_norm = net_arch.strip().lower()
+                if arch_norm not in VALID_NET_ARCHS:
+                    raise ValueError(
+                        f"train --net-arch must be one of {VALID_NET_ARCHS}, got {net_arch!r}"
+                    )
+                resolved_train_arch = (
+                    "shared_trunk"
+                    if arch_norm == "shared_trunk"
+                    else ("ego_only" if arch_norm == "ego_only" else "per_seat")
                 )
-            resolved_train_arch = (
-                "shared_trunk"
-                if arch_norm == "shared_trunk"
-                else ("ego_only" if arch_norm == "ego_only" else "per_seat")
-            )
-            extra_env["ARENA_PPO_NET_ARCH"] = resolved_train_arch
+                extra_env["ARENA_PPO_NET_ARCH"] = resolved_train_arch
 
-        staged_base_cfg: ArenaPPOConfig | None = None
-        if "resume_checkpoint" in ledger:
-            staged_ckpt_path = pkt_inputs_dir / str(ledger["resume_checkpoint"]["relpath"])
-            import torch as _torch
+            staged_base_cfg: ArenaPPOConfig | None = None
+            if "resume_checkpoint" in ledger:
+                staged_ckpt_path = pkt_inputs_dir / str(ledger["resume_checkpoint"]["relpath"])
+                import torch as _torch
 
-            ckpt_payload = _torch.load(staged_ckpt_path, map_location="cpu", weights_only=False)
-            if isinstance(ckpt_payload, dict) and isinstance(ckpt_payload.get("config"), dict):
-                raw_staged_cfg = dict(ckpt_payload["config"])
-                raw_staged_cfg.setdefault("net_arch", "per_seat")
-                staged_base_cfg = ArenaPPOConfig.from_dict(raw_staged_cfg)
+                ckpt_payload = _torch.load(staged_ckpt_path, map_location="cpu", weights_only=False)
+                if isinstance(ckpt_payload, dict) and isinstance(ckpt_payload.get("config"), dict):
+                    raw_staged_cfg = dict(ckpt_payload["config"])
+                    raw_staged_cfg.setdefault("net_arch", "per_seat")
+                    staged_base_cfg = ArenaPPOConfig.from_dict(raw_staged_cfg)
 
-        if ppo_config is not None:
-            cfg_obj = ppo_config
-            if (
-                resolved_train_arch is not None
-                or net_size is not None
-                or num_envs is not None
-                or amp is not None
-            ):
-                d = cfg_obj.to_dict()
-                if resolved_train_arch is not None and resolved_train_arch != cfg_obj.net_arch:
+            if ppo_config is not None:
+                cfg_obj = ppo_config
+                if (
+                    resolved_train_arch is not None
+                    or net_size is not None
+                    or num_envs is not None
+                    or amp is not None
+                ):
+                    d = cfg_obj.to_dict()
+                    if resolved_train_arch is not None and resolved_train_arch != cfg_obj.net_arch:
+                        d["net_arch"] = resolved_train_arch
+                        d["minibatch_size"] = None
+                        d["actor_chunk_envs"] = None
+                    if net_size is not None and net_size != cfg_obj.net_size:
+                        d["net_size"] = net_size
+                        d["minibatch_size"] = None
+                        d["actor_chunk_envs"] = None
+                    if num_envs is not None:
+                        d["num_envs"] = int(num_envs)
+                    if amp is not None:
+                        d["amp"] = bool(amp)
+                        d["use_bf16_autocast"] = bool(amp)
+                    cfg_obj = ArenaPPOConfig.from_dict(d)
+            elif staged_base_cfg is not None:
+                d = staged_base_cfg.to_dict()
+                if (
+                    resolved_train_arch is not None
+                    and resolved_train_arch != staged_base_cfg.net_arch
+                ):
                     d["net_arch"] = resolved_train_arch
                     d["minibatch_size"] = None
                     d["actor_chunk_envs"] = None
-                if net_size is not None and net_size != cfg_obj.net_size:
+                if net_size is not None and net_size != staged_base_cfg.net_size:
                     d["net_size"] = net_size
                     d["minibatch_size"] = None
                     d["actor_chunk_envs"] = None
                 if num_envs is not None:
                     d["num_envs"] = int(num_envs)
+                if compile_model:
+                    d["compile_model"] = True
                 if amp is not None:
                     d["amp"] = bool(amp)
                     d["use_bf16_autocast"] = bool(amp)
                 cfg_obj = ArenaPPOConfig.from_dict(d)
-        elif staged_base_cfg is not None:
-            d = staged_base_cfg.to_dict()
-            if resolved_train_arch is not None and resolved_train_arch != staged_base_cfg.net_arch:
-                d["net_arch"] = resolved_train_arch
-                d["minibatch_size"] = None
-                d["actor_chunk_envs"] = None
-            if net_size is not None and net_size != staged_base_cfg.net_size:
-                d["net_size"] = net_size
-                d["minibatch_size"] = None
-                d["actor_chunk_envs"] = None
-            if num_envs is not None:
-                d["num_envs"] = int(num_envs)
-            if compile_model:
-                d["compile_model"] = True
-            if amp is not None:
-                d["amp"] = bool(amp)
-                d["use_bf16_autocast"] = bool(amp)
-            cfg_obj = ArenaPPOConfig.from_dict(d)
-        else:
-            cfg_obj = ArenaPPOConfig(
-                net_arch=resolved_train_arch if resolved_train_arch is not None else "shared_trunk",
-                net_size=net_size if net_size is not None else "S",
-                num_envs=int(num_envs) if num_envs is not None else 1024,
-                compile_model=compile_model,
-                amp=(True if amp is None else bool(amp)),
-            )
-        extra_env["ARENA_PPO_AMP"] = "1" if bool(cfg_obj.amp) else "0"
+            else:
+                cfg_obj = ArenaPPOConfig(
+                    net_arch=(
+                        resolved_train_arch if resolved_train_arch is not None else "shared_trunk"
+                    ),
+                    net_size=net_size if net_size is not None else "S",
+                    num_envs=int(num_envs) if num_envs is not None else 1024,
+                    compile_model=compile_model,
+                    amp=(True if amp is None else bool(amp)),
+                )
+            extra_env["ARENA_PPO_AMP"] = "1" if bool(cfg_obj.amp) else "0"
 
-        if staged_base_cfg is not None:
-            staged_dict = staged_base_cfg.to_dict()
-            curr_dict = cfg_obj.to_dict()
-            priority_keys = ("net_arch", "net_size", "num_envs")
-            ordered_keys = list(priority_keys) + sorted(
-                (set(staged_dict) | set(curr_dict)) - set(priority_keys)
-            )
-            for key in ordered_keys:
-                if key in _RESUME_MUTABLE_CONFIG_KEYS:
-                    continue
-                if staged_dict.get(key) != curr_dict.get(key):
+            if staged_base_cfg is not None:
+                staged_dict = staged_base_cfg.to_dict()
+                curr_dict = cfg_obj.to_dict()
+                priority_keys = ("net_arch", "net_size", "num_envs")
+                ordered_keys = list(priority_keys) + sorted(
+                    (set(staged_dict) | set(curr_dict)) - set(priority_keys)
+                )
+                for key in ordered_keys:
+                    if key in _RESUME_MUTABLE_CONFIG_KEYS:
+                        continue
+                    if staged_dict.get(key) != curr_dict.get(key):
+                        raise ValueError(
+                            f"Continuation checkpoint config mismatch on {key!r}: "
+                            f"ckpt={staged_dict.get(key)!r} vs requested={curr_dict.get(key)!r}"
+                        )
+
+            if expected_steps_per_sec is not None:
+                extra_env["ARENA_PPO_EXPECTED_STEPS_PER_SEC"] = str(float(expected_steps_per_sec))
+                if (
+                    not math.isfinite(expected_steps_per_sec)
+                    or float(expected_steps_per_sec) <= 0.0
+                ):
                     raise ValueError(
-                        f"Continuation checkpoint config mismatch on {key!r}: "
-                        f"ckpt={staged_dict.get(key)!r} vs requested={curr_dict.get(key)!r}"
+                        "expected_steps_per_sec must be finite and > 0, "
+                        f"got {expected_steps_per_sec}"
                     )
-
-        if expected_steps_per_sec is not None:
-            extra_env["ARENA_PPO_EXPECTED_STEPS_PER_SEC"] = str(float(expected_steps_per_sec))
-            if not math.isfinite(expected_steps_per_sec) or float(expected_steps_per_sec) <= 0.0:
-                raise ValueError(
-                    f"expected_steps_per_sec must be finite and > 0, got {expected_steps_per_sec}"
+                steps_per_update = (
+                    int(cfg_obj.rollout_len) * int(cfg_obj.num_envs) * int(cfg_obj.num_snakes)
                 )
-            steps_per_update = (
-                int(cfg_obj.rollout_len) * int(cfg_obj.num_envs) * int(cfg_obj.num_snakes)
-            )
-            expected_sec_per_update = float(steps_per_update) / float(expected_steps_per_sec)
-            half_session_sec = 0.5 * eff_sec
-            if expected_sec_per_update > half_session_sec:
-                raise ValueError(
-                    f"Refusing train packet whose single update ({expected_sec_per_update:.1f} s "
-                    f"at {expected_steps_per_sec:.1f} steps/s) exceeds half the {hours:g} h "
-                    f"session ({half_session_sec:.1f} s); reduce --num-envs/rollout_len or "
-                    "increase --hours."
+                expected_sec_per_update = float(steps_per_update) / float(expected_steps_per_sec)
+                half_session_sec = 0.5 * eff_sec
+                if expected_sec_per_update > half_session_sec:
+                    raise ValueError(
+                        f"Refusing train packet whose single update "
+                        f"({expected_sec_per_update:.1f} s at {expected_steps_per_sec:.1f} "
+                        f"steps/s) exceeds half the {hours:g} h session "
+                        f"({half_session_sec:.1f} s); reduce --num-envs/rollout_len or "
+                        "increase --hours."
+                    )
+                if not explicit_max_update_seconds:
+                    cfg_obj = replace(
+                        cfg_obj,
+                        max_update_seconds=compute_max_update_seconds(
+                            cfg_obj, float(expected_steps_per_sec)
+                        ),
+                    )
+                training_plan = build_training_plan(
+                    cfg_obj,
+                    hours=float(hours),
+                    expected_steps_per_sec=float(expected_steps_per_sec),
+                    max_wall_seconds=float(max_wall_sec_int),
                 )
-            if not explicit_max_update_seconds:
+                print(
+                    f"ARENA_PPO_PLAN {json.dumps(training_plan, sort_keys=True)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if ppo_config is None or not explicit_total_updates:
                 cfg_obj = replace(
                     cfg_obj,
-                    max_update_seconds=compute_max_update_seconds(
-                        cfg_obj, float(expected_steps_per_sec)
-                    ),
+                    total_updates=max(int(cfg_obj.total_updates), UNLIMITED_HOURS_TOTAL_UPDATES),
                 )
-            training_plan = build_training_plan(
-                cfg_obj,
-                hours=float(hours),
-                expected_steps_per_sec=float(expected_steps_per_sec),
-                max_wall_seconds=float(max_wall_sec_int),
+            extra_env["ARENA_PPO_CONFIG_JSON"] = json.dumps(cfg_obj.to_dict(), sort_keys=True)
+            job_id = f"arena-ppo-train-{gpu_slug}-{attempt}"
+            required_exports = list(TRAIN_REQUIRED_EXPORTS)
+            max_export_bytes = estimate_max_export_bytes(
+                cfg_obj, measured_checkpoint_bytes=measured_checkpoint_bytes
             )
-            print(
-                f"ARENA_PPO_PLAN {json.dumps(training_plan, sort_keys=True)}",
-                file=sys.stderr,
-                flush=True,
-            )
-        if ppo_config is None or not explicit_total_updates:
-            cfg_obj = replace(
-                cfg_obj,
-                total_updates=max(int(cfg_obj.total_updates), UNLIMITED_HOURS_TOTAL_UPDATES),
-            )
-        extra_env["ARENA_PPO_CONFIG_JSON"] = json.dumps(cfg_obj.to_dict(), sort_keys=True)
-        job_id = f"arena-ppo-train-{gpu_slug}-{attempt}"
-        required_exports = list(TRAIN_REQUIRED_EXPORTS)
-        max_export_bytes = estimate_max_export_bytes(
-            cfg_obj, measured_checkpoint_bytes=measured_checkpoint_bytes
-        )
-        resume_fields = {
-            "resume": {
-                "unit_kind": "checkpoint",
-                "ledger_path": "inputs/verified-ledger.json",
-                "skip_verified": True,
-                "max_outcome_blind_retries": 2,
+            resume_fields = {
+                "resume": {
+                    "unit_kind": "checkpoint",
+                    "ledger_path": "inputs/verified-ledger.json",
+                    "skip_verified": True,
+                    "max_outcome_blind_retries": 2,
+                }
             }
-        }
-        if canary_receipt is not None:
-            canary_block = _build_canary_receipt_binding(canary_receipt, gpu_norm)
-            if retained_canary_handoff:
-                canary_block = {**canary_block, "retained_handoff": True}
+            if canary_receipt is not None:
+                canary_block = _build_canary_receipt_binding(canary_receipt, gpu_norm)
+                if retained_canary_handoff:
+                    canary_block = {**canary_block, "retained_handoff": True}
 
-    unit_cap = math.ceil(((timeout_minutes * rate_uph) / 60.0 - 1e-12) * 10000.0) / 10000.0
-    manifest: dict[str, Any] = {
-        "job_id": job_id[:64],
-        "commit": resolved_commit,
-        "script": FAMILY_SCRIPT,
-        "device": "cuda",
-        "source_paths": source_paths,
-        "requirements": {
-            "gpu": gpu_norm,
-            "allowed_gpus": [gpu_norm],
-            "min_vcpu": 2,
-            "est_minutes": est_minutes,
-        },
-        "timeout_minutes": timeout_minutes,
-        "output_dir": str(out_path),
-        "max_export_bytes": int(max_export_bytes),
-        "inputs": inputs_list,
-        "env": {
-            "COLAB_CLI_REQUIREMENTS": REQUIREMENTS_RELPATH,
-            "ARENA_PPO_SOURCE_COMMIT": resolved_commit,
-            "ARENA_PPO_MODE": mode,
-            "SNAKE_DQN_DEVICE": "cuda",
-            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-            "MAX_JOBS": "4",
-            **extra_env,
-        },
-        "required_exports": required_exports,
-        "budget": {
-            "rate_units_per_hour": rate_uph,
-            "unit_cap": unit_cap,
-            "reserve_units": 0,
-            "other_assignments": {},
-        },
-        **resume_fields,
-        "requirements_file": REQUIREMENTS_RELPATH,
-        "technical_envelope": {
-            "base_seconds": base_sec,
-            "effective_seconds": eff_sec,
-            "forecast_unit_cap": unit_cap,
-            "mode": mode,
-            "gpu": gpu_norm,
-        },
-    }
-    if allow_unmerged_commit:
-        manifest["unmerged_dev_packet"] = True
-    if canary_block is not None:
-        manifest["canary"] = canary_block
-
-    if validate_options_only:
-        assert temp_pkt_ctx is not None
-        temp_pkt_ctx.cleanup()
-        return {
-            "status": "VALIDATED_OPTIONS_ONLY",
-            "mode": mode,
-            "gpu": gpu_norm,
+        unit_cap = math.ceil(((timeout_minutes * rate_uph) / 60.0 - 1e-12) * 10000.0) / 10000.0
+        manifest: dict[str, Any] = {
+            "job_id": job_id[:64],
             "commit": resolved_commit,
+            "script": FAMILY_SCRIPT,
+            "device": "cuda",
+            "source_paths": source_paths,
+            "requirements": {
+                "gpu": gpu_norm,
+                "allowed_gpus": [gpu_norm],
+                "min_vcpu": 2,
+                "est_minutes": est_minutes,
+            },
+            "timeout_minutes": timeout_minutes,
+            "output_dir": str(out_path),
+            "max_export_bytes": int(max_export_bytes),
+            "inputs": inputs_list,
+            "env": {
+                "COLAB_CLI_REQUIREMENTS": REQUIREMENTS_RELPATH,
+                "ARENA_PPO_SOURCE_COMMIT": resolved_commit,
+                "ARENA_PPO_MODE": mode,
+                "SNAKE_DQN_DEVICE": "cuda",
+                "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+                "MAX_JOBS": "4",
+                **extra_env,
+            },
+            "required_exports": required_exports,
+            "budget": {
+                "rate_units_per_hour": rate_uph,
+                "unit_cap": unit_cap,
+                "reserve_units": 0,
+                "other_assignments": {},
+            },
+            **resume_fields,
+            "requirements_file": REQUIREMENTS_RELPATH,
+            "technical_envelope": {
+                "base_seconds": base_sec,
+                "effective_seconds": eff_sec,
+                "forecast_unit_cap": unit_cap,
+                "mode": mode,
+                "gpu": gpu_norm,
+            },
         }
+        if allow_unmerged_commit:
+            manifest["unmerged_dev_packet"] = True
+        if canary_block is not None:
+            manifest["canary"] = canary_block
 
-    if mode == "canary" or canary_receipt is not None:
-        if retained_canary_handoff:
-            from research.colab_cli.supervisor import check_retained_handoff_canary
+        if validate_options_only:
+            return {
+                "status": "VALIDATED_OPTIONS_ONLY",
+                "mode": mode,
+                "gpu": gpu_norm,
+                "commit": resolved_commit,
+            }
 
-            check_retained_handoff_canary(manifest, ROOT)
-        else:
-            colab_canary.check(manifest, ROOT)
+        if mode == "canary" or canary_receipt is not None:
+            if retained_canary_handoff:
+                from research.colab_cli.supervisor import check_retained_handoff_canary
 
-    manifest_path = pkt / "dispatch-manifest.json"
-    _write_json_create_only(manifest_path, manifest)
-    summary: dict[str, Any] = {
-        "packet_dir": str(pkt),
-        "manifest_path": str(manifest_path),
-        "manifest_sha256": sha256_file(manifest_path),
-        "mode": mode,
-        "job_id": manifest["job_id"],
-        "commit": resolved_commit,
-        "gpu": gpu_norm,
-        "timeout_minutes": timeout_minutes,
-        "est_minutes": est_minutes,
-        "max_export_bytes": int(max_export_bytes),
-        "unit_cap": unit_cap,
-    }
-    if training_plan is not None:
-        summary["training_plan"] = training_plan
-    return summary
+                check_retained_handoff_canary(manifest, ROOT)
+            else:
+                colab_canary.check(manifest, ROOT)
+
+        manifest_path = pkt / "dispatch-manifest.json"
+        _write_json_create_only(manifest_path, manifest)
+        summary: dict[str, Any] = {
+            "packet_dir": str(pkt),
+            "manifest_path": str(manifest_path),
+            "manifest_sha256": sha256_file(manifest_path),
+            "mode": mode,
+            "job_id": manifest["job_id"],
+            "commit": resolved_commit,
+            "gpu": gpu_norm,
+            "timeout_minutes": timeout_minutes,
+            "est_minutes": est_minutes,
+            "max_export_bytes": int(max_export_bytes),
+            "unit_cap": unit_cap,
+        }
+        if training_plan is not None:
+            summary["training_plan"] = training_plan
+        return summary
+    finally:
+        if temp_pkt_ctx is not None:
+            temp_pkt_ctx.cleanup()
 
 
 def re_safe_attempt(value: str) -> bool:
