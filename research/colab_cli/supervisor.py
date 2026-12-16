@@ -305,6 +305,21 @@ def validate_handoff_spec(raw: dict[str, Any]) -> dict[str, Any]:
     max_job_timeout = positive(raw.get("max_job_timeout_minutes", 720.0), "max_job_timeout_minutes")
     if max_job_timeout > 1440.0:
         raise Refused("handoff max_job_timeout_minutes must be <= 1440")
+    resolved_job_out = job_output_dir.resolve()
+    for field_name, candidate_str in (
+        ("job_manifest_path", str(job_manifest_path)),
+        ("prepare_log_path", prepare_log_path),
+        ("ops_manifest_target", ops_manifest_target),
+    ):
+        if candidate_str is not None:
+            resolved_candidate = Path(candidate_str).resolve()
+            if resolved_candidate == resolved_job_out or resolved_candidate.is_relative_to(
+                resolved_job_out
+            ):
+                raise Refused(
+                    f"handoff {field_name} ({resolved_candidate}) must not lie inside "
+                    f"job_output_dir ({resolved_job_out})"
+                )
     return {
         "schema": CANARY_HANDOFF_SCHEMA,
         "job_name": job_name,
@@ -3052,8 +3067,26 @@ class Broker:
         spec = validate_handoff_spec(handoff_spec)
         canary_output = Path(m1["output_dir"])
         job_output = Path(spec["job_output_dir"])
-        if canary_output.resolve() == job_output.resolve():
-            raise Refused("canary handoff requires distinct canary and job output directories")
+        resolved_canary_out = canary_output.resolve()
+        resolved_job_out = job_output.resolve()
+        if (
+            resolved_canary_out == resolved_job_out
+            or resolved_job_out.is_relative_to(resolved_canary_out)
+            or resolved_canary_out.is_relative_to(resolved_job_out)
+        ):
+            raise Refused(
+                "canary handoff requires distinct non-nested canary and job output directories"
+            )
+        for field_name in ("job_manifest_path", "prepare_log_path", "ops_manifest_target"):
+            if spec.get(field_name) is not None:
+                resolved_field = Path(spec[field_name]).resolve()
+                if resolved_field == resolved_canary_out or resolved_field.is_relative_to(
+                    resolved_canary_out
+                ):
+                    raise Refused(
+                        f"handoff {field_name} ({resolved_field}) must not lie inside "
+                        f"canary output_dir ({resolved_canary_out})"
+                    )
         total_retention_minutes = (
             float(m1["timeout_minutes"])
             + float(spec["prepare_timeout_seconds"]) / 60.0
@@ -3201,9 +3234,9 @@ class Broker:
                                         "output": str(canary_output),
                                     },
                                 )
-                            stop_verified(cli, retained["endpoint"])
                             cli.deadline = None
                             cli.priced_deadline = None
+                            stop_verified(cli, retained["endpoint"])
                             intent_path.unlink(missing_ok=True)
                             retained["active"].unlink(missing_ok=True)
                         stop_is_verified = True
@@ -3375,8 +3408,10 @@ def main() -> None:
     parser.add_argument("--state-dir", type=Path, default=ACCOUNT_ROOT / "lanes")
     parser.add_argument("--colab", default=str(Path.home() / ".local/bin/colab"))
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("validate", "run"):
-        sub.add_parser(name).add_argument("manifest", type=Path)
+    validate_parser = sub.add_parser("validate")
+    validate_parser.add_argument("manifest", type=Path)
+    validate_parser.add_argument("--handoff-spec", type=Path)
+    sub.add_parser("run").add_argument("manifest", type=Path)
     sub.add_parser("status")
     sub.add_parser("recover").add_argument("record", type=Path)
     chain = sub.add_parser("chain")
@@ -3389,7 +3424,25 @@ def main() -> None:
     args = parser.parse_args()
     try:
         if args.command == "validate":
-            print(json.dumps(validate(json.loads(args.manifest.read_text())), indent=2))
+            validated_manifest = validate(json.loads(args.manifest.read_text()))
+            if args.handoff_spec is not None:
+                from research.colab_cli.canary import is_canary
+
+                if not is_canary(validated_manifest):
+                    raise Refused("canary handoff requires a probe canary primary manifest")
+                validated_spec = validate_handoff_spec(json.loads(args.handoff_spec.read_text()))
+                canary_out = Path(validated_manifest["output_dir"]).resolve()
+                job_out = Path(validated_spec["job_output_dir"]).resolve()
+                if (
+                    canary_out == job_out
+                    or job_out.is_relative_to(canary_out)
+                    or canary_out.is_relative_to(job_out)
+                ):
+                    raise Refused(
+                        "canary handoff requires distinct non-nested canary and job "
+                        "output directories"
+                    )
+            print(json.dumps(validated_manifest, indent=2))
         elif args.command == "status":
             print(json.dumps(Broker(args.state_dir, args.colab).status(), indent=2))
         elif args.command == "recover":

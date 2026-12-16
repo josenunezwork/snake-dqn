@@ -1019,9 +1019,56 @@ def test_ops_dispatch_canary_handoff_dry_run_and_released_membership_evidence(
     with pytest.raises(ops_dispatch.Refused, match="account membership changed"):
         ops_dispatch.membership_evidence(ops, account, ["ep-retained-01"], [])
 
-    # With verified session-release.json, removed endpoint IS proven stopped.
+    # Corrupt/truncated session-release.json must not crash with JSONDecodeError.
+    (can_out / "session-release.json").write_text("{truncated-json", encoding="utf-8")
+    with pytest.raises(ops_dispatch.Refused, match="account membership changed"):
+        ops_dispatch.membership_evidence(ops, account, ["ep-retained-01"], [])
+
+    # Unstopped, errored, or wrong-endpoint session-release.json must also decline.
+    for bad_rel in (
+        {"endpoint": "ep-retained-01", "stop_verified": False, "error": None},
+        {"endpoint": "ep-retained-01", "stop_verified": True, "error": "Refused('stop failed')"},
+        {"endpoint": "ep-other", "stop_verified": True, "error": None},
+    ):
+        (can_out / "session-release.json").write_text(json.dumps(bad_rel), encoding="utf-8")
+        with pytest.raises(ops_dispatch.Refused, match="account membership changed"):
+            ops_dispatch.membership_evidence(ops, account, ["ep-retained-01"], [])
+
+    # Retained receipt with cleanup_error != None must also decline even with valid session-release.
     (can_out / "session-release.json").write_text(
         json.dumps({"endpoint": "ep-retained-01", "stop_verified": True, "error": None}),
+        encoding="utf-8",
+    )
+    (can_out / "receipt.json").write_text(
+        json.dumps(
+            {
+                "job_id": "v3-ppo-canary-l4-m01",
+                "commit": commit,
+                "endpoint": "ep-retained-01",
+                "manifest_sha256": hashlib.sha256(exec_mf_bytes).hexdigest(),
+                "status": "COMPLETED_SESSION_RETAINED",
+                "stop_verified": False,
+                "cleanup_error": "stop failed",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ops_dispatch.Refused, match="account membership changed"):
+        ops_dispatch.membership_evidence(ops, account, ["ep-retained-01"], [])
+
+    # Restore clean retained receipt: verified session-release.json proves removed endpoint stopped.
+    (can_out / "receipt.json").write_text(
+        json.dumps(
+            {
+                "job_id": "v3-ppo-canary-l4-m01",
+                "commit": commit,
+                "endpoint": "ep-retained-01",
+                "manifest_sha256": hashlib.sha256(exec_mf_bytes).hexdigest(),
+                "status": "COMPLETED_SESSION_RETAINED",
+                "stop_verified": False,
+                "cleanup_error": None,
+            }
+        ),
         encoding="utf-8",
     )
     ev = ops_dispatch.membership_evidence(ops, account, ["ep-retained-01"], [])
@@ -1029,25 +1076,25 @@ def test_ops_dispatch_canary_handoff_dry_run_and_released_membership_evidence(
     assert ev["removed"]["ep-retained-01"]["session_release"] == str(
         can_out / "session-release.json"
     )
+    assert (
+        ev["removed"]["ep-retained-01"]["session_release_sha256"]
+        == hashlib.sha256((can_out / "session-release.json").read_bytes()).hexdigest()
+    )
 
-    # Test _validate_dispatch_canary_handoff accepts valid probe + spec and rejects non-probe.
+    # Test _validate_dispatch_canary_handoff accepts valid probe + spec and rejects bad inputs.
     prep_exe = tmp_path / "prep.py"
     prep_exe.write_text(f"#!{sys.executable}\n", encoding="utf-8")
     prep_exe.chmod(0o755)
+    base_spec = {
+        "schema": supervisor.CANARY_HANDOFF_SCHEMA,
+        "job_name": "v3-ppo-train-l4-m02",
+        "job_manifest_path": str(tmp_path / "m02-job-pkt" / "dispatch-manifest.json"),
+        "job_output_dir": str(tmp_path / "m02-job-out"),
+        "prepare_argv": [str(prep_exe), "{canary_receipt}"],
+        "prepare_cwd": str(tmp_path),
+    }
     spec_file = tmp_path / "handoff-spec.json"
-    spec_file.write_text(
-        json.dumps(
-            {
-                "schema": supervisor.CANARY_HANDOFF_SCHEMA,
-                "job_name": "v3-ppo-train-l4-m02",
-                "job_manifest_path": str(tmp_path / "m02-job-pkt" / "dispatch-manifest.json"),
-                "job_output_dir": str(tmp_path / "m02-job-out"),
-                "prepare_argv": [str(prep_exe), "{canary_receipt}"],
-                "prepare_cwd": str(tmp_path),
-            }
-        ),
-        encoding="utf-8",
-    )
+    spec_file.write_text(json.dumps(base_spec), encoding="utf-8")
     valid_probe = {
         "canary": {
             "schema": "colab-family-canary/v1",
@@ -1056,23 +1103,154 @@ def test_ops_dispatch_canary_handoff_dry_run_and_released_membership_evidence(
         },
         "requirements": {"gpu": "L4", "allowed_gpus": ["L4"]},
     }
+    primary_can_out = tmp_path / "m02-can-out"
+    retry_can_out = tmp_path / "m02-can-out-retry-1"
     parsed = ops_dispatch._validate_dispatch_canary_handoff(
         spec_file,
         canary_manifest=valid_probe,
         primary_name="v3-ppo-canary-l4-m02",
-        primary_output=str(tmp_path / "m02-can-out"),
+        primary_output=str(primary_can_out),
         ops=ops,
         control_nice0=False,
         small_config=None,
     )
     assert parsed["job_name"] == "v3-ppo-train-l4-m02"
 
+    # Missing or malformed spec_path must raise ops_dispatch.Refused (not OSError/JSONDecodeError).
+    with pytest.raises(ops_dispatch.Refused, match="cannot read canary handoff spec"):
+        ops_dispatch._validate_dispatch_canary_handoff(
+            tmp_path / "missing-handoff-spec.json",
+            canary_manifest=valid_probe,
+            primary_name="v3-ppo-canary-l4-m02",
+            primary_output=str(primary_can_out),
+            ops=ops,
+            control_nice0=False,
+            small_config=None,
+        )
+    bad_json_spec = tmp_path / "bad-json-spec.json"
+    bad_json_spec.write_text("{not-valid-json", encoding="utf-8")
+    with pytest.raises(ops_dispatch.Refused, match="cannot read canary handoff spec"):
+        ops_dispatch._validate_dispatch_canary_handoff(
+            bad_json_spec,
+            canary_manifest=valid_probe,
+            primary_name="v3-ppo-canary-l4-m02",
+            primary_output=str(primary_can_out),
+            ops=ops,
+            control_nice0=False,
+            small_config=None,
+        )
+
+    # requirements: None and collector-v2 / sandbox_supervision must raise ops_dispatch.Refused.
+    with pytest.raises(ops_dispatch.Refused, match="requirements must be an object"):
+        ops_dispatch._validate_dispatch_canary_handoff(
+            spec_file,
+            canary_manifest={**valid_probe, "requirements": None},
+            primary_name="v3-ppo-canary-l4-m02",
+            primary_output=str(primary_can_out),
+            ops=ops,
+            control_nice0=False,
+            small_config=None,
+        )
+    with pytest.raises(ops_dispatch.Refused, match="collector-v2|sandbox_supervision"):
+        ops_dispatch._validate_dispatch_canary_handoff(
+            spec_file,
+            canary_manifest={
+                **valid_probe,
+                "sandbox_admission": {},
+                "sandbox_supervision": "collector-v2",
+                "output_dir": str(primary_can_out.resolve()),
+            },
+            primary_name="v3-ppo-canary-l4-m02",
+            primary_output=str(primary_can_out),
+            ops=ops,
+            control_nice0=False,
+            small_config=None,
+        )
+
+    # Collision / nesting checks against primary_out, <primary_out>-retry-1, and job_output_dir.
+    collision_cases = [
+        ("eq_primary", {**base_spec, "job_output_dir": str(primary_can_out)}, str(primary_can_out)),
+        ("eq_retry", {**base_spec, "job_output_dir": str(retry_can_out)}, str(primary_can_out)),
+        (
+            "job_inside_primary",
+            {**base_spec, "job_output_dir": str(primary_can_out / "job")},
+            str(primary_can_out),
+        ),
+        (
+            "job_inside_retry",
+            {**base_spec, "job_output_dir": str(retry_can_out / "job")},
+            str(primary_can_out),
+        ),
+        (
+            "primary_inside_job",
+            {**base_spec, "job_output_dir": str(tmp_path / "exp-nest")},
+            str(tmp_path / "exp-nest" / "canary"),
+        ),
+        (
+            "manifest_inside_primary",
+            {
+                **base_spec,
+                "job_manifest_path": str(primary_can_out / "pkt" / "dispatch-manifest.json"),
+            },
+            str(primary_can_out),
+        ),
+        (
+            "manifest_inside_retry",
+            {
+                **base_spec,
+                "job_manifest_path": str(retry_can_out / "pkt" / "dispatch-manifest.json"),
+            },
+            str(primary_can_out),
+        ),
+        (
+            "manifest_inside_job_out",
+            {
+                **base_spec,
+                "job_manifest_path": str(tmp_path / "m02-job-out" / "dispatch-manifest.json"),
+            },
+            str(primary_can_out),
+        ),
+        (
+            "preplog_inside_primary",
+            {**base_spec, "prepare_log_path": str(primary_can_out / "job.prepare.log")},
+            str(primary_can_out),
+        ),
+        (
+            "preplog_inside_retry",
+            {**base_spec, "prepare_log_path": str(retry_can_out / "job.prepare.log")},
+            str(primary_can_out),
+        ),
+        (
+            "preplog_inside_job_out",
+            {**base_spec, "prepare_log_path": str(tmp_path / "m02-job-out" / "job.prepare.log")},
+            str(primary_can_out),
+        ),
+    ]
+    for case_label, bad_spec, case_primary_out in collision_cases:
+        bad_spec_path = tmp_path / f"bad-{case_label}.json"
+        bad_spec_path.write_text(json.dumps(bad_spec), encoding="utf-8")
+        with pytest.raises(
+            ops_dispatch.Refused, match="must not equal or nest|must not lie inside"
+        ):
+            ops_dispatch._validate_dispatch_canary_handoff(
+                bad_spec_path,
+                canary_manifest=valid_probe,
+                primary_name="v3-ppo-canary-l4-m02",
+                primary_output=case_primary_out,
+                ops=ops,
+                control_nice0=False,
+                small_config=None,
+            )
+
     with pytest.raises(ops_dispatch.Refused, match="probe canary manifest"):
         ops_dispatch._validate_dispatch_canary_handoff(
             spec_file,
-            canary_manifest={"canary": {"receipt": {"path": "/x", "sha256": "0" * 64}}},
+            canary_manifest={
+                "canary": {"receipt": {"path": "/x", "sha256": "0" * 64}},
+                "requirements": {"gpu": "L4"},
+            },
             primary_name="v3-ppo-train-l4-notprobe",
-            primary_output=str(tmp_path / "m02-can-out"),
+            primary_output=str(primary_can_out),
             ops=ops,
             control_nice0=False,
             small_config=None,
@@ -1823,6 +2001,67 @@ def test_require_handoff_job_policy_parity_and_secondary_hardening(
         encoding="utf-8",
     )
     assert not ops_dispatch.corroborated_released_other_endpoints(cur_out, cur_log, ev_path)
+
+    # MAJOR #1 regression checks: None/omitted/empty endpoints and wrong-but-equal "ep-other"
+    # endpoints in owner_receipt + session-release.json must all be rejected, as must
+    # stop_verified=False, error!=None, malformed JSON, and non-dict owner_receipt.
+    for bad_owner_ep, bad_rel_doc in (
+        (None, {"endpoint": None, "stop_verified": True, "error": None}),
+        ("", {"endpoint": "", "stop_verified": True, "error": None}),
+        ("ep-other", {"endpoint": "ep-other", "stop_verified": True, "error": None}),
+        ("ep-other", {"endpoint": "ep-owner-1", "stop_verified": True, "error": None}),
+        ("ep-owner-1", {"endpoint": "ep-owner-1", "stop_verified": False, "error": None}),
+        ("ep-owner-1", {"endpoint": "ep-owner-1", "stop_verified": True, "error": "stop error"}),
+    ):
+        owner_payload: dict[str, Any] = {
+            "status": "COMPLETED_SESSION_RETAINED",
+            "stop_verified": False,
+            "cleanup_error": None,
+        }
+        if bad_owner_ep is not None:
+            owner_payload["endpoint"] = bad_owner_ep
+        (owner_out / "receipt.json").write_text(json.dumps(owner_payload), encoding="utf-8")
+        (owner_out / "session-release.json").write_text(json.dumps(bad_rel_doc), encoding="utf-8")
+        assert not ops_dispatch.corroborated_released_other_endpoints(cur_out, cur_log, ev_path)
+
+    # Malformed session-release.json and non-dict owner_receipt return False cleanly.
+    (owner_out / "receipt.json").write_text(
+        json.dumps(
+            {
+                "endpoint": "ep-owner-1",
+                "status": "COMPLETED_SESSION_RETAINED",
+                "stop_verified": False,
+                "cleanup_error": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (owner_out / "session-release.json").write_text("{corrupt", encoding="utf-8")
+    assert not ops_dispatch.corroborated_released_other_endpoints(cur_out, cur_log, ev_path)
+    (owner_out / "receipt.json").write_text("[]", encoding="utf-8")
+    assert not ops_dispatch.corroborated_released_other_endpoints(cur_out, cur_log, ev_path)
+
+    # Normal non-retained receipt (flag-off default path, including receipts omitting "endpoint")
+    # must continue working identically to origin/main.
+    (owner_out / "session-release.json").unlink()
+    (owner_out / "receipt.json").write_text(
+        json.dumps({"status": "PASS", "stop_verified": True, "cleanup_error": None}),
+        encoding="utf-8",
+    )
+    assert ops_dispatch.corroborated_released_other_endpoints(cur_out, cur_log, ev_path)
+
+    # Matching non-empty endpoint in both retained receipt and verified session-release.json passes.
+    (owner_out / "receipt.json").write_text(
+        json.dumps(
+            {
+                "endpoint": "ep-owner-1",
+                "status": "COMPLETED_SESSION_RETAINED",
+                "stop_verified": False,
+                "cleanup_error": None,
+            }
+        ),
+        encoding="utf-8",
+    )
     (owner_out / "session-release.json").write_text(
         json.dumps({"endpoint": "ep-owner-1", "stop_verified": True, "error": None}),
         encoding="utf-8",
@@ -1946,17 +2185,40 @@ def test_broker_handoff_run_m2_failures_pre_exec_and_post_start_stop_gpu(
         }
         state_a.write_text(json.dumps(state), encoding="utf-8")
 
+    orig_stop_verified = supervisor.stop_verified
+    stop_deadline_observations: list[tuple[Any, Any]] = []
+
+    def spy_stop_verified(cli_obj: Any, ep: str) -> None:
+        stop_deadline_observations.append((cli_obj.deadline, cli_obj.priced_deadline))
+        orig_stop_verified(cli_obj, ep)
+
+    monkeypatch.setattr(supervisor, "stop_verified", spy_stop_verified)
+
     with pytest.raises(supervisor.Refused, match="simulated pre-exec m2 input_preflight"):
         supervisor.Broker(case_a / "lanes", bin_a, observer=obs_a).handoff_run(can_mf_a, spec_a)
 
     monkeypatch.setattr(supervisor, "input_preflight", orig_preflight)
+    monkeypatch.setattr(supervisor, "stop_verified", orig_stop_verified)
+    assert stop_deadline_observations == [(None, None)]
     ev_a = [json.loads(line) for line in log_a.read_text(encoding="utf-8").splitlines()]
     assert sum(e["argv"][4] == "new" for e in ev_a) == 1
     assert sum(e["argv"][4] == "stop" for e in ev_a) == 1
     assert list(supervisor.ACCOUNT_ROOT.glob("active-*.json")) == []
     assert list(supervisor.ACCOUNT_ROOT.glob("pending-*.json")) == []
+    assert not job_out_a.exists()
+    can_rcpt_a = json.loads((can_out_a / "receipt.json").read_text())
+    sess_rel_a = json.loads((can_out_a / "session-release.json").read_text())
+    assert sess_rel_a["endpoint"] == can_rcpt_a["endpoint"]
+    assert sess_rel_a["stop_verified"] is True
+    assert sess_rel_a["error"] is None
+    assert sess_rel_a["handoff_phase"] == "job"
+    assert "simulated pre-exec m2 input_preflight" in sess_rel_a["handoff_error"]
     assert json.loads((can_out_a / "receipt-released.json").read_text())["status"] == "PASS"
     res_a = json.loads((can_out_a / "handoff-result.json").read_text())
+    assert res_a["phase"] == "job"
+    assert res_a["job_started"] is True
+    assert res_a["job_receipt"] is None
+    assert res_a["job_status"] is None
     assert res_a["stop_verified"] is True
     assert res_a["canary_passed"] is True
 
@@ -2067,6 +2329,13 @@ def test_broker_handoff_run_m2_failures_pre_exec_and_post_start_stop_gpu(
     job_rcpt_b = json.loads((job_out_b / "receipt.json").read_text())
     assert job_rcpt_b["status"] == "INCOMPLETE"
     assert job_rcpt_b["stop_verified"] is True
+    can_rcpt_b = json.loads((can_out_b / "receipt.json").read_text())
+    sess_rel_b = json.loads((can_out_b / "session-release.json").read_text())
+    assert sess_rel_b["endpoint"] == can_rcpt_b["endpoint"]
+    assert sess_rel_b["stop_verified"] is True
+    assert sess_rel_b["error"] is None
+    assert sess_rel_b["handoff_phase"] == "job"
+    assert "INCOMPLETE" in sess_rel_b["handoff_error"]
     rel_b = json.loads((can_out_b / "receipt-released.json").read_text())
     assert rel_b["status"] == "PASS"
     assert rel_b["stop_verified"] is True
@@ -2074,6 +2343,108 @@ def test_broker_handoff_run_m2_failures_pre_exec_and_post_start_stop_gpu(
     assert res_b["job_started"] is True
     assert res_b["job_status"] == "INCOMPLETE"
     assert res_b["stop_verified"] is True
+
+    # --- Subcase C: m2 fails in phase="validate" before Broker.run(m2) ---
+    case_c = tmp_path / "m2-validate-fail"
+    monkeypatch.setattr(supervisor, "ACCOUNT_ROOT", case_c / "account")
+    bin_c, state_c, log_c = _setup_fake_gpu_colab(monkeypatch, case_c / "colab")
+    can_out_c = case_c / "can-out"
+    can_info_c = prepare_v3_ppo_packet(
+        case_c / "can-pkt",
+        commit=commit,
+        mode="canary",
+        gpu="L4",
+        output_dir=can_out_c,
+        attempt="m2val-01",
+        allow_unmerged_commit=True,
+    )
+    can_mf_c = json.loads(Path(can_info_c["manifest_path"]).read_text(encoding="utf-8"))
+    job_pkt_c = case_c / "job-pkt"
+    job_out_c = case_c / "job-out"
+    spec_c = {
+        "schema": supervisor.CANARY_HANDOFF_SCHEMA,
+        "job_name": "v3-ppo-train-l4-m2val-01",
+        "job_manifest_path": str(job_pkt_c / "dispatch-manifest.json"),
+        "job_output_dir": str(job_out_c),
+        "max_job_timeout_minutes": 10.0,
+        "prepare_argv": [
+            *make_prep_launcher(case_c),
+            "--mode",
+            "train",
+            "--gpu",
+            "L4",
+            "--commit",
+            commit,
+            "--attempt",
+            "m2val-01",
+            "--packet",
+            str(job_pkt_c),
+            "--output-dir",
+            str(job_out_c),
+            "--hours",
+            "1.0",
+            "--allow-unmerged-commit",
+            "--retained-canary-handoff",
+            "--canary-receipt",
+            "{canary_receipt}",
+        ],
+        "prepare_cwd": str(REPO),
+    }
+
+    def obs_c(event: str, context: dict[str, Any]) -> None:
+        if event != "ready":
+            return
+        state = json.loads(state_c.read_text(encoding="utf-8"))
+        session = context["cli"].session
+        remote = state["runtime"][session]
+        remote_root = case_c / "colab" / "remote" / session / remote["root"].lstrip("/")
+        inv = _write_remote_exports(
+            remote_root,
+            {
+                "canary_checks.json": b'{"default_eval_wall_seconds":5.0}',
+                "ruler_result.json": b"{}",
+                "config.json": b"{}",
+                "train_result.json": b"{}",
+                "checkpoints/latest_manifest.json": b"{}",
+            },
+        )
+        remote["terminal"] = {
+            "job_id": context["manifest"]["job_id"],
+            "generation": context["generation"],
+            "status": "succeeded",
+            "returncode": 0,
+            "reason": None,
+            "exports": inv,
+            "export_scanner": {"name": "runtime._exports", "inventory": inv},
+            "canary_observations": [
+                {
+                    "cuda_decisions": 3,
+                    "device": "cuda:0",
+                    "package": "research/v3_ppo",
+                    "caller": "research/v3_ppo/ruler.py",
+                    "operation": "torch.argmax",
+                    "shape": [4, 6],
+                    "root": remote["root"],
+                }
+            ],
+        }
+        state_c.write_text(json.dumps(state), encoding="utf-8")
+
+    with pytest.raises(supervisor.Refused, match="exceeds max_job_timeout_minutes"):
+        supervisor.Broker(case_c / "lanes", bin_c, observer=obs_c).handoff_run(can_mf_c, spec_c)
+
+    ev_c = [json.loads(line) for line in log_c.read_text(encoding="utf-8").splitlines()]
+    assert sum(e["argv"][4] == "new" for e in ev_c) == 1
+    assert sum(e["argv"][4] == "stop" for e in ev_c) == 1
+    sess_rel_c = json.loads((can_out_c / "session-release.json").read_text())
+    assert sess_rel_c["stop_verified"] is True
+    assert sess_rel_c["error"] is None
+    assert sess_rel_c["handoff_phase"] == "validate"
+    res_c = json.loads((can_out_c / "handoff-result.json").read_text())
+    assert res_c["phase"] == "validate"
+    assert res_c["job_started"] is False
+    assert res_c["job_receipt"] is None
+    assert res_c["stop_verified"] is True
 
 
 def test_broker_handoff_run_succeeds_on_reuse_at_per_type_gpu_cap(
@@ -2248,6 +2619,32 @@ def test_broker_handoff_run_arena_ppo_end_to_end_and_symlink_tempdir_guards(
             allow_unmerged_commit=True,
             validate_options_only=True,
         )
+    dangling_out = tmp_path / "dangling-arena-out"
+    dangling_out.symlink_to(tmp_path / "missing-out-target")
+    with pytest.raises(FileExistsError):
+        prepare_arena_ppo_packet(
+            tmp_path / "fresh-arena-pkt",
+            commit=commit,
+            mode="train",
+            gpu="L4",
+            hours=1.0,
+            output_dir=dangling_out,
+            allow_unmerged_commit=True,
+            validate_options_only=True,
+        )
+    dangling_v3_out = tmp_path / "dangling-v3-out"
+    dangling_v3_out.symlink_to(tmp_path / "missing-v3-out-target")
+    with pytest.raises(FileExistsError):
+        prepare_v3_ppo_packet(
+            tmp_path / "fresh-v3-pkt",
+            commit=commit,
+            mode="train",
+            gpu="L4",
+            hours=1.0,
+            output_dir=dangling_v3_out,
+            allow_unmerged_commit=True,
+            validate_options_only=True,
+        )
 
     # 2. TemporaryDirectory created under validate_options_only=True is cleaned up on ValueError.
     created_temp_dirs: list[Path] = []
@@ -2412,9 +2809,10 @@ def test_broker_handoff_prepare_timeout_and_interrupt_kill_process_group(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """prepare timeout and BaseException kill the child process group; log is create-only."""
+    """prepare timeout and BaseException kill the child process group and tear down live GPU."""
+    real_sleep = time.sleep
     monkeypatch.setattr(supervisor, "ACCOUNT_ROOT", tmp_path / "account")
-    monkeypatch.setattr(supervisor.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(supervisor.time, "sleep", lambda s: real_sleep(min(float(s), 0.01)))
     monkeypatch.setenv("FAKE_COLAB_OWN_RATE", "1.54")
     commit, _ = _make_pinned_transport_commit(monkeypatch, tmp_path)
     binary, state_path, log_path = _setup_fake_gpu_colab(monkeypatch, tmp_path / "colab")
@@ -2457,45 +2855,52 @@ def test_broker_handoff_prepare_timeout_and_interrupt_kill_process_group(
         "prepare_argv": [str(slow_prep), "{canary_receipt}"],
         "prepare_cwd": str(REPO),
         "prepare_log_path": str(prep_log),
-        "prepare_timeout_seconds": 0.4,
+        "prepare_timeout_seconds": 1.5,
     }
     with pytest.raises(supervisor.Refused, match="prepare_log_path already exists"):
         supervisor.validate_handoff_spec(spec)
     prep_log.unlink()
 
-    def observer(event: str, context: dict[str, Any]) -> None:
-        if event != "ready":
-            return
-        state = json.loads(state_path.read_text(encoding="utf-8"))
-        session = context["cli"].session
-        remote = state["runtime"][session]
-        remote_root = tmp_path / "colab" / "remote" / session / remote["root"].lstrip("/")
-        files = {name: b"{}" for name in CANARY_REQUIRED_EXPORTS}
-        inv = _write_remote_exports(remote_root, files)
-        remote["terminal"] = {
-            "job_id": context["manifest"]["job_id"],
-            "generation": context["generation"],
-            "status": "succeeded",
-            "returncode": 0,
-            "reason": None,
-            "exports": inv,
-            "export_scanner": {"name": "runtime._exports", "inventory": inv},
-            "canary_observations": [
-                {
-                    "cuda_decisions": 2,
-                    "device": "cuda:0",
-                    "package": "research/v3_ppo",
-                    "caller": "research/v3_ppo/ruler.py",
-                    "operation": "torch.argmax",
-                    "shape": [4, 6],
-                    "root": remote["root"],
-                }
-            ],
-        }
-        state_path.write_text(json.dumps(state), encoding="utf-8")
+    def make_canary_observer(st_path: Path, colab_root: Path) -> Any:
+        def observer(event: str, context: dict[str, Any]) -> None:
+            if event != "ready":
+                return
+            state = json.loads(st_path.read_text(encoding="utf-8"))
+            session = context["cli"].session
+            remote = state["runtime"][session]
+            remote_root = colab_root / "remote" / session / remote["root"].lstrip("/")
+            files = {name: b"{}" for name in CANARY_REQUIRED_EXPORTS}
+            inv = _write_remote_exports(remote_root, files)
+            remote["terminal"] = {
+                "job_id": context["manifest"]["job_id"],
+                "generation": context["generation"],
+                "status": "succeeded",
+                "returncode": 0,
+                "reason": None,
+                "exports": inv,
+                "export_scanner": {"name": "runtime._exports", "inventory": inv},
+                "canary_observations": [
+                    {
+                        "cuda_decisions": 2,
+                        "device": "cuda:0",
+                        "package": "research/v3_ppo",
+                        "caller": "research/v3_ppo/ruler.py",
+                        "operation": "torch.argmax",
+                        "shape": [4, 6],
+                        "root": remote["root"],
+                    }
+                ],
+            }
+            st_path.write_text(json.dumps(state), encoding="utf-8")
+
+        return observer
 
     with pytest.raises(supervisor.Refused, match="handoff prepare timed out"):
-        supervisor.Broker(tmp_path / "lanes", binary, observer=observer).handoff_run(can_mf, spec)
+        supervisor.Broker(
+            tmp_path / "lanes",
+            binary,
+            observer=make_canary_observer(state_path, tmp_path / "colab"),
+        ).handoff_run(can_mf, spec)
 
     assert prep_log.is_file()
     spawned_pids = json.loads(pids_file.read_text(encoding="utf-8"))
@@ -2507,7 +2912,7 @@ def test_broker_handoff_prepare_timeout_and_interrupt_kill_process_group(
                 os.kill(pid, 0)
             except ProcessLookupError:
                 break
-            time.sleep(0.02)
+            real_sleep(0.02)
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
 
@@ -2518,37 +2923,56 @@ def test_broker_handoff_prepare_timeout_and_interrupt_kill_process_group(
     assert list(supervisor.ACCOUNT_ROOT.glob("pending-*.json")) == []
     assert json.loads((can_out / "receipt-released.json").read_text())["status"] == "PASS"
 
-    # Also verify BaseException (KeyboardInterrupt) during communicate kills the process group.
+    # Also verify BaseException (KeyboardInterrupt) during prepare inside Broker.handoff_run kills
+    # the child process group AND stops/verifies the retained GPU session in finally:.
     pids_file.unlink()
+    monkeypatch.setattr(supervisor, "ACCOUNT_ROOT", tmp_path / "account-int")
+    bin_int, state_int, log_int = _setup_fake_gpu_colab(monkeypatch, tmp_path / "colab-int")
+    can_out_int = tmp_path / "can-int-out"
+    can_info_int = prepare_v3_ppo_packet(
+        tmp_path / "can-int-pkt",
+        commit=commit,
+        mode="canary",
+        gpu="L4",
+        output_dir=can_out_int,
+        attempt="prepint-01",
+        allow_unmerged_commit=True,
+    )
+    can_mf_int = json.loads(Path(can_info_int["manifest_path"]).read_text(encoding="utf-8"))
     orig_popen = supervisor.subprocess.Popen
-    real_procs: list[subprocess.Popen[str]] = []
 
     def interrupt_popen(*args: Any, **kwargs: Any) -> Any:
         proc = orig_popen(*args, **kwargs)
-        real_procs.append(proc)
-        orig_comm = proc.communicate
+        if args and isinstance(args[0], list) and args[0] and args[0][0] == str(slow_prep):
+            orig_comm = proc.communicate
 
-        def raise_kbd(*_ca: Any, **_ck: Any) -> tuple[str, str]:
-            wait_end = time.time() + 2.0
-            while not pids_file.is_file() and time.time() < wait_end:
-                time.sleep(0.02)
-            raise KeyboardInterrupt("simulated interrupt")
+            def raise_kbd(*_ca: Any, **_ck: Any) -> tuple[str, str]:
+                wait_end = time.time() + 5.0
+                while not pids_file.is_file() and time.time() < wait_end:
+                    real_sleep(0.02)
+                raise KeyboardInterrupt("simulated interrupt")
 
-        proc.communicate = raise_kbd  # type: ignore[method-assign]
-        _ = orig_comm
+            proc.communicate = raise_kbd  # type: ignore[method-assign]
+            _ = orig_comm
         return proc
 
     monkeypatch.setattr(supervisor.subprocess, "Popen", interrupt_popen)
+    spec_int = {
+        **spec,
+        "job_name": "v3-ppo-train-l4-prepint-01",
+        "job_manifest_path": str(tmp_path / "job-int-pkt" / "dispatch-manifest.json"),
+        "job_output_dir": str(tmp_path / "job-int-out"),
+        "prepare_log_path": None,
+        "prepare_timeout_seconds": 30.0,
+    }
     with pytest.raises(KeyboardInterrupt, match="simulated interrupt"):
-        supervisor.Broker._run_handoff_prepare(
-            {
-                **spec,
-                "prepare_log_path": None,
-                "prepare_timeout_seconds": 30.0,
-            },
-            can_out / "receipt.json",
-        )
+        supervisor.Broker(
+            tmp_path / "lanes-int",
+            bin_int,
+            observer=make_canary_observer(state_int, tmp_path / "colab-int"),
+        ).handoff_run(can_mf_int, spec_int)
     monkeypatch.setattr(supervisor.subprocess, "Popen", orig_popen)
+
     int_pids = json.loads(pids_file.read_text(encoding="utf-8"))
     for pid in int_pids:
         deadline = time.time() + 3.0
@@ -2557,9 +2981,22 @@ def test_broker_handoff_prepare_timeout_and_interrupt_kill_process_group(
                 os.kill(pid, 0)
             except ProcessLookupError:
                 break
-            time.sleep(0.02)
+            real_sleep(0.02)
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
+    int_events = [json.loads(line) for line in log_int.read_text(encoding="utf-8").splitlines()]
+    assert sum(e["argv"][4] == "new" for e in int_events) == 1
+    assert sum(e["argv"][4] == "stop" for e in int_events) == 1
+    assert list(supervisor.ACCOUNT_ROOT.glob("active-*.json")) == []
+    assert list(supervisor.ACCOUNT_ROOT.glob("pending-*.json")) == []
+    int_rel = json.loads((can_out_int / "session-release.json").read_text())
+    assert int_rel["stop_verified"] is True
+    assert int_rel["error"] is None
+    assert int_rel["handoff_phase"] == "prepare"
+    int_res = json.loads((can_out_int / "handoff-result.json").read_text())
+    assert int_res["phase"] == "prepare"
+    assert int_res["stop_verified"] is True
+    assert "KeyboardInterrupt" in int_res["error"]
 
 
 def test_dispatch_sh_canary_handoff_automatic_retry_on_accounting_failure(tmp_path: Path) -> None:
@@ -2601,6 +3038,9 @@ def test_dispatch_sh_canary_handoff_automatic_retry_on_accounting_failure(tmp_pa
         "from pathlib import Path\n"
         "args = sys.argv[1:]\n"
         "if '--handoff-spec' in args:\n"
+        "    if os.environ.get('REJECT_HANDOFF_SPEC') == '1':\n"
+        "        sys.stderr.write('unrecognized arguments: --handoff-spec\\n')\n"
+        "        raise SystemExit(2)\n"
         "    idx = args.index('--handoff-spec')\n"
         "    spec_path = Path(args[idx + 1])\n"
         "    action = args[idx - 2]\n"
@@ -2611,6 +3051,19 @@ def test_dispatch_sh_canary_handoff_automatic_retry_on_accounting_failure(tmp_pa
         "    manifest_path = Path(args[-1])\n"
         "manifest = json.loads(manifest_path.read_text())\n"
         "if action == 'validate':\n"
+        "    if os.environ.get('FAIL_VALIDATE') == '1':\n"
+        "        sys.stderr.write('simulated broker validate failure\\n')\n"
+        "        raise SystemExit(1)\n"
+        "    raise SystemExit(0)\n"
+        "if action == 'run':\n"
+        "    output = Path(manifest['output_dir'])\n"
+        "    output.mkdir(parents=True)\n"
+        "    (output / 'manifest.json').write_text(json.dumps(manifest))\n"
+        "    (output / 'rate-calibration.json').write_text(json.dumps({'status': 'PASS'}))\n"
+        "    (output / 'receipt.json').write_text(json.dumps({\n"
+        "        'status': 'PASS', 'stop_verified': True, 'cleanup_error': None\n"
+        "    }))\n"
+        "    time.sleep(0.03)\n"
         "    raise SystemExit(0)\n"
         "assert action == 'handoff-run' and spec_path is not None\n"
         "count_file = Path(os.environ['RUN_COUNT'])\n"
@@ -2729,6 +3182,71 @@ def test_dispatch_sh_canary_handoff_automatic_retry_on_accounting_failure(tmp_pa
         OPS_ALLOC_LOCK_TIMEOUT_SECONDS="5",
         SNAKE_DQN_PYTHON=sys.executable,
     )
+    # Optional #5: --dry-run validates --handoff-spec through --broker's supervisor_launcher.
+    dry_bad_broker = subprocess.run(
+        [
+            str(REPO / "tools/ops/dispatch.sh"),
+            "--dry-run",
+            "v3-ppo-canary-l4-r01",
+            str(manifest_file),
+            "--broker",
+            str(broker),
+            "--cwd",
+            str(broker),
+            "--canary-handoff",
+            str(spec_file),
+        ],
+        env={**env, "REJECT_HANDOFF_SPEC": "1"},
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert dry_bad_broker.returncode != 0
+    assert "unrecognized arguments: --handoff-spec" in dry_bad_broker.stderr
+
+    dry_ok = subprocess.run(
+        [
+            str(REPO / "tools/ops/dispatch.sh"),
+            "--dry-run",
+            "v3-ppo-canary-l4-r01",
+            str(manifest_file),
+            "--broker",
+            str(broker),
+            "--cwd",
+            str(broker),
+            "--canary-handoff",
+            str(spec_file),
+        ],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert dry_ok.returncode == 0, dry_ok.stderr
+    assert "PASS_DRY_RUN v3-ppo-canary-l4-r01 handoff_job=v3-ppo-train-l4-r01" in dry_ok.stdout
+
+    # MINOR #4: pre-launch failure between mkdir(ops/dispatch/<job_name>) and start() must remove
+    # ops/dispatch/<job_name> so job_name is not leaked.
+    prelaunch_fail = subprocess.run(
+        [
+            str(REPO / "tools/ops/dispatch.sh"),
+            "v3-ppo-canary-l4-prefail",
+            str(manifest_file),
+            "--broker",
+            str(broker),
+            "--cwd",
+            str(broker),
+            "--canary-handoff",
+            str(spec_file),
+        ],
+        env={**env, "FAIL_VALIDATE": "1"},
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert prelaunch_fail.returncode != 0
+    assert not (ops / "dispatch" / "v3-ppo-train-l4-r01").exists()
+
     res = subprocess.run(
         [
             str(REPO / "tools/ops/dispatch.sh"),
@@ -2765,6 +3283,15 @@ def test_dispatch_sh_canary_handoff_automatic_retry_on_accounting_failure(tmp_pa
     )
     assert snap0.is_file()
     assert snap1.is_file()
+    assert (ops / "dispatch" / "v3-ppo-train-l4-r01").is_dir()
+    expected_ops_target = str(ops / "manifests" / "v3-ppo-train-l4-r01.json")
+    for snap in (snap0, snap1):
+        snap_doc = json.loads(snap.read_text(encoding="utf-8"))
+        assert snap_doc["schema"] == supervisor.CANARY_HANDOFF_SCHEMA
+        assert snap_doc["job_name"] == "v3-ppo-train-l4-r01"
+        assert snap_doc["job_output_dir"] == str(tmp_path / "job-output")
+        assert snap_doc["job_manifest_path"] == str(tmp_path / "job-pkt" / "dispatch-manifest.json")
+        assert snap_doc["ops_manifest_target"] == expected_ops_target
     assert (ops / "manifests" / "v3-ppo-train-l4-r01.json").is_file()
     rows = [json.loads(line) for line in trace_file.read_text(encoding="utf-8").splitlines()]
     assert len(rows) == 2
@@ -2772,3 +3299,66 @@ def test_dispatch_sh_canary_handoff_automatic_retry_on_accounting_failure(tmp_pa
     assert rows[0]["spec"] == str(snap0)
     assert rows[1]["output"] == f"{can_out}-retry-1"
     assert rows[1]["spec"] == str(snap1)
+
+    # MINOR #7: ops/dispatch/v3-ppo-train-l4-r01 fences colliding reuse of job_name, while an
+    # unrelated flag-off dispatch still succeeds cleanly.
+    other_manifest = tmp_path / "other-manifest.json"
+    other_manifest.write_text(
+        json.dumps(
+            {
+                "job_id": "v3-ppo-canary-l4-other01",
+                "commit": commit,
+                "output_dir": str(tmp_path / "other-output"),
+                "requirements": {"gpu": "L4", "allowed_gpus": ["L4"]},
+                "budget": {"other_assignments": {}},
+                "canary": {
+                    "schema": "colab-family-canary/v1",
+                    "mode": "probe",
+                    "family": "research/v3_ppo/job.sh",
+                },
+                "resume_exemption": {"kind": "short-canary", "reason": "probe canary"},
+                "timeout_minutes": 30,
+            }
+        ),
+        encoding="utf-8",
+    )
+    colliding = subprocess.run(
+        [
+            str(REPO / "tools/ops/dispatch.sh"),
+            "v3-ppo-train-l4-r01",
+            str(other_manifest),
+            "--broker",
+            str(broker),
+            "--cwd",
+            str(broker),
+        ],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert colliding.returncode != 0
+    assert "dispatch identity already used" in colliding.stderr
+
+    unrelated = subprocess.run(
+        [
+            str(REPO / "tools/ops/dispatch.sh"),
+            "v3-ppo-canary-l4-other01",
+            str(other_manifest),
+            "--broker",
+            str(broker),
+            "--cwd",
+            str(broker),
+        ],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert unrelated.returncode == 0, unrelated.stderr
+    assert "allocation=success" in unrelated.stdout
+    unrelated_log = ops / "logs" / "v3-ppo-canary-l4-other01.log"
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and "EXIT=" not in unrelated_log.read_text(encoding="utf-8"):
+        time.sleep(0.02)
+    assert "EXIT=0" in unrelated_log.read_text(encoding="utf-8")
