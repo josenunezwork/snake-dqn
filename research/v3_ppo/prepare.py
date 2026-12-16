@@ -498,12 +498,18 @@ def _stage_validate_options(opts: PreparePacketOptions) -> _ValidatedPacketConte
         parse_recipe_overrides(opts.recipe_overrides, source_label="recipe_overrides")
     if opts.recipe_json is not None:
         parse_recipe_overrides(opts.recipe_json, source_label="--recipe-json")
+    if opts.retained_canary_handoff:
+        if opts.mode == "canary":
+            raise ValueError("--retained-canary-handoff is only supported for non-canary modes")
+        if opts.canary_receipt is None and not opts.validate_options_only:
+            raise ValueError("--retained-canary-handoff requires --canary-receipt")
     if opts.mode == "canary" and opts.canary_receipt is not None:
         raise ValueError("canary mode produces a canary receipt and cannot bind --canary-receipt")
     if (
         opts.mode in ("ruler", "train", "eval")
         and opts.canary_receipt is None
         and not opts.allow_missing_canary_receipt
+        and not opts.validate_options_only
     ):
         raise ValueError(
             f"--mode {opts.mode} requires canary_receipt <path/to/receipt.json> "
@@ -528,12 +534,19 @@ def _stage_validate_options(opts: PreparePacketOptions) -> _ValidatedPacketConte
             / f"v3-ppo-{opts.mode}-{gpu_slug}-{opts.attempt}"
             / "output"
         )
-    out_path = Path(raw_out_dir).resolve()
-    if out_path.exists():
+    raw_out_path = Path(raw_out_dir)
+    out_path = raw_out_path.resolve()
+    if (
+        raw_out_path.exists()
+        or raw_out_path.is_symlink()
+        or out_path.exists()
+        or out_path.is_symlink()
+    ):
         raise FileExistsError(f"output_dir must be a fresh non-existent directory: {out_path}")
 
-    pkt_dir = Path(opts.packet_dir).resolve()
-    if pkt_dir.exists():
+    raw_pkt_dir = Path(opts.packet_dir)
+    pkt_dir = raw_pkt_dir.resolve()
+    if raw_pkt_dir.exists() or raw_pkt_dir.is_symlink() or pkt_dir.exists() or pkt_dir.is_symlink():
         raise FileExistsError(f"packet_dir must be a fresh non-existent directory: {pkt_dir}")
 
     prior = _resolve_prior_spec(opts)
@@ -574,6 +587,8 @@ def _stage_validate_options(opts: PreparePacketOptions) -> _ValidatedPacketConte
         }
     elif opts.canary_receipt is not None:
         canary_block = _build_canary_receipt_binding(opts.canary_receipt, gpu_norm)
+        if opts.retained_canary_handoff:
+            canary_block = {**canary_block, "retained_handoff": True}
         if opts.mode == "train":
             canary_eval_metrics = _extract_canary_eval_metrics(opts.canary_receipt)
         elif opts.mode == "eval":
@@ -597,6 +612,30 @@ def _stage_validate_options(opts: PreparePacketOptions) -> _ValidatedPacketConte
 def prepare_packet_from_options(opts: PreparePacketOptions) -> dict[str, Any]:
     """Execute all five packet preparation stages on a ``PreparePacketOptions`` instance."""
     ctx = _stage_validate_options(opts)
+    if opts.validate_options_only:
+        if (
+            opts.mode == "eval"
+            and opts.canary_receipt is None
+            and opts.assume_ms_per_tick is None
+            and not opts.wants_anchor
+        ):
+            _resolve_and_validate_eval_layout(opts, ctx)
+        else:
+            from dataclasses import replace as _dc_replace
+
+            check_opts = (
+                _dc_replace(opts, allow_missing_canary_receipt=True)
+                if opts.canary_receipt is None
+                else opts
+            )
+            sized_check = _stage_size_and_memory_checks(check_opts, ctx)
+            _stage_export_caps(check_opts, ctx, sized_check)
+        return {
+            "status": "VALIDATED_OPTIONS_ONLY",
+            "mode": opts.mode,
+            "gpu": ctx.gpu_norm,
+            "commit": ctx.resolved_commit,
+        }
     sized = _stage_size_and_memory_checks(opts, ctx)
     capped = _stage_export_caps(opts, ctx, sized)
 
@@ -687,6 +726,8 @@ def prepare_v3_ppo_packet(
     prior_kind: str = "auto",
     canary_receipt: Path | str | None = None,
     allow_missing_canary_receipt: bool = False,
+    retained_canary_handoff: bool = False,
+    validate_options_only: bool = False,
     ppo_config: V3PPOConfig | None = None,
     recipe_json: str | Path | None = None,
     recipe_overrides: Mapping[str, Any] | None = None,
@@ -728,6 +769,8 @@ def prepare_v3_ppo_packet(
         output_dir=_optional_path(output_dir),
         prior_output_dir=_optional_path(prior_output_dir),
         canary_receipt=_optional_path(canary_receipt),
+        retained_canary_handoff=bool(retained_canary_handoff),
+        validate_options_only=bool(validate_options_only),
         historical_pool=tuple(Path(p) for p in historical_pool),
         log_update_times=bool(log_update_times),
     )

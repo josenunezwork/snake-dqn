@@ -121,6 +121,8 @@ class PreparePacketOptions:
     prior_weights_only: bool = False  # stage only the prior's weights; fresh optimizer (opt-in)
     canary_receipt: Path | None = None
     allow_missing_canary_receipt: bool = False
+    retained_canary_handoff: bool = False
+    validate_options_only: bool = False
     ppo_config: V3PPOConfig | None = None
     recipe_json: str | Path | None = None
     recipe_overrides: Mapping[str, Any] | None = None
