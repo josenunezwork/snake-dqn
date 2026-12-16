@@ -922,14 +922,19 @@ def start(
     gpu_receipt: Path | None = None,
     sandbox_test_receipt: Path | None = None,
     sandbox_lease: Path | None = None,
+    canary_handoff_spec: Path | None = None,
 ) -> None:
     """Submit one shell command with preserved argument boundaries and exit evidence."""
     packet = read_json(manifest)
     collector = sandbox_collector_directory(packet)
     if collector is not None and (collector.exists() or collector.is_symlink()):
         raise Refused("collector evidence path already exists")
-    if collector is not None and (control_nice0 or small_bench_config is not None):
+    if collector is not None and (
+        control_nice0 or small_bench_config is not None or canary_handoff_spec is not None
+    ):
         raise Refused("collector-v2 cannot be combined with another host launch adapter")
+    if canary_handoff_spec is not None and (control_nice0 or small_bench_config is not None):
+        raise Refused("canary handoff cannot be combined with control-nice0 or small-bench")
     if control_nice0 and control_admission is None:
         raise Refused("missing create-only Colab control admission")
     colab = Path.home() / ".local/bin/colab"
@@ -938,14 +943,18 @@ def start(
     _record_broker_transport(log.parent.parent, name, broker)
     log.touch(exist_ok=False)
     register(log.parent.parent, log, name)
+    run_args = (
+        ["handoff-run", str(manifest), "--handoff-spec", str(canary_handoff_spec)]
+        if canary_handoff_spec is not None
+        else ["run", str(manifest)]
+    )
     launcher = [
         str(supervisor_launcher(broker, packet)),
         "--state-dir",
         str(state),
         "--colab",
         str(colab),
-        "run",
-        str(manifest),
+        *run_args,
     ]
     if small_bench_config is not None:
         # A host-only CLI front door checks capture age at the actual `new`
@@ -2236,11 +2245,23 @@ def corroborated_released_other_endpoints(
                         owner_receipt = read_json(owner_receipt_path)
                     except (OSError, ValueError):
                         return False
-                    if (
-                        owner_receipt.get("stop_verified") is not True
-                        or owner_receipt.get("cleanup_error") is not None
-                    ):
+                    if owner_receipt.get("cleanup_error") is not None:
                         return False
+                    if owner_receipt.get("stop_verified") is not True:
+                        if owner_receipt.get("status") != "COMPLETED_SESSION_RETAINED":
+                            return False
+                        release_path = Path(owner_output) / "session-release.json"
+                        if not release_path.is_file():
+                            return False
+                        try:
+                            release_doc = read_json(release_path)
+                        except (OSError, ValueError):
+                            return False
+                        if (
+                            release_doc.get("stop_verified") is not True
+                            or release_doc.get("error") is not None
+                        ):
+                            return False
     return True
 
 
@@ -2446,16 +2467,37 @@ def membership_evidence(
             endpoint = receipt.get("endpoint")
             if (
                 endpoint in removed
-                and receipt.get("stop_verified") is True
                 and receipt.get("manifest_sha256") == binding["executed_manifest_sha256"]
                 and receipt.get("job_id") == packet["job_id"]
                 and receipt.get("commit") == packet["commit"]
             ):
-                evidence["removed"][endpoint] = {
-                    **binding,
-                    "receipt": str(receipt_path),
-                    "receipt_sha256": hashlib.sha256(receipt_path.read_bytes()).hexdigest(),
-                }
+                if receipt.get("stop_verified") is True:
+                    evidence["removed"][endpoint] = {
+                        **binding,
+                        "receipt": str(receipt_path),
+                        "receipt_sha256": hashlib.sha256(receipt_path.read_bytes()).hexdigest(),
+                    }
+                elif (
+                    endpoint not in evidence["removed"]
+                    and receipt.get("status") == "COMPLETED_SESSION_RETAINED"
+                    and (output / "session-release.json").is_file()
+                ):
+                    release_path = output / "session-release.json"
+                    release_doc = read_json(release_path)
+                    if (
+                        release_doc.get("stop_verified") is True
+                        and release_doc.get("error") is None
+                        and release_doc.get("endpoint") == endpoint
+                    ):
+                        evidence["removed"][endpoint] = {
+                            **binding,
+                            "receipt": str(receipt_path),
+                            "receipt_sha256": hashlib.sha256(receipt_path.read_bytes()).hexdigest(),
+                            "session_release": str(release_path),
+                            "session_release_sha256": hashlib.sha256(
+                                release_path.read_bytes()
+                            ).hexdigest(),
+                        }
         for path in sorted(account.glob("active-*.json")) if current else ():
             record = read_json(path)
             endpoint, session = record.get("endpoint"), record.get("session")
@@ -2881,6 +2923,60 @@ def dispatch_preferred(
     )
 
 
+def _validate_dispatch_canary_handoff(
+    spec_path: Path,
+    *,
+    canary_manifest: dict[str, Any],
+    primary_name: str,
+    primary_output: str,
+    ops: Path,
+    control_nice0: bool,
+    small_config: Path | None,
+) -> dict[str, Any]:
+    """Validate an opt-in ``--canary-handoff`` specification before lock or allocation."""
+    from research.colab_cli.supervisor import Refused as SupervisorRefused
+    from research.colab_cli.supervisor import validate_handoff_spec
+
+    if control_nice0 or small_config is not None:
+        raise Refused("--canary-handoff cannot be combined with control-nice0 or small-bench")
+    for forbidden in (
+        "sandbox_admission",
+        "operational_admission",
+        "p1_attempt2",
+        "timing_calibration",
+    ):
+        if forbidden in canary_manifest:
+            raise Refused(f"--canary-handoff forbids {forbidden} manifests")
+    if "prefer" in canary_manifest.get("requirements", {}):
+        raise Refused("--canary-handoff cannot be combined with requirements.prefer")
+    canary_meta = canary_manifest.get("canary")
+    if (
+        not isinstance(canary_meta, dict)
+        or canary_meta.get("schema") != "colab-family-canary/v1"
+        or canary_meta.get("mode") != "probe"
+    ):
+        raise Refused("--canary-handoff requires a colab-family-canary/v1 probe canary manifest")
+    raw_spec = read_json(spec_path.resolve())
+    try:
+        validated = validate_handoff_spec(raw_spec)
+    except SupervisorRefused as exc:
+        raise Refused(str(exc)) from exc
+    job_name = validated["job_name"]
+    if job_name in {primary_name, f"{primary_name}-retry-1"} or job_name.endswith("-retry-1"):
+        raise Refused(f"handoff job_name {job_name!r} collides with primary/retry dispatch name")
+    if Path(validated["job_output_dir"]).resolve() == Path(primary_output).resolve():
+        raise Refused("handoff job_output_dir must differ from canary output_dir")
+    for candidate in (
+        ops / "dispatch" / job_name,
+        ops / "logs" / f"{job_name}.log",
+        ops / "manifests" / f"{job_name}.json",
+        ops / "manifests" / f"{job_name}.live.json",
+    ):
+        if candidate.exists() or candidate.is_symlink():
+            raise Refused(f"handoff dispatch identity already used: {candidate}")
+    return validated
+
+
 def dispatch(args: argparse.Namespace) -> str:
     """Validate first, then serialize one allocation and at most one exact retry."""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", args.name):
@@ -3000,6 +3096,18 @@ def dispatch(args: argparse.Namespace) -> str:
             cwd=cwd,
         )
     offline = bool(getattr(args, "dry_run", False))
+    handoff_arg = getattr(args, "canary_handoff", None)
+    handoff_spec: dict[str, Any] | None = None
+    if handoff_arg is not None:
+        handoff_spec = _validate_dispatch_canary_handoff(
+            handoff_arg,
+            canary_manifest=value,
+            primary_name=args.name,
+            primary_output=output,
+            ops=ops,
+            control_nice0=control_nice0,
+            small_config=small_config,
+        )
     qualified(broker, ops, **({"offline": True} if offline else {}))
     qualified(broker, ops, ref=commit, **({"offline": True} if offline else {}))
     if "prefer" in value.get("requirements", {}):
@@ -3016,6 +3124,11 @@ def dispatch(args: argparse.Namespace) -> str:
                 raise Refused(f"dispatch identity already used: {candidate}")
         with tempfile.TemporaryDirectory(prefix="dispatch-validate-") as temporary:
             validate(broker, cwd, Path(temporary) / "state", manifest, Path(temporary) / "log")
+        if handoff_spec is not None:
+            return (
+                f"PASS_DRY_RUN {args.name} handoff_job={handoff_spec['job_name']} "
+                "allocations=0 live_accounting=NOT_CHECKED"
+            )
         return f"PASS_DRY_RUN {args.name} allocations=0 live_accounting=NOT_CHECKED"
     for subdir in ("logs", "state", "manifests", "dispatch"):
         (ops / subdir).mkdir(parents=True, exist_ok=True)
@@ -3040,6 +3153,16 @@ def dispatch(args: argparse.Namespace) -> str:
         ):
             if candidate.exists():
                 raise Refused(f"dispatch identity already used: {candidate}")
+        if handoff_spec is not None:
+            handoff_spec = _validate_dispatch_canary_handoff(
+                handoff_arg,
+                canary_manifest=value,
+                primary_name=args.name,
+                primary_output=output,
+                ops=ops,
+                control_nice0=control_nice0,
+                small_config=small_config,
+            )
         _preflight_session_caps(
             [value],
             ops=ops,
@@ -3048,6 +3171,8 @@ def dispatch(args: argparse.Namespace) -> str:
         )
         # Create-only name reservation also fences two clients dispatched concurrently.
         (ops / "dispatch" / args.name).mkdir()
+        if handoff_spec is not None:
+            (ops / "dispatch" / handoff_spec["job_name"]).mkdir()
         log = ops / "logs" / f"{args.name}.log"
         if log.exists():
             raise Refused(f"log already exists (name reused): {log}")
@@ -3120,6 +3245,19 @@ def dispatch(args: argparse.Namespace) -> str:
                     "sandbox_test_receipt": test_receipt,
                     "sandbox_lease": lease,
                 }
+            handoff_launch: dict[str, Any] = {}
+            if handoff_spec is not None:
+                handoff_snapshot = ops / "dispatch" / args.name / f"{name}.canary-handoff.json"
+                write_create_only_json(
+                    handoff_snapshot,
+                    {
+                        **handoff_spec,
+                        "ops_manifest_target": str(
+                            ops / "manifests" / f"{handoff_spec['job_name']}.json"
+                        ),
+                    },
+                )
+                handoff_launch = {"canary_handoff_spec": handoff_snapshot}
             start(
                 broker,
                 cwd,
@@ -3132,6 +3270,7 @@ def dispatch(args: argparse.Namespace) -> str:
                 control_admission=control_admission,
                 **({"small_bench_config": small_config} if small_config is not None else {}),
                 **sandbox_launch,
+                **handoff_launch,
             )
             outcome = wait_allocation(
                 Path(output), log, deadline, poll, accounting_evidence=evidence
@@ -3216,6 +3355,11 @@ def main() -> int:
     parser.add_argument("--review-token")
     parser.add_argument("--small-bench-config", type=Path)
     parser.add_argument(
+        "--canary-handoff",
+        type=Path,
+        help="opt-in colab-canary-handoff/v1 spec to hand a passing canary GPU straight to its job",
+    )
+    parser.add_argument(
         "--dry-run", action="store_true", help="validate without reserving or allocating"
     )
     args = parser.parse_args()
@@ -3223,6 +3367,13 @@ def main() -> int:
     try:
         if args.dry_run and (args.chain_manifest or args.retention_acceptance is not None):
             raise Refused("dry-run supports only the ordinary single-job path")
+        if args.canary_handoff is not None and (
+            args.chain_manifest
+            or args.retention_acceptance is not None
+            or args.retention_minutes is not None
+            or args.retention_units is not None
+        ):
+            raise Refused("--canary-handoff supports only the single-allocation probe canary path")
         if args.colab_control_nice0 and (
             args.retention_acceptance is not None or args.chain_manifest
         ):

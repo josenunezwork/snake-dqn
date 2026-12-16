@@ -365,6 +365,22 @@ def _add_continuation_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--prior-kind", choices=PRIOR_KINDS, default="auto")
     parser.add_argument("--canary-receipt", type=Path, default=None)
     parser.add_argument("--allow-missing-canary-receipt", action="store_true")
+    parser.add_argument(
+        "--retained-canary-handoff",
+        action="store_true",
+        help=(
+            "Opt-in: bind a live COMPLETED_SESSION_RETAINED canary receipt for an active "
+            "same-session Broker handoff (default: off)."
+        ),
+    )
+    parser.add_argument(
+        "--validate-options-only",
+        action="store_true",
+        help=(
+            "Opt-in: validate CLI flags, commit, prior artifacts, layout, and VRAM offline "
+            "without writing packet files (default: off)."
+        ),
+    )
     parser.add_argument("--ppo-config-json", type=str, default=None)
     parser.add_argument(
         "--recipe-json",
@@ -534,7 +550,7 @@ def options_from_cli_args(
         The packet options.
     """
     if args.mode in ("ruler", "train", "eval") and args.canary_receipt is None:
-        if not args.allow_missing_canary_receipt:
+        if not args.allow_missing_canary_receipt and not args.validate_options_only:
             msg = (
                 f"--mode {args.mode} requires --canary-receipt <path/to/receipt.json> "
                 "(pass --allow-missing-canary-receipt only for offline schema inspection)"
@@ -635,6 +651,8 @@ def options_from_cli_args(
         prior_kind=args.prior_kind,
         canary_receipt=args.canary_receipt,
         allow_missing_canary_receipt=bool(args.allow_missing_canary_receipt),
+        retained_canary_handoff=bool(args.retained_canary_handoff),
+        validate_options_only=bool(args.validate_options_only),
         ppo_config=ppo_cfg,
         recipe_json=args.recipe_json,
         allow_recipe_change=bool(args.allow_recipe_change),

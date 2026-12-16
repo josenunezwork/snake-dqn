@@ -678,7 +678,12 @@ def _stage_write_manifest(
         manifest["canary"] = sized.canary_block
 
     if opts.mode == "canary" or opts.canary_receipt is not None:
-        colab_canary.check(manifest, root)
+        if opts.retained_canary_handoff:
+            from research.colab_cli.supervisor import check_retained_handoff_canary
+
+            check_retained_handoff_canary(manifest, root)
+        else:
+            colab_canary.check(manifest, root)
 
     manifest_path = pkt_dir / "dispatch-manifest.json"
     _write_json_create_only(manifest_path, manifest)

@@ -146,7 +146,216 @@ def positive(value: Any, name: str) -> float:
     return float(value)
 
 
-def validate(manifest: dict[str, Any], repo: Path | None = None) -> dict[str, Any]:
+CANARY_HANDOFF_SCHEMA = "colab-canary-handoff/v1"
+CANARY_HANDOFF_RESULT_SCHEMA = "colab-canary-handoff-result/v1"
+_HANDOFF_BLOCK_RE = re.compile(
+    r"^\s*(?:BLOCK|HOLD)\b|RUNTIME BLOCKED|do not run this|PREPARED_NOT_DISPATCHED"
+)
+
+
+def check_retained_handoff_canary(
+    manifest: dict[str, Any],
+    repo: Path | None = None,
+    *,
+    expected_receipt_path: Path | None = None,
+    expected_session: str | None = None,
+) -> None:
+    """Validate a job manifest bound to a live COMPLETED_SESSION_RETAINED canary receipt.
+
+    Verifies the retained receipt's create-only status and optional live session
+    identity, then delegates every family, transport, input-coverage, export,
+    hardware, and CUDA-observation check to sealed ``canary.check`` via an
+    ephemeral directory view without modifying the canary output directory.
+    """
+    from research.colab_cli import canary
+
+    repo = REPO if repo is None else repo
+    if canary.is_canary(manifest):
+        raise canary.CanaryError("retained canary handoff target cannot itself be a probe canary")
+    request = manifest.get("canary")
+    if not isinstance(request, dict) or request.get("retained_handoff") is not True:
+        raise canary.CanaryError(
+            "retained canary handoff requires canary.retained_handoff=true on target manifest"
+        )
+    binding = request.get("receipt")
+    if not isinstance(binding, dict) or not re.fullmatch(
+        r"[0-9a-f]{64}", str(binding.get("sha256", ""))
+    ):
+        raise canary.CanaryError("dispatch requires a SHA-bound family canary receipt")
+    path = Path(str(binding.get("path", ""))).expanduser()
+    if not path.is_absolute() or not path.is_file() or canary.digest(path) != binding["sha256"]:
+        raise canary.CanaryError("canary receipt is missing or its SHA256 differs")
+    if expected_receipt_path is not None and path.resolve() != expected_receipt_path.resolve():
+        raise canary.CanaryError("handoff job does not bind the active session's canary receipt")
+    receipt = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(receipt, dict):
+        raise canary.CanaryError("canary receipt must be a JSON object")
+    if (
+        receipt.get("status") != "COMPLETED_SESSION_RETAINED"
+        or receipt.get("stop_verified") is not False
+        or receipt.get("error")
+        or receipt.get("cleanup_error")
+        or receipt.get("failure_class") is not None
+        or not isinstance(receipt.get("canary_evidence"), dict)
+    ):
+        raise canary.CanaryError(
+            "retained canary handoff requires a clean COMPLETED_SESSION_RETAINED canary receipt"
+        )
+    if expected_session is not None and receipt.get("session") != expected_session:
+        raise canary.CanaryError("retained canary receipt session differs from live session")
+
+    source_output = path.parent
+    with tempfile.TemporaryDirectory(prefix="canary-handoff-check-") as temp_dir:
+        temp_output = Path(temp_dir)
+        for item_name in ("manifest.json", "upload-measurement.json", "hardware.json", "exports"):
+            src_item = source_output / item_name
+            if src_item.exists():
+                (temp_output / item_name).symlink_to(src_item.resolve())
+        temp_receipt_path = temp_output / "receipt.json"
+        released_view = {**receipt, "status": "PASS", "stop_verified": True}
+        temp_receipt_path.write_text(json.dumps(released_view, sort_keys=True), encoding="utf-8")
+        manifest_view = json.loads(json.dumps(manifest))
+        manifest_view["canary"] = {
+            "receipt": {
+                "path": str(temp_receipt_path),
+                "sha256": canary.digest(temp_receipt_path),
+            }
+        }
+        canary.check(manifest_view, repo)
+
+
+def validate_handoff_spec(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate a ``colab-canary-handoff/v1`` specification before allocation."""
+    if not isinstance(raw, dict) or raw.get("schema") != CANARY_HANDOFF_SCHEMA:
+        raise Refused(f"canary handoff spec requires schema {CANARY_HANDOFF_SCHEMA!r}")
+    job_name = raw.get("job_name")
+    if not isinstance(job_name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", job_name):
+        raise Refused("handoff job_name must contain only letters, digits, dot, underscore, hyphen")
+    raw_manifest_path = raw.get("job_manifest_path")
+    if not isinstance(raw_manifest_path, str) or not Path(raw_manifest_path).is_absolute():
+        raise Refused("handoff job_manifest_path must be an absolute path")
+    job_manifest_path = Path(raw_manifest_path)
+    if job_manifest_path.exists() or job_manifest_path.is_symlink():
+        raise Refused(f"handoff job_manifest_path already exists: {job_manifest_path}")
+    raw_output_dir = raw.get("job_output_dir")
+    if not isinstance(raw_output_dir, str) or not Path(raw_output_dir).is_absolute():
+        raise Refused("handoff job_output_dir must be an absolute path")
+    job_output_dir = Path(raw_output_dir)
+    if job_output_dir.exists() or job_output_dir.is_symlink():
+        raise Refused(f"handoff job_output_dir already exists: {job_output_dir}")
+    prepare_argv = raw.get("prepare_argv")
+    if (
+        not isinstance(prepare_argv, list)
+        or not prepare_argv
+        or any(not isinstance(tok, str) or not tok for tok in prepare_argv)
+    ):
+        raise Refused("handoff prepare_argv must be a nonempty list of nonempty strings")
+    executable = Path(prepare_argv[0])
+    if not executable.is_absolute() or not executable.is_file():
+        raise Refused("handoff prepare_argv[0] must be an existing absolute executable")
+    if not any("{canary_receipt}" in tok for tok in prepare_argv):
+        raise Refused("handoff prepare_argv must include the {canary_receipt} placeholder")
+    raw_cwd = raw.get("prepare_cwd")
+    if not isinstance(raw_cwd, str) or not Path(raw_cwd).is_absolute():
+        raise Refused("handoff prepare_cwd must be an absolute directory")
+    prepare_cwd = Path(raw_cwd)
+    if not prepare_cwd.is_dir():
+        raise Refused(f"handoff prepare_cwd does not exist: {prepare_cwd}")
+    raw_log = raw.get("prepare_log_path")
+    prepare_log_path: str | None = None
+    if raw_log is not None:
+        if not isinstance(raw_log, str) or not Path(raw_log).is_absolute():
+            raise Refused("handoff prepare_log_path must be an absolute path when set")
+        prepare_log_path = str(Path(raw_log))
+    raw_ops_manifest = raw.get("ops_manifest_target")
+    ops_manifest_target: str | None = None
+    if raw_ops_manifest is not None:
+        if not isinstance(raw_ops_manifest, str) or not Path(raw_ops_manifest).is_absolute():
+            raise Refused("handoff ops_manifest_target must be an absolute path when set")
+        ops_path = Path(raw_ops_manifest)
+        if ops_path.exists() or ops_path.is_symlink():
+            raise Refused(f"handoff ops_manifest_target already exists: {ops_path}")
+        ops_manifest_target = str(ops_path)
+    prepare_timeout = positive(
+        raw.get("prepare_timeout_seconds", 300.0), "prepare_timeout_seconds"
+    )
+    if prepare_timeout > 600.0:
+        raise Refused("handoff prepare_timeout_seconds must be <= 600")
+    max_job_timeout = positive(
+        raw.get("max_job_timeout_minutes", 720.0), "max_job_timeout_minutes"
+    )
+    if max_job_timeout > 1440.0:
+        raise Refused("handoff max_job_timeout_minutes must be <= 1440")
+    return {
+        "schema": CANARY_HANDOFF_SCHEMA,
+        "job_name": job_name,
+        "job_manifest_path": str(job_manifest_path),
+        "job_output_dir": str(job_output_dir),
+        "prepare_argv": list(prepare_argv),
+        "prepare_cwd": str(prepare_cwd),
+        "prepare_log_path": prepare_log_path,
+        "ops_manifest_target": ops_manifest_target,
+        "prepare_timeout_seconds": prepare_timeout,
+        "max_job_timeout_minutes": max_job_timeout,
+    }
+
+
+def _require_handoff_job_policy(manifest: dict[str, Any]) -> None:
+    """Enforce dispatch-equivalent resume and admission policies on a handed-off job."""
+    if manifest.get("scientific_admission") is False:
+        raise Refused("manifest scientific_admission=false")
+    forbidden_keys = (
+        "operational_admission",
+        "sandbox_admission",
+        "p1_attempt2",
+        "colab_control_nice0",
+        "timing_calibration",
+    )
+    for key in forbidden_keys:
+        if key in manifest:
+            raise Refused(f"canary handoff forbids special admission block {key!r}")
+    if "prefer" in manifest.get("requirements", {}):
+        raise Refused("canary handoff target cannot declare requirements.prefer")
+    if not isinstance(manifest.get("budget", {}).get("other_assignments", {}), dict):
+        raise Refused("budget.other_assignments must be a map")
+    if "resume" in manifest and "resume_exemption" in manifest:
+        raise Refused("declare resume or resume_exemption, never both")
+    if "resume_exemption" in manifest:
+        exemption = manifest["resume_exemption"]
+        if not isinstance(exemption, dict) or exemption.get("kind") not in (
+            "short-canary",
+            "acceptance",
+        ):
+            raise Refused("resume_exemption.kind must be short-canary or acceptance")
+        reason = exemption.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise Refused("resume_exemption.reason must be nonempty")
+        timeout = positive(manifest.get("timeout_minutes"), "timeout_minutes")
+        limit = 40.0 if exemption["kind"] == "short-canary" else 60.0
+        if timeout > limit:
+            raise Refused(
+                f"{exemption['kind']} resume exemption requires timeout_minutes <= {int(limit)}"
+            )
+        return
+    resume = manifest.get("resume")
+    if not isinstance(resume, dict):
+        raise Refused("manifest requires a resume block (or declared resume_exemption)")
+    for field in ("unit_kind", "ledger_path"):
+        if not isinstance(resume.get(field), str) or not resume[field].strip():
+            raise Refused(f"resume.{field} must be nonempty")
+    if resume.get("skip_verified") is not True:
+        raise Refused("resume.skip_verified must be true")
+    retries = resume.get("max_outcome_blind_retries")
+    if type(retries) is not int or retries != 2:
+        raise Refused("resume.max_outcome_blind_retries must be the integer 2")
+
+
+def validate(
+    manifest: dict[str, Any],
+    repo: Path | None = None,
+    *,
+    retained_handoff: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Validate inputs and a conservatively priced whole-session envelope."""
     repo = REPO if repo is None else repo
     m = json.loads(json.dumps(manifest))
@@ -272,7 +481,19 @@ def validate(manifest: dict[str, Any], repo: Path | None = None) -> dict[str, An
     from research.colab_cli.canary import CanaryError, check
 
     try:
-        check(m, repo)
+        if retained_handoff is not None:
+            check_retained_handoff_canary(
+                m,
+                repo,
+                expected_receipt_path=retained_handoff.get("receipt_path"),
+                expected_session=retained_handoff.get("session"),
+            )
+        else:
+            if isinstance(m.get("canary"), dict) and m["canary"].get("retained_handoff"):
+                raise Refused(
+                    "retained_handoff manifest can only run inside an active Broker handoff"
+                )
+            check(m, repo)
     except CanaryError as exc:
         raise Refused(str(exc)) from exc
     return m
@@ -1437,7 +1658,12 @@ class Broker:
         ACCOUNT_ROOT.chmod(0o700)
 
     def run(self, manifest: dict[str, Any], retained: dict[str, Any] | None = None) -> None:
-        m = validate(manifest)
+        handoff_canary = (retained or {}).get("handoff_canary")
+        m = (
+            validate(manifest, retained_handoff=handoff_canary)
+            if handoff_canary is not None
+            else validate(manifest)
+        )
         # Public release assets are re-checked for every job immediately before
         # this broker can reserve units or request an assignment.
         public_preflight = input_preflight(m)
@@ -1619,9 +1845,14 @@ class Broker:
                     measured_before = dict(usage_before)
                     if reusing:
                         measured_before["assignments"] -= 1
-                        measured_before["rate"] -= retained.get(
-                            "observed_rate_units_per_hour"
-                        ) or retained.get("informational_rate_units_per_hour", 0.0)
+                        measured_before["rate"] = max(
+                            0.0,
+                            measured_before["rate"]
+                            - (
+                                retained.get("observed_rate_units_per_hour")
+                                or retained.get("informational_rate_units_per_hour", 0.0)
+                            ),
+                        )
                     accounting = admit_account(
                         account_before, measured_before, m["budget"], active_records=reservations
                     )
@@ -1716,7 +1947,28 @@ class Broker:
                             cleanup = f"ALLOCATION_UNRESOLVED: {redact(repr(exc))}"
                         if not endpoint:
                             cleanup = cleanup or "ALLOCATION_UNRESOLVED: retained pending record"
-                    keep = bool(retained is not None and not error)
+                    from research.colab_cli.canary import evidence, is_canary
+
+                    retain_requested = bool(
+                        retained is not None and retained.get("retain_after", True)
+                    )
+                    preverified_canary_evidence: dict[str, Any] | None = None
+                    if retain_requested and not error and not cleanup and is_canary(m):
+                        preview_receipt = {
+                            "job_id": job,
+                            "generation": generation,
+                            "commit": m["commit"],
+                            "manifest_sha256": sha256(output / "manifest.json"),
+                            "terminal": terminal,
+                            "exports": exports,
+                            "transfers": cli.transfer_records,
+                        }
+                        try:
+                            preverified_canary_evidence = evidence(m, preview_receipt, output, REPO)
+                        except Exception as exc:
+                            error = redact(repr(exc))
+                            failure_class = "SUPERVISOR"
+                    keep = bool(retain_requested and not error and not cleanup)
                     if endpoint and not keep:
                         try:
                             with (
@@ -1748,6 +2000,11 @@ class Broker:
                                 usage_after = cli.usage()
                             except BaseException as exc:
                                 error = error or f"final usage unavailable: {redact(repr(exc))}"
+                        if reusing and retained is not None:
+                            retained["release_attempted"] = True
+                            retained["released"] = cleanup is None
+                            retained["release_cleanup_error"] = cleanup
+                            retained["usage_after"] = usage_after
                     if not keep and not cleanup and m.get("backup_dir"):
                         try:
                             self.backup(output, m["backup_dir"], job, generation)
@@ -1788,16 +2045,17 @@ class Broker:
                         ),
                         "stop_verified": bool(endpoint and not cleanup and not keep),
                     }
-                    from research.colab_cli.canary import evidence, is_canary
-
-                    if is_canary(m) and receipt["status"] == "PASS":
-                        try:
-                            receipt["canary_evidence"] = evidence(m, receipt, output, REPO)
-                        except Exception as exc:
-                            error = redact(repr(exc))
-                            receipt.update(
-                                error=error, status="INCOMPLETE", failure_class="SUPERVISOR"
-                            )
+                    if is_canary(m):
+                        if preverified_canary_evidence is not None:
+                            receipt["canary_evidence"] = preverified_canary_evidence
+                        elif receipt["status"] == "PASS":
+                            try:
+                                receipt["canary_evidence"] = evidence(m, receipt, output, REPO)
+                            except Exception as exc:
+                                error = redact(repr(exc))
+                                receipt.update(
+                                    error=error, status="INCOMPLETE", failure_class="SUPERVISOR"
+                                )
                     write_once(output / "receipt.json", receipt)
                     if keep:
                         retained.update(
@@ -1877,6 +2135,15 @@ class Broker:
             record = json.loads(active.read_text())
             record["observed_rate_units_per_hour"] = observed
             record["rate_measurement_unavailable"] = observed is None
+            if retained is not None and retained.get("endpoint"):
+                record["unit_cap"] = (
+                    retained["unit_cap"]
+                    if retained.get("unit_cap") is not None
+                    else m["budget"].get("unit_cap")
+                )
+                record["reserve_units"] = m["budget"].get("reserve_units", 0)
+                record["rate_units_per_hour"] = m["budget"]["rate_units_per_hour"]
+                record["priced_rate_units_per_hour"] = m["budget"]["rate_units_per_hour"]
             replacement = active.with_name(f".calibrated-{uuid.uuid4().hex}.json")
             try:
                 write_once(replacement, record)
@@ -2577,6 +2844,303 @@ class Broker:
                     for spec in retained.get("backups", []):
                         self.backup(*spec)
 
+    @staticmethod
+    def _run_handoff_prepare(spec: dict[str, Any], canary_receipt_path: Path) -> None:
+        """Run the Mac-side job prepare argv inside a bounded, killable process group."""
+        import signal
+
+        argv = [
+            tok.replace("{canary_receipt}", str(canary_receipt_path))
+            for tok in spec["prepare_argv"]
+        ]
+        prep_env = {
+            key: os.environ[key]
+            for key in (
+                "HOME",
+                "PATH",
+                "TMPDIR",
+                "USER",
+                "LOGNAME",
+                "LANG",
+                "LC_ALL",
+                "GIT_INDEX_FILE",
+            )
+            if key in os.environ
+        }
+        for key, val in os.environ.items():
+            if key.startswith("SNAKE_TEST_"):
+                prep_env[key] = val
+        prep_env.update(
+            {
+                "OMP_NUM_THREADS": "1",
+                "MKL_NUM_THREADS": "1",
+                "OPENBLAS_NUM_THREADS": "1",
+                "NUMBA_NUM_THREADS": "1",
+                "VECLIB_MAXIMUM_THREADS": "1",
+                "OMP_THREAD_LIMIT": "1",
+                "TORCHINDUCTOR_COMPILE_THREADS": "1",
+                "PYTHONUNBUFFERED": "1",
+            }
+        )
+        proc = subprocess.Popen(
+            argv,
+            cwd=spec["prepare_cwd"],
+            env=prep_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            start_new_session=True,
+        )
+        timed_out = False
+        try:
+            stdout, _ = proc.communicate(timeout=float(spec["prepare_timeout_seconds"]))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            stdout, _ = proc.communicate()
+        log_target = spec.get("prepare_log_path")
+        if log_target is not None:
+            log_path = Path(log_target)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text(stdout or "", encoding="utf-8")
+        if timed_out:
+            raise Refused(
+                f"handoff prepare timed out after {spec['prepare_timeout_seconds']}s: "
+                f"{redact((stdout or '')[-1000:])}"
+            )
+        if proc.returncode != 0:
+            raise Refused(
+                f"handoff prepare failed ({proc.returncode}): {redact((stdout or '')[-1500:])}"
+            )
+
+    def handoff_run(self, canary_manifest: dict[str, Any], handoff_spec: dict[str, Any]) -> None:
+        """Run a probe canary and hand its live GPU straight to the prepared job on PASS."""
+        from research.colab_cli.canary import is_canary
+
+        m1 = validate(canary_manifest)
+        if not is_canary(m1):
+            raise Refused("canary handoff requires a probe canary primary manifest")
+        spec = validate_handoff_spec(handoff_spec)
+        canary_output = Path(m1["output_dir"])
+        job_output = Path(spec["job_output_dir"])
+        if canary_output.resolve() == job_output.resolve():
+            raise Refused("canary handoff requires distinct canary and job output directories")
+        total_retention_minutes = (
+            float(m1["timeout_minutes"])
+            + float(spec["prepare_timeout_seconds"]) / 60.0
+            + float(spec["max_job_timeout_minutes"])
+            + 5.0
+        )
+        started = time.monotonic()
+        retained: dict[str, Any] = {
+            "deadline": started + total_retention_minutes * 60.0 - 45.0,
+            "retain_after": True,
+        }
+        phase = "canary"
+        canary_passed = False
+        job_started = False
+        m2_job_id: str | None = None
+        failure: BaseException | None = None
+        try:
+            self.run(m1, retained)
+            canary_receipt_path = canary_output / "receipt.json"
+            canary_passed = True
+            phase = "prepare"
+            cli: CLI = retained["cli"]
+            old_root, old_gen = retained["completed"][-1]
+            # Keep the canary root's Contents lease renewed while Mac-side prepare runs.
+            cli.start_lease(old_root, old_gen, m1["lease_seconds"])
+            try:
+                self.renew_retained(cli, retained)
+                self._run_handoff_prepare(spec, canary_receipt_path)
+                phase = "validate"
+                job_manifest_file = Path(spec["job_manifest_path"])
+                if not job_manifest_file.is_file():
+                    raise Refused(
+                        f"handoff prepare did not produce job manifest: {job_manifest_file}"
+                    )
+                dispatch_txt = job_manifest_file.parent / "DISPATCH.txt"
+                if dispatch_txt.is_file():
+                    blocked = [
+                        line
+                        for line in dispatch_txt.read_text(
+                            encoding="utf-8", errors="replace"
+                        ).splitlines()
+                        if _HANDOFF_BLOCK_RE.search(line) and "live inventory" not in line.lower()
+                    ]
+                    if blocked:
+                        raise Refused(f"{dispatch_txt} has BLOCK/HOLD instructions: {blocked}")
+                m2_raw = json.loads(job_manifest_file.read_text(encoding="utf-8"))
+                if not isinstance(m2_raw, dict):
+                    raise Refused("handoff job manifest must be a JSON object")
+                if is_canary(m2_raw):
+                    raise Refused("handoff target manifest cannot be a probe canary")
+                _require_handoff_job_policy(m2_raw)
+                if m2_raw.get("job_id") == m1["job_id"]:
+                    raise Refused("handoff job_id must differ from canary job_id")
+                if m2_raw.get("commit") != m1["commit"]:
+                    raise Refused("handoff job commit differs from canary commit")
+                m2_req = m2_raw.get("requirements", {})
+                if not isinstance(m2_req, dict) or m2_req.get("gpu") != m1["requirements"]["gpu"]:
+                    raise Refused("handoff job GPU differs from canary GPU")
+                if m2_req.get("allowed_gpus", [m2_req["gpu"]]) != [m1["requirements"]["gpu"]]:
+                    raise Refused("handoff job allowed_gpus differs from canary GPU")
+                if (
+                    not isinstance(m2_raw.get("output_dir"), str)
+                    or Path(m2_raw["output_dir"]).resolve() != job_output.resolve()
+                ):
+                    raise Refused("handoff job output_dir differs from declared spec")
+                m2_timeout = positive(m2_raw.get("timeout_minutes"), "timeout_minutes")
+                if m2_timeout > float(spec["max_job_timeout_minutes"]):
+                    raise Refused(
+                        f"handoff job timeout_minutes ({m2_timeout}) exceeds "
+                        f"max_job_timeout_minutes ({spec['max_job_timeout_minutes']})"
+                    )
+                # Reconcile live peers directly from ACCOUNT_ROOT/active-*.json under broker.lock.
+                m2_raw = json.loads(json.dumps(m2_raw))
+                m2_raw.setdefault("budget", {})["other_assignments"] = {}
+                handoff_binding = {
+                    "receipt_path": canary_receipt_path,
+                    "session": cli.session,
+                }
+                m2_validated = validate(m2_raw, retained_handoff=handoff_binding)
+                m2_job_id = str(m2_validated["job_id"])
+                if spec.get("ops_manifest_target") is not None:
+                    write_once(Path(spec["ops_manifest_target"]), m2_raw)
+                self.renew_retained(cli, retained)
+            finally:
+                cli.stop_lease()
+            phase = "job"
+            job_started = True
+            retained["retain_after"] = False
+            retained["handoff_canary"] = handoff_binding
+            self.run(m2_raw, retained)
+            phase = "completed"
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            release_error: str | None = None
+            usage_after: dict[str, float] | None = None
+            stop_is_verified = False
+            if retained.get("cli") and retained.get("endpoint"):
+                cli = retained["cli"]
+                cli.stop_lease()
+                if retained.get("release_attempted"):
+                    release_error = retained.get("release_cleanup_error")
+                    usage_after = retained.get("usage_after")
+                    stop_is_verified = bool(retained.get("released"))
+                else:
+                    try:
+                        with account_locked(cli, cleanup=True):
+                            intent_path: Path = retained["intent"]
+                            if not intent_path.exists():
+                                write_once(
+                                    intent_path,
+                                    {
+                                        "session": cli.session,
+                                        "config": str(cli.config),
+                                        "endpoint": retained["endpoint"],
+                                        "output": str(canary_output),
+                                    },
+                                )
+                            stop_verified(cli, retained["endpoint"])
+                            cli.deadline = None
+                            cli.priced_deadline = None
+                            intent_path.unlink(missing_ok=True)
+                            retained["active"].unlink(missing_ok=True)
+                        stop_is_verified = True
+                    except BaseException as exc:
+                        release_error = redact(repr(exc))
+                    if release_error is None:
+                        try:
+                            usage_after = cli.usage()
+                        except BaseException:
+                            usage_after = None
+            released_receipt_path: Path | None = None
+            canary_rcpt_file = canary_output / "receipt.json"
+            if retained.get("endpoint") and canary_rcpt_file.is_file():
+                write_once(
+                    canary_output / "session-release.json",
+                    {
+                        "endpoint": retained["endpoint"],
+                        "stop_verified": stop_is_verified,
+                        "error": release_error,
+                        "handoff_error": redact(repr(failure)) if failure else None,
+                        "handoff_phase": phase,
+                        "priced_retention_minutes": total_retention_minutes,
+                        "elapsed_seconds": time.monotonic() - started,
+                    },
+                )
+                if canary_passed and stop_is_verified:
+                    canary_rcpt_obj = json.loads(canary_rcpt_file.read_text(encoding="utf-8"))
+                    released_rcpt = {
+                        **canary_rcpt_obj,
+                        "status": "PASS",
+                        "stop_verified": True,
+                        "usage_after": usage_after,
+                    }
+                    released_receipt_path = canary_output / "receipt-released.json"
+                    write_once(released_receipt_path, released_rcpt)
+                    for backup_spec in retained.get("backups", []):
+                        try:
+                            self.backup(*backup_spec)
+                        except BaseException as exc:
+                            if failure is None:
+                                release_error = release_error or redact(repr(exc))
+            if canary_output.is_dir():
+                job_rcpt_file = job_output / "receipt.json"
+                job_status: str | None = None
+                terminal_failure_class: str | None = None
+                if job_rcpt_file.is_file():
+                    try:
+                        job_rcpt_data = json.loads(job_rcpt_file.read_text(encoding="utf-8"))
+                        job_status = job_rcpt_data.get("status")
+                        terminal_failure_class = job_rcpt_data.get("failure_class")
+                    except (OSError, ValueError):
+                        job_status = None
+                elif canary_rcpt_file.is_file() and not canary_passed:
+                    try:
+                        can_rcpt_data = json.loads(canary_rcpt_file.read_text(encoding="utf-8"))
+                        if can_rcpt_data.get("stop_verified") is True:
+                            stop_is_verified = True
+                        terminal_failure_class = can_rcpt_data.get("failure_class")
+                    except (OSError, ValueError):
+                        pass
+                write_once(
+                    canary_output / "handoff-result.json",
+                    {
+                        "schema": CANARY_HANDOFF_RESULT_SCHEMA,
+                        "phase": phase,
+                        "canary_job_id": m1["job_id"],
+                        "canary_output_dir": str(canary_output),
+                        "canary_passed": canary_passed,
+                        "canary_receipt": (
+                            str(canary_rcpt_file) if canary_rcpt_file.is_file() else None
+                        ),
+                        "canary_released_receipt": (
+                            str(released_receipt_path)
+                            if released_receipt_path is not None
+                            else None
+                        ),
+                        "job_name": spec["job_name"],
+                        "job_id": m2_job_id,
+                        "job_started": job_started,
+                        "job_output_dir": str(job_output),
+                        "job_receipt": str(job_rcpt_file) if job_rcpt_file.is_file() else None,
+                        "job_status": job_status,
+                        "failure_class": terminal_failure_class,
+                        "stop_verified": stop_is_verified,
+                        "error": redact(repr(failure)) if failure else release_error,
+                    },
+                )
+            if release_error and failure is None:
+                raise Refused(release_error)
+
     def recover(self, pending: Path) -> None:
         """Stop a known broker-owned orphan; never infer identity from hardware."""
         if pending.parent.resolve() != ACCOUNT_ROOT.resolve():
@@ -2662,6 +3226,9 @@ def main() -> None:
     chain.add_argument("manifests", nargs="+", type=Path)
     chain.add_argument("--retention-minutes", type=float, required=True)
     chain.add_argument("--retention-units", type=float)
+    handoff = sub.add_parser("handoff-run")
+    handoff.add_argument("manifest", type=Path)
+    handoff.add_argument("--handoff-spec", type=Path, required=True)
     args = parser.parse_args()
     try:
         if args.command == "validate":
@@ -2675,6 +3242,11 @@ def main() -> None:
                 [json.loads(p.read_text()) for p in args.manifests],
                 args.retention_minutes,
                 args.retention_units,
+            )
+        elif args.command == "handoff-run":
+            Broker(args.state_dir, args.colab).handoff_run(
+                json.loads(args.manifest.read_text()),
+                json.loads(args.handoff_spec.read_text()),
             )
         else:
             Broker(args.state_dir, args.colab).run(json.loads(args.manifest.read_text()))

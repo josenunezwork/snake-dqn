@@ -339,6 +339,8 @@ def prepare_arena_ppo_packet(
     prior_output_dir: Path | str | None = None,
     prior_kind: str = "auto",
     canary_receipt: Path | str | None = None,
+    retained_canary_handoff: bool = False,
+    validate_options_only: bool = False,
     ppo_config: ArenaPPOConfig | None = None,
     explicit_total_updates: bool = False,
     explicit_max_update_seconds: bool = False,
@@ -408,9 +410,25 @@ def prepare_arena_ppo_packet(
             f"commit is not an ancestor of {' or '.join(allowed_refs)}"
         )
 
+    if retained_canary_handoff:
+        if mode == "canary":
+            raise ValueError("--retained-canary-handoff is only supported for non-canary modes")
+        if canary_receipt is None and not validate_options_only:
+            raise ValueError("--retained-canary-handoff requires --canary-receipt")
     source_paths = runtime_source_paths(resolved_commit)
     pkt = Path(packet_dir).resolve()
-    pkt.mkdir(parents=True, exist_ok=False)
+    if pkt.exists():
+        raise FileExistsError(f"Refusing to overwrite existing packet directory: {pkt}")
+    temp_pkt_ctx = None
+    if validate_options_only:
+        import tempfile
+
+        temp_pkt_ctx = tempfile.TemporaryDirectory(prefix="arena-ppo-validate-")
+        work_pkt = Path(temp_pkt_ctx.name) / "packet"
+        work_pkt.mkdir(parents=True, exist_ok=False)
+    else:
+        pkt.mkdir(parents=True, exist_ok=False)
+        work_pkt = pkt
 
     gpu_slug = gpu_norm.lower()
     if output_dir is None:
@@ -429,7 +447,7 @@ def prepare_arena_ppo_packet(
 
     # Identical initial verified-ledger.json across `canary`, `ruler`, and `train` attempt-01
     # so `colab_canary.check` validates matching input count, destinations, and SHA-256 digests.
-    pkt_inputs_dir = pkt / "inputs"
+    pkt_inputs_dir = work_pkt / "inputs"
     pkt_inputs_dir.mkdir(parents=True, exist_ok=True)
     ledger: dict[str, Any] = {
         "schema": "arena-ppo-verified-ledger/v1",
@@ -465,7 +483,7 @@ def prepare_arena_ppo_packet(
     ledger_path = pkt_inputs_dir / "verified-ledger.json"
     ledger_bytes = (json.dumps(ledger, indent=2, sort_keys=True) + "\n").encode("utf-8")
     ledger_sha = write_create_only_artifact(ledger_path, ledger_bytes)
-    _write_json_create_only(pkt / "verified-ledger.json", ledger)
+    _write_json_create_only(work_pkt / "verified-ledger.json", ledger)
     inputs_list.append(
         {
             "path": str(ledger_path),
@@ -566,6 +584,8 @@ def prepare_arena_ppo_packet(
         }
         if canary_receipt is not None:
             canary_block = _build_canary_receipt_binding(canary_receipt, gpu_norm)
+            if retained_canary_handoff:
+                canary_block = {**canary_block, "retained_handoff": True}
     else:
         if not math.isfinite(hours) or hours <= 0:
             raise ValueError(f"--hours must be finite and positive, got {hours}")
@@ -728,6 +748,8 @@ def prepare_arena_ppo_packet(
         }
         if canary_receipt is not None:
             canary_block = _build_canary_receipt_binding(canary_receipt, gpu_norm)
+            if retained_canary_handoff:
+                canary_block = {**canary_block, "retained_handoff": True}
 
     unit_cap = math.ceil(((timeout_minutes * rate_uph) / 60.0 - 1e-12) * 10000.0) / 10000.0
     manifest: dict[str, Any] = {
@@ -777,8 +799,23 @@ def prepare_arena_ppo_packet(
     if canary_block is not None:
         manifest["canary"] = canary_block
 
+    if validate_options_only:
+        assert temp_pkt_ctx is not None
+        temp_pkt_ctx.cleanup()
+        return {
+            "status": "VALIDATED_OPTIONS_ONLY",
+            "mode": mode,
+            "gpu": gpu_norm,
+            "commit": resolved_commit,
+        }
+
     if mode == "canary" or canary_receipt is not None:
-        colab_canary.check(manifest, ROOT)
+        if retained_canary_handoff:
+            from research.colab_cli.supervisor import check_retained_handoff_canary
+
+            check_retained_handoff_canary(manifest, ROOT)
+        else:
+            colab_canary.check(manifest, ROOT)
 
     manifest_path = pkt / "dispatch-manifest.json"
     _write_json_create_only(manifest_path, manifest)
@@ -871,6 +908,8 @@ def main() -> int:
     )
     parser.add_argument("--canary-receipt", type=Path, default=None)
     parser.add_argument("--allow-missing-canary-receipt", action="store_true")
+    parser.add_argument("--retained-canary-handoff", action="store_true")
+    parser.add_argument("--validate-options-only", action="store_true")
     parser.add_argument("--ppo-config-json", type=str, default=None)
     parser.add_argument("--measured-checkpoint-bytes", type=int, default=None)
     parser.add_argument("--compile", action="store_true")
@@ -879,7 +918,7 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.mode in ("ruler", "train") and args.canary_receipt is None:
-        if not args.allow_missing_canary_receipt:
+        if not args.allow_missing_canary_receipt and not args.validate_options_only:
             parser.error(
                 f"--mode {args.mode} requires --canary-receipt <path/to/receipt.json> "
                 "(pass --allow-missing-canary-receipt only for offline schema inspection)"
@@ -922,6 +961,8 @@ def main() -> int:
         prior_output_dir=args.prior_output_dir,
         prior_kind=args.prior_kind,
         canary_receipt=args.canary_receipt,
+        retained_canary_handoff=bool(args.retained_canary_handoff),
+        validate_options_only=bool(args.validate_options_only),
         ppo_config=ppo_cfg,
         explicit_total_updates=explicit_total_updates,
         explicit_max_update_seconds=explicit_max_update_seconds,
