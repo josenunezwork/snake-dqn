@@ -3362,3 +3362,1642 @@ def test_dispatch_sh_canary_handoff_automatic_retry_on_accounting_failure(tmp_pa
     while time.monotonic() < deadline and "EXIT=" not in unrelated_log.read_text(encoding="utf-8"):
         time.sleep(0.02)
     assert "EXIT=0" in unrelated_log.read_text(encoding="utf-8")
+
+
+class _VirtualLeaseClock:
+    """Deterministic virtual clock synchronized with live `colab-lease` background heartbeats."""
+
+    def __init__(self, clock_file: Path, start: float = 1000.0) -> None:
+        import threading
+
+        self.clock_file = clock_file
+        self._cond = threading.Condition()
+        self._now = start
+        self._written_now = start
+        self._real_event_cls = threading.Event
+        self._waiters: list[dict[str, Any]] = []
+        self._write_clock(start)
+
+    def _write_clock(self, value: float) -> None:
+        tmp = self.clock_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"now": value}), encoding="utf-8")
+        os.replace(tmp, self.clock_file)
+        self._written_now = value
+
+    def monotonic(self) -> float:
+        with self._cond:
+            self._now += 1e-4
+            if self._now - self._written_now >= 0.05:
+                self._write_clock(self._now)
+            return self._now
+
+    def time(self) -> float:
+        return 1797460000.0 + self.monotonic()
+
+    def sleep(self, seconds: float) -> None:
+        if seconds > 0:
+            self.advance(seconds)
+
+    def advance(self, seconds: float) -> float:
+        with self._cond:
+            self._now += max(0.0, float(seconds))
+            current = self._now
+            self._write_clock(current)
+            self._cond.notify_all()
+            return current
+
+    def make_event(self) -> Any:
+        clock = self
+
+        class _VirtualEvent:
+            def __init__(self) -> None:
+                self._flag = False
+
+            def is_set(self) -> bool:
+                with clock._cond:
+                    return self._flag
+
+            def set(self) -> None:
+                with clock._cond:
+                    self._flag = True
+                    clock._cond.notify_all()
+
+            def clear(self) -> None:
+                with clock._cond:
+                    self._flag = False
+
+            def wait(self, timeout: float | None = None) -> bool:
+                import threading as _th
+
+                is_lease = _th.current_thread().name == "colab-lease"
+                with clock._cond:
+                    if self._flag:
+                        return True
+                    if timeout is None:
+                        while not self._flag:
+                            clock._cond.wait(timeout=0.05)
+                        return self._flag
+                    target = clock._now + max(0.0, float(timeout))
+                    slot = {"event": self, "target": target}
+                    if is_lease:
+                        clock._waiters.append(slot)
+                        clock._cond.notify_all()
+                    try:
+                        while not self._flag and clock._now < target:
+                            clock._cond.wait(timeout=0.05)
+                        return self._flag
+                    finally:
+                        if is_lease:
+                            if slot in clock._waiters:
+                                clock._waiters.remove(slot)
+                            clock._cond.notify_all()
+
+        return _VirtualEvent()
+
+    def wait_for_lease_parked(self, cli: Any, real_timeout: float = 5.0) -> None:
+        """Wait in real wall time until `colab-lease` finishes in-flight PUTs and parks."""
+        end = time.time() + real_timeout
+        with self._cond:
+            while time.time() < end:
+                thread = getattr(cli, "_lease_thread", None)
+                stop_ev = getattr(cli, "_lease_stop", None)
+                if thread is None or not thread.is_alive():
+                    return
+                if stop_ev is not None and stop_ev.is_set():
+                    return
+                if any(slot["target"] > self._now for slot in self._waiters):
+                    return
+                self._cond.wait(timeout=0.02)
+
+    def advance_in_steps(
+        self, cli: Any, total_seconds: float, *, step_seconds: float = 30.0
+    ) -> None:
+        """Advance virtual time in steps, giving `colab-lease` one full beat per step."""
+        remaining = float(total_seconds)
+        while remaining > 1e-9:
+            self.wait_for_lease_parked(cli)
+            delta = min(step_seconds, remaining)
+            self.advance(delta)
+            remaining -= delta
+            self.wait_for_lease_parked(cli)
+
+
+def _install_virtual_lease_clock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> _VirtualLeaseClock:
+    """Patch colab_cli time and supervisor Event creation with `_VirtualLeaseClock`."""
+    import threading
+    import types
+
+    from research.colab_cli import accounting, cli_guard, inputs, release, transfers
+
+    clock = _VirtualLeaseClock(tmp_path / "virtual-clock.json")
+    fake_time = types.SimpleNamespace(
+        **{
+            **vars(time),
+            "monotonic": clock.monotonic,
+            "time": clock.time,
+            "sleep": clock.sleep,
+        }
+    )
+    for mod in (supervisor, transfers, accounting, release, cli_guard, inputs):
+        monkeypatch.setattr(mod, "time", fake_time)
+    fake_threading = types.SimpleNamespace(
+        **{
+            **vars(threading),
+            "Event": clock.make_event,
+        }
+    )
+    monkeypatch.setattr(supervisor, "threading", fake_threading)
+    return clock
+
+
+def _install_multi_watchdog_fake_colab(
+    base_binary: str,
+    tmp_path: Path,
+    clock_file: Path,
+) -> str:
+    """Wrap `fake_gpu_colab.py` to track every root's independent remote watchdog lease.
+
+    Unlike `fake_colab.py` (which keys `state["runtime"]` by `session`, overwriting the
+    canary's root when the handed-off job launches on the retained session), real Colab VMs
+    keep the completed canary's `runtime.py` process running in its post-terminal watchdog
+    loop alongside the new job's `runtime.py`. If ANY root's lease (`lease_seconds`) expires
+    without either a `<root>/lease-heartbeat.json` Contents PUT or `<root>/lease.json` RPC
+    renewal, that watchdog unassigns the shared session endpoint from `state["sessions"]`.
+    """
+    multi_wrapper = tmp_path / "fake_multi_watchdog_colab.py"
+    multi_wrapper.write_text(
+        f"#!{sys.executable}\n"
+        "import fcntl, json, os, re, subprocess, sys\n"
+        "from pathlib import Path\n"
+        f"BASE = {str(base_binary)!r}\n"
+        f"CLOCK_FILE = Path({str(clock_file)!r})\n"
+        "STATE = Path(os.environ['FAKE_COLAB_STATE'])\n"
+        "REMOTE = Path(os.environ['FAKE_COLAB_REMOTE'])\n"
+        "LOCK = STATE.with_suffix('.multi-wd.lock')\n"
+        "args = sys.argv[1:]\n"
+        "op = args[4] if len(args) > 4 else ''\n"
+        "sess = args[args.index('-s') + 1] if '-s' in args else ''\n"
+        "now = json.loads(CLOCK_FILE.read_text(encoding='utf-8'))['now']\n"
+        "env = os.environ.copy()\n"
+        "env['FAKE_COLAB_NOW'] = str(now)\n"
+        "\n"
+        "def _check_and_update_pre() -> None:\n"
+        "    if not STATE.exists():\n"
+        "        return\n"
+        "    st = json.loads(STATE.read_text(encoding='utf-8'))\n"
+        "    wds = st.setdefault('multi_watchdogs', {})\n"
+        "    for root_key, wd in list(wds.items()):\n"
+        "        if wd.get('unassigned'):\n"
+        "            continue\n"
+        "        if now - float(wd['renewed_at']) > float(wd['lease_seconds']):\n"
+        "            wd['unassigned'] = True\n"
+        "            wd['expired_at'] = now\n"
+        "            for ep, rec in list(st.get('sessions', {}).items()):\n"
+        "                if rec.get('name') == wd['session']:\n"
+        "                    del st['sessions'][ep]\n"
+        "                    st['rate'] = 0.0\n"
+        "                    st.setdefault('watchdog_unassigned', []).append({\n"
+        "                        'root': root_key,\n"
+        "                        'generation': wd['generation'],\n"
+        "                        'endpoint': ep,\n"
+        "                        'renewed_at': wd['renewed_at'],\n"
+        "                        'expired_at': now,\n"
+        "                    })\n"
+        "    STATE.write_text(json.dumps(st, sort_keys=True), encoding='utf-8')\n"
+        "\n"
+        "def _update_post(rc: int) -> None:\n"
+        "    if rc != 0 or not STATE.exists():\n"
+        "        return\n"
+        "    st = json.loads(STATE.read_text(encoding='utf-8'))\n"
+        "    wds = st.setdefault('multi_watchdogs', {})\n"
+        "    if op == 'stop':\n"
+        "        for wd in wds.values():\n"
+        "            if wd.get('session') == sess:\n"
+        "                wd['unassigned'] = True\n"
+        "    elif op == 'upload' and len(args) >= 2:\n"
+        "        dest = args[-1]\n"
+        "        if dest.endswith('/lease-heartbeat.json'):\n"
+        "            root_key = str(Path(dest).parent)\n"
+        "            hb_file = REMOTE / sess / dest.lstrip('/')\n"
+        "            if hb_file.is_file() and root_key in wds:\n"
+        "                hb = json.loads(hb_file.read_text(encoding='utf-8'))\n"
+        "                wd = wds[root_key]\n"
+        "                if (\n"
+        "                    str(hb.get('generation')) == str(wd['generation'])\n"
+        "                    and hb.get('renewal_clock') == 'contents-mtime'\n"
+        "                    and not wd.get('unassigned')\n"
+        "                ):\n"
+        "                    wd['renewed_at'] = now\n"
+        "                    wd['heartbeat_puts'] = int(wd.get('heartbeat_puts', 0)) + 1\n"
+        "    elif op == 'exec' and '-f' in args:\n"
+        "        code_file = Path(args[args.index('-f') + 1])\n"
+        "        if code_file.is_file():\n"
+        "            code = code_file.read_text(encoding='utf-8')\n"
+        "            if (\n"
+        "                'spec.json' in code\n"
+        "                and 'runtime.py' in code\n"
+        "                and 'subprocess.Popen' in code\n"
+        "            ):\n"
+        "                m_root = re.search(\n"
+        '                    r"root=Path\\(([\'\\"])(/content/snake-cli/[^\'\\"]+)\\1\\)",\n'
+        "                    code,\n"
+        "                )\n"
+        "                m_gen = re.search(r\"'generation': '([^']+)'\", code)\n"
+        "                m_lease = re.search(r\"'lease_seconds': ([0-9.]+)\", code)\n"
+        "                if m_root and m_gen and m_lease:\n"
+        "                    rk = m_root.group(2)\n"
+        "                    wds[rk] = {\n"
+        "                        'session': sess,\n"
+        "                        'generation': m_gen.group(1),\n"
+        "                        'lease_seconds': float(m_lease.group(1)),\n"
+        "                        'renewed_at': now,\n"
+        "                        'heartbeat_puts': 0,\n"
+        "                        'exec_renewals': 0,\n"
+        "                        'unassigned': False,\n"
+        "                    }\n"
+        "                # Persist actual release-credential.json files on fake remote FS.\n"
+        '                m_sec = re.search(r"secret=Path\\(([\'\\"])([^\'\\"]+)\\1\\)", code)\n'
+        "                if m_root and m_sec:\n"
+        "                    src_c = REMOTE / sess / m_sec.group(2).lstrip('/')\n"
+        "                    dst_c = (\n"
+        "                        REMOTE\n"
+        "                        / sess\n"
+        "                        / m_root.group(2).lstrip('/')\n"
+        "                        / 'release-credential.json'\n"
+        "                    )\n"
+        "                    if src_c.is_file():\n"
+        "                        dst_c.parent.mkdir(parents=True, exist_ok=True)\n"
+        "                        dst_c.write_bytes(src_c.read_bytes())\n"
+        "                        dst_c.chmod(0o600)\n"
+        "                        src_c.unlink(missing_ok=True)\n"
+        "                    old_rks = re.findall(r\"'/content/snake-cli/[0-9a-f]+'\", code)\n"
+        "                    for old_rk in old_rks:\n"
+        '                        ork = old_rk.strip("\'")\n'
+        "                        if ork != m_root.group(2) and dst_c.is_file():\n"
+        "                            odst = (\n"
+        "                                REMOTE\n"
+        "                                / sess\n"
+        "                                / ork.lstrip('/')\n"
+        "                                / 'release-credential.json'\n"
+        "                            )\n"
+        "                            odst.parent.mkdir(parents=True, exist_ok=True)\n"
+        "                            odst.write_bytes(dst_c.read_bytes())\n"
+        "                            odst.chmod(0o600)\n"
+        "            if (\n"
+        "                \"/'release-credential.json'\" in code\n"
+        "                and 'p=Path(' in code\n"
+        "                and 'p.chmod(0o600)' in code\n"
+        "            ):\n"
+        "                m_p = re.search(\n"
+        '                    r"p=Path\\(([\'\\"])(/content/snake-cli-[^\'\\"]+)\\1\\)",\n'
+        "                    code,\n"
+        "                )\n"
+        "                if m_p:\n"
+        "                    src_c = REMOTE / sess / m_p.group(2).lstrip('/')\n"
+        "                    if src_c.is_file():\n"
+        "                        payload = src_c.read_bytes()\n"
+        '                        rks = re.findall(r"/content/snake-cli/[0-9a-f]+", code)\n'
+        "                        for rk in rks:\n"
+        "                            odst = (\n"
+        "                                REMOTE\n"
+        "                                / sess\n"
+        "                                / rk.lstrip('/')\n"
+        "                                / 'release-credential.json'\n"
+        "                            )\n"
+        "                            odst.parent.mkdir(parents=True, exist_ok=True)\n"
+        "                            odst.write_bytes(payload)\n"
+        "                            odst.chmod(0o600)\n"
+        "                        src_c.unlink(missing_ok=True)\n"
+        "            for rk, wd in wds.items():\n"
+        "                if wd.get('unassigned') or wd.get('session') != sess:\n"
+        "                    continue\n"
+        "                has_renew = (\n"
+        "                    'renew_lease(' in code\n"
+        "                    or ('read_state(' in code and 'renew=True' in code)\n"
+        "                    or \"/'lease.json'\" in code\n"
+        "                )\n"
+        "                if rk in code and has_renew:\n"
+        "                    wd['renewed_at'] = now\n"
+        "                    wd['exec_renewals'] = int(wd.get('exec_renewals', 0)) + 1\n"
+        "    STATE.write_text(json.dumps(st, sort_keys=True), encoding='utf-8')\n"
+        "\n"
+        "with LOCK.open('a+') as lf:\n"
+        "    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n"
+        "    try:\n"
+        "        _check_and_update_pre()\n"
+        "    finally:\n"
+        "        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)\n"
+        "proc = subprocess.run([BASE, *args], env=env)\n"
+        "with LOCK.open('a+') as lf:\n"
+        "    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n"
+        "    try:\n"
+        "        _update_post(proc.returncode)\n"
+        "    finally:\n"
+        "        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)\n"
+        "raise SystemExit(proc.returncode)\n",
+        encoding="utf-8",
+    )
+    multi_wrapper.chmod(0o755)
+    return str(multi_wrapper)
+
+
+def test_handoff_keeps_canary_watchdog_alive_across_staging_longer_than_lease_seconds(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Reproduce 2026-12-16 live failure: m2 staging >180s lease must not expire canary watchdog."""
+    monkeypatch.setattr(supervisor, "ACCOUNT_ROOT", tmp_path / "account")
+    monkeypatch.setenv("FAKE_COLAB_OWN_RATE", "2.73")
+    commit, repo_root = _make_pinned_transport_commit(monkeypatch, tmp_path)
+    clock = _install_virtual_lease_clock(monkeypatch, tmp_path)
+    base_binary, state_path, log_path = _setup_fake_gpu_colab(monkeypatch, tmp_path)
+    binary = _install_multi_watchdog_fake_colab(base_binary, tmp_path, clock.clock_file)
+
+    canary_pkt = tmp_path / "canary-pkt"
+    canary_out = tmp_path / "canary-out"
+    canary_info = prepare_v3_ppo_packet(
+        canary_pkt,
+        commit=commit,
+        mode="canary",
+        gpu="L4",
+        output_dir=canary_out,
+        attempt="fix3-repro-01",
+        allow_unmerged_commit=True,
+    )
+    canary_manifest = json.loads(Path(canary_info["manifest_path"]).read_text(encoding="utf-8"))
+    assert supervisor.validate(canary_manifest)["lease_seconds"] == 180.0
+
+    job_pkt = tmp_path / "train-pkt"
+    job_out = tmp_path / "train-out"
+    if repo_root == REPO:
+        prepare_launcher = [sys.executable, "-m", "research.v3_ppo.prepare"]
+    else:
+        prep_driver = tmp_path / "run_v3_prepare_repro.py"
+        prep_driver.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\nfrom pathlib import Path\n"
+            f"sys.path.insert(0, {str(REPO)!r})\n"
+            "import research.v3_ppo.prepare as p\n"
+            "from research.colab_cli import supervisor as s\n"
+            f"p.ROOT = Path({str(repo_root)!r})\n"
+            f"s.REPO = Path({str(repo_root)!r})\n"
+            "raise SystemExit(p.main())\n",
+            encoding="utf-8",
+        )
+        prep_driver.chmod(0o755)
+        prepare_launcher = [str(prep_driver)]
+
+    handoff_spec = {
+        "schema": supervisor.CANARY_HANDOFF_SCHEMA,
+        "job_name": "v3-ppo-train-l4-fix3-repro-01",
+        "job_manifest_path": str(job_pkt / "dispatch-manifest.json"),
+        "job_output_dir": str(job_out),
+        "prepare_argv": [
+            *prepare_launcher,
+            "--mode",
+            "train",
+            "--gpu",
+            "L4",
+            "--commit",
+            commit,
+            "--attempt",
+            "fix3-repro-01",
+            "--packet",
+            str(job_pkt),
+            "--output-dir",
+            str(job_out),
+            "--hours",
+            "4.0",
+            "--net-size",
+            "S",
+            "--allow-unmerged-commit",
+            "--retained-canary-handoff",
+            "--canary-receipt",
+            "{canary_receipt}",
+        ],
+        "prepare_cwd": str(REPO),
+        "prepare_log_path": str(tmp_path / "train.prepare.log"),
+        "prepare_timeout_seconds": 300.0,
+        "max_job_timeout_minutes": 300.0,
+    }
+
+    # Simulate the >180s multi-phase transition and staging profile from 2026-12-16:
+    # - 75s during m2 local input staging + 205s during m2 source-fetch = 280s (> 180s lease),
+    # - PLUS if any foreground `colab exec` touches `lease.json` while inside `staging_controls`
+    #   (the exact 165s SOURCE_CONTROL_SECONDS hang from the live run), simulate a 165s hang.
+    active_job_id = {"current": ""}
+    staging_exec_renewals_attempted: list[str] = []
+    orig_call_once = supervisor.CLI._call_once
+
+    def slow_staging_call_once(self: supervisor.CLI, *args: str, timeout: float) -> str:
+        is_train = active_job_id["current"] == "v3-ppo-train-l4-fix3-repro-01"
+        in_staging = getattr(self._control_context, "deadline", float("inf")) != float("inf")
+        if is_train and args and args[0] == "upload" and args[-1].endswith("/source.py"):
+            result = orig_call_once(self, *args, timeout=timeout)
+            clock.advance_in_steps(self, 75.0, step_seconds=30.0)
+            return result
+        if is_train and args and args[0] == "exec" and "-f" in args:
+            code = Path(args[args.index("-f") + 1]).read_text(encoding="utf-8")
+            if "SNAKE_SOURCE_DELIVERY" in code:
+                # MainThread is blocked for 205s (> 180s canary lease_seconds) inside source-fetch.
+                clock.advance_in_steps(self, 205.0, step_seconds=30.0)
+                return orig_call_once(self, *args, timeout=timeout)
+            if in_staging and "/'lease.json'" in code:
+                staging_exec_renewals_attempted.append(code)
+                clock.advance_in_steps(self, 165.0, step_seconds=30.0)
+                raise subprocess.TimeoutExpired(cmd=["colab", "exec"], timeout=165.0)
+        return orig_call_once(self, *args, timeout=timeout)
+
+    monkeypatch.setattr(supervisor.CLI, "_call_once", slow_staging_call_once)
+
+    def observer(event: str, context: dict[str, Any]) -> None:
+        m = context["manifest"]
+        active_job_id["current"] = m["job_id"]
+        if event != "ready":
+            return
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        session = context["cli"].session
+        remote = state["runtime"][session]
+        remote_root = tmp_path / "remote" / session / remote["root"].lstrip("/")
+        if canary.is_canary(m):
+            files = {
+                "canary_checks.json": b'{"default_eval_wall_seconds":10.0}',
+                "ruler_result.json": b'{"status":"ok"}',
+                "config.json": b'{"schema":"v3"}',
+                "train_result.json": b'{"status":"ok"}',
+                "checkpoints/latest_manifest.json": b'{"latest":null}',
+            }
+            inv = _write_remote_exports(remote_root, files)
+            remote["terminal"] = {
+                "job_id": m["job_id"],
+                "generation": context["generation"],
+                "status": "succeeded",
+                "returncode": 0,
+                "reason": None,
+                "exports": inv,
+                "export_scanner": {"name": "runtime._exports", "inventory": inv},
+                "canary_observations": [
+                    {
+                        "cuda_decisions": 4,
+                        "device": "cuda:0",
+                        "package": "research/v3_ppo",
+                        "caller": "research/v3_ppo/ruler.py",
+                        "operation": "torch.argmax",
+                        "shape": [8, 6],
+                        "root": remote["root"],
+                    }
+                ],
+            }
+        else:
+            files = {
+                "config.json": b'{"schema":"v3-train"}',
+                "train_result.json": b'{"status":"ok"}',
+                "checkpoints/latest_manifest.json": b'{"latest":"u1"}',
+            }
+            assert set(TRAIN_REQUIRED_EXPORTS) <= set(files)
+            inv = _write_remote_exports(remote_root, files)
+            remote["terminal"] = {
+                "job_id": m["job_id"],
+                "generation": context["generation"],
+                "status": "succeeded",
+                "returncode": 0,
+                "reason": None,
+                "exports": inv,
+                "export_scanner": {"name": "runtime._exports", "inventory": inv},
+            }
+        state_path.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+
+    broker = supervisor.Broker(tmp_path / "lanes", binary, observer=observer)
+    broker.handoff_run(canary_manifest, handoff_spec)
+
+    # Zero kernel exec lease renewals were submitted during staging_controls.
+    assert staging_exec_renewals_attempted == []
+
+    final_state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert final_state.get("watchdog_unassigned", []) == []
+    canary_rcpt = json.loads((canary_out / "receipt.json").read_text(encoding="utf-8"))
+    train_rcpt = json.loads((job_out / "receipt.json").read_text(encoding="utf-8"))
+    handoff_res = json.loads((canary_out / "handoff-result.json").read_text(encoding="utf-8"))
+    upload_meas = json.loads((job_out / "upload-measurement.json").read_text(encoding="utf-8"))
+
+    assert upload_meas["elapsed_seconds"] >= 280.0
+    assert canary_rcpt["status"] == "COMPLETED_SESSION_RETAINED"
+    assert train_rcpt["status"] == "PASS"
+    assert train_rcpt["stop_verified"] is True
+    assert handoff_res["phase"] == "completed"
+    assert handoff_res["job_status"] == "PASS"
+    assert handoff_res["stop_verified"] is True
+
+    old_root_key = "/content/snake-cli/" + canary_rcpt["generation"]
+    new_root_key = "/content/snake-cli/" + train_rcpt["generation"]
+    wds = final_state["multi_watchdogs"]
+    assert wds[old_root_key]["heartbeat_puts"] >= 6
+    assert wds[new_root_key]["heartbeat_puts"] >= 6
+
+    events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert sum(e["argv"][4] == "new" for e in events) == 1
+    assert sum(e["argv"][4] == "stop" for e in events) == 1
+
+
+def test_handoff_retained_lease_respects_deadline_rotates_credential_and_cleans_up_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Retained heartbeats stop at cli.deadline, sync 0o600 tokens, and clean up on failure."""
+    # --- Part 1: Heartbeats cover both roots before cli.deadline and stop at cli.deadline ---
+    case1 = tmp_path / "deadline-fence"
+    case1.mkdir()
+    monkeypatch.setattr(supervisor, "ACCOUNT_ROOT", case1 / "account")
+    clock1 = _install_virtual_lease_clock(monkeypatch, case1)
+    base_bin1, state_path1, _ = _setup_fake_gpu_colab(monkeypatch, case1)
+    bin1 = _install_multi_watchdog_fake_colab(base_bin1, case1, clock1.clock_file)
+
+    cli = supervisor.CLI(bin1, case1 / "sessions.json", "snake-deadline-fence")
+    cli.deadline = clock1.monotonic() + 600.0
+    cli.call("new", "-s", cli.session, "--gpu", "L4")
+    endpoint1 = json.loads(cli.config.read_text(encoding="utf-8"))[cli.session]["endpoint"]
+
+    old_root = "/content/snake-cli/" + ("1" * 32)
+    new_root = "/content/snake-cli/" + ("2" * 32)
+    st1 = json.loads(state_path1.read_text(encoding="utf-8"))
+    now0 = clock1.monotonic()
+    st1["multi_watchdogs"] = {
+        old_root: {
+            "session": cli.session,
+            "generation": "1" * 32,
+            "lease_seconds": 180.0,
+            "renewed_at": now0,
+            "heartbeat_puts": 0,
+            "exec_renewals": 0,
+            "unassigned": False,
+        },
+        new_root: {
+            "session": cli.session,
+            "generation": "2" * 32,
+            "lease_seconds": 180.0,
+            "renewed_at": now0,
+            "heartbeat_puts": 0,
+            "exec_renewals": 0,
+            "unassigned": False,
+        },
+    }
+    state_path1.write_text(json.dumps(st1, sort_keys=True), encoding="utf-8")
+    for rk in (old_root, new_root):
+        (case1 / "remote" / cli.session / rk.lstrip("/")).mkdir(parents=True, exist_ok=True)
+
+    # Bound session deadline to +75s: heartbeats at +0s, +30s, +60s succeed, then STOP after +75s.
+    cli.deadline = now0 + 75.0
+    cli._retained_leases.append((old_root, "1" * 32, 180.0))
+    cli.start_lease(new_root, "2" * 32, 180.0)
+    try:
+        clock1.advance_in_steps(cli, 60.0, step_seconds=30.0)
+        st_mid = json.loads(state_path1.read_text(encoding="utf-8"))
+        puts_old_before_cap = st_mid["multi_watchdogs"][old_root]["heartbeat_puts"]
+        puts_new_before_cap = st_mid["multi_watchdogs"][new_root]["heartbeat_puts"]
+        assert puts_old_before_cap >= 2
+        assert puts_new_before_cap >= 2
+        assert endpoint1 in st_mid["sessions"]
+
+        # Advance 220s past +75s deadline (> 180s lease_seconds after last beat at <=75s).
+        clock1.advance_in_steps(cli, 220.0, step_seconds=30.0)
+        # Trigger one read with cleanup_mode so the fake provider evaluates watchdog expiry at now.
+        cli.cleanup_mode = True
+        remaining_sessions = cli.sessions()
+        cli.cleanup_mode = False
+        st_after = json.loads(state_path1.read_text(encoding="utf-8"))
+        # No heartbeat was permitted once now >= cli.deadline (now0 + 75.0).
+        assert st_after["multi_watchdogs"][old_root]["renewed_at"] < cli.deadline
+        assert st_after["multi_watchdogs"][new_root]["renewed_at"] < cli.deadline
+        assert remaining_sessions == {}
+        assert len(st_after.get("watchdog_unassigned", [])) >= 1
+    finally:
+        cli.stop_lease(wait=True)
+        cli._retained_leases.clear()
+
+    # --- Part 2: Credential rotation syncs 0o600 token to old_root & failed m2 verifies stop ---
+    case2 = tmp_path / "fail-cleanup"
+    case2.mkdir()
+    monkeypatch.setattr(supervisor, "ACCOUNT_ROOT", case2 / "account")
+    monkeypatch.setenv("FAKE_COLAB_OWN_RATE", "2.73")
+    commit, repo_root = _make_pinned_transport_commit(monkeypatch, case2)
+    clock2 = _install_virtual_lease_clock(monkeypatch, case2)
+    base_bin2, state_path2, log_path2 = _setup_fake_gpu_colab(monkeypatch, case2)
+    bin2 = _install_multi_watchdog_fake_colab(base_bin2, case2, clock2.clock_file)
+
+    can_pkt2 = case2 / "can-pkt"
+    can_out2 = case2 / "can-out"
+    can_info2 = prepare_v3_ppo_packet(
+        can_pkt2,
+        commit=commit,
+        mode="canary",
+        gpu="L4",
+        output_dir=can_out2,
+        attempt="fix3-safe-02",
+        allow_unmerged_commit=True,
+    )
+    can_mf2 = json.loads(Path(can_info2["manifest_path"]).read_text(encoding="utf-8"))
+
+    job_pkt2 = case2 / "train-pkt"
+    job_out2 = case2 / "train-out"
+    if repo_root == REPO:
+        prep_launcher2 = [sys.executable, "-m", "research.v3_ppo.prepare"]
+    else:
+        prep_drv2 = case2 / "run_v3_prepare_safe.py"
+        prep_drv2.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\nfrom pathlib import Path\n"
+            f"sys.path.insert(0, {str(REPO)!r})\n"
+            "import research.v3_ppo.prepare as p\n"
+            "from research.colab_cli import supervisor as s\n"
+            f"p.ROOT = Path({str(repo_root)!r})\n"
+            f"s.REPO = Path({str(repo_root)!r})\n"
+            "raise SystemExit(p.main())\n",
+            encoding="utf-8",
+        )
+        prep_drv2.chmod(0o755)
+        prep_launcher2 = [str(prep_drv2)]
+
+    spec2 = {
+        "schema": supervisor.CANARY_HANDOFF_SCHEMA,
+        "job_name": "v3-ppo-train-l4-fix3-safe-02",
+        "job_manifest_path": str(job_pkt2 / "dispatch-manifest.json"),
+        "job_output_dir": str(job_out2),
+        "prepare_argv": [
+            *prep_launcher2,
+            "--mode",
+            "train",
+            "--gpu",
+            "L4",
+            "--commit",
+            commit,
+            "--attempt",
+            "fix3-safe-02",
+            "--packet",
+            str(job_pkt2),
+            "--output-dir",
+            str(job_out2),
+            "--hours",
+            "2.0",
+            "--net-size",
+            "S",
+            "--allow-unmerged-commit",
+            "--retained-canary-handoff",
+            "--canary-receipt",
+            "{canary_receipt}",
+        ],
+        "prepare_cwd": str(REPO),
+        "prepare_timeout_seconds": 300.0,
+        "max_job_timeout_minutes": 240.0,
+    }
+
+    from research.colab_cli import release as release_mod
+
+    mint_counter = [0]
+    orig_mint = release_mod.mint_release_credential
+
+    def distinct_mint(
+        oauth_python: str | Path,
+        endpoint: str,
+        min_valid_seconds: float,
+        *,
+        timeout: float = 150,
+    ) -> dict[str, Any]:
+        cred = orig_mint(oauth_python, endpoint, min_valid_seconds, timeout=timeout)
+        mint_counter[0] += 1
+        return {
+            **cred,
+            "access_token": f"fake-distinct-token-{mint_counter[0]:04d}-" + ("x" * 24),
+            "expires_at": clock2.time() + 3600.0 + mint_counter[0],
+        }
+
+    monkeypatch.setattr(release_mod, "mint_release_credential", distinct_mint)
+
+    captured_cli: list[supervisor.CLI] = []
+    observed_synced_tokens: list[tuple[str, str, int]] = []
+
+    def observer2(event: str, context: dict[str, Any]) -> None:
+        m = context["manifest"]
+        cli_obj: supervisor.CLI = context["cli"]
+        if cli_obj not in captured_cli:
+            captured_cli.append(cli_obj)
+        if event == "runtime_started" and not canary.is_canary(m):
+            # After m2's initial RPC + calibrate_rate, old_root holds m2's rotated 0o600 token.
+            can_gen = json.loads((can_out2 / "receipt.json").read_text(encoding="utf-8"))[
+                "generation"
+            ]
+            old_cred_file = (
+                case2
+                / "remote"
+                / cli_obj.session
+                / "content"
+                / "snake-cli"
+                / can_gen
+                / "release-credential.json"
+            )
+            new_cred_file = (
+                case2
+                / "remote"
+                / cli_obj.session
+                / "content"
+                / "snake-cli"
+                / context["generation"]
+                / "release-credential.json"
+            )
+            old_doc = json.loads(old_cred_file.read_text(encoding="utf-8"))
+            new_doc = json.loads(new_cred_file.read_text(encoding="utf-8"))
+            observed_synced_tokens.append(
+                (
+                    old_doc["access_token"],
+                    new_doc["access_token"],
+                    old_cred_file.stat().st_mode & 0o777,
+                )
+            )
+            # Now simulate an m2 staging failure after 190s (>180s) of slow work.
+            clock2.advance_in_steps(cli_obj, 190.0, step_seconds=30.0)
+            monkeypatch.setenv("FAKE_COLAB_MODE", "github_identity_mismatch")
+            return
+        if event == "ready" and canary.is_canary(m):
+            st = json.loads(state_path2.read_text(encoding="utf-8"))
+            remote = st["runtime"][cli_obj.session]
+            remote_root = case2 / "remote" / cli_obj.session / remote["root"].lstrip("/")
+            files = {
+                "canary_checks.json": b'{"default_eval_wall_seconds":8.0}',
+                "ruler_result.json": b"{}",
+                "config.json": b"{}",
+                "train_result.json": b"{}",
+                "checkpoints/latest_manifest.json": b"{}",
+            }
+            inv = _write_remote_exports(remote_root, files)
+            remote["terminal"] = {
+                "job_id": m["job_id"],
+                "generation": context["generation"],
+                "status": "succeeded",
+                "returncode": 0,
+                "reason": None,
+                "exports": inv,
+                "export_scanner": {"name": "runtime._exports", "inventory": inv},
+                "canary_observations": [
+                    {
+                        "cuda_decisions": 4,
+                        "device": "cuda:0",
+                        "package": "research/v3_ppo",
+                        "caller": "research/v3_ppo/ruler.py",
+                        "operation": "torch.argmax",
+                        "shape": [8, 6],
+                        "root": remote["root"],
+                    }
+                ],
+            }
+            state_path2.write_text(json.dumps(st, sort_keys=True), encoding="utf-8")
+
+    broker2 = supervisor.Broker(case2 / "lanes", bin2, observer=observer2)
+    with pytest.raises(supervisor.Refused, match="INCOMPLETE"):
+        broker2.handoff_run(can_mf2, spec2)
+
+    assert len(observed_synced_tokens) == 1
+    old_tok, new_tok, old_mode = observed_synced_tokens[0]
+    assert old_tok == new_tok
+    assert "fake-distinct-token-0002-" in old_tok
+    assert old_mode == 0o600
+
+    assert len(captured_cli) == 1
+    reused_cli = captured_cli[0]
+    if reused_cli._lease_thread is not None:
+        reused_cli._lease_thread.join(timeout=2.0)
+        assert not reused_cli._lease_thread.is_alive()
+    assert reused_cli._retained_leases == []
+
+    st2_final = json.loads(state_path2.read_text(encoding="utf-8"))
+    assert st2_final.get("watchdog_unassigned", []) == []
+    assert st2_final["sessions"] == {}
+    assert list(supervisor.ACCOUNT_ROOT.glob("active-*.json")) == []
+    assert list(supervisor.ACCOUNT_ROOT.glob("pending-*.json")) == []
+    train_rcpt2 = json.loads((job_out2 / "receipt.json").read_text(encoding="utf-8"))
+    handoff_res2 = json.loads((can_out2 / "handoff-result.json").read_text(encoding="utf-8"))
+    sess_rel2 = json.loads((can_out2 / "session-release.json").read_text(encoding="utf-8"))
+    assert train_rcpt2["status"] == "INCOMPLETE"
+    assert train_rcpt2["stop_verified"] is True
+    assert handoff_res2["stop_verified"] is True
+    assert sess_rel2["stop_verified"] is True
+    ev2 = [json.loads(line) for line in log_path2.read_text(encoding="utf-8").splitlines()]
+    assert sum(e["argv"][4] == "new" for e in ev2) == 1
+    assert sum(e["argv"][4] == "stop" for e in ev2) == 1
+
+
+def test_handoff_pre_execute_failure_stops_retained_lease_before_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """MAJOR regression: any pre-execute Broker.run failure stops colab-lease before teardown."""
+    # --- Part 1: Direct Broker.run pre-admission UPLOAD_CAP failure stops & clears colab-lease ---
+    case1 = tmp_path / "direct-upload-cap"
+    case1.mkdir()
+    monkeypatch.setattr(supervisor, "ACCOUNT_ROOT", case1 / "account")
+    commit, _ = _make_pinned_transport_commit(monkeypatch, case1)
+    clock1 = _install_virtual_lease_clock(monkeypatch, case1)
+    base_bin1, state_path1, _ = _setup_fake_gpu_colab(monkeypatch, case1)
+    bin1 = _install_multi_watchdog_fake_colab(base_bin1, case1, clock1.clock_file)
+
+    cli1 = supervisor.CLI(bin1, case1 / "sessions.json", "snake-pre-exec-direct")
+    cli1.deadline = clock1.monotonic() + 600.0
+    cli1.call("new", "-s", cli1.session, "--gpu", "L4")
+    ep1 = json.loads(cli1.config.read_text(encoding="utf-8"))[cli1.session]["endpoint"]
+    old_root1 = "/content/snake-cli/" + ("a" * 32)
+    (case1 / "remote" / cli1.session / old_root1.lstrip("/")).mkdir(parents=True, exist_ok=True)
+    st1 = json.loads(state_path1.read_text(encoding="utf-8"))
+    st1["multi_watchdogs"] = {
+        old_root1: {
+            "session": cli1.session,
+            "generation": "a" * 32,
+            "lease_seconds": 180.0,
+            "renewed_at": clock1.monotonic(),
+            "heartbeat_puts": 0,
+            "exec_renewals": 0,
+            "unassigned": False,
+        }
+    }
+    state_path1.write_text(json.dumps(st1, sort_keys=True), encoding="utf-8")
+
+    cli1._retained_leases.append((old_root1, "a" * 32, 180.0))
+    cli1.start_lease(old_root1, "a" * 32, 180.0)
+    clock1.wait_for_lease_parked(cli1)
+
+    in_file = case1 / "input.bin"
+    in_file.write_bytes(b"small")
+    tiny_cap_manifest = {
+        "job_id": "pre-exec-upload-cap",
+        "commit": commit,
+        "script": "research/colab_cli/acceptance_probe.sh",
+        "requirements": {"gpu": "L4", "min_vcpu": 1, "est_minutes": 1.0},
+        "timeout_minutes": 3.0,
+        "budget": {"rate_units_per_hour": 2.73, "unit_cap": 1.0, "reserve_units": 0.0},
+        "output_dir": str(case1 / "upload-cap-out"),
+        "env": {"FAKE_JOB": "1"},
+        "inputs": [
+            {
+                "path": str(in_file),
+                "dest": "input.bin",
+                "sha256": hashlib.sha256(in_file.read_bytes()).hexdigest(),
+            }
+        ],
+        "lease_seconds": 180,
+        # runtime.py in staging exceeds 64 bytes -> raises ClassifiedFailure(UPLOAD_CAP) pre-1886.
+        "max_export_bytes": 64,
+    }
+    retained1: dict[str, Any] = {
+        "cli": cli1,
+        "endpoint": ep1,
+        "completed": [(old_root1, "a" * 32)],
+        "deadline": clock1.monotonic() + 500.0,
+        "retain_after": False,
+    }
+    from research.colab_cli.failures import ClassifiedFailure
+
+    broker1 = supervisor.Broker(case1 / "lanes", bin1)
+    with pytest.raises(ClassifiedFailure):
+        broker1.run(tiny_cap_manifest, retained1)
+
+    # Immediately upon Broker.run raising (without any outer handoff_run/chain finally),
+    # colab-lease must already be signaled to stop and _retained_leases cleared.
+    assert cli1._lease_stop.is_set() is True
+    assert cli1._retained_leases == []
+    if cli1._lease_thread is not None:
+        cli1._lease_thread.join(timeout=2.0)
+        assert not cli1._lease_thread.is_alive()
+    puts_after_fail1 = json.loads(state_path1.read_text(encoding="utf-8"))["multi_watchdogs"][
+        old_root1
+    ]["heartbeat_puts"]
+    clock1.advance(60.0)
+    assert (
+        json.loads(state_path1.read_text(encoding="utf-8"))["multi_watchdogs"][old_root1][
+            "heartbeat_puts"
+        ]
+        == puts_after_fail1
+    )
+
+    # --- Part 2: Full handoff_run where m2 fails pre-execute (both pre-lock & admission) ---
+    for fail_kind in ("input_preflight", "admit_account"):
+        sub = tmp_path / f"handoff-{fail_kind}"
+        sub.mkdir()
+        monkeypatch.setattr(supervisor, "ACCOUNT_ROOT", sub / "account")
+        monkeypatch.setenv("FAKE_COLAB_OWN_RATE", "2.73")
+        sub_commit, sub_repo = _make_pinned_transport_commit(monkeypatch, sub)
+        sub_clock = _install_virtual_lease_clock(monkeypatch, sub)
+        sub_base_bin, sub_state_path, sub_log_path = _setup_fake_gpu_colab(monkeypatch, sub)
+        sub_bin = _install_multi_watchdog_fake_colab(sub_base_bin, sub, sub_clock.clock_file)
+
+        can_pkt = sub / "can-pkt"
+        can_out = sub / "can-out"
+        can_info = prepare_v3_ppo_packet(
+            can_pkt,
+            commit=sub_commit,
+            mode="canary",
+            gpu="L4",
+            output_dir=can_out,
+            attempt=f"fix4-{fail_kind[:6]}",
+            allow_unmerged_commit=True,
+        )
+        can_mf = json.loads(Path(can_info["manifest_path"]).read_text(encoding="utf-8"))
+
+        job_pkt = sub / "train-pkt"
+        job_out = sub / "train-out"
+        if sub_repo == REPO:
+            prep_cmd = [sys.executable, "-m", "research.v3_ppo.prepare"]
+        else:
+            drv = sub / "run_prep.py"
+            drv.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\nfrom pathlib import Path\n"
+                f"sys.path.insert(0, {str(REPO)!r})\n"
+                "import research.v3_ppo.prepare as p\n"
+                "from research.colab_cli import supervisor as s\n"
+                f"p.ROOT = Path({str(sub_repo)!r})\n"
+                f"s.REPO = Path({str(sub_repo)!r})\n"
+                "raise SystemExit(p.main())\n",
+                encoding="utf-8",
+            )
+            drv.chmod(0o755)
+            prep_cmd = [str(drv)]
+
+        target_job_name = f"v3-ppo-train-l4-fix4-{fail_kind[:6]}"
+        spec = {
+            "schema": supervisor.CANARY_HANDOFF_SCHEMA,
+            "job_name": target_job_name,
+            "job_manifest_path": str(job_pkt / "dispatch-manifest.json"),
+            "job_output_dir": str(job_out),
+            "prepare_argv": [
+                *prep_cmd,
+                "--mode",
+                "train",
+                "--gpu",
+                "L4",
+                "--commit",
+                sub_commit,
+                "--attempt",
+                f"fix4-{fail_kind[:6]}",
+                "--packet",
+                str(job_pkt),
+                "--output-dir",
+                str(job_out),
+                "--hours",
+                "2.0",
+                "--net-size",
+                "S",
+                "--allow-unmerged-commit",
+                "--retained-canary-handoff",
+                "--canary-receipt",
+                "{canary_receipt}",
+            ],
+            "prepare_cwd": str(REPO),
+            "prepare_timeout_seconds": 300.0,
+            "max_job_timeout_minutes": 240.0,
+        }
+
+        from research.colab_cli import accounting as accounting_mod
+
+        orig_preflight = supervisor.input_preflight
+        orig_admit = accounting_mod.admit_account
+        orig_stop_verified = supervisor.stop_verified
+        puts_at_failure: list[int] = []
+        teardown_checks: list[tuple[bool, list[Any], int, int]] = []
+
+        def _record_old_puts() -> int:
+            st_cur = json.loads(sub_state_path.read_text(encoding="utf-8"))
+            can_gen = json.loads((can_out / "receipt.json").read_text(encoding="utf-8"))[
+                "generation"
+            ]
+            return int(st_cur["multi_watchdogs"]["/content/snake-cli/" + can_gen]["heartbeat_puts"])
+
+        with monkeypatch.context() as mp:
+            if fail_kind == "input_preflight":
+
+                def fail_m2_preflight(m: dict[str, Any]) -> Any:
+                    if not canary.is_canary(m):
+                        puts_at_failure.append(_record_old_puts())
+                        raise supervisor.Refused("simulated pre-lock input_preflight failure")
+                    return orig_preflight(m)
+
+                mp.setattr(supervisor, "input_preflight", fail_m2_preflight)
+            else:
+
+                def fail_m2_admit(*args: Any, **kwargs: Any) -> Any:
+                    if (can_out / "receipt.json").is_file():
+                        puts_at_failure.append(_record_old_puts())
+                        raise supervisor.Refused("simulated pre-execute admit_account refusal")
+                    return orig_admit(*args, **kwargs)
+
+                mp.setattr(accounting_mod, "admit_account", fail_m2_admit)
+
+            orig_broker_run = supervisor.Broker.run
+
+            def spy_broker_run(
+                self_b: supervisor.Broker,
+                manifest: dict[str, Any],
+                retained: dict[str, Any] | None = None,
+            ) -> None:
+                try:
+                    orig_broker_run(self_b, manifest, retained)
+                except BaseException:
+                    if retained and retained.get("cli"):
+                        r_cli: supervisor.CLI = retained["cli"]
+                        # Advance 45s right after Broker.run fails before outer teardown runs:
+                        # colab-lease must ALREADY be stopped so zero extra lease PUTs fire.
+                        puts_before_wait = _record_old_puts()
+                        sub_clock.advance(45.0)
+                        if r_cli._lease_thread is not None:
+                            r_cli._lease_thread.join(timeout=1.0)
+                        puts_after_wait = _record_old_puts()
+                        assert r_cli._lease_stop.is_set() is True
+                        assert r_cli._retained_leases == []
+                        assert puts_after_wait == puts_before_wait
+                    raise
+
+            mp.setattr(supervisor.Broker, "run", spy_broker_run)
+
+            def checked_stop_verified(c: supervisor.CLI, ep: str) -> None:
+                puts_before = _record_old_puts()
+                sub_clock.advance(45.0)
+                puts_after = _record_old_puts()
+                teardown_checks.append(
+                    (c._lease_stop.is_set(), list(c._retained_leases), puts_before, puts_after)
+                )
+                orig_stop_verified(c, ep)
+
+            mp.setattr(supervisor, "stop_verified", checked_stop_verified)
+
+            def sub_observer(event: str, context: dict[str, Any]) -> None:
+                m = context["manifest"]
+                if event == "ready" and canary.is_canary(m):
+                    st = json.loads(sub_state_path.read_text(encoding="utf-8"))
+                    remote = st["runtime"][context["cli"].session]
+                    r_root = sub / "remote" / context["cli"].session / remote["root"].lstrip("/")
+                    files = {
+                        "canary_checks.json": b'{"default_eval_wall_seconds":9.0}',
+                        "ruler_result.json": b"{}",
+                        "config.json": b"{}",
+                        "train_result.json": b"{}",
+                        "checkpoints/latest_manifest.json": b"{}",
+                    }
+                    inv = _write_remote_exports(r_root, files)
+                    remote["terminal"] = {
+                        "job_id": m["job_id"],
+                        "generation": context["generation"],
+                        "status": "succeeded",
+                        "returncode": 0,
+                        "reason": None,
+                        "exports": inv,
+                        "export_scanner": {"name": "runtime._exports", "inventory": inv},
+                        "canary_observations": [
+                            {
+                                "cuda_decisions": 4,
+                                "device": "cuda:0",
+                                "package": "research/v3_ppo",
+                                "caller": "research/v3_ppo/ruler.py",
+                                "operation": "torch.argmax",
+                                "shape": [8, 6],
+                                "root": remote["root"],
+                            }
+                        ],
+                    }
+                    sub_state_path.write_text(json.dumps(st, sort_keys=True), encoding="utf-8")
+
+            sub_broker = supervisor.Broker(sub / "lanes", sub_bin, observer=sub_observer)
+            with pytest.raises(supervisor.Refused, match=f"simulated.*{fail_kind.split('_')[0]}"):
+                sub_broker.handoff_run(can_mf, spec)
+
+        assert len(puts_at_failure) == 1
+        assert len(teardown_checks) == 1
+        stop_set, leases_at_teardown, p_before, p_after = teardown_checks[0]
+        assert stop_set is True
+        assert leases_at_teardown == []
+        assert p_before == p_after == puts_at_failure[0]
+        handoff_doc = json.loads((can_out / "handoff-result.json").read_text(encoding="utf-8"))
+        rel_doc = json.loads((can_out / "session-release.json").read_text(encoding="utf-8"))
+        assert handoff_doc["stop_verified"] is True
+        assert rel_doc["stop_verified"] is True
+        sub_ev = [json.loads(ln) for ln in sub_log_path.read_text(encoding="utf-8").splitlines()]
+        assert sum(e["argv"][4] == "new" for e in sub_ev) == 1
+        assert sum(e["argv"][4] == "stop" for e in sub_ev) == 1
+
+
+def test_handoff_credential_rotations_cover_pre_prepare_and_in_job_with_0o600_tempfiles(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """MINOR #2 & #3(a,b): pre-prepare + in-job credential syncs create 0o600 .rotation.tmp."""
+    import builtins
+
+    monkeypatch.setattr(supervisor, "ACCOUNT_ROOT", tmp_path / "account")
+    monkeypatch.setenv("FAKE_COLAB_OWN_RATE", "2.73")
+    commit, repo_root = _make_pinned_transport_commit(monkeypatch, tmp_path)
+    clock = _install_virtual_lease_clock(monkeypatch, tmp_path)
+    base_bin, state_path, log_path = _setup_fake_gpu_colab(monkeypatch, tmp_path)
+    binary = _install_multi_watchdog_fake_colab(base_bin, tmp_path, clock.clock_file)
+
+    can_pkt = tmp_path / "can-pkt"
+    can_out = tmp_path / "can-out"
+    can_info = prepare_v3_ppo_packet(
+        can_pkt,
+        commit=commit,
+        mode="canary",
+        gpu="L4",
+        output_dir=can_out,
+        attempt="fix4-rot-01",
+        allow_unmerged_commit=True,
+    )
+    can_mf = json.loads(Path(can_info["manifest_path"]).read_text(encoding="utf-8"))
+
+    job_pkt = tmp_path / "train-pkt"
+    job_out = tmp_path / "train-out"
+    prepare_cred_obs = tmp_path / "prepare-cred-observation.json"
+    prep_wrapper = tmp_path / "run_prepare_and_inspect_cred.py"
+    prep_wrapper.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\nfrom pathlib import Path\n"
+        f"sys.path.insert(0, {str(REPO)!r})\n"
+        "import research.v3_ppo.prepare as p\n"
+        "from research.colab_cli import supervisor as s\n"
+        f"p.ROOT = Path({str(repo_root)!r})\n"
+        f"s.REPO = Path({str(repo_root)!r})\n"
+        "rcpt_idx = sys.argv.index('--canary-receipt') + 1\n"
+        "rcpt = json.loads(Path(sys.argv[rcpt_idx]).read_text(encoding='utf-8'))\n"
+        f"rem = Path({str(tmp_path / 'remote')!r}) / rcpt['session']\n"
+        "cred = rem / 'content' / 'snake-cli' / rcpt['generation'] / 'release-credential.json'\n"
+        "doc = json.loads(cred.read_text(encoding='utf-8'))\n"
+        "obs = {'token': doc['access_token'], 'mode': cred.stat().st_mode & 0o777}\n"
+        f"Path({str(prepare_cred_obs)!r}).write_text(json.dumps(obs), encoding='utf-8')\n"
+        "raise SystemExit(p.main())\n",
+        encoding="utf-8",
+    )
+    prep_wrapper.chmod(0o755)
+
+    spec = {
+        "schema": supervisor.CANARY_HANDOFF_SCHEMA,
+        "job_name": "v3-ppo-train-l4-fix4-rot-01",
+        "job_manifest_path": str(job_pkt / "dispatch-manifest.json"),
+        "job_output_dir": str(job_out),
+        "prepare_argv": [
+            str(prep_wrapper),
+            "--mode",
+            "train",
+            "--gpu",
+            "L4",
+            "--commit",
+            commit,
+            "--attempt",
+            "fix4-rot-01",
+            "--packet",
+            str(job_pkt),
+            "--output-dir",
+            str(job_out),
+            "--hours",
+            "2.0",
+            "--net-size",
+            "S",
+            "--allow-unmerged-commit",
+            "--retained-canary-handoff",
+            "--canary-receipt",
+            "{canary_receipt}",
+        ],
+        "prepare_cwd": str(REPO),
+        "prepare_timeout_seconds": 300.0,
+        "max_job_timeout_minutes": 240.0,
+    }
+
+    from research.colab_cli import release as release_mod
+
+    mint_seq = [0]
+    orig_mint = release_mod.mint_release_credential
+
+    def sequenced_mint(
+        oauth_python: str | Path,
+        endpoint: str,
+        min_valid_seconds: float,
+        *,
+        timeout: float = 150,
+    ) -> dict[str, Any]:
+        cred = orig_mint(oauth_python, endpoint, min_valid_seconds, timeout=timeout)
+        mint_seq[0] += 1
+        return {
+            **cred,
+            "access_token": f"fake-rot-token-{mint_seq[0]:04d}-" + ("z" * 24),
+            "expires_at": clock.time() + 3600.0,
+        }
+
+    monkeypatch.setattr(release_mod, "mint_release_credential", sequenced_mint)
+
+    # Execute the REAL Python credential-sync/rotation RPC snippets generated by supervisor.py
+    # under umask 0o022 against tmp_path/remote/<session>/content/ and record the mode of every
+    # *.rotation.tmp file at the moment its fd is opened/created (before chmod/replace).
+    rotation_tmp_birth_modes: list[tuple[str, int]] = []
+
+    def _exec_real_cred_snippet(session: str, snippet: str, extra_globals: dict[str, Any]) -> None:
+        remote_content = str(tmp_path / "remote" / session / "content") + "/"
+        rewritten = snippet.replace("/content/", remote_content)
+        real_os_open = os.open
+        real_builtin_open = builtins.open
+        import io as _io
+
+        real_io_open = _io.open
+
+        def traced_os_open(path: Any, flags: int, mode: int = 0o777, *a: Any, **kw: Any) -> int:
+            fd = real_os_open(path, flags, mode, *a, **kw)
+            if str(path).endswith(".rotation.tmp"):
+                rotation_tmp_birth_modes.append(("os.open", os.fstat(fd).st_mode & 0o777))
+            return fd
+
+        def traced_open(file: Any, mode: str = "r", *a: Any, **kw: Any) -> Any:
+            fh = real_io_open(file, mode, *a, **kw)
+            if (
+                not isinstance(file, int)
+                and str(file).endswith(".rotation.tmp")
+                and ("w" in mode or "a" in mode or "x" in mode)
+            ):
+                rotation_tmp_birth_modes.append(("open", os.fstat(fh.fileno()).st_mode & 0o777))
+            return fh
+
+        prev_umask = os.umask(0o022)
+        monkeypatch.setattr(os, "open", traced_os_open)
+        monkeypatch.setattr(builtins, "open", traced_open)
+        monkeypatch.setattr(_io, "open", traced_open)
+        try:
+            ns: dict[str, Any] = {"Path": Path, **extra_globals}
+            exec(compile(rewritten, "<real-cred-sync-rpc>", "exec"), ns)
+        finally:
+            monkeypatch.setattr(os, "open", real_os_open)
+            monkeypatch.setattr(builtins, "open", real_builtin_open)
+            monkeypatch.setattr(_io, "open", real_io_open)
+            os.umask(prev_umask)
+
+    orig_recoverable_rpc = supervisor.CLI.recoverable_rpc
+    orig_poll_rpc = supervisor.CLI.poll_rpc
+    executed_rpc_kinds: list[str] = []
+
+    def checked_recoverable_rpc(
+        self_cli: supervisor.CLI, code: str, timeout: float | None = None
+    ) -> Any:
+        if "spec.json" in code and "runtime.py" in code and "subprocess.Popen" in code:
+            m_root = re.search(r"root=Path\((['\"])(/content/snake-cli/[^'\"]+)\1\)", code)
+            m_gen = re.search(r"'generation': '([^']+)'", code)
+            assert m_root is not None and m_gen is not None
+            local_rk = tmp_path / "remote" / self_cli.session / m_root.group(2).lstrip("/")
+            local_rk.mkdir(parents=True, exist_ok=True)
+            (local_rk / "lease.json").write_text(
+                json.dumps({"generation": m_gen.group(1), "renewed_at": clock.time()}),
+                encoding="utf-8",
+            )
+            start_idx = code.index("secret=Path(")
+            end_idx = code.index("(root/'spec.json')")
+            cred_slice = code[start_idx:end_idx]
+            _exec_real_cred_snippet(self_cli.session, cred_slice, {"root": local_rk})
+            if "rotation.tmp" in cred_slice:
+                executed_rpc_kinds.append("initial_retained_cred_sync")
+        elif "/'release-credential.json'" in code and "p=Path(" in code:
+            _exec_real_cred_snippet(self_cli.session, code, {})
+            if "rotation.tmp" in code:
+                executed_rpc_kinds.append("in_job_rotation_cred_sync")
+            else:
+                executed_rpc_kinds.append("pre_prepare_rotation")
+        return orig_recoverable_rpc(self_cli, code, timeout=timeout)
+
+    def checked_poll_rpc(self_cli: supervisor.CLI, code: str, timeout: float | None = None) -> Any:
+        if (
+            "/'lease.json'" in code
+            and "credential=Path(" in code
+            and "subprocess.Popen" not in code
+        ):
+            _exec_real_cred_snippet(
+                self_cli.session,
+                code,
+                {"time": supervisor.time},
+            )
+            executed_rpc_kinds.append("poll_renew_retained")
+        return orig_poll_rpc(self_cli, code, timeout=timeout)
+
+    monkeypatch.setattr(supervisor.CLI, "recoverable_rpc", checked_recoverable_rpc)
+    monkeypatch.setattr(supervisor.CLI, "poll_rpc", checked_poll_rpc)
+
+    in_job_tokens: list[tuple[str, str, int, int]] = []
+
+    def observer(event: str, context: dict[str, Any]) -> None:
+        m = context["manifest"]
+        cli_obj: supervisor.CLI = context["cli"]
+        if event == "terminal" and canary.is_canary(m):
+            # Expire m1's token inside prepare_safety_seconds (840s) so supervisor.py:3248-3280
+            # runs pre-prepare rotation to token-0002 BEFORE _run_handoff_prepare starts!
+            cli_obj.release_credential = {
+                **cli_obj.release_credential,
+                "expires_at": clock.time() + 500.0,
+            }
+            return
+        if event == "ready" and canary.is_canary(m):
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            remote = st["runtime"][cli_obj.session]
+            r_root = tmp_path / "remote" / cli_obj.session / remote["root"].lstrip("/")
+            files = {
+                "canary_checks.json": b'{"default_eval_wall_seconds":8.5}',
+                "ruler_result.json": b"{}",
+                "config.json": b"{}",
+                "train_result.json": b"{}",
+                "checkpoints/latest_manifest.json": b"{}",
+            }
+            inv = _write_remote_exports(r_root, files)
+            remote["terminal"] = {
+                "job_id": m["job_id"],
+                "generation": context["generation"],
+                "status": "succeeded",
+                "returncode": 0,
+                "reason": None,
+                "exports": inv,
+                "export_scanner": {"name": "runtime._exports", "inventory": inv},
+                "canary_observations": [
+                    {
+                        "cuda_decisions": 4,
+                        "device": "cuda:0",
+                        "package": "research/v3_ppo",
+                        "caller": "research/v3_ppo/ruler.py",
+                        "operation": "torch.argmax",
+                        "shape": [8, 6],
+                        "root": remote["root"],
+                    }
+                ],
+            }
+            state_path.write_text(json.dumps(st, sort_keys=True), encoding="utf-8")
+            return
+        if event == "ready" and not canary.is_canary(m):
+            # Seed stale token in old_root once and call non-staging Broker.renew_retained to cover
+            # its 0o600 .rotation.tmp sync branch, then trigger in-job Poll 0 credential rotation!
+            can_gen = json.loads((can_out / "receipt.json").read_text(encoding="utf-8"))[
+                "generation"
+            ]
+            old_cred_p = (
+                tmp_path
+                / "remote"
+                / cli_obj.session
+                / "content"
+                / "snake-cli"
+                / can_gen
+                / "release-credential.json"
+            )
+            old_cred_p.write_text('{"access_token":"stale"}', encoding="utf-8")
+            old_cred_p.chmod(0o600)
+            supervisor.Broker.renew_retained(
+                cli_obj, {"completed": [("/content/snake-cli/" + can_gen, can_gen)]}
+            )
+            # Now force in-job credential rotation (token-0004) on Poll 0 renew(force=True):
+            cli_obj.release_credential = {
+                **cli_obj.release_credential,
+                "expires_at": clock.time() + 500.0,
+            }
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            remote = st["runtime"][cli_obj.session]
+            r_root = tmp_path / "remote" / cli_obj.session / remote["root"].lstrip("/")
+            files = {
+                "config.json": b'{"schema":"v3-train"}',
+                "train_result.json": b'{"status":"ok"}',
+                "checkpoints/latest_manifest.json": b'{"latest":"u1"}',
+            }
+            inv = _write_remote_exports(r_root, files)
+            remote["terminal"] = {
+                "job_id": m["job_id"],
+                "generation": context["generation"],
+                "status": "succeeded",
+                "returncode": 0,
+                "reason": None,
+                "exports": inv,
+                "export_scanner": {"name": "runtime._exports", "inventory": inv},
+            }
+            state_path.write_text(json.dumps(st, sort_keys=True), encoding="utf-8")
+            return
+        if event == "terminal" and not canary.is_canary(m):
+            can_gen = json.loads((can_out / "receipt.json").read_text(encoding="utf-8"))[
+                "generation"
+            ]
+            old_c = (
+                tmp_path
+                / "remote"
+                / cli_obj.session
+                / "content"
+                / "snake-cli"
+                / can_gen
+                / "release-credential.json"
+            )
+            new_c = (
+                tmp_path
+                / "remote"
+                / cli_obj.session
+                / "content"
+                / "snake-cli"
+                / context["generation"]
+                / "release-credential.json"
+            )
+            in_job_tokens.append(
+                (
+                    json.loads(old_c.read_text(encoding="utf-8"))["access_token"],
+                    json.loads(new_c.read_text(encoding="utf-8"))["access_token"],
+                    old_c.stat().st_mode & 0o777,
+                    new_c.stat().st_mode & 0o777,
+                )
+            )
+
+    broker = supervisor.Broker(tmp_path / "lanes", binary, observer=observer)
+    broker.handoff_run(can_mf, spec)
+
+    # 1. Pre-prepare rotation (token-0002) updated old_root with 0o600 before prepare ran.
+    prep_obs = json.loads(prepare_cred_obs.read_text(encoding="utf-8"))
+    assert "fake-rot-token-0002-" in prep_obs["token"]
+    assert prep_obs["mode"] == 0o600
+
+    # 2. In-job rotation_cred_sync (token-0004) updated both new_root and old_root with 0o600.
+    assert len(in_job_tokens) == 1
+    old_tok, new_tok, old_mode, new_mode = in_job_tokens[0]
+    assert old_tok == new_tok
+    assert "fake-rot-token-0004-" in old_tok
+    assert old_mode == 0o600
+    assert new_mode == 0o600
+
+    # 3. All 4 RPC branches ran and EVERY .rotation.tmp was created directly at 0o600 via os.open.
+    assert "pre_prepare_rotation" in executed_rpc_kinds
+    assert "initial_retained_cred_sync" in executed_rpc_kinds
+    assert "poll_renew_retained" in executed_rpc_kinds
+    assert "in_job_rotation_cred_sync" in executed_rpc_kinds
+    assert len(rotation_tmp_birth_modes) >= 3
+    assert all(opener == "os.open" and mode == 0o600 for opener, mode in rotation_tmp_birth_modes)
+
+    ev = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+    assert sum(e["argv"][4] == "new" for e in ev) == 1
+    assert sum(e["argv"][4] == "stop" for e in ev) == 1
+
+
+def test_chain_retains_watchdog_leases_across_long_staging_and_raw_manifest_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """MINOR #1, #3(c), #4: Broker.chain >180s stall liveness, lease fallback, 3-root cap."""
+    # --- Part 1: Broker.chain across >180s job-2 staging stall keeps job-1 watchdog alive ---
+    case1 = tmp_path / "chain-liveness"
+    case1.mkdir()
+    monkeypatch.setattr(supervisor, "ACCOUNT_ROOT", case1 / "account")
+    monkeypatch.setenv("FAKE_COLAB_OWN_RATE", "11.78")
+    commit, _ = _make_pinned_transport_commit(monkeypatch, case1)
+    clock1 = _install_virtual_lease_clock(monkeypatch, case1)
+    base_bin1, state_path1, log_path1 = _setup_fake_gpu_colab(monkeypatch, case1)
+    bin1 = _install_multi_watchdog_fake_colab(base_bin1, case1, clock1.clock_file)
+
+    in_path = case1 / "chain-input.bin"
+    in_path.write_bytes(b"chain-input")
+    in_sha = hashlib.sha256(in_path.read_bytes()).hexdigest()
+    out_a = case1 / "out-a"
+    out_b = case1 / "out-b"
+    manifests_h100 = [
+        {
+            "job_id": jid,
+            "commit": commit,
+            "script": "research/colab_cli/acceptance_probe.sh",
+            "requirements": {"gpu": "H100", "min_vcpu": 1, "est_minutes": 4.0},
+            "timeout_minutes": 15.0,
+            "budget": {"rate_units_per_hour": 11.78, "unit_cap": 6.0, "reserve_units": 0.0},
+            "output_dir": str(out_dir),
+            "env": {"FAKE_JOB": "1"},
+            "inputs": [{"path": str(in_path), "dest": "input.bin", "sha256": in_sha}],
+            "lease_seconds": 180,
+            "max_export_bytes": 256 * 1024 * 1024,
+        }
+        for jid, out_dir in (("chain-h100-a", out_a), ("chain-h100-b", out_b))
+    ]
+
+    active_chain_job = {"current": ""}
+    orig_call_once = supervisor.CLI._call_once
+
+    def slow_chain_call_once(self_cli: supervisor.CLI, *args: str, timeout: float) -> str:
+        is_second = active_chain_job["current"] == "chain-h100-b"
+        in_staging = getattr(self_cli._control_context, "deadline", float("inf")) != float("inf")
+        if is_second and args and args[0] == "exec" and "-f" in args:
+            code = Path(args[args.index("-f") + 1]).read_text(encoding="utf-8")
+            if "SNAKE_SOURCE_DELIVERY" in code:
+                clock1.advance_in_steps(self_cli, 215.0, step_seconds=30.0)
+                return orig_call_once(self_cli, *args, timeout=timeout)
+            if in_staging and "/'lease.json'" in code:
+                raise subprocess.TimeoutExpired(cmd=["colab", "exec"], timeout=165.0)
+        return orig_call_once(self_cli, *args, timeout=timeout)
+
+    monkeypatch.setattr(supervisor.CLI, "_call_once", slow_chain_call_once)
+
+    captured_chain_cli: list[supervisor.CLI] = []
+
+    def chain_observer(event: str, context: dict[str, Any]) -> None:
+        active_chain_job["current"] = context["manifest"]["job_id"]
+        if context["cli"] not in captured_chain_cli:
+            captured_chain_cli.append(context["cli"])
+
+    broker1 = supervisor.Broker(case1 / "lanes", bin1, observer=chain_observer)
+    broker1.chain(manifests_h100, retention_minutes=40.0, retention_units=20.0)
+
+    st1 = json.loads(state_path1.read_text(encoding="utf-8"))
+    assert st1.get("watchdog_unassigned", []) == []
+    rcpt_a = json.loads((out_a / "receipt.json").read_text(encoding="utf-8"))
+    rcpt_b = json.loads((out_b / "receipt.json").read_text(encoding="utf-8"))
+    assert rcpt_a["status"] == "COMPLETED_SESSION_RETAINED"
+    assert rcpt_b["status"] == "COMPLETED_SESSION_RETAINED"
+    assert (
+        st1["multi_watchdogs"]["/content/snake-cli/" + rcpt_a["generation"]]["heartbeat_puts"] >= 6
+    )
+    assert (
+        json.loads((out_a / "session-release.json").read_text(encoding="utf-8"))["stop_verified"]
+        is True
+    )
+    assert (
+        json.loads((out_b / "session-release.json").read_text(encoding="utf-8"))["stop_verified"]
+        is True
+    )
+    assert len(captured_chain_cli) == 1
+    assert captured_chain_cli[0]._lease_stop.is_set() is True
+    assert captured_chain_cli[0]._retained_leases == []
+    ev1 = [json.loads(ln) for ln in log_path1.read_text(encoding="utf-8").splitlines()]
+    assert sum(e["argv"][4] == "new" for e in ev1) == 1
+    assert sum(e["argv"][4] == "stop" for e in ev1) == 1
+
+    # --- Part 2: MINOR #1 raw manifest without lease_seconds prefers _retained_leases / 180.0 ---
+    import contextlib as _ctx
+    from types import SimpleNamespace
+
+    case2 = tmp_path / "chain-fallback"
+    case2.mkdir()
+    started_leases: list[tuple[str, str, float]] = []
+    for seeded_retained_leases, expected_lease in (
+        ([("/content/snake-cli/gen0", "gen0", 240.0)], 240.0),
+        ([], 180.0),
+    ):
+        sub2 = case2 / f"lease-{int(expected_lease)}"
+        sub2.mkdir()
+        with monkeypatch.context() as mp2:
+            mp2.setattr(supervisor, "ACCOUNT_ROOT", sub2 / "account")
+            mp2.setattr(supervisor, "validate", lambda value: value)
+            mp2.setattr(supervisor, "account_locked", lambda *_a, **_k: _ctx.nullcontext())
+            mp2.setattr(supervisor, "stop_verified", lambda *_a, **_k: None)
+            stub_cli = SimpleNamespace(
+                deadline=None,
+                _retained_leases=list(seeded_retained_leases),
+                start_lease=lambda r, g, ls: started_leases.append((r, g, ls)),
+                stop_lease=lambda **_kw: None,
+                usage=lambda: {"balance": 100.0, "rate": 0.0, "assignments": 0.0},
+            )
+            b2 = supervisor.Broker(sub2 / "lanes", "never-call")
+
+            def fake_run(m_item: dict[str, Any], ret: dict[str, Any]) -> None:
+                o = sub2 / m_item["job_id"]
+                o.mkdir()
+                act, pend = sub2 / "active.json", sub2 / "pending.json"
+                act.touch()
+                pend.touch()
+                ret.update(cli=stub_cli, endpoint="ep-h100", active=act, intent=pend)
+                ret.setdefault("completed", []).append(("/content/snake-cli/gen0", "gen0"))
+                ret.setdefault("outputs", []).append(str(o))
+
+            mp2.setattr(b2, "run", fake_run)
+            raw_jobs = [
+                {
+                    "job_id": name,
+                    "requirements": {"gpu": "H100"},
+                    "budget": {"rate_units_per_hour": 11.78},
+                    "timeout_minutes": 4.0,
+                }
+                for name in ("raw-first", "raw-second")
+            ]
+            b2.chain(raw_jobs, retention_minutes=12.0, retention_units=None)
+
+    assert started_leases == [
+        ("/content/snake-cli/gen0", "gen0", 240.0),
+        ("/content/snake-cli/gen0", "gen0", 180.0),
+    ]
+
+    # --- Part 3: MINOR #4 per-target _put_lease timeout scales down for 3-target chains ---
+    case3 = tmp_path / "timeout-scale"
+    case3.mkdir()
+    observed_put_timeouts: list[tuple[str, float]] = []
+    cli3 = supervisor.CLI("never-call", case3 / "sessions.json", "snake-scale")
+    cli3.deadline = clock1.monotonic() + 600.0
+    monkeypatch.setattr(
+        cli3,
+        "_put_lease",
+        lambda root, _gen, timeout: observed_put_timeouts.append((root, timeout)),
+    )
+    cli3._retained_leases.extend(
+        [
+            ("/content/snake-cli/r1", "g1", 180.0),
+            ("/content/snake-cli/r2", "g2", 180.0),
+        ]
+    )
+    cli3.start_lease("/content/snake-cli/r3", "g3", 180.0)
+    try:
+        clock1.wait_for_lease_parked(cli3)
+    finally:
+        cli3.stop_lease(wait=True)
+        cli3._retained_leases.clear()
+
+    assert len(observed_put_timeouts) >= 3
+    for _root, put_timeout in observed_put_timeouts[:3]:
+        # 3 targets -> divisor = 2*3 + 1 = 7 -> 180 / 7 ~= 25.71s (3 serial timeouts < 78s << 180s).
+        assert abs(put_timeout - (180.0 / 7.0)) < 1e-3
