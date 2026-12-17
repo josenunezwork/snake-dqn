@@ -772,11 +772,14 @@ class CLI:
                     if key not in seen:
                         seen.add(key)
                         targets.append(item)
+                divisor = 2 * len(targets) + 1
                 for target_root, target_gen, target_lease in targets:
                     if stop_event.is_set() or self.cleanup_mode:
                         return
                     try:
-                        timeout = self.remaining_seconds(min(policy.READ_SECONDS, target_lease / 3))
+                        timeout = self.remaining_seconds(
+                            min(policy.READ_SECONDS, max(5.0, target_lease / divisor))
+                        )
                         self._put_lease(target_root, target_gen, timeout)
                     except Exception:
                         # A missing heartbeat is handled by the remote watchdog;
@@ -791,6 +794,10 @@ class CLI:
 
     def _put_lease(self, root: str, generation: str, timeout: float) -> None:
         """Write one complete lease using the Contents atomic file-save path."""
+        if threading.current_thread() is self._lease_thread and (
+            self._lease_stop.is_set() or self.cleanup_mode
+        ):
+            return
         with tempfile.NamedTemporaryFile("w", suffix=".json") as handle:
             json.dump({"generation": generation, "renewal_clock": "contents-mtime"}, handle)
             handle.flush()
@@ -1760,6 +1767,26 @@ def export_file(cli: CLI, root: str, entry: dict[str, Any], output: Path, limit:
         os.replace(marker, Path(str(target) + ".complete"))
 
 
+def _quiesce_retained_lease(retained: dict[str, Any] | None) -> None:
+    """Stop and clear any retained lease heartbeat thread on failure or teardown."""
+    retained_cli = retained.get("cli") if isinstance(retained, dict) else None
+    if retained_cli is not None:
+        if hasattr(retained_cli, "stop_lease"):
+            retained_cli.stop_lease()
+        if hasattr(retained_cli, "_retained_leases"):
+            retained_cli._retained_leases.clear()
+
+
+@contextlib.contextmanager
+def _retained_lease_guard(retained: dict[str, Any] | None, kept: list[bool]) -> Iterator[None]:
+    """Guarantee retained lease heartbeats stop if Broker.run exits without retaining."""
+    try:
+        yield
+    finally:
+        if not kept[0]:
+            _quiesce_retained_lease(retained)
+
+
 class Broker:
     """One account allocator, parallel independently supervised lanes."""
 
@@ -1778,18 +1805,26 @@ class Broker:
         ACCOUNT_ROOT.chmod(0o700)
 
     def run(self, manifest: dict[str, Any], retained: dict[str, Any] | None = None) -> None:
-        handoff_canary = (retained or {}).get("handoff_canary")
-        m = (
-            validate(manifest, retained_handoff=handoff_canary)
-            if handoff_canary is not None
-            else validate(manifest)
-        )
-        # Public release assets are re-checked for every job immediately before
-        # this broker can reserve units or request an assignment.
-        public_preflight = input_preflight(m)
-        job = m["job_id"]
-        lane = self.state_dir / job
-        with locked(ACCOUNT_ROOT / f"lane-{job}.lock", blocking=False):
+        kept_retained = [False]
+        try:
+            handoff_canary = (retained or {}).get("handoff_canary")
+            m = (
+                validate(manifest, retained_handoff=handoff_canary)
+                if handoff_canary is not None
+                else validate(manifest)
+            )
+            # Public release assets are re-checked for every job immediately before
+            # this broker can reserve units or request an assignment.
+            public_preflight = input_preflight(m)
+            job = m["job_id"]
+            lane = self.state_dir / job
+        except BaseException:
+            _quiesce_retained_lease(retained)
+            raise
+        with (
+            _retained_lease_guard(retained, kept_retained),
+            locked(ACCOUNT_ROOT / f"lane-{job}.lock", blocking=False),
+        ):
             lane.mkdir(exist_ok=False, mode=0o700)
             output = Path(m["output_dir"])
             output.mkdir(parents=True, exist_ok=False)
@@ -2105,6 +2140,7 @@ class Broker:
                             failure_class = "SUPERVISOR"
                     keep = bool(retain_requested and not error and not cleanup)
                     if not keep:
+                        cli.stop_lease()
                         cli._retained_leases.clear()
                     if endpoint and not keep:
                         try:
@@ -2143,6 +2179,7 @@ class Broker:
                             retained["release_cleanup_error"] = cleanup
                             retained["usage_after"] = usage_after
                     if keep:
+                        kept_retained[0] = True
                         retained.update(
                             cli=cli,
                             endpoint=endpoint,
@@ -2467,11 +2504,16 @@ class Broker:
                 self.observer("first_upload", startup_context)
             completed_roots = [old_root for old_root, _ in (retained or {}).get("completed", [])]
             retained_cred_sync = (
+                "import os\n"
+                "_raw_cred=(root/'release-credential.json').read_bytes()\n"
                 f"for _old in {completed_roots!r}:\n"
                 "    _dst=Path(_old)/'release-credential.json'\n"
                 "    _tmp=_dst.with_suffix('.rotation.tmp')\n"
-                "    _tmp.write_bytes((root/'release-credential.json').read_bytes())\n"
-                "    _tmp.chmod(0o600)\n"
+                "    with os.fdopen("
+                "os.open(str(_tmp),os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600),'wb'"
+                ") as _f:\n"
+                "        os.fchmod(_f.fileno(),0o600)\n"
+                "        _f.write(_raw_cred)\n"
                 "    _tmp.replace(_dst)\n"
                 if completed_roots
                 else ""
@@ -2943,7 +2985,7 @@ class Broker:
             return
         for old_root, generation in completed:
             cli.poll_rpc(
-                "import json,time\nfrom pathlib import Path\n"
+                "import json,os,time\nfrom pathlib import Path\n"
                 f"p=Path({old_root!r})/'lease.json'\nlease=json.loads(p.read_text())\n"
                 f"assert lease['generation']=={generation!r}\n"
                 f"credential=Path({getattr(cli, 'current_root', old_root)!r})\n"
@@ -2951,7 +2993,11 @@ class Broker:
                 "target=p.parent/'release-credential.json'\n"
                 "if credential != target:\n"
                 "    new=target.with_suffix('.rotation.tmp')\n"
-                "    new.write_bytes(credential.read_bytes())\n    new.chmod(0o600)\n"
+                "    with os.fdopen("
+                "os.open(str(new),os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600),'wb'"
+                ") as _f:\n"
+                "        os.fchmod(_f.fileno(),0o600)\n"
+                "        _f.write(credential.read_bytes())\n"
                 "    new.replace(target)\n"
                 "lease['renewed_at']=time.time()\n"
                 "temp=p.with_suffix('.renew.tmp')\n"
@@ -2988,8 +3034,14 @@ class Broker:
                     prev_cli = retained["cli"]
                     if hasattr(prev_cli, "start_lease"):
                         old_root, old_gen = retained["completed"][-1]
+                        prev_leases = getattr(prev_cli, "_retained_leases", None)
+                        prev_lease = (
+                            float(prev_leases[-1][2])
+                            if prev_leases
+                            else float(jobs[index - 1].get("lease_seconds", 180.0))
+                        )
                         prev_cli.deadline = retained["deadline"]
-                        prev_cli.start_lease(old_root, old_gen, jobs[index - 1]["lease_seconds"])
+                        prev_cli.start_lease(old_root, old_gen, prev_lease)
                 self.run(m, retained)
         except BaseException as exc:
             failure = exc
@@ -3180,13 +3232,20 @@ class Broker:
             # Keep the canary root's Contents lease renewed throughout Mac-side
             # prepare, validation, and m2 pre-execute setup until m2's start_lease
             # takes over heartbeating both new_root and _retained_leases.
-            cli.start_lease(old_root, old_gen, m1["lease_seconds"])
+            prev_lease = (
+                float(cli._retained_leases[-1][2])
+                if cli._retained_leases
+                else float(m1.get("lease_seconds", 180.0))
+            )
+            cli.start_lease(old_root, old_gen, prev_lease)
             try:
                 from research.colab_cli.release import (
                     credential_renewal_due,
                     mint_release_credential,
                 )
 
+                # Schema caps lease_seconds <= 600, prepare_timeout_seconds <= 600, and
+                # exec_poll_recovery_seconds <= 1200, so min_valid_seconds <= 2100s (< 3600s TTL).
                 prepare_safety_seconds = (
                     float(m1["lease_seconds"]) + float(spec["prepare_timeout_seconds"]) + 360.0
                 )
