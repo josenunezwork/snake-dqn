@@ -5001,3 +5001,656 @@ def test_chain_retains_watchdog_leases_across_long_staging_and_raw_manifest_fall
     for _root, put_timeout in observed_put_timeouts[:3]:
         # 3 targets -> divisor = 2*3 + 1 = 7 -> 180 / 7 ~= 25.71s (3 serial timeouts < 78s << 180s).
         assert abs(put_timeout - (180.0 / 7.0)) < 1e-3
+
+
+def _make_v3_handoff_pair(
+    tmp_path: Path,
+    *,
+    commit: str,
+    repo_root: Path,
+    attempt: str,
+    gpu: str = "L4",
+    hours: str = "2.0",
+) -> tuple[dict[str, Any], dict[str, Any], Path, Path]:
+    """Prepare a canary manifest and handoff_spec pair in isolated subdirectories."""
+    canary_pkt = tmp_path / "canary-pkt"
+    canary_out = tmp_path / "canary-out"
+    canary_info = prepare_v3_ppo_packet(
+        canary_pkt,
+        commit=commit,
+        mode="canary",
+        gpu=gpu,
+        output_dir=canary_out,
+        attempt=attempt,
+        allow_unmerged_commit=True,
+    )
+    canary_manifest = json.loads(Path(canary_info["manifest_path"]).read_text(encoding="utf-8"))
+
+    job_pkt = tmp_path / "train-pkt"
+    job_out = tmp_path / "train-out"
+    if repo_root == REPO:
+        prepare_launcher = [sys.executable, "-m", "research.v3_ppo.prepare"]
+    else:
+        prep_driver = tmp_path / f"run_v3_prepare_{attempt}.py"
+        prep_driver.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\nfrom pathlib import Path\n"
+            f"sys.path.insert(0, {str(REPO)!r})\n"
+            "import research.v3_ppo.prepare as p\n"
+            "from research.colab_cli import supervisor as s\n"
+            f"p.ROOT = Path({str(repo_root)!r})\n"
+            f"s.REPO = Path({str(repo_root)!r})\n"
+            "raise SystemExit(p.main())\n",
+            encoding="utf-8",
+        )
+        prep_driver.chmod(0o755)
+        prepare_launcher = [str(prep_driver)]
+
+    handoff_spec = {
+        "schema": supervisor.CANARY_HANDOFF_SCHEMA,
+        "job_name": f"v3-ppo-train-{gpu.lower()}-{attempt}",
+        "job_manifest_path": str(job_pkt / "dispatch-manifest.json"),
+        "job_output_dir": str(job_out),
+        "prepare_argv": [
+            *prepare_launcher,
+            "--mode",
+            "train",
+            "--gpu",
+            gpu,
+            "--commit",
+            commit,
+            "--attempt",
+            attempt,
+            "--packet",
+            str(job_pkt),
+            "--output-dir",
+            str(job_out),
+            "--hours",
+            hours,
+            "--net-size",
+            "S",
+            "--allow-unmerged-commit",
+            "--retained-canary-handoff",
+            "--canary-receipt",
+            "{canary_receipt}",
+        ],
+        "prepare_cwd": str(REPO),
+        "prepare_log_path": str(tmp_path / "train.prepare.log"),
+        "prepare_timeout_seconds": 300.0,
+        "max_job_timeout_minutes": 240.0,
+    }
+    return canary_manifest, handoff_spec, canary_out, job_out
+
+
+def test_handoff_waits_for_foreign_pending_releases_lock_keeps_lease_and_preserves_accounting(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Fix 5: reusing handoff waits for foreign pending records; non-reusing & own still block."""
+    import fcntl
+
+    # --- Part 1: Foreign pending records clear under broker.lock during m2 admission wait ---
+    case1 = tmp_path / "foreign-clears"
+    case1.mkdir()
+    account1 = case1 / "account"
+    monkeypatch.setattr(supervisor, "ACCOUNT_ROOT", account1)
+    monkeypatch.setenv("FAKE_COLAB_OWN_RATE", "2.73")
+    commit, repo_root = _make_pinned_transport_commit(monkeypatch, case1)
+    clock1 = _install_virtual_lease_clock(monkeypatch, case1)
+    base_bin1, state_path1, log_path1 = _setup_fake_gpu_colab(monkeypatch, case1)
+    bin1 = _install_multi_watchdog_fake_colab(base_bin1, case1, clock1.clock_file)
+
+    canary_mf1, spec1, canary_out1, job_out1 = _make_v3_handoff_pair(
+        case1, commit=commit, repo_root=repo_root, attempt="fix5-clear-01"
+    )
+
+    foreign_session_a = "snake-v3-ppo-canary-l4-pe13ds01-004-1796b99042a9"
+    foreign_session_b = "snake-v3-ppo-canary-g4-pe13ls01-005-0e0f7c2d8388"
+    foreign_pending_a = account1 / f"pending-{foreign_session_a}.json"
+    foreign_pending_b = account1 / f"pending-{foreign_session_b}.json"
+    peer_active_b = account1 / f"active-{foreign_session_b}.json"
+    peer_endpoint_b = "gpu-g4-peer-0002"
+
+    wait_state: dict[str, Any] = {
+        "seeded": False,
+        "wait_t0": None,
+        "puts_before_wait": 0,
+        "puts_after_clear": None,
+        "lock_acquisitions_during_sleep": 0,
+        "retired_a": False,
+        "calibrated_b": False,
+    }
+    orig_prepare = supervisor.Broker._run_handoff_prepare
+    orig_sleep = clock1.sleep
+
+    def seed_foreign_pending_during_prepare(
+        spec_arg: dict[str, Any], canary_receipt_path: Path
+    ) -> None:
+        orig_prepare(spec_arg, canary_receipt_path)
+        can_rcpt = json.loads(canary_receipt_path.read_text(encoding="utf-8"))
+        own_ep = can_rcpt["endpoint"]
+        st_cur = json.loads(state_path1.read_text(encoding="utf-8"))
+        old_rk = "/content/snake-cli/" + can_rcpt["generation"]
+        wait_state["puts_before_wait"] = int(st_cur["multi_watchdogs"][old_rk]["heartbeat_puts"])
+        wait_state["old_rk"] = old_rk
+        wait_state["seeded"] = True
+        wait_state["wait_t0"] = clock1.monotonic()
+        # Two concurrent peer hunters: A failed L4 allocation (retires at +35s),
+        # B allocates G4 (calibrates into active-*.json and unlinks pending at +65s).
+        foreign_pending_a.write_text(
+            json.dumps(
+                {
+                    "session": foreign_session_a,
+                    "config": str(case1 / "peer-a" / "sessions.json"),
+                    "assignment_record": str(case1 / "peer-a" / "sessions.assignment.json"),
+                    "output": str(case1 / "peer-a" / "output"),
+                    "before": [own_ep],
+                    "notebook_hash": "1bb40ae86ab34b9b8bb7037e5891bcf7",
+                }
+            ),
+            encoding="utf-8",
+        )
+        foreign_pending_b.write_text(
+            json.dumps(
+                {
+                    "session": foreign_session_b,
+                    "config": str(case1 / "peer-b" / "sessions.json"),
+                    "assignment_record": str(case1 / "peer-b" / "sessions.assignment.json"),
+                    "output": str(case1 / "peer-b" / "output"),
+                    "before": [own_ep],
+                    "notebook_hash": "c5497c0ca7b84648aa7e74769d857279",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def peer_reconciler_sleep(seconds: float) -> None:
+        if wait_state["seeded"] and not wait_state["calibrated_b"]:
+            # Prove broker.lock IS genuinely released while Broker.run sleeps between checks!
+            lock_file = account1 / "broker.lock"
+            with lock_file.open("a") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    wait_state["lock_acquisitions_during_sleep"] += 1
+                    orig_sleep(seconds)
+                    waited = clock1.monotonic() - float(wait_state["wait_t0"])
+                    if waited >= 35.0 and not wait_state["retired_a"]:
+                        # Peer A's reconcile_gpu_pending retires its unassigned pending record.
+                        foreign_pending_a.unlink()
+                        wait_state["retired_a"] = True
+                    if waited >= 65.0 and not wait_state["calibrated_b"]:
+                        # Peer B completes calibration: adds G4 at 10.05/h, balance 949.61,
+                        # writes active-*.json, and unlinks its pending-*.json under broker.lock.
+                        wd_lock = state_path1.with_suffix(".multi-wd.lock")
+                        with wd_lock.open("a+") as wlf:
+                            fcntl.flock(wlf.fileno(), fcntl.LOCK_EX)
+                            try:
+                                st_now = json.loads(state_path1.read_text(encoding="utf-8"))
+                                st_now["balance"] = 949.61
+                                st_now["rate"] = round(float(st_now["rate"]) + 10.05, 4)
+                                st_now["sessions"][peer_endpoint_b] = {
+                                    "name": foreign_session_b,
+                                    "gpu": "G4",
+                                    "notebook_hash": "c5497c0ca7b84648aa7e74769d857279",
+                                }
+                                state_path1.write_text(
+                                    json.dumps(st_now, sort_keys=True), encoding="utf-8"
+                                )
+                            finally:
+                                fcntl.flock(wlf.fileno(), fcntl.LOCK_UN)
+                        peer_active_b.write_text(
+                            json.dumps(
+                                {
+                                    "session": foreign_session_b,
+                                    "endpoint": peer_endpoint_b,
+                                    "config": str(case1 / "peer-b" / "sessions.json"),
+                                    "output": str(case1 / "peer-b" / "output"),
+                                    "unit_cap": 5.025,
+                                    "reserve_units": 0.0,
+                                    "rate_units_per_hour": 10.05,
+                                    "priced_rate_units_per_hour": 10.05,
+                                    "observed_rate_units_per_hour": 10.05,
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        foreign_pending_b.unlink()
+                        wait_state["calibrated_b"] = True
+                finally:
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+            return
+        orig_sleep(seconds)
+
+    monkeypatch.setattr(
+        supervisor.Broker, "_run_handoff_prepare", staticmethod(seed_foreign_pending_during_prepare)
+    )
+    monkeypatch.setattr(supervisor.time, "sleep", peer_reconciler_sleep)
+
+    def observer1(event: str, context: dict[str, Any]) -> None:
+        m = context["manifest"]
+        if event == "runtime_ready" and not canary.is_canary(m):
+            st_mid = json.loads(state_path1.read_text(encoding="utf-8"))
+            wait_state["puts_after_clear"] = int(
+                st_mid["multi_watchdogs"][wait_state["old_rk"]]["heartbeat_puts"]
+            )
+            return
+        if event != "ready":
+            return
+        st = json.loads(state_path1.read_text(encoding="utf-8"))
+        sess = context["cli"].session
+        remote = st["runtime"][sess]
+        remote_root = case1 / "remote" / sess / remote["root"].lstrip("/")
+        if canary.is_canary(m):
+            files = {
+                "canary_checks.json": b'{"default_eval_wall_seconds":10.0}',
+                "ruler_result.json": b'{"status":"ok"}',
+                "config.json": b'{"schema":"v3"}',
+                "train_result.json": b'{"status":"ok"}',
+                "checkpoints/latest_manifest.json": b'{"latest":null}',
+            }
+            inv = _write_remote_exports(remote_root, files)
+            remote["terminal"] = {
+                "job_id": m["job_id"],
+                "generation": context["generation"],
+                "status": "succeeded",
+                "returncode": 0,
+                "reason": None,
+                "exports": inv,
+                "export_scanner": {"name": "runtime._exports", "inventory": inv},
+                "canary_observations": [
+                    {
+                        "cuda_decisions": 4,
+                        "device": "cuda:0",
+                        "package": "research/v3_ppo",
+                        "caller": "research/v3_ppo/ruler.py",
+                        "operation": "torch.argmax",
+                        "shape": [8, 6],
+                        "root": remote["root"],
+                    }
+                ],
+            }
+        else:
+            files = {
+                "config.json": b'{"schema":"v3-train"}',
+                "train_result.json": b'{"updates_completed":5}',
+                "checkpoints/latest_manifest.json": b'{"latest":"light_u0000005.pt"}',
+            }
+            inv = _write_remote_exports(remote_root, files)
+            remote["terminal"] = {
+                "job_id": m["job_id"],
+                "generation": context["generation"],
+                "status": "succeeded",
+                "returncode": 0,
+                "reason": None,
+                "exports": inv,
+                "export_scanner": {"name": "runtime._exports", "inventory": inv},
+            }
+        state_path1.write_text(json.dumps(st, sort_keys=True), encoding="utf-8")
+
+    broker1 = supervisor.Broker(case1 / "lanes", bin1, observer=observer1)
+    broker1.handoff_run(canary_mf1, spec1)
+
+    assert wait_state["retired_a"] is True
+    assert wait_state["calibrated_b"] is True
+    assert wait_state["lock_acquisitions_during_sleep"] >= 30
+    # Retained canary lease received >=2 Contents heartbeats during the 65s admission wait.
+    assert wait_state["puts_after_clear"] is not None
+    assert wait_state["puts_after_clear"] >= wait_state["puts_before_wait"] + 2
+
+    st1_final = json.loads(state_path1.read_text(encoding="utf-8"))
+    assert st1_final.get("watchdog_unassigned", []) == []
+    # Peer B's calibrated G4 session and active-*.json remain untouched!
+    assert set(st1_final["sessions"]) == {peer_endpoint_b}
+    assert [p.name for p in account1.glob("active-*.json")] == [peer_active_b.name]
+    assert list(account1.glob("pending-*.json")) == []
+
+    job_rcpt1 = json.loads((job_out1 / "receipt.json").read_text(encoding="utf-8"))
+    baseline1 = json.loads((job_out1 / "accounting-baseline.json").read_text(encoding="utf-8"))
+    handoff_res1 = json.loads((canary_out1 / "handoff-result.json").read_text(encoding="utf-8"))
+    assert job_rcpt1["status"] == "PASS"
+    assert job_rcpt1["stop_verified"] is True
+    assert handoff_res1["phase"] == "completed"
+    assert handoff_res1["job_status"] == "PASS"
+    assert handoff_res1["stop_verified"] is True
+    # Accounting reflects exact post-wait balance, peer G4 rate (10.05/h), and own L4 rate (2.73/h).
+    assert baseline1["baseline_balance_units"] == pytest.approx(949.61)
+    assert baseline1["baseline_rate_units_per_hour"] == pytest.approx(10.05)
+    assert baseline1["declared_other_rate_units_per_hour"] == pytest.approx(10.05)
+    assert [row["endpoint"] for row in baseline1["assignments"]] == [peer_endpoint_b]
+    assert job_rcpt1["accounting"]["observed_rate_units_per_hour"] == pytest.approx(2.73)
+    assert job_rcpt1["usage_after"]["assignments"] == 1.0
+    assert job_rcpt1["usage_after"]["rate"] == pytest.approx(10.05)
+    ev1 = [json.loads(line) for line in log_path1.read_text(encoding="utf-8").splitlines()]
+    assert sum(e["argv"][4] == "new" for e in ev1) == 1
+    assert sum(e["argv"][4] == "stop" for e in ev1) == 1
+
+    # --- Part 2: Non-reusing paths (standalone run & canary m1) refuse immediately (0s wait) ---
+    case2 = tmp_path / "non-reusing-immediate"
+    case2.mkdir()
+    account2 = case2 / "account"
+    account2.mkdir(parents=True)
+    monkeypatch.setattr(supervisor, "ACCOUNT_ROOT", account2)
+    bin2, _, log_path2 = _setup_fake_gpu_colab(monkeypatch, case2)
+    (account2 / "pending-foreign-hunter.json").write_text(
+        json.dumps({"session": "snake-foreign-hunter-123456789abc"}), encoding="utf-8"
+    )
+    canary_mf2, spec2, canary_out2, job_out2 = _make_v3_handoff_pair(
+        case2, commit=commit, repo_root=repo_root, attempt="fix5-imm-02"
+    )
+    slept2: list[float] = []
+    monkeypatch.setattr(supervisor.time, "sleep", lambda s: slept2.append(float(s)))
+
+    # Standalone Broker.run refuses immediately with exact byte-identical error and zero sleeps.
+    standalone_mf = json.loads(json.dumps(canary_mf2))
+    standalone_mf["job_id"] = "v3-ppo-canary-l4-standalone-02"
+    standalone_mf["output_dir"] = str(case2 / "standalone-out")
+    with pytest.raises(
+        supervisor.Refused, match=r"unresolved allocation/stop: reconcile pending records first"
+    ):
+        supervisor.Broker(case2 / "lanes-standalone", bin2).run(standalone_mf)
+    assert slept2 == []
+    standalone_rcpt = json.loads(
+        (case2 / "standalone-out" / "receipt.json").read_text(encoding="utf-8")
+    )
+    assert (
+        standalone_rcpt["error"]
+        == "Refused('unresolved allocation/stop: reconcile pending records first')"
+    )
+    assert standalone_rcpt["cli_calls"] == []
+
+    # Canary leg m1 of Broker.handoff_run also refuses immediately with zero sleeps.
+    with pytest.raises(
+        supervisor.Refused, match=r"unresolved allocation/stop: reconcile pending records first"
+    ):
+        supervisor.Broker(case2 / "lanes-handoff", bin2).handoff_run(canary_mf2, spec2)
+    assert slept2 == []
+    assert not job_out2.exists()
+    assert log_path2.read_text(encoding="utf-8") == ""
+
+    # --- Part 3: A pending record belonging to THIS SAME HANDOFF blocks immediately (0s wait) ---
+    case3 = tmp_path / "own-pending-blocks"
+    case3.mkdir()
+    account3 = case3 / "account"
+    monkeypatch.setattr(supervisor, "ACCOUNT_ROOT", account3)
+    clock3 = _install_virtual_lease_clock(monkeypatch, case3)
+    base_bin3, state_path3, log_path3 = _setup_fake_gpu_colab(monkeypatch, case3)
+    bin3 = _install_multi_watchdog_fake_colab(base_bin3, case3, clock3.clock_file)
+    canary_mf3, spec3, canary_out3, job_out3 = _make_v3_handoff_pair(
+        case3, commit=commit, repo_root=repo_root, attempt="fix5-own-03"
+    )
+    m2_wait_t0: list[float] = []
+
+    def seed_own_endpoint_pending(spec_arg: dict[str, Any], canary_receipt_path: Path) -> None:
+        orig_prepare(spec_arg, canary_receipt_path)
+        can_rcpt = json.loads(canary_receipt_path.read_text(encoding="utf-8"))
+        # Record has a different filename, but binds THIS handoff's retained endpoint -> must block!
+        (account3 / "pending-same-handoff-endpoint.json").write_text(
+            json.dumps(
+                {
+                    "session": "snake-stale-stop-intent-000000000000",
+                    "endpoint": can_rcpt["endpoint"],
+                    "output": str(canary_out3),
+                }
+            ),
+            encoding="utf-8",
+        )
+        m2_wait_t0.append(clock3.monotonic())
+
+    monkeypatch.setattr(
+        supervisor.Broker, "_run_handoff_prepare", staticmethod(seed_own_endpoint_pending)
+    )
+
+    def observer3(event: str, context: dict[str, Any]) -> None:
+        if event == "ready" and canary.is_canary(context["manifest"]):
+            st = json.loads(state_path3.read_text(encoding="utf-8"))
+            sess = context["cli"].session
+            remote = st["runtime"][sess]
+            remote_root = case3 / "remote" / sess / remote["root"].lstrip("/")
+            files = {
+                "canary_checks.json": b'{"default_eval_wall_seconds":9.0}',
+                "ruler_result.json": b"{}",
+                "config.json": b"{}",
+                "train_result.json": b"{}",
+                "checkpoints/latest_manifest.json": b"{}",
+            }
+            inv = _write_remote_exports(remote_root, files)
+            remote["terminal"] = {
+                "job_id": context["manifest"]["job_id"],
+                "generation": context["generation"],
+                "status": "succeeded",
+                "returncode": 0,
+                "reason": None,
+                "exports": inv,
+                "export_scanner": {"name": "runtime._exports", "inventory": inv},
+                "canary_observations": [
+                    {
+                        "cuda_decisions": 4,
+                        "device": "cuda:0",
+                        "package": "research/v3_ppo",
+                        "caller": "research/v3_ppo/ruler.py",
+                        "operation": "torch.argmax",
+                        "shape": [8, 6],
+                        "root": remote["root"],
+                    }
+                ],
+            }
+            state_path3.write_text(json.dumps(st, sort_keys=True), encoding="utf-8")
+
+    with pytest.raises(
+        supervisor.Refused, match=r"unresolved allocation/stop: reconcile pending records first"
+    ):
+        supervisor.Broker(case3 / "lanes", bin3, observer=observer3).handoff_run(canary_mf3, spec3)
+
+    # Zero 120s wait elapsed: refused immediately (< 10s including cleanup) and verified stop!
+    assert len(m2_wait_t0) == 1
+    assert clock3.monotonic() - m2_wait_t0[0] < 10.0
+    job_rcpt3 = json.loads((job_out3 / "receipt.json").read_text(encoding="utf-8"))
+    assert (
+        job_rcpt3["error"]
+        == "Refused('unresolved allocation/stop: reconcile pending records first')"
+    )
+    assert job_rcpt3["stop_verified"] is True
+    assert json.loads(state_path3.read_text(encoding="utf-8"))["sessions"] == {}
+    ev3 = [json.loads(line) for line in log_path3.read_text(encoding="utf-8").splitlines()]
+    assert sum(e["argv"][4] == "new" for e in ev3) == 1
+    assert sum(e["argv"][4] == "stop" for e in ev3) == 1
+
+
+def test_handoff_foreign_pending_never_clears_bounds_timeout_and_verifies_stop(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Fix 5: wedged foreign pending times out well inside lease/deadline and verifies stop."""
+    import fcntl
+
+    commit, repo_root = _make_pinned_transport_commit(monkeypatch, tmp_path)
+
+    for sub_name, tighten_deadline_seconds, expected_wait in (
+        ("default-120s-bound", None, 120.0),
+        ("deadline-clipped-20s", 50.0, 20.0),
+    ):
+        sub = tmp_path / sub_name
+        sub.mkdir()
+        account = sub / "account"
+        monkeypatch.setattr(supervisor, "ACCOUNT_ROOT", account)
+        monkeypatch.setenv("FAKE_COLAB_OWN_RATE", "2.73")
+        clock = _install_virtual_lease_clock(monkeypatch, sub)
+        base_bin, state_path, log_path = _setup_fake_gpu_colab(monkeypatch, sub)
+        binary = _install_multi_watchdog_fake_colab(base_bin, sub, clock.clock_file)
+
+        canary_mf, spec, canary_out, job_out = _make_v3_handoff_pair(
+            sub, commit=commit, repo_root=repo_root, attempt=f"fix5-{sub_name[:8]}"
+        )
+        wedged_pending = account / "pending-snake-wedged-foreign-999999999999.json"
+        metrics: dict[str, Any] = {
+            "seeded": False,
+            "t0": 0.0,
+            "lock_free_sleeps": 0,
+            "puts_before": 0,
+            "captured_cli": None,
+        }
+        orig_prepare = supervisor.Broker._run_handoff_prepare
+        orig_run = supervisor.Broker.run
+        orig_sleep = clock.sleep
+
+        def seed_wedged(
+            spec_arg: dict[str, Any],
+            canary_receipt_path: Path,
+            _wp: Path = wedged_pending,
+            _sp: Path = state_path,
+            _clk: Any = clock,
+            _m: dict[str, Any] = metrics,
+            _sub: Path = sub,
+        ) -> None:
+            orig_prepare(spec_arg, canary_receipt_path)
+            can_rcpt = json.loads(canary_receipt_path.read_text(encoding="utf-8"))
+            st_cur = json.loads(_sp.read_text(encoding="utf-8"))
+            old_rk = "/content/snake-cli/" + can_rcpt["generation"]
+            _m["old_rk"] = old_rk
+            _m["puts_before"] = int(st_cur["multi_watchdogs"][old_rk]["heartbeat_puts"])
+            _wp.write_text(
+                json.dumps(
+                    {
+                        "session": "snake-wedged-foreign-999999999999",
+                        "config": str(_sub / "wedged" / "sessions.json"),
+                        "assignment_record": str(_sub / "wedged" / "sessions.assignment.json"),
+                        "output": str(_sub / "wedged" / "output"),
+                        "before": [can_rcpt["endpoint"]],
+                        "notebook_hash": "9" * 32,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _m["seeded"] = True
+
+        def spy_run(
+            self_b: supervisor.Broker,
+            manifest: dict[str, Any],
+            retained: dict[str, Any] | None = None,
+            _tighten: float | None = tighten_deadline_seconds,
+            _clk: Any = clock,
+            _m: dict[str, Any] = metrics,
+        ) -> None:
+            if retained is not None and retained.get("endpoint"):
+                _m["captured_cli"] = retained.get("cli")
+                _m["t0"] = _clk.monotonic()
+                if _tighten is not None:
+                    # Leave 50s on retained["deadline"] -> wait_deadline clips to 50 - 30 = 20s.
+                    retained["deadline"] = _clk.monotonic() + _tighten
+            return orig_run(self_b, manifest, retained)
+
+        def check_lock_sleep(
+            seconds: float,
+            _acc: Path = account,
+            _orig: Any = orig_sleep,
+            _m: dict[str, Any] = metrics,
+        ) -> None:
+            if _m["seeded"]:
+                lock_file = _acc / "broker.lock"
+                if lock_file.exists():
+                    with lock_file.open("a") as handle:
+                        try:
+                            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            pass
+                        else:
+                            _m["lock_free_sleeps"] += 1
+                            fcntl.flock(handle, fcntl.LOCK_UN)
+            _orig(seconds)
+
+        def observer_timeout(
+            event: str,
+            context: dict[str, Any],
+            _sp: Path = state_path,
+            _sub: Path = sub,
+        ) -> None:
+            if event == "ready" and canary.is_canary(context["manifest"]):
+                st = json.loads(_sp.read_text(encoding="utf-8"))
+                sess = context["cli"].session
+                remote = st["runtime"][sess]
+                remote_root = _sub / "remote" / sess / remote["root"].lstrip("/")
+                files = {
+                    "canary_checks.json": b'{"default_eval_wall_seconds":9.0}',
+                    "ruler_result.json": b"{}",
+                    "config.json": b"{}",
+                    "train_result.json": b"{}",
+                    "checkpoints/latest_manifest.json": b"{}",
+                }
+                inv = _write_remote_exports(remote_root, files)
+                remote["terminal"] = {
+                    "job_id": context["manifest"]["job_id"],
+                    "generation": context["generation"],
+                    "status": "succeeded",
+                    "returncode": 0,
+                    "reason": None,
+                    "exports": inv,
+                    "export_scanner": {"name": "runtime._exports", "inventory": inv},
+                    "canary_observations": [
+                        {
+                            "cuda_decisions": 4,
+                            "device": "cuda:0",
+                            "package": "research/v3_ppo",
+                            "caller": "research/v3_ppo/ruler.py",
+                            "operation": "torch.argmax",
+                            "shape": [8, 6],
+                            "root": remote["root"],
+                        }
+                    ],
+                }
+                _sp.write_text(json.dumps(st, sort_keys=True), encoding="utf-8")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(supervisor.Broker, "_run_handoff_prepare", staticmethod(seed_wedged))
+            mp.setattr(supervisor.Broker, "run", spy_run)
+            mp.setattr(supervisor.time, "sleep", check_lock_sleep)
+            with pytest.raises(
+                supervisor.Refused,
+                match=rf"foreign pending did not clear within {int(expected_wait)}s handoff wait",
+            ):
+                supervisor.Broker(sub / "lanes", binary, observer=observer_timeout).handoff_run(
+                    canary_mf, spec
+                )
+
+        elapsed_m2 = clock.monotonic() - float(metrics["t0"])
+        # Wait bounded strictly around expected_wait (well inside 180s lease & cli.deadline).
+        assert expected_wait <= elapsed_m2 <= expected_wait + 8.0
+        assert elapsed_m2 < 180.0
+        assert metrics["lock_free_sleeps"] >= int(expected_wait // 2)
+
+        st_final = json.loads(state_path.read_text(encoding="utf-8"))
+        # Watchdog never expired during wait; runtime was cleanly stopped with verification!
+        assert st_final.get("watchdog_unassigned", []) == []
+        assert st_final["sessions"] == {}
+        if expected_wait >= 60.0:
+            assert (
+                int(st_final["multi_watchdogs"][metrics["old_rk"]]["heartbeat_puts"])
+                >= int(metrics["puts_before"]) + 3
+            )
+
+        reused_cli = metrics["captured_cli"]
+        assert reused_cli is not None
+        if reused_cli._lease_thread is not None:
+            reused_cli._lease_thread.join(timeout=2.0)
+            assert not reused_cli._lease_thread.is_alive()
+        assert reused_cli._retained_leases == []
+
+        # Our active-*.json is cleaned up; the wedged foreign pending record is preserved untouched.
+        assert list(account.glob("active-*.json")) == []
+        assert [p.name for p in account.glob("pending-*.json")] == [wedged_pending.name]
+
+        job_rcpt = json.loads((job_out / "receipt.json").read_text(encoding="utf-8"))
+        sess_rel = json.loads((canary_out / "session-release.json").read_text(encoding="utf-8"))
+        rel_rcpt = json.loads((canary_out / "receipt-released.json").read_text(encoding="utf-8"))
+        handoff_res = json.loads((canary_out / "handoff-result.json").read_text(encoding="utf-8"))
+        assert job_rcpt["status"] == "INCOMPLETE"
+        assert job_rcpt["failure_class"] == "SUPERVISOR"
+        assert job_rcpt["stop_verified"] is True
+        assert sess_rel["stop_verified"] is True
+        assert rel_rcpt["status"] == "PASS"
+        assert rel_rcpt["stop_verified"] is True
+        assert handoff_res["phase"] == "job"
+        assert handoff_res["job_status"] == "INCOMPLETE"
+        assert handoff_res["stop_verified"] is True
+        events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+        assert sum(e["argv"][4] == "new" for e in events) == 1
+        assert sum(e["argv"][4] == "stop" for e in events) == 1
