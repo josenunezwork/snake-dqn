@@ -45,6 +45,8 @@ RATE_CALIBRATION_SECONDS = (
     + (RATE_CALIBRATION_STABLE_READS - 1) * RATE_CALIBRATION_INTERVAL_SECONDS
 )
 RATE_CALIBRATION_STABILITY_UNITS_PER_HOUR = 0.01
+RETAINED_HANDOFF_PENDING_WAIT_SECONDS = 120.0
+RETAINED_HANDOFF_PENDING_POLL_SECONDS = 2.0
 
 
 class Refused(RuntimeError):
@@ -116,11 +118,18 @@ def locked(path: Path, blocking: bool = True) -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def account_locked(cli: Any, *, cleanup: bool = False) -> Iterator[None]:
+def account_locked(
+    cli: Any, *, cleanup: bool = False, deadline: float | None = None
+) -> Iterator[None]:
     """Wait for the allocator without starving another lane's runtime lease."""
     path = ACCOUNT_ROOT / "broker.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     cleanup_deadline = time.monotonic() + 600
+    effective_deadline = (
+        cli.deadline
+        if deadline is None
+        else (deadline if cli.deadline is None else min(cli.deadline, deadline))
+    )
     with path.open("a") as handle:
         while True:
             try:
@@ -134,7 +143,11 @@ def account_locked(cli: Any, *, cleanup: bool = False) -> Iterator[None]:
                         flush=True,
                     )
                     raise Refused("STOP_LOCK_UNAVAILABLE after 600s")
-                if not cleanup and cli.deadline is not None and time.monotonic() >= cli.deadline:
+                if (
+                    not cleanup
+                    and effective_deadline is not None
+                    and time.monotonic() >= effective_deadline
+                ):
                     raise Refused("deadline reached while awaiting account broker")
                 if not cleanup and cli.renew is not None:
                     cli.renew()
@@ -1787,6 +1800,126 @@ def _retained_lease_guard(retained: dict[str, Any] | None, kept: list[bool]) -> 
             _quiesce_retained_lease(retained)
 
 
+def _classify_handoff_pending_records(
+    paths: list[Path],
+    *,
+    intent: Path,
+    session: str,
+    job: str,
+    endpoint: str | None,
+    cli: CLI,
+    output: Path,
+    retained: dict[str, Any] | None,
+) -> tuple[list[Path], list[Path]]:
+    """Partition pending-*.json files into (own_or_invalid, foreign) under broker.lock."""
+    own_outputs: set[Path] = {output.resolve()}
+    if isinstance(retained, dict):
+        for prev_out in retained.get("outputs", ()):
+            if isinstance(prev_out, (str, Path)):
+                own_outputs.add(Path(prev_out).resolve())
+        handoff_canary = retained.get("handoff_canary")
+        if isinstance(handoff_canary, dict) and isinstance(
+            handoff_canary.get("receipt_path"), (str, Path)
+        ):
+            own_outputs.add(Path(handoff_canary["receipt_path"]).resolve().parent)
+    retained_intent = (
+        Path(retained["intent"]).resolve()
+        if isinstance(retained, dict) and isinstance(retained.get("intent"), (str, Path))
+        else None
+    )
+    resolved_intent = intent.resolve()
+    own_config = str(cli.config)
+    own_assignment_record = str(cli.assignment_record)
+    own_notebook_hash = cli.notebook_hash
+
+    own: list[Path] = []
+    foreign: list[Path] = []
+    for path in paths:
+        if path.is_symlink():
+            own.append(path)
+            continue
+        try:
+            resolved_path = path.resolve()
+            raw_text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        except OSError:
+            own.append(path)
+            continue
+        if (
+            path == intent
+            or resolved_path == resolved_intent
+            or (retained_intent is not None and resolved_path == retained_intent)
+            or path.name == f"pending-{session}.json"
+            or path.name.startswith(f"pending-snake-{job}-")
+        ):
+            own.append(path)
+            continue
+        try:
+            record = json.loads(raw_text)
+        except ValueError:
+            own.append(path)
+            continue
+        if not isinstance(record, dict):
+            own.append(path)
+            continue
+        for str_field in ("session", "endpoint", "config", "assignment_record", "output"):
+            if record.get(str_field) is not None and not isinstance(record.get(str_field), str):
+                own.append(path)
+                break
+        else:
+            rec_output = record.get("output")
+            rec_output_matches = False
+            if isinstance(rec_output, str) and rec_output:
+                try:
+                    rec_output_matches = Path(rec_output).resolve() in own_outputs
+                except OSError:
+                    rec_output_matches = True
+            if (
+                record.get("session") == session
+                or (bool(endpoint) and record.get("endpoint") == endpoint)
+                or record.get("config") == own_config
+                or record.get("assignment_record") == own_assignment_record
+                or (bool(own_notebook_hash) and record.get("notebook_hash") == own_notebook_hash)
+                or rec_output_matches
+            ):
+                own.append(path)
+            else:
+                foreign.append(path)
+    return own, foreign
+
+
+def _heartbeat_retained_wait(cli: CLI, retained: dict[str, Any] | None) -> None:
+    """Send kernel-free Contents lease PUTs for retained roots during admission wait."""
+    completed = (retained or {}).get("completed", [])
+    if not completed or not hasattr(cli, "_put_lease"):
+        return
+    divisor = 2 * len(completed) + 1
+    lease_by_root = {
+        (item[0], item[1]): float(item[2]) for item in getattr(cli, "_retained_leases", ())
+    }
+    for old_root, old_gen in completed:
+        if getattr(cli, "cleanup_mode", False) or (
+            cli.deadline is not None and time.monotonic() >= cli.deadline
+        ):
+            return
+        target_lease = lease_by_root.get((old_root, old_gen), 180.0)
+        try:
+            timeout = cli.remaining_seconds(
+                min(
+                    policy.READ_SECONDS,
+                    policy.STAGING_HEARTBEAT_SECONDS,
+                    max(5.0, target_lease / divisor),
+                ),
+                staging_control=False,
+            )
+            cli._put_lease(old_root, old_gen, timeout)
+        except Exception:
+            # Same contract as CLI.start_lease: a missed heartbeat never extends
+            # the session or lease; the remote watchdog remains authoritative.
+            pass
+
+
 class Broker:
     """One account allocator, parallel independently supervised lanes."""
 
@@ -1896,6 +2029,7 @@ class Broker:
                 cli.periodic_export_stalled_cycles = 0
                 cli._deferred_remote_cleanups = {}
                 cli.warmup_seconds = 0.0
+                cli.renew = None
             cli.exec_poll_recovery_seconds = m.get(
                 "exec_poll_recovery_seconds", policy.EXEC_POLL_RECOVERY_SECONDS
             )
@@ -1905,6 +2039,7 @@ class Broker:
             )
             cli.priced_deadline = None  # Legacy unit thresholds never bound operations.
             reusing = bool(retained and retained.get("endpoint"))
+            reusing_handoff = bool(reusing and handoff_canary is not None)
             endpoint = retained["endpoint"] if reusing else None
             usage_before = None
             accounting = None
@@ -1919,11 +2054,137 @@ class Broker:
             holding_admission = [False]
             with contextlib.ExitStack() as admission_lock:
                 try:
-                    admission_lock.enter_context(account_locked(cli))
-                    holding_admission[0] = True
-                    admission_lock.callback(lambda: holding_admission.__setitem__(0, False))
-                    if list(ACCOUNT_ROOT.glob("pending-*.json")):
-                        raise Refused("unresolved allocation/stop: reconcile pending records first")
+                    if not reusing_handoff:
+                        admission_lock.enter_context(account_locked(cli))
+                        holding_admission[0] = True
+                        admission_lock.callback(lambda: holding_admission.__setitem__(0, False))
+                        if list(ACCOUNT_ROOT.glob("pending-*.json")):
+                            raise Refused(
+                                "unresolved allocation/stop: reconcile pending records first"
+                            )
+                    else:
+                        completed_retained = (retained or {}).get("completed", [])
+                        lease_thread = getattr(cli, "_lease_thread", None)
+                        if (
+                            completed_retained
+                            and hasattr(cli, "start_lease")
+                            and (lease_thread is None or not lease_thread.is_alive())
+                        ):
+                            old_root, old_gen = completed_retained[-1]
+                            prev_leases = getattr(cli, "_retained_leases", None)
+                            prev_lease = (
+                                float(prev_leases[-1][2])
+                                if prev_leases
+                                else float(m.get("lease_seconds", 180.0))
+                            )
+                            cli.start_lease(old_root, old_gen, prev_lease)
+                        wait_started = time.monotonic()
+                        retained_lease_seconds = min(
+                            [float(m["lease_seconds"])]
+                            + [float(item[2]) for item in getattr(cli, "_retained_leases", ())]
+                        )
+                        wait_budget = min(
+                            RETAINED_HANDOFF_PENDING_WAIT_SECONDS,
+                            max(30.0, retained_lease_seconds - 60.0),
+                        )
+                        deadline_cap = (
+                            (cli.deadline - 30.0) if cli.deadline is not None else math.inf
+                        )
+                        wait_deadline = min(wait_started + wait_budget, deadline_cap)
+                        effective_wait_budget = max(0.0, wait_deadline - wait_started)
+                        max_wait_polls = (
+                            int(
+                                math.ceil(
+                                    effective_wait_budget / RETAINED_HANDOFF_PENDING_POLL_SECONDS
+                                )
+                            )
+                            + 1
+                        )
+                        last_wait_heartbeat = [wait_started]
+
+                        def _renew_retained_during_wait() -> None:
+                            if time.monotonic() - last_wait_heartbeat[0] >= 30.0:
+                                _heartbeat_retained_wait(cli, retained)
+                                last_wait_heartbeat[0] = time.monotonic()
+
+                        cli.renew = _renew_retained_during_wait
+                        wait_polls = 0
+                        try:
+                            while True:
+                                admission_lock.enter_context(
+                                    account_locked(cli, deadline=max(wait_started, wait_deadline))
+                                )
+                                holding_admission[0] = True
+                                admission_lock.callback(
+                                    lambda: holding_admission.__setitem__(0, False)
+                                )
+                                pending_records = sorted(ACCOUNT_ROOT.glob("pending-*.json"))
+                                if not pending_records:
+                                    if wait_polls > 0:
+                                        budget_warning(
+                                            "HANDOFF_FOREIGN_PENDING_CLEARED",
+                                            job=job,
+                                            waited_seconds=round(
+                                                time.monotonic() - wait_started, 3
+                                            ),
+                                            polls=wait_polls,
+                                        )
+                                    break
+                                own_pending, foreign_pending = _classify_handoff_pending_records(
+                                    pending_records,
+                                    intent=intent,
+                                    session=session,
+                                    job=job,
+                                    endpoint=endpoint,
+                                    cli=cli,
+                                    output=output,
+                                    retained=retained,
+                                )
+                                if own_pending:
+                                    raise Refused(
+                                        "unresolved allocation/stop: "
+                                        "reconcile pending records first"
+                                    )
+                                if not foreign_pending:
+                                    if wait_polls > 0:
+                                        budget_warning(
+                                            "HANDOFF_FOREIGN_PENDING_CLEARED",
+                                            job=job,
+                                            waited_seconds=round(
+                                                time.monotonic() - wait_started, 3
+                                            ),
+                                            polls=wait_polls,
+                                        )
+                                    break
+                                wait_polls += 1
+                                now = time.monotonic()
+                                if now >= wait_deadline or wait_polls >= max_wait_polls:
+                                    names = ", ".join(p.name for p in foreign_pending[:3])
+                                    raise Refused(
+                                        "unresolved allocation/stop: "
+                                        "reconcile pending records first "
+                                        f"(foreign pending did not clear within "
+                                        f"{effective_wait_budget:.0f}s handoff wait: {names})"
+                                    )
+                                if wait_polls == 1:
+                                    budget_warning(
+                                        "HANDOFF_WAITING_FOREIGN_PENDING",
+                                        job=job,
+                                        pending=[p.name for p in foreign_pending],
+                                        wait_budget_seconds=round(effective_wait_budget, 1),
+                                    )
+                                # Release broker.lock between checks so reconcile_gpu_pending,
+                                # Broker.recover, or peer calibration can retire the foreign record.
+                                admission_lock.close()
+                                _renew_retained_during_wait()
+                                delay = min(
+                                    RETAINED_HANDOFF_PENDING_POLL_SECONDS,
+                                    max(0.0, wait_deadline - time.monotonic()),
+                                )
+                                if delay > 0:
+                                    time.sleep(delay)
+                        finally:
+                            cli.renew = None
                     version = cli.call("version")
                     if not re.search(r"\b0\.7\.4\b", version):
                         raise Refused("qualified CLI version must be 0.7.4")
